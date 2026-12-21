@@ -77,7 +77,7 @@ dokar exec -it web /bin/sh
 dokar stop web && dokar rm web
 ```
 
-<!-- dowel:claim key=readme-cli-subcommands kind=derived_fact supports=entity-c4c6056d283a213b,entity-6955f39fc2475522,entity-2073e18da276c64b -->
+<!-- dowel:claim key=readme-cli-subcommands kind=derived_fact supports=entity-c4c6056d283a213b,entity-6955f39fc2475522,entity-2073e18da276c64b,entity-4acf268e3130bf2b relies=behavior tests=entity-d63e12b1e6e9da1c -->
 Supported subcommands: `run`, `pull`, `images`, `image <ls|rm|inspect>`, `rmi`, `ps`, `exec`, `logs`, `wait`, `rm`, `stop`, `kill`, `inspect`, `container <ls|ps|exec|logs|wait|rm|stop|kill|inspect>`, `volume <create|ls|inspect|rm|prune>`, `version`, and `info` (run `dokar --help` for full flags and low-level `boot` / `mkrootfs` / `pack-initrd` helpers).
 
 ## Repository Layout
@@ -107,7 +107,7 @@ Prefer `make install` / `scripts/install.sh` for day-to-day local installation s
 
 ## Current Scope
 
-<!-- dowel:claim key=readme-current-scope kind=derived_fact supports=entity-c4c6056d283a213b,entity-1f99d61648b9e4be,entity-ef9b16a91a0b589d,entity-180a0f7d5b907dee,entity-ebc041135d5a7edc,entity-e6f43ea95413af75 relies=behavior tests=entity-a181b65532533902,entity-9ee872b983ff41ef,entity-fc56176ae94b619f,entity-18189b929b234b37,entity-d1e76088c8283243 -->
+<!-- dowel:claim key=readme-current-scope kind=derived_fact supports=entity-c4c6056d283a213b,entity-1f99d61648b9e4be,entity-4acf268e3130bf2b,entity-ef9b16a91a0b589d,entity-180a0f7d5b907dee,entity-ebc041135d5a7edc,entity-e6f43ea95413af75 relies=behavior tests=entity-d63e12b1e6e9da1c,entity-994d551341c5081b -->
 - **Platform:** Apple Silicon macOS (`darwin/arm64`) host and `linux/arm64` images only (no `linux/amd64` / Rosetta 2 translation, and no Intel Mac, Linux, or Windows hosts).
 - **Networking:** IPv4 user-space NAT (`10.0.2.15/24`, gateway `10.0.2.2`, `host.docker.internal` / `host.dokar.internal`, macOS `scutil --dns` upstream discovery) and TCP/UDP port publishing (`-p`); no IPv6 or custom container-to-container networks yet.
 - **CLI parity:** Focused on container execution, volumes, and lifecycle; `build` / `buildx`, `compose`, `push`, `network`, and `system`/`container`/`image` `prune` are not implemented yet.
