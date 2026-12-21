@@ -6,7 +6,6 @@ import (
 	"image/color"
 	"image/draw"
 	"image/png"
-	"math"
 
 	"github.com/egoist/mygo/ui"
 )
@@ -366,97 +365,4 @@ func trayIconPNG() []byte {
 	return buf.Bytes()
 }
 
-// RenderAppIconPNG draws a clean high-resolution warm-obsidian macOS app icon
-// with a geometric container mark and subtle raspberry accent line.
-func RenderAppIconPNG(size int) []byte {
-	img := image.NewNRGBA(image.Rect(0, 0, size, size))
-	s := float64(size)
-	pad := s * 0.08
-	radius := s * 0.22
 
-	bgTop := [3]float64{32, 32, 38}
-	bgBot := [3]float64{16, 16, 20}
-	borderCol := color.NRGBA{R: 54, G: 54, B: 64, A: 255}
-	glyphCol := color.NRGBA{R: 242, G: 242, B: 245, A: 255}
-	accentCol := color.NRGBA{R: 206, G: 27, B: 80, A: 255}
-
-	// Rounded squircle-ish background
-	minX, minY := pad, pad
-	maxX, maxY := s-pad, s-pad
-	for y := 0; y < size; y++ {
-		fy := float64(y) + 0.5
-		t := math.Max(0, math.Min(1, (fy-minY)/(maxY-minY)))
-		r := uint8(bgTop[0]*(1-t) + bgBot[0]*t)
-		g := uint8(bgTop[1]*(1-t) + bgBot[1]*t)
-		b := uint8(bgTop[2]*(1-t) + bgBot[2]*t)
-		for x := 0; x < size; x++ {
-			fx := float64(x) + 0.5
-			d := roundedRectSDF(fx, fy, minX, minY, maxX, maxY, radius)
-			if d <= 0 {
-				if d > -s*0.015 {
-					img.SetNRGBA(x, y, borderCol)
-				} else {
-					img.SetNRGBA(x, y, color.NRGBA{R: r, G: g, B: b, A: 255})
-				}
-			}
-		}
-	}
-
-	// Centered container box glyph
-	boxX0, boxX1 := s*0.24, s*0.76
-	boxY0, boxY1 := s*0.30, s*0.70
-	stroke := math.Max(2, s*0.055)
-	innerR := s * 0.06
-	for y := int(boxY0 - 2); y <= int(boxY1+2); y++ {
-		for x := int(boxX0 - 2); x <= int(boxX1+2); x++ {
-			if x < 0 || y < 0 || x >= size || y >= size {
-				continue
-			}
-			fx, fy := float64(x)+0.5, float64(y)+0.5
-			dOut := roundedRectSDF(fx, fy, boxX0, boxY0, boxX1, boxY1, innerR)
-			dIn := roundedRectSDF(fx, fy, boxX0+stroke, boxY0+stroke, boxX1-stroke, boxY1-stroke, math.Max(1, innerR-stroke*0.6))
-			if dOut <= 0 && dIn >= 0 {
-				img.SetNRGBA(x, y, glyphCol)
-			}
-		}
-	}
-
-	// Three interior container ribs (middle rib in raspberry accent)
-	ribW := s * 0.048
-	ribY0, ribY1 := boxY0+stroke*1.65, boxY1-stroke*1.65
-	ribCenters := []float64{0.38, 0.50, 0.62}
-	for idx, cx := range ribCenters {
-		rx0 := s*cx - ribW/2
-		rx1 := s*cx + ribW/2
-		col := glyphCol
-		if idx == 1 {
-			col = accentCol
-		}
-		for y := int(ribY0); y <= int(ribY1); y++ {
-			for x := int(rx0); x <= int(rx1); x++ {
-				if x >= 0 && y >= 0 && x < size && y < size {
-					d := roundedRectSDF(float64(x)+0.5, float64(y)+0.5, rx0, ribY0, rx1, ribY1, ribW*0.45)
-					if d <= 0 {
-						img.SetNRGBA(x, y, col)
-					}
-				}
-			}
-		}
-	}
-
-	var buf bytes.Buffer
-	_ = png.Encode(&buf, img)
-	return buf.Bytes()
-}
-
-func roundedRectSDF(px, py, x0, y0, x1, y1, r float64) float64 {
-	cx := (x0 + x1) * 0.5
-	cy := (y0 + y1) * 0.5
-	hx := (x1-x0)*0.5 - r
-	hy := (y1-y0)*0.5 - r
-	dx := math.Abs(px-cx) - hx
-	dy := math.Abs(py-cy) - hy
-	outside := math.Hypot(math.Max(dx, 0), math.Max(dy, 0))
-	inside := math.Min(math.Max(dx, dy), 0)
-	return outside + inside - r
-}
