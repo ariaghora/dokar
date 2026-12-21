@@ -579,7 +579,7 @@ JSON_Container_Config :: struct {
 	exposed_ports: map[string]json.Value    `json:"ExposedPorts"`,
 	labels:        map[string]string        `json:"Labels"`,
 	volumes:       map[string]json.Value    `json:"Volumes"`,
-	healthcheck:   ^JSON_Healthcheck_Config `json:"Healthcheck"`,
+	healthcheck:   JSON_Healthcheck_Config  `json:"Healthcheck"`,
 }
 
 @(private)
@@ -657,7 +657,7 @@ parse_image_config :: proc(data: []u8, allocator := context.allocator) -> (cfg: 
 
 	hc: Healthcheck_Config
 	has_hc := false
-	if raw.config.healthcheck != nil && len(raw.config.healthcheck.test) > 0 {
+	if len(raw.config.healthcheck.test) > 0 {
 		has_hc = true
 		hc = Healthcheck_Config{
 			test           = clone_string_slice(raw.config.healthcheck.test, allocator),
