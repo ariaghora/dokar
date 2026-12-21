@@ -42,8 +42,9 @@ Usage:
   dokar rm [-f|--force] <container...>
   dokar stop [-t|--time <seconds>] <container...>
   dokar kill [-s|--signal <sig>] <container...>
-  dokar inspect [--type <container|image>] <target...>
+  dokar inspect [--type <container|image|volume>] <target...>
   dokar container <ls|ps|exec|logs|wait|rm|stop|kill|inspect> [options]
+  dokar volume <create|ls|inspect|rm|prune> [options]
   dokar version | -v | --version
   dokar info
   dokar boot [options]
@@ -76,8 +77,8 @@ Run options:
   --mem, --memory, -m <size> Guest RAM in MiB, or with m/g suffix (default: 128)
   -e, --env <K[=V]>   Set container env var (repeatable; -e KEY inherits from host if set)
   --env-file <path>   Read env vars from a Docker .env file (repeatable; -e overrides)
-  -v, --volume <spec> Bind-mount host directory: <host>:<guest>[:ro|rw] (repeatable)
-  --mount <csv>       Bind-mount host directory: type=bind,src=<host>,dst=<guest>[,readonly]
+  -v, --volume <spec> Bind-mount host dir/file or named/anonymous volume: [<src>:]<guest>[:ro|rw]
+  --mount <csv>       Mount bind or volume: type=bind|volume[,src=<src>],dst=<guest>[,readonly]
   -w, --workdir <dir> Working directory inside the container
   --entrypoint <prog> Override container entrypoint ("" clears entrypoint)
   --hostname <name>   Set container hostname (also sets default HOSTNAME env)
@@ -1678,7 +1679,16 @@ cmd_run_internal :: proc(args: []string, detached_ctx: Detached_Run_Ctx) -> int 
 		return 1
 	}
 
-	canonical_mounts, mount_err, mount_ok := validate_and_canonicalize_bind_mounts(opts.mounts[:], context.allocator)
+	volumes_dir := resolve_volumes_dir(env, context.allocator)
+	defer delete(volumes_dir)
+
+	materialize_vols := !opts.detach || detached_ctx.active
+	canonical_mounts, mount_err, mount_ok := validate_and_canonicalize_bind_mounts(
+		opts.mounts[:],
+		context.allocator,
+		volumes_dir,
+		materialize_vols,
+	)
 	defer {
 		destroy_bind_mounts(canonical_mounts, context.allocator)
 		delete(canonical_mounts, context.allocator)
@@ -1687,6 +1697,17 @@ cmd_run_internal :: proc(args: []string, detached_ctx: Detached_Run_Ctx) -> int 
 	if !mount_ok {
 		fmt.eprintf("error: %s\n", mount_err)
 		return 125
+	}
+	// For --rm runs, remove anonymous volumes automatically when the container exits (matching Docker).
+	auto_rm_effective := detached_ctx.auto_rm if detached_ctx.active else opts.auto_rm
+	defer if materialize_vols && auto_rm_effective {
+		for m in canonical_mounts {
+			if m.kind == .Volume && m.is_anonymous && len(m.volume_name) > 0 {
+				vpath := volume_dir_path(volumes_dir, m.volume_name, context.allocator)
+				_ = os.remove_all(vpath)
+				delete(vpath)
+			}
+		}
 	}
 
 	containers_dir := resolve_containers_dir(env, context.allocator)
@@ -2062,6 +2083,8 @@ main :: proc() {
 		code = cmd_inspect(args[2:], .Auto)
 	case "container":
 		code = cmd_container(args[2:])
+	case "volume":
+		code = cmd_volume(args[2:])
 	case "version", "--version", "-v":
 		code = cmd_version(args[2:])
 	case "info":

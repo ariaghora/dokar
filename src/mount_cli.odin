@@ -12,6 +12,7 @@ import "vmm"
 HOST_REALPATH_BUF_SIZE :: 4096
 
 destroy_bind_mount :: proc(m: ^vmm.Bind_Mount, allocator := context.allocator) {
+	delete(m.volume_name, allocator)
 	delete(m.host_path, allocator)
 	delete(m.guest_path, allocator)
 	m^ = {}
@@ -28,18 +29,61 @@ is_bind_mount_host_path :: proc(s: string) -> bool {
 	if len(s) == 0 {
 		return false
 	}
-	if s[0] == '/' || s[0] == '.' {
+	if s[0] == '/' || s[0] == '.' || s[0] == '~' {
 		return true
 	}
 	return strings.contains_rune(s, '/')
 }
 
-// Parses a Docker-compatible bind mount specification:
-//   <host_path>:<container_path>[:<opts>]
-// where <opts> is a comma-separated list of ro, rw, cached, delegated,
-// consistent, z, or Z. Relative host paths (., ./foo, ../bar, sub/dir) are
-// resolved against cwd; bare named-volume tokens without '/' or '.' prefix are
-// rejected with a descriptive error.
+@(private)
+resolve_host_bind_path :: proc(
+	host_raw: string,
+	cwd: string,
+	allocator := context.allocator,
+) -> (
+	resolved: string,
+	err_msg: string,
+	ok: bool,
+) {
+	if host_raw[0] == '/' {
+		ch, ch_err := filepath.clean(host_raw, allocator)
+		if ch_err != nil {
+			return "", strings.clone("failed to normalize host path", allocator), false
+		}
+		return ch, "", true
+	}
+	if host_raw[0] == '~' {
+		if len(host_raw) > 1 && host_raw[1] != '/' {
+			return "", fmt.aprintf("unsupported '~' host path '%s' (expected '~' or '~/...')", host_raw, allocator = allocator), false
+		}
+		home, has_home := os.lookup_env("HOME", allocator)
+		defer delete(home, allocator)
+		if !has_home || len(home) == 0 {
+			return "", strings.clone("cannot expand '~' in mount source: HOME is not set", allocator), false
+		}
+		expanded := strings.clone(home, allocator) if len(host_raw) == 1 else fmt.aprintf("%s%s", home, host_raw[1:], allocator = allocator)
+		defer delete(expanded, allocator)
+		ch, ch_err := filepath.clean(expanded, allocator)
+		if ch_err != nil {
+			return "", strings.clone("failed to normalize '~' host path", allocator), false
+		}
+		return ch, "", true
+	}
+
+	joined := fmt.aprintf("%s/%s", cwd, host_raw, allocator = allocator) if len(cwd) > 0 else strings.clone(host_raw, allocator)
+	defer delete(joined, allocator)
+	ch, ch_err := filepath.clean(joined, allocator)
+	if ch_err != nil {
+		return "", strings.clone("failed to normalize relative host path", allocator), false
+	}
+	return ch, "", true
+}
+
+// Parses a Docker-compatible volume or bind mount specification:
+//   <host_path>:<container_path>[:<opts>]   (host directory or single-file bind mount)
+//   <volume_name>:<container_path>[:<opts>] (named volume: [a-zA-Z0-9][a-zA-Z0-9_.-]*)
+//   <container_path>                        (anonymous volume, must start with '/')
+// where <opts> is a comma-separated list of ro, rw, cached, delegated, consistent, z, or Z.
 parse_volume_spec :: proc(
 	raw: string,
 	cwd: string,
@@ -50,7 +94,7 @@ parse_volume_spec :: proc(
 	ok: bool,
 ) {
 	if len(raw) == 0 {
-		return {}, strings.clone("volume spec cannot be empty (expected <host_path>:<container_path>[:ro|rw])", allocator), false
+		return {}, strings.clone("volume spec cannot be empty (expected <source>:<container_path>[:ro|rw] or <container_path>)", allocator), false
 	}
 	if strings.contains_rune(raw, 0) {
 		return {}, strings.clone("volume spec cannot contain NUL byte", allocator), false
@@ -58,7 +102,23 @@ parse_volume_spec :: proc(
 
 	first_colon := strings.index_byte(raw, ':')
 	if first_colon < 0 {
-		return {}, fmt.aprintf("invalid volume spec '%s': missing ':' separator (expected <host_path>:<container_path>[:ro|rw])", raw, allocator = allocator), false
+		// Anonymous volume syntax: -v /container/path
+		if raw[0] != '/' {
+			return {}, fmt.aprintf("invalid volume spec '%s': missing ':' separator (expected <source>:<container_path>[:ro|rw] or absolute <container_path>)", raw, allocator = allocator), false
+		}
+		cleaned_anon, ca_err := filepath.clean(raw, allocator)
+		if ca_err != nil {
+			return {}, strings.clone("failed to normalize container path", allocator), false
+		}
+		if len(cleaned_anon) == 0 || cleaned_anon == "/" {
+			delete(cleaned_anon, allocator)
+			return {}, fmt.aprintf("invalid volume spec '%s': container path cannot be root '/'", raw, allocator = allocator), false
+		}
+		return vmm.Bind_Mount{
+			kind         = .Volume,
+			guest_path   = cleaned_anon,
+			is_anonymous = true,
+		}, "", true
 	}
 
 	host_raw := raw[:first_colon]
@@ -79,8 +139,12 @@ parse_volume_spec :: proc(
 	if len(host_raw) == 0 {
 		return {}, fmt.aprintf("invalid volume spec '%s': host path cannot be empty", raw, allocator = allocator), false
 	}
-	if !is_bind_mount_host_path(host_raw) {
-		return {}, fmt.aprintf("named volume '%s' is not supported; bind mount host path must be an absolute ('/...') or relative ('./...', '../...', or 'dir/...') path", host_raw, allocator = allocator), false
+	is_host_path := is_bind_mount_host_path(host_raw)
+	if !is_host_path && !is_valid_volume_name(host_raw) {
+		return {}, fmt.aprintf(
+			"invalid volume name '%s' in '%s': volume names must match [a-zA-Z0-9][a-zA-Z0-9_.-]* (or prefix host paths with '/', './', '../', or '~/')",
+			host_raw, raw, allocator = allocator,
+		), false
 	}
 
 	if len(guest_raw) == 0 {
@@ -138,35 +202,75 @@ parse_volume_spec :: proc(
 		read_only = has_ro
 	}
 
-	resolved_host: string
-	if host_raw[0] == '/' {
-		ch, ch_err := filepath.clean(host_raw, allocator)
-		if ch_err != nil {
-			delete(cleaned_guest, allocator)
-			return {}, strings.clone("failed to normalize host path", allocator), false
-		}
-		resolved_host = ch
-	} else {
-		joined: string
-		if len(cwd) > 0 {
-			joined = fmt.aprintf("%s/%s", cwd, host_raw, allocator = allocator)
-		} else {
-			joined = strings.clone(host_raw, allocator)
-		}
-		defer delete(joined, allocator)
-		ch, ch_err := filepath.clean(joined, allocator)
-		if ch_err != nil {
-			delete(cleaned_guest, allocator)
-			return {}, strings.clone("failed to normalize relative host path", allocator), false
-		}
-		resolved_host = ch
+	if !is_host_path {
+		return vmm.Bind_Mount{
+			kind        = .Volume,
+			volume_name = strings.clone(host_raw, allocator),
+			guest_path  = cleaned_guest,
+			read_only   = read_only,
+		}, "", true
 	}
 
+	resolved_host, rerr, rok := resolve_host_bind_path(host_raw, cwd, allocator)
+	if !rok {
+		delete(cleaned_guest, allocator)
+		return {}, rerr, false
+	}
 	return vmm.Bind_Mount{
+		kind       = .Bind,
 		host_path  = resolved_host,
 		guest_path = cleaned_guest,
 		read_only  = read_only,
 	}, "", true
+}
+
+// Validates that host_path exists and is either a directory or a regular file on the host,
+// returning its canonical symlink-resolved absolute path and whether it is a single file.
+validate_bind_mount_host_path :: proc(
+	host_path: string,
+	allocator := context.allocator,
+) -> (
+	canonical_path: string,
+	is_file: bool,
+	err_msg: string,
+	ok: bool,
+) {
+	if len(host_path) == 0 {
+		return "", false, strings.clone("bind mount host path cannot be empty", allocator), false
+	}
+	if strings.contains_rune(host_path, 0) {
+		return "", false, strings.clone("bind mount host path cannot contain NUL byte", allocator), false
+	}
+
+	cpath := strings.clone_to_cstring(host_path, allocator)
+	defer delete(cpath, allocator)
+
+	st: posix.stat_t
+	if posix.stat(cpath, &st) != .OK {
+		e := posix.errno()
+		if e == .ENOENT {
+			return "", false, fmt.aprintf("bind mount host path '%s' does not exist", host_path, allocator = allocator), false
+		}
+		if e == .ENOTDIR {
+			return "", false, fmt.aprintf("bind mount host path '%s' has a non-directory path component", host_path, allocator = allocator), false
+		}
+		return "", false, fmt.aprintf("cannot stat bind mount host path '%s' (errno=%v)", host_path, e, allocator = allocator), false
+	}
+
+	is_dir := posix.S_ISDIR(st.st_mode)
+	is_reg := posix.S_ISREG(st.st_mode)
+	if !is_dir && !is_reg {
+		return "", false, fmt.aprintf("bind mount host path '%s' must be a directory or regular file", host_path, allocator = allocator), false
+	}
+
+	resolved_buf: [HOST_REALPATH_BUF_SIZE]u8
+	res := posix.realpath(cpath, &resolved_buf[0])
+	if res == nil {
+		e := posix.errno()
+		return "", false, fmt.aprintf("failed to resolve canonical path for '%s' (errno=%v)", host_path, e, allocator = allocator), false
+	}
+
+	return strings.clone(string(res), allocator), is_reg, "", true
 }
 
 // Validates that host_path exists and is a directory on the host, returning
@@ -179,40 +283,15 @@ validate_bind_mount_host_dir :: proc(
 	err_msg: string,
 	ok: bool,
 ) {
-	if len(host_path) == 0 {
-		return "", strings.clone("bind mount host path cannot be empty", allocator), false
+	canon, is_file, err, vok := validate_bind_mount_host_path(host_path, allocator)
+	if !vok {
+		return "", err, false
 	}
-	if strings.contains_rune(host_path, 0) {
-		return "", strings.clone("bind mount host path cannot contain NUL byte", allocator), false
+	if is_file {
+		delete(canon, allocator)
+		return "", fmt.aprintf("bind mount host path '%s' is not a directory", host_path, allocator = allocator), false
 	}
-
-	cpath := strings.clone_to_cstring(host_path, allocator)
-	defer delete(cpath, allocator)
-
-	st: posix.stat_t
-	if posix.stat(cpath, &st) != .OK {
-		e := posix.errno()
-		if e == .ENOENT {
-			return "", fmt.aprintf("bind mount host path '%s' does not exist", host_path, allocator = allocator), false
-		}
-		if e == .ENOTDIR {
-			return "", fmt.aprintf("bind mount host path '%s' has a non-directory path component", host_path, allocator = allocator), false
-		}
-		return "", fmt.aprintf("cannot stat bind mount host path '%s' (errno=%v)", host_path, e, allocator = allocator), false
-	}
-
-	if !posix.S_ISDIR(st.st_mode) {
-		return "", fmt.aprintf("bind mount host path '%s' is not a directory (file bind mounts are not supported)", host_path, allocator = allocator), false
-	}
-
-	resolved_buf: [HOST_REALPATH_BUF_SIZE]u8
-	res := posix.realpath(cpath, &resolved_buf[0])
-	if res == nil {
-		e := posix.errno()
-		return "", fmt.aprintf("failed to resolve canonical path for '%s' (errno=%v)", host_path, e, allocator = allocator), false
-	}
-
-	return strings.clone(string(res), allocator), "", true
+	return canon, "", true
 }
 
 parse_mount_spec :: proc(
@@ -225,13 +304,14 @@ parse_mount_spec :: proc(
 	ok: bool,
 ) {
 	if len(raw) == 0 {
-		return {}, strings.clone("--mount spec cannot be empty (expected type=bind,source=<host>,target=<guest>[,readonly])", allocator), false
+		return {}, strings.clone("--mount spec cannot be empty (expected type=bind|volume,source=<src>,target=<guest>[,readonly])", allocator), false
 	}
 	if strings.contains_rune(raw, 0) {
 		return {}, strings.clone("--mount spec cannot contain NUL byte", allocator), false
 	}
 
 	has_type := false
+	mount_type := ""
 	has_source := false
 	has_target := false
 	has_ro := false
@@ -261,9 +341,10 @@ parse_mount_spec :: proc(
 			if !has_eq || len(val_raw) == 0 {
 				return {}, fmt.aprintf("invalid --mount spec '%s': 'type' requires a value (e.g. type=bind)", raw, allocator = allocator), false
 			}
-			if val_raw != "bind" {
-				return {}, fmt.aprintf("unsupported --mount type '%s' in '%s' (only type=bind is supported)", val_raw, raw, allocator = allocator), false
+			if val_raw != "bind" && val_raw != "volume" {
+				return {}, fmt.aprintf("unsupported --mount type '%s' in '%s' (supported: bind, volume)", val_raw, raw, allocator = allocator), false
 			}
+			mount_type = val_raw
 			has_type = true
 		case "source", "src":
 			if has_source {
@@ -321,9 +402,6 @@ parse_mount_spec :: proc(
 		rem = rem[comma + 1:]
 	}
 
-	if !has_source {
-		return {}, fmt.aprintf("invalid --mount spec '%s': missing required 'source' (or 'src') field", raw, allocator = allocator), false
-	}
 	if !has_target {
 		return {}, fmt.aprintf("invalid --mount spec '%s': missing required 'target' (or 'dst'/'destination') field", raw, allocator = allocator), false
 	}
@@ -340,31 +418,50 @@ parse_mount_spec :: proc(
 		return {}, fmt.aprintf("invalid --mount spec '%s': target path cannot be root '/'", raw, allocator = allocator), false
 	}
 
-	resolved_host: string
-	if source_raw[0] == '/' {
-		ch, ch_err := filepath.clean(source_raw, allocator)
-		if ch_err != nil {
-			delete(cleaned_target, allocator)
-			return {}, strings.clone("failed to normalize --mount source path", allocator), false
-		}
-		resolved_host = ch
-	} else {
-		joined: string
-		if len(cwd) > 0 {
-			joined = fmt.aprintf("%s/%s", cwd, source_raw, allocator = allocator)
-		} else {
-			joined = strings.clone(source_raw, allocator)
-		}
-		defer delete(joined, allocator)
-		ch, ch_err := filepath.clean(joined, allocator)
-		if ch_err != nil {
-			delete(cleaned_target, allocator)
-			return {}, strings.clone("failed to normalize relative --mount source path", allocator), false
-		}
-		resolved_host = ch
+	// Determine effective mount kind: explicit type=bind|volume, or infer from source
+	// (host path -> bind; omitted or bare volume name -> volume, matching Docker default).
+	is_volume := false
+	if has_type {
+		is_volume = (mount_type == "volume")
+	} else if !has_source || !is_bind_mount_host_path(source_raw) {
+		is_volume = true
 	}
 
+	if is_volume {
+		if !has_source {
+			return vmm.Bind_Mount{
+				kind         = .Volume,
+				guest_path   = cleaned_target,
+				read_only    = read_only,
+				is_anonymous = true,
+			}, "", true
+		}
+		if !is_valid_volume_name(source_raw) {
+			delete(cleaned_target, allocator)
+			return {}, fmt.aprintf(
+				"invalid --mount volume source '%s' in '%s': volume names must match [a-zA-Z0-9][a-zA-Z0-9_.-]*",
+				source_raw, raw, allocator = allocator,
+			), false
+		}
+		return vmm.Bind_Mount{
+			kind        = .Volume,
+			volume_name = strings.clone(source_raw, allocator),
+			guest_path  = cleaned_target,
+			read_only   = read_only,
+		}, "", true
+	}
+
+	if !has_source {
+		delete(cleaned_target, allocator)
+		return {}, fmt.aprintf("invalid --mount spec '%s': missing required 'source' (or 'src') field", raw, allocator = allocator), false
+	}
+	resolved_host, rerr, rok := resolve_host_bind_path(source_raw, cwd, allocator)
+	if !rok {
+		delete(cleaned_target, allocator)
+		return {}, rerr, false
+	}
 	return vmm.Bind_Mount{
+		kind       = .Bind,
 		host_path  = resolved_host,
 		guest_path = cleaned_target,
 		read_only  = read_only,
@@ -374,6 +471,8 @@ parse_mount_spec :: proc(
 validate_and_canonicalize_bind_mounts :: proc(
 	mounts: []vmm.Bind_Mount,
 	allocator := context.allocator,
+	volumes_dir: string = "",
+	materialize_volumes: bool = true,
 ) -> (
 	canonical: []vmm.Bind_Mount,
 	err_msg: string,
@@ -404,17 +503,53 @@ validate_and_canonicalize_bind_mounts :: proc(
 
 	out := make([dynamic]vmm.Bind_Mount, 0, len(mounts), allocator)
 	for m in mounts {
-		canon_host, verr, vok := validate_bind_mount_host_dir(m.host_path, allocator)
-		if !vok {
-			destroy_bind_mounts(out[:], allocator)
-			delete(out)
-			return nil, verr, false
+		if m.kind == .Volume {
+			vol_name: string
+			if m.is_anonymous || len(m.volume_name) == 0 {
+				vol_name = generate_anonymous_volume_name(allocator) if materialize_volumes else strings.clone("", allocator)
+			} else {
+				if !is_valid_volume_name(m.volume_name) {
+					destroy_bind_mounts(out[:], allocator)
+					delete(out)
+					return nil, fmt.aprintf("invalid volume name '%s'", m.volume_name, allocator = allocator), false
+				}
+				vol_name = strings.clone(m.volume_name, allocator)
+			}
+			host_mp := ""
+			if materialize_volumes {
+				mp, verr, vok := ensure_named_volume(volumes_dir, vol_name, allocator)
+				if !vok {
+					delete(vol_name, allocator)
+					destroy_bind_mounts(out[:], allocator)
+					delete(out)
+					return nil, verr, false
+				}
+				host_mp = mp
+			}
+			append(&out, vmm.Bind_Mount{
+				kind         = .Volume,
+				volume_name  = vol_name,
+				host_path    = host_mp,
+				guest_path   = strings.clone(m.guest_path, allocator),
+				read_only    = m.read_only,
+				is_file      = false,
+				is_anonymous = m.is_anonymous,
+			})
+		} else {
+			canon_host, is_file, verr, vok := validate_bind_mount_host_path(m.host_path, allocator)
+			if !vok {
+				destroy_bind_mounts(out[:], allocator)
+				delete(out)
+				return nil, verr, false
+			}
+			append(&out, vmm.Bind_Mount{
+				kind       = .Bind,
+				host_path  = canon_host,
+				guest_path = strings.clone(m.guest_path, allocator),
+				read_only  = m.read_only,
+				is_file    = is_file,
+			})
 		}
-		append(&out, vmm.Bind_Mount{
-			host_path  = canon_host,
-			guest_path = strings.clone(m.guest_path, allocator),
-			read_only  = m.read_only,
-		})
 	}
 	return out[:], "", true
 }

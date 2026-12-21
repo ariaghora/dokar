@@ -57,6 +57,26 @@ test_parse_volume_spec_valid_absolute_relative_and_options :: proc(t: ^testing.T
 	testing.expect_value(t, m5.host_path, "/Users/dev/project/subdir/nested")
 	testing.expect_value(t, m5.guest_path, "/var/nested")
 	testing.expect_value(t, m5.read_only, false)
+
+	// 6. Named volume (-v myvol:/data and -v pg.data-1_a:/var/lib/pg:ro)
+	m6, err6, ok6 := parse_volume_spec("myvol:/data", cwd)
+	defer destroy_bind_mount(&m6)
+	defer delete(err6)
+	testing.expectf(t, ok6, "named volume must succeed: %s", err6)
+	testing.expect_value(t, m6.kind, vmm.Mount_Kind.Volume)
+	testing.expect_value(t, m6.volume_name, "myvol")
+	testing.expect_value(t, m6.guest_path, "/data")
+	testing.expect_value(t, m6.read_only, false)
+	testing.expect_value(t, m6.is_anonymous, false)
+
+	// 7. Anonymous volume (-v /var/cache)
+	m7, err7, ok7 := parse_volume_spec("/var/cache/", cwd)
+	defer destroy_bind_mount(&m7)
+	defer delete(err7)
+	testing.expectf(t, ok7, "anonymous volume must succeed: %s", err7)
+	testing.expect_value(t, m7.kind, vmm.Mount_Kind.Volume)
+	testing.expect_value(t, m7.is_anonymous, true)
+	testing.expect_value(t, m7.guest_path, "/var/cache")
 }
 
 @(test)
@@ -71,13 +91,15 @@ test_parse_volume_spec_rejects_invalid_inputs :: proc(t: ^testing.T) {
 
 	cases := [?]Case{
 		{"", "empty", "empty spec"},
-		{"/tmp/onlyone", ":", "missing colon"},
+		{"onlyone", ":", "missing colon and not absolute path"},
+		{"/", "root", "anonymous volume cannot target '/'"},
 		{":/app", "host", "empty host path"},
 		{"/tmp/a:", "container", "empty container path"},
 		{"/tmp/a:relative/path", "absolute", "relative container path"},
 		{"/tmp/a:/", "root", "container path cannot be '/'"},
 		{"/tmp/a:///.", "root", "normalized '/' container path"},
-		{"myvol:/data", "relative", "bare named-volume token rejected"},
+		{"-badvol:/data", "invalid volume name", "invalid volume name starting with dash"},
+		{"bad$name:/data", "invalid volume name", "invalid volume name with dollar"},
 		{"/tmp/a:/data:ro,rw", "conflicting", "conflicting ro and rw"},
 		{"/tmp/a:/data:bogus", "unknown", "unknown mount option"},
 		{"/tmp/a:/data:", "option", "empty option string after colon"},
@@ -145,12 +167,26 @@ test_validate_bind_mount_host_dir_real_paths :: proc(t: ^testing.T) {
 	testing.expect(t, !ok3, "missing host path must fail")
 	testing.expect(t, len(err3) > 0 && strings.contains(err3, "does not exist"), "missing path error message")
 
-	// 4. Regular file fails cleanly
+	// 4. validate_bind_mount_host_dir still rejects regular file, while validate_bind_mount_host_path accepts it
 	canon4, err4, ok4 := validate_bind_mount_host_dir(file_path)
 	defer delete(canon4)
 	defer delete(err4)
-	testing.expect(t, !ok4, "regular file host path must fail")
+	testing.expect(t, !ok4, "validate_bind_mount_host_dir rejects regular file")
 	testing.expect(t, len(err4) > 0 && strings.contains(err4, "not a directory"), "file-not-dir error message")
+
+	canon5, is_file5, err5, ok5 := validate_bind_mount_host_path(file_path)
+	defer delete(canon5)
+	defer delete(err5)
+	testing.expectf(t, ok5, "validate_bind_mount_host_path accepts regular file: %s", err5)
+	testing.expect_value(t, is_file5, true)
+	testing.expect(t, strings.has_suffix(canon5, "/plain.txt"), "canonical file path ends in /plain.txt")
+
+	canon6, is_file6, err6, ok6 := validate_bind_mount_host_path(real_dir)
+	defer delete(canon6)
+	defer delete(err6)
+	testing.expectf(t, ok6, "validate_bind_mount_host_path accepts directory: %s", err6)
+	testing.expect_value(t, is_file6, false)
+	testing.expect_value(t, canon6, canon1)
 }
 
 @(test)
@@ -202,10 +238,38 @@ test_parse_mount_spec_valid_and_invalid :: proc(t: ^testing.T) {
 	testing.expectf(t, ok6, "valid readonly=true failed: %s", e6)
 	testing.expect_value(t, m6.read_only, true)
 
+	// 7. Named volume via --mount type=volume
+	m7, e7, ok7 := parse_mount_spec("type=volume,source=app_data,target=/data,readonly", cwd)
+	defer destroy_bind_mount(&m7)
+	defer delete(e7)
+	testing.expectf(t, ok7, "valid type=volume failed: %s", e7)
+	testing.expect_value(t, m7.kind, vmm.Mount_Kind.Volume)
+	testing.expect_value(t, m7.volume_name, "app_data")
+	testing.expect_value(t, m7.guest_path, "/data")
+	testing.expect_value(t, m7.read_only, true)
+	testing.expect_value(t, m7.is_anonymous, false)
+
+	// 8. Anonymous volume via --mount type=volume without source (and implicit volume default)
+	m8, e8, ok8 := parse_mount_spec("type=volume,dst=/var/lib/data", cwd)
+	defer destroy_bind_mount(&m8)
+	defer delete(e8)
+	testing.expectf(t, ok8, "valid anonymous type=volume failed: %s", e8)
+	testing.expect_value(t, m8.kind, vmm.Mount_Kind.Volume)
+	testing.expect_value(t, m8.is_anonymous, true)
+	testing.expect_value(t, m8.guest_path, "/var/lib/data")
+
+	m9, e9, ok9 := parse_mount_spec("src=myvol,dst=/data", cwd)
+	defer destroy_bind_mount(&m9)
+	defer delete(e9)
+	testing.expectf(t, ok9, "implicit bare volume name in --mount failed: %s", e9)
+	testing.expect_value(t, m9.kind, vmm.Mount_Kind.Volume)
+	testing.expect_value(t, m9.volume_name, "myvol")
+
 	// Invalid --mount specs
 	bad_specs := [?]string{
 		"",
-		"type=volume,src=myvol,dst=/data",
+		"type=volume,src=/host/path,dst=/data",
+		"type=volume,src=-bad,dst=/data",
 		"type=tmpfs,dst=/tmp/mem",
 		"type=bind,dst=/data",
 		"type=bind,src=/tmp/a",

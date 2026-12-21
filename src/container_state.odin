@@ -334,11 +334,21 @@ marshal_container_record_json :: proc(rec: Container_Record, allocator := contex
 		if i > 0 {
 			strings.write_string(&sb, ", ")
 		}
-		strings.write_string(&sb, `{"source": `)
+		strings.write_string(&sb, `{"type": `)
+		write_json_escaped_string(&sb, "volume" if m.kind == .Volume else "bind")
+		if m.kind == .Volume && len(m.volume_name) > 0 {
+			strings.write_string(&sb, `, "name": `)
+			write_json_escaped_string(&sb, m.volume_name)
+		}
+		strings.write_string(&sb, `, "source": `)
 		write_json_escaped_string(&sb, m.host_path)
 		strings.write_string(&sb, `, "destination": `)
 		write_json_escaped_string(&sb, m.guest_path)
-		fmt.sbprintf(&sb, `, "read_only": %s}`, "true" if m.read_only else "false")
+		fmt.sbprintf(&sb, `, "read_only": %s`, "true" if m.read_only else "false")
+		if m.is_file {
+			strings.write_string(&sb, `, "is_file": true`)
+		}
+		strings.write_byte(&sb, '}')
 	}
 	strings.write_string(&sb, "],\n  \"network_mode\": ")
 	write_json_escaped_string(&sb, rec.network_mode)
@@ -496,12 +506,25 @@ load_container_record :: proc(path: string, allocator := context.allocator) -> (
 			mlist := make([dynamic]vmm.Bind_Mount, 0, len(marr), allocator)
 			for elem in marr {
 				if mobj, is_mobj := elem.(json.Object); is_mobj {
+					mtype := json_obj_string(mobj, "type", allocator)
+					vname := json_obj_string(mobj, "name", allocator)
 					src := json_obj_string(mobj, "source", allocator)
 					dst := json_obj_string(mobj, "destination", allocator)
 					ro := json_obj_bool(mobj, "read_only")
+					is_file := json_obj_bool(mobj, "is_file")
+					kind := vmm.Mount_Kind.Volume if mtype == "volume" else vmm.Mount_Kind.Bind
+					delete(mtype, allocator)
 					if len(src) > 0 && len(dst) > 0 {
-						append(&mlist, vmm.Bind_Mount{host_path = src, guest_path = dst, read_only = ro})
+						append(&mlist, vmm.Bind_Mount{
+							kind        = kind,
+							volume_name = vname,
+							host_path   = src,
+							guest_path  = dst,
+							read_only   = ro,
+							is_file     = is_file,
+						})
 					} else {
+						delete(vname, allocator)
 						delete(src, allocator)
 						delete(dst, allocator)
 					}

@@ -39,6 +39,7 @@ Inspect_Mode :: enum {
 	Auto,
 	Container_Only,
 	Image_Only,
+	Volume_Only,
 }
 
 Inspect_CLI_Options :: struct {
@@ -579,7 +580,7 @@ parse_inspect_args :: proc(
 				if !has_eq {
 					if i + 1 >= len(args) {
 						destroy_inspect_cli_options(&opts)
-						opts.err_msg = "--type requires 'container' or 'image'"
+						opts.err_msg = "--type requires 'container', 'image', or 'volume'"
 						return opts, false
 					}
 					i += 1
@@ -590,9 +591,11 @@ parse_inspect_args :: proc(
 					opts.mode = .Container_Only
 				case "image":
 					opts.mode = .Image_Only
+				case "volume":
+					opts.mode = .Volume_Only
 				case:
 					destroy_inspect_cli_options(&opts)
-					opts.err_msg = "invalid --type value (expected 'container' or 'image')"
+					opts.err_msg = "invalid --type value (expected 'container', 'image', or 'volume')"
 					return opts, false
 				}
 			case:
@@ -1036,11 +1039,21 @@ append_container_inspect_json :: proc(sb: ^strings.Builder, rec: Container_Recor
 				strings.write_string(sb, ",\n")
 			}
 			strings.write_string(sb, "      {\n")
-			strings.write_string(sb, "        \"Type\": \"bind\",\n")
+			if m.kind == .Volume {
+				strings.write_string(sb, "        \"Type\": \"volume\",\n")
+				strings.write_string(sb, `        "Name": `)
+				write_json_escaped_string(sb, m.volume_name)
+				strings.write_string(sb, ",\n")
+			} else {
+				strings.write_string(sb, "        \"Type\": \"bind\",\n")
+			}
 			strings.write_string(sb, `        "Source": `)
 			write_json_escaped_string(sb, m.host_path)
 			strings.write_string(sb, ",\n        \"Destination\": ")
 			write_json_escaped_string(sb, m.guest_path)
+			if m.kind == .Volume {
+				strings.write_string(sb, ",\n        \"Driver\": \"local\"")
+			}
 			fmt.sbprintf(sb, ",\n        \"Mode\": \"%s\",\n", "ro" if m.read_only else "rw")
 			fmt.sbprintf(sb, "        \"RW\": %s\n", "false" if m.read_only else "true")
 			strings.write_string(sb, "      }")
@@ -1177,8 +1190,11 @@ build_inspect_json :: proc(
 	cdir := resolve_containers_dir(env, allocator)
 	defer delete(cdir, allocator)
 
+	vdir := resolve_volumes_dir(env, allocator)
+	defer delete(vdir, allocator)
+
 	live: []Container_Record
-	if mode != .Image_Only {
+	if mode == .Auto || mode == .Container_Only {
 		live = list_all_containers(cdir, allocator)
 	}
 	defer destroy_container_records(live, allocator)
@@ -1187,7 +1203,7 @@ build_inspect_json :: proc(
 	store: oci.Store
 	store_open_ok := false
 	summaries: []oci.Image_Summary
-	if mode != .Container_Only {
+	if mode == .Auto || mode == .Image_Only {
 		store_dir := resolve_oci_store_dir(env, allocator)
 		defer delete(store_dir, allocator)
 		idx_path := join_dir_file(store_dir, "index.dat", allocator)
@@ -1216,7 +1232,7 @@ build_inspect_json :: proc(
 	for target in targets {
 		resolved := false
 
-		if mode != .Image_Only {
+		if mode == .Auto || mode == .Container_Only {
 			idx, st := resolve_container_target(live, target)
 			if st == .Found {
 				if emitted > 0 {
@@ -1231,7 +1247,7 @@ build_inspect_json :: proc(
 			}
 		}
 
-		if !resolved && mode != .Container_Only && store_open_ok {
+		if !resolved && (mode == .Auto || mode == .Image_Only) && store_open_ok {
 			img, tags, found, ambig := find_oci_image_for_inspect(&store, summaries, target, allocator)
 			if found {
 				defer oci.pulled_image_destroy(&img, allocator)
@@ -1247,6 +1263,19 @@ build_inspect_json :: proc(
 				resolved = true
 			} else if ambig {
 				append(&err_list, fmt.aprintf("multiple images match prefix '%s'", target, allocator = allocator))
+				resolved = true
+			}
+		}
+
+		if !resolved && (mode == .Auto || mode == .Volume_Only) {
+			vrec, vok := load_volume_record(vdir, target, allocator)
+			if vok {
+				defer destroy_volume_record(&vrec, allocator)
+				if emitted > 0 {
+					strings.write_string(&sb, ",\n")
+				}
+				append_volume_inspect_json(&sb, vrec)
+				emitted += 1
 				resolved = true
 			}
 		}
@@ -1429,12 +1458,12 @@ cmd_inspect :: proc(args: []string, default_mode := Inspect_Mode.Auto) -> int {
 		} else {
 			fmt.eprintf("error: %s\n", opts.err_msg)
 		}
-		fmt.eprintln("Usage: dokar inspect [--type <container|image>] <target...>")
+		fmt.eprintln("Usage: dokar inspect [--type <container|image|volume>] <target...>")
 		return 2
 	}
 	if opts.show_help {
-		fmt.println("Usage: dokar inspect [--type <container|image>] <target...>")
-		fmt.println("Return low-level JSON information on running containers or cached OCI images.")
+		fmt.println("Usage: dokar inspect [--type <container|image|volume>] <target...>")
+		fmt.println("Return low-level JSON information on containers, cached OCI images, or volumes.")
 		return 0
 	}
 
