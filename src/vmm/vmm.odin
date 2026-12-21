@@ -7,6 +7,7 @@ import "core:os"
 import "core:strconv"
 import "core:strings"
 import "core:sync"
+import "core:sys/posix"
 import "core:time"
 
 import "../cpio"
@@ -97,10 +98,19 @@ port_forward_bind_ip :: proc(pf: Port_Forward) -> [4]u8 {
 	return {127, 0, 0, 1}
 }
 
+Mount_Kind :: enum {
+	Bind,
+	Volume,
+}
+
 Bind_Mount :: struct {
-	host_path:  string,
-	guest_path: string,
-	read_only:  bool,
+	kind:         Mount_Kind,
+	volume_name:  string,
+	host_path:    string,
+	guest_path:   string,
+	read_only:    bool,
+	is_file:      bool,
+	is_anonymous: bool,
 }
 
 Boot_Config :: struct {
@@ -376,6 +386,9 @@ build_run_cfg_payload :: proc(cfg: Boot_Config, is_tty: bool, rows, cols: int, a
 		append(&buf, ..transmute([]u8)tag)
 		append(&buf, ':')
 		append(&buf, ..transmute([]u8)mode)
+		if m.is_file {
+			append(&buf, ..transmute([]u8)string(",file"))
+		}
 		append(&buf, ':')
 		append(&buf, ..transmute([]u8)m.guest_path)
 		append(&buf, 0)
@@ -399,6 +412,28 @@ virtio_fs_spi_irq :: proc(fs_idx: int) -> u32 {
 
 virtio_fs_tag :: proc(buf: []u8, fs_idx: int) -> string {
 	return fmt.bprintf(buf, "dokar%d", fs_idx)
+}
+
+@(private)
+raise_nofile_rlimit :: proc() {
+	rl: posix.rlimit
+	if posix.getrlimit(.NOFILE, &rl) != .OK {
+		return
+	}
+	targets := [?]posix.rlim_t{65536, 32768, 24576, 16384, 10240, 8192, 4096}
+	for target in targets {
+		cand := target
+		if rl.rlim_max != posix.RLIM_INFINITY && cand > rl.rlim_max {
+			cand = rl.rlim_max
+		}
+		if cand <= rl.rlim_cur {
+			return
+		}
+		nrl := posix.rlimit{rlim_cur = cand, rlim_max = rl.rlim_max}
+		if posix.setrlimit(.NOFILE, &nrl) == .OK {
+			return
+		}
+	}
 }
 
 @(private)
@@ -920,13 +955,22 @@ boot :: proc(cfg: Boot_Config) -> (res: Boot_Result) {
 			}
 		}
 	}
+	if mount_count > 0 {
+		raise_nofile_rlimit()
+	}
 	for i in 0 ..< mount_count {
 		m := cfg.mounts[i]
 		fs_irq_ctxs[i] = UART_IRQ_Ctx{intid = spi_base + virtio_fs_spi_irq(i)}
 		tag_buf: [16]u8
 		tag := virtio_fs_tag(tag_buf[:], i)
 		dev := new(virtio.FS_Device)
-		if !virtio.fs_init(dev, m.host_path, tag, m.read_only, uart_on_irq, &fs_irq_ctxs[i]) {
+		init_ok: bool
+		if m.is_file {
+			init_ok = virtio.fs_init_file(dev, m.host_path, tag, m.read_only, uart_on_irq, &fs_irq_ctxs[i])
+		} else {
+			init_ok = virtio.fs_init(dev, m.host_path, tag, m.read_only, uart_on_irq, &fs_irq_ctxs[i])
+		}
+		if !init_ok {
 			free(dev)
 			res.stop_reason = .Error
 			res.err_msg = fmt.tprintf("failed to initialize virtio-fs bind mount '%s' -> '%s'", m.host_path, m.guest_path)

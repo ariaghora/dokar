@@ -63,8 +63,9 @@ F_SETFL    :: uintptr(4)
 FD_CLOEXEC :: uintptr(1)
 
 // Mount flags.
-MS_RDONLY :: uintptr(1)
-MS_BIND   :: uintptr(4096)
+MS_RDONLY  :: uintptr(1)
+MS_REMOUNT :: uintptr(32)
+MS_BIND    :: uintptr(4096)
 
 // Reboot magic & command (linux/reboot.h).
 LINUX_REBOOT_MAGIC1        :: uintptr(0xfee1dead)

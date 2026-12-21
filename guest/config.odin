@@ -9,6 +9,7 @@ Bind_Mount :: struct {
 	tag:        cstring,
 	guest_path: cstring,
 	read_only:  bool,
+	is_file:    bool,
 }
 
 Run_Config :: struct {
@@ -136,7 +137,8 @@ parse_run_config :: proc "contextless" (path: cstring, cfg: ^Run_Config) -> bool
 						m := &cfg.mounts[cfg.mount_count]
 						cfg.mount_count += 1
 						m.tag = cstring(&cfg.raw[rec_start + 6])
-						m.read_only = (len(mode_slice) == 2 && mode_slice[0] == 'r' && mode_slice[1] == 'o')
+						m.read_only = has_prefix(mode_slice, "ro")
+						m.is_file = (len(mode_slice) == 7 && has_prefix(mode_slice[2:], ",file"))
 						m.guest_path = cstring(&cfg.raw[c2_abs + 1])
 					}
 				}

@@ -275,6 +275,8 @@ test_build_run_cfg_payload_encodes_bind_mounts :: proc(t: ^testing.T) {
 	mounts := [?]Bind_Mount{
 		{host_path = "/tmp/src", guest_path = "/workspace", read_only = true},
 		{host_path = "/tmp/out", guest_path = "/data/dir:with:colon and space", read_only = false},
+		{host_path = "/tmp/nginx.conf", guest_path = "/etc/nginx/nginx.conf", read_only = true, is_file = true},
+		{host_path = "/tmp/app.cfg", guest_path = "/app/app.cfg", read_only = false, is_file = true},
 	}
 	cmd := [?]string{"ls", "/workspace"}
 	cfg := Boot_Config{
@@ -291,6 +293,8 @@ test_build_run_cfg_payload_encodes_bind_mounts :: proc(t: ^testing.T) {
 
 	found0 := false
 	found1 := false
+	found2 := false
+	found3 := false
 	for r in recs {
 		if r == "MOUNT=dokar0:ro:/workspace" {
 			found0 = true
@@ -298,9 +302,17 @@ test_build_run_cfg_payload_encodes_bind_mounts :: proc(t: ^testing.T) {
 		if r == "MOUNT=dokar1:rw:/data/dir:with:colon and space" {
 			found1 = true
 		}
+		if r == "MOUNT=dokar2:ro,file:/etc/nginx/nginx.conf" {
+			found2 = true
+		}
+		if r == "MOUNT=dokar3:rw,file:/app/app.cfg" {
+			found3 = true
+		}
 	}
 	testing.expect(t, found0, "payload must contain MOUNT=dokar0:ro:/workspace")
 	testing.expect(t, found1, "payload must contain MOUNT=dokar1:rw:/data/dir:with:colon and space")
+	testing.expect(t, found2, "payload must contain MOUNT=dokar2:ro,file:/etc/nginx/nginx.conf")
+	testing.expect(t, found3, "payload must contain MOUNT=dokar3:rw,file:/app/app.cfg")
 }
 
 @(test)

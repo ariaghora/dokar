@@ -96,6 +96,59 @@ ensure_mount_dir :: proc "contextless" (root, guest_path: cstring, out_buf: []u8
 	return 0
 }
 
+ensure_mount_file :: proc "contextless" (root, guest_path: cstring, out_buf: []u8) -> int {
+	if root == nil || guest_path == nil {
+		return -EINVAL
+	}
+	rb := cstr_bytes(root)
+	gb := cstr_bytes(guest_path)
+	if len(gb) == 0 || gb[0] != '/' {
+		return -EINVAL
+	}
+	if len(rb) + len(gb) + 1 > len(out_buf) {
+		return -ENAMETOOLONG
+	}
+	copy_bytes(out_buf, rb)
+	copy_bytes(out_buf[len(rb):], gb)
+	total := len(rb) + len(gb)
+	out_buf[total] = 0
+
+	st: Stat
+	if sys_stat(cstring(&out_buf[0]), &st) == 0 {
+		if is_dir_mode(st.st_mode) {
+			return -EISDIR
+		}
+		return 0
+	}
+
+	last_slash := -1
+	for i := total - 1; i > len(rb); i -= 1 {
+		if out_buf[i] == '/' {
+			last_slash = i
+			break
+		}
+	}
+	if last_slash > len(rb) {
+		for i := len(rb) + 1; i <= last_slash; i += 1 {
+			if out_buf[i] == '/' && out_buf[i - 1] != '/' {
+				out_buf[i] = 0
+				r := sys_mkdir(cstring(&out_buf[0]), 0o755)
+				if r != 0 && -r != EEXIST && -r != EROFS {
+					return r
+				}
+				out_buf[i] = '/'
+			}
+		}
+	}
+
+	fd := sys_open(cstring(&out_buf[0]), O_CREAT | O_WRONLY | O_CLOEXEC, 0o644)
+	if fd < 0 {
+		return int(fd)
+	}
+	_ = sys_close(fd)
+	return 0
+}
+
 mount_virtiofs_retry :: proc "contextless" (tag, target: cstring, read_only: bool) -> int {
 	flags := read_only ? MS_RDONLY : uintptr(0)
 	for attempt := 0; attempt < 100; attempt += 1 {
@@ -291,29 +344,82 @@ run_container :: proc "contextless" () -> ! {
 	for i := 0; i < g_cfg.mount_count; i += 1 {
 		m := &g_cfg.mounts[i]
 		target: [1024]u8
-		if r := ensure_mount_dir(new_root, m.guest_path, target[:]); r != 0 {
-			log_fd := (app_fd >= 0) ? app_fd : ctrl_fd
-			if log_fd >= 0 {
-				emsg: [256]u8
-				ep := append_str(emsg[:], 0, "failed to prepare bind mount target ")
-				ep = append_cstr(emsg[:], ep, m.guest_path)
-				log_err_bytes_errno_fd(log_fd, emsg[:ep], -r)
-				tcdrain(log_fd)
+		if m.is_file {
+			if r := ensure_mount_file(new_root, m.guest_path, target[:]); r != 0 {
+				log_fd := (app_fd >= 0) ? app_fd : ctrl_fd
+				if log_fd >= 0 {
+					emsg: [256]u8
+					ep := append_str(emsg[:], 0, "failed to prepare file bind mount target ")
+					ep = append_cstr(emsg[:], ep, m.guest_path)
+					log_err_bytes_errno_fd(log_fd, emsg[:ep], -r)
+					tcdrain(log_fd)
+				}
+				report_exit_and_poweroff(ctrl_fd, 125)
 			}
-			report_exit_and_poweroff(ctrl_fd, 125)
-		}
-		if r := mount_virtiofs_retry(m.tag, cstring(&target[0]), m.read_only); r != 0 {
-			log_fd := (app_fd >= 0) ? app_fd : ctrl_fd
-			if log_fd >= 0 {
-				emsg: [256]u8
-				ep := append_str(emsg[:], 0, "failed to mount virtiofs ")
-				ep = append_cstr(emsg[:], ep, m.tag)
-				ep = append_str(emsg[:], ep, " at ")
-				ep = append_cstr(emsg[:], ep, m.guest_path)
-				log_err_bytes_errno_fd(log_fd, emsg[:ep], -r)
-				tcdrain(log_fd)
+			_ = sys_mkdir("/dokar-fs", 0o755)
+			stage_dir: [64]u8
+			sp := append_str(stage_dir[:], 0, "/dokar-fs/")
+			sp = append_u64(stage_dir[:], sp, u64(i))
+			stage_dir[sp] = 0
+			_ = sys_mkdir(cstring(&stage_dir[0]), 0o755)
+
+			if r := mount_virtiofs_retry(m.tag, cstring(&stage_dir[0]), m.read_only); r != 0 {
+				log_fd := (app_fd >= 0) ? app_fd : ctrl_fd
+				if log_fd >= 0 {
+					emsg: [256]u8
+					ep := append_str(emsg[:], 0, "failed to mount virtiofs ")
+					ep = append_cstr(emsg[:], ep, m.tag)
+					ep = append_str(emsg[:], ep, " for file ")
+					ep = append_cstr(emsg[:], ep, m.guest_path)
+					log_err_bytes_errno_fd(log_fd, emsg[:ep], -r)
+					tcdrain(log_fd)
+				}
+				report_exit_and_poweroff(ctrl_fd, 125)
 			}
-			report_exit_and_poweroff(ctrl_fd, 125)
+
+			src_file: [96]u8
+			fp := append_bytes(src_file[:], 0, stage_dir[:sp])
+			fp = append_str(src_file[:], fp, "/file")
+			src_file[fp] = 0
+			if r := sys_mount(cstring(&src_file[0]), cstring(&target[0]), nil, MS_BIND, nil); r != 0 {
+				log_fd := (app_fd >= 0) ? app_fd : ctrl_fd
+				if log_fd >= 0 {
+					emsg: [256]u8
+					ep := append_str(emsg[:], 0, "failed to bind mount file ")
+					ep = append_cstr(emsg[:], ep, m.guest_path)
+					log_err_bytes_errno_fd(log_fd, emsg[:ep], -r)
+					tcdrain(log_fd)
+				}
+				report_exit_and_poweroff(ctrl_fd, 125)
+			}
+			if m.read_only {
+				_ = sys_mount(nil, cstring(&target[0]), nil, MS_BIND | MS_REMOUNT | MS_RDONLY, nil)
+			}
+		} else {
+			if r := ensure_mount_dir(new_root, m.guest_path, target[:]); r != 0 {
+				log_fd := (app_fd >= 0) ? app_fd : ctrl_fd
+				if log_fd >= 0 {
+					emsg: [256]u8
+					ep := append_str(emsg[:], 0, "failed to prepare bind mount target ")
+					ep = append_cstr(emsg[:], ep, m.guest_path)
+					log_err_bytes_errno_fd(log_fd, emsg[:ep], -r)
+					tcdrain(log_fd)
+				}
+				report_exit_and_poweroff(ctrl_fd, 125)
+			}
+			if r := mount_virtiofs_retry(m.tag, cstring(&target[0]), m.read_only); r != 0 {
+				log_fd := (app_fd >= 0) ? app_fd : ctrl_fd
+				if log_fd >= 0 {
+					emsg: [256]u8
+					ep := append_str(emsg[:], 0, "failed to mount virtiofs ")
+					ep = append_cstr(emsg[:], ep, m.tag)
+					ep = append_str(emsg[:], ep, " at ")
+					ep = append_cstr(emsg[:], ep, m.guest_path)
+					log_err_bytes_errno_fd(log_fd, emsg[:ep], -r)
+					tcdrain(log_fd)
+				}
+				report_exit_and_poweroff(ctrl_fd, 125)
+			}
 		}
 	}
 
