@@ -273,10 +273,15 @@ resolve_asset_path_with :: proc(
 	defer delete(data_dir, allocator)
 
 	default_path := join_dir_file(data_dir, filename, allocator)
-	if exists_fn(default_path) {
+
+	// 1. Explicit $DOKAR_HOME override takes precedence over bundled guest assets.
+	if len(env.dokar_home) > 0 && exists_fn(default_path) {
 		return default_path
 	}
 
+	// 2. Bundled guest assets inside Dokar.app/Contents/Resources/guest/ were
+	// compiled lock-step with this binary and beat implicit ~/.local/share/dokar
+	// or $XDG_DATA_HOME/dokar copies so stale legacy files never shadow upgrades.
 	if len(env.bundled_guest_dir) > 0 {
 		bundled_path := join_dir_file(env.bundled_guest_dir, filename, allocator)
 		if exists_fn(bundled_path) {
@@ -286,6 +291,13 @@ resolve_asset_path_with :: proc(
 		delete(bundled_path, allocator)
 	}
 
+	// 3. Implicit data dir ($XDG_DATA_HOME/dokar or $HOME/.local/share/dokar)
+	// for --cli-only installs and optional assets not included in the lean bundle.
+	if len(env.dokar_home) == 0 && exists_fn(default_path) {
+		return default_path
+	}
+
+	// 4. Repo-local development cache (.cache).
 	local_path := join_dir_file(local_cache_dir, filename, allocator)
 	if exists_fn(local_path) {
 		delete(default_path, allocator)

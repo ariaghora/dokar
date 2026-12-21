@@ -192,6 +192,53 @@ test_resolve_asset_falls_back_to_bundled_guest_dir :: proc(t: ^testing.T) {
 	}
 }
 
+@(private)
+exists_stale_home_and_bundled :: proc(path: string) -> bool {
+	return path == "/Users/alice/.local/share/dokar/initramfs.cpio" ||
+		path == "/Users/alice/.local/share/dokar/Image" ||
+		path == "/Users/alice/.local/share/dokar/alpine.img" ||
+		path == "/xdg/dokar/initramfs.cpio" ||
+		exists_only_bundled_guest(path)
+}
+
+@(test)
+test_resolve_asset_bundled_beats_implicit_home_and_xdg_data_dir :: proc(t: ^testing.T) {
+	bundled := "/Users/alice/Applications/Dokar.app/Contents/Resources/guest"
+
+	// Implicit $HOME/.local/share/dokar with stale guest assets must NOT shadow Dokar.app bundled assets.
+	env_home := Env_Paths{
+		home              = "/Users/alice",
+		bundled_guest_dir = bundled,
+	}
+	initrd_home := resolve_asset_path_with("", false, DEFAULT_INITRD_NAME, env_home, exists_stale_home_and_bundled)
+	defer delete(initrd_home)
+	testing.expect_value(t, initrd_home, "/Users/alice/Applications/Dokar.app/Contents/Resources/guest/initramfs.cpio")
+
+	kernel_home := resolve_asset_path_with("", false, DEFAULT_KERNEL_NAME, env_home, exists_stale_home_and_bundled)
+	defer delete(kernel_home)
+	testing.expect_value(t, kernel_home, "/Users/alice/Applications/Dokar.app/Contents/Resources/guest/Image")
+
+	// Optional asset absent from lean bundle still resolves from implicit $HOME/.local/share/dokar.
+	rootfs_home := resolve_asset_path_with("", false, DEFAULT_ROOTFS_NAME, env_home, exists_stale_home_and_bundled)
+	defer delete(rootfs_home)
+	testing.expect_value(t, rootfs_home, "/Users/alice/.local/share/dokar/alpine.img")
+
+	// Implicit $XDG_DATA_HOME/dokar also yields to bundled guest assets.
+	env_xdg := Env_Paths{
+		xdg_data_home     = "/xdg",
+		home              = "/Users/alice",
+		bundled_guest_dir = bundled,
+	}
+	initrd_xdg := resolve_asset_path_with("", false, DEFAULT_INITRD_NAME, env_xdg, exists_stale_home_and_bundled)
+	defer delete(initrd_xdg)
+	testing.expect_value(t, initrd_xdg, "/Users/alice/Applications/Dokar.app/Contents/Resources/guest/initramfs.cpio")
+
+	// Explicit --initrd flag still overrides everything.
+	explicit_initrd := resolve_asset_path_with("/tmp/custom.cpio", true, DEFAULT_INITRD_NAME, env_home, exists_stale_home_and_bundled)
+	defer delete(explicit_initrd)
+	testing.expect_value(t, explicit_initrd, "/tmp/custom.cpio")
+}
+
 @(test)
 test_parse_run_args_supports_dokar_and_docker_dropin_flags :: proc(t: ^testing.T) {
 	args1 := []string{"--rootfs", "/tmp/a.img", "--mem", "256", "--ro", "--no-tty", "--verbose-boot", "--", "sh", "-c", "exit 42"}
