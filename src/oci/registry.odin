@@ -59,18 +59,29 @@ History_Entry :: struct {
 	empty_layer: bool,
 }
 
+Healthcheck_Config :: struct {
+	test:           []string, // e.g. ["CMD-SHELL", "..."], ["CMD", ...], or ["NONE"]
+	interval:       i64,      // nanoseconds
+	timeout:        i64,      // nanoseconds
+	start_period:   i64,      // nanoseconds
+	start_interval: i64,      // nanoseconds
+	retries:        int,
+}
+
 Image_Config :: struct {
-	architecture:  string,
-	os:            string,
-	entrypoint:    []string,
-	cmd:           []string,
-	env:           []string,
-	working_dir:   string,
-	user:          string,
-	exposed_ports: []string,
-	labels:        []Config_KV,
-	volumes:       []string,
-	diff_ids:      []string,
+	architecture:    string,
+	os:              string,
+	entrypoint:      []string,
+	cmd:             []string,
+	env:             []string,
+	working_dir:     string,
+	user:            string,
+	exposed_ports:   []string,
+	labels:          []Config_KV,
+	volumes:         []string,
+	diff_ids:        []string,
+	healthcheck:     Healthcheck_Config,
+	has_healthcheck: bool,
 }
 
 // =============================================================================
@@ -549,15 +560,26 @@ parse_manifest_or_index :: proc(
 // =============================================================================
 
 @(private)
+JSON_Healthcheck_Config :: struct {
+	test:           []string `json:"Test"`,
+	interval:       i64      `json:"Interval"`,
+	timeout:        i64      `json:"Timeout"`,
+	start_period:   i64      `json:"StartPeriod"`,
+	start_interval: i64      `json:"StartInterval"`,
+	retries:        int      `json:"Retries"`,
+}
+
+@(private)
 JSON_Container_Config :: struct {
-	entrypoint:    []string              `json:"Entrypoint"`,
-	cmd:           []string              `json:"Cmd"`,
-	env:           []string              `json:"Env"`,
-	working_dir:   string                `json:"WorkingDir"`,
-	user:          string                `json:"User"`,
-	exposed_ports: map[string]json.Value `json:"ExposedPorts"`,
-	labels:        map[string]string     `json:"Labels"`,
-	volumes:       map[string]json.Value `json:"Volumes"`,
+	entrypoint:    []string                 `json:"Entrypoint"`,
+	cmd:           []string                 `json:"Cmd"`,
+	env:           []string                 `json:"Env"`,
+	working_dir:   string                   `json:"WorkingDir"`,
+	user:          string                   `json:"User"`,
+	exposed_ports: map[string]json.Value    `json:"ExposedPorts"`,
+	labels:        map[string]string        `json:"Labels"`,
+	volumes:       map[string]json.Value    `json:"Volumes"`,
+	healthcheck:   ^JSON_Healthcheck_Config `json:"Healthcheck"`,
 }
 
 @(private)
@@ -633,18 +655,34 @@ parse_image_config :: proc(data: []u8, allocator := context.allocator) -> (cfg: 
 		}
 	}
 
+	hc: Healthcheck_Config
+	has_hc := false
+	if raw.config.healthcheck != nil && len(raw.config.healthcheck.test) > 0 {
+		has_hc = true
+		hc = Healthcheck_Config{
+			test           = clone_string_slice(raw.config.healthcheck.test, allocator),
+			interval       = raw.config.healthcheck.interval,
+			timeout        = raw.config.healthcheck.timeout,
+			start_period   = raw.config.healthcheck.start_period,
+			start_interval = raw.config.healthcheck.start_interval,
+			retries        = raw.config.healthcheck.retries,
+		}
+	}
+
 	return Image_Config{
-		architecture  = strings.clone(raw.architecture, allocator),
-		os            = strings.clone(raw.os, allocator),
-		entrypoint    = clone_string_slice(raw.config.entrypoint, allocator),
-		cmd           = clone_string_slice(raw.config.cmd, allocator),
-		env           = clone_string_slice(raw.config.env, allocator),
-		working_dir   = strings.clone(raw.config.working_dir, allocator),
-		user          = strings.clone(raw.config.user, allocator),
-		exposed_ports = exposed_ports,
-		labels        = labels,
-		volumes       = volumes,
-		diff_ids      = clone_string_slice(raw.rootfs.diff_ids, allocator),
+		architecture    = strings.clone(raw.architecture, allocator),
+		os              = strings.clone(raw.os, allocator),
+		entrypoint      = clone_string_slice(raw.config.entrypoint, allocator),
+		cmd             = clone_string_slice(raw.config.cmd, allocator),
+		env             = clone_string_slice(raw.config.env, allocator),
+		working_dir     = strings.clone(raw.config.working_dir, allocator),
+		user            = strings.clone(raw.config.user, allocator),
+		exposed_ports   = exposed_ports,
+		labels          = labels,
+		volumes         = volumes,
+		diff_ids        = clone_string_slice(raw.rootfs.diff_ids, allocator),
+		healthcheck     = hc,
+		has_healthcheck = has_hc,
 	}, .None
 }
 
@@ -670,6 +708,8 @@ image_config_destroy :: proc(cfg: ^Image_Config, allocator := context.allocator)
 	delete(cfg.volumes, allocator)
 	for s in cfg.diff_ids do delete(s, allocator)
 	delete(cfg.diff_ids, allocator)
+	for s in cfg.healthcheck.test do delete(s, allocator)
+	delete(cfg.healthcheck.test, allocator)
 	cfg^ = {}
 }
 
@@ -790,6 +830,28 @@ marshal_image_config_json :: proc(
 			write_json_string(&sb, kv.key)
 			strings.write_byte(&sb, ':')
 			write_json_string(&sb, kv.value)
+		}
+		strings.write_byte(&sb, '}')
+		need_comma = true
+	}
+	if cfg.has_healthcheck && len(cfg.healthcheck.test) > 0 {
+		if need_comma do strings.write_byte(&sb, ',')
+		strings.write_string(&sb, `"Healthcheck":{"Test":`)
+		write_json_str_array(&sb, cfg.healthcheck.test)
+		if cfg.healthcheck.interval > 0 {
+			fmt.sbprintf(&sb, `,"Interval":%d`, cfg.healthcheck.interval)
+		}
+		if cfg.healthcheck.timeout > 0 {
+			fmt.sbprintf(&sb, `,"Timeout":%d`, cfg.healthcheck.timeout)
+		}
+		if cfg.healthcheck.start_period > 0 {
+			fmt.sbprintf(&sb, `,"StartPeriod":%d`, cfg.healthcheck.start_period)
+		}
+		if cfg.healthcheck.start_interval > 0 {
+			fmt.sbprintf(&sb, `,"StartInterval":%d`, cfg.healthcheck.start_interval)
+		}
+		if cfg.healthcheck.retries > 0 {
+			fmt.sbprintf(&sb, `,"Retries":%d`, cfg.healthcheck.retries)
 		}
 		strings.write_byte(&sb, '}')
 	}

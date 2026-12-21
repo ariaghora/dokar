@@ -129,3 +129,59 @@ test_store_commit_local_image_and_tag_zero_duplication :: proc(t: ^testing.T) {
 	// Tagging nonexistent source returns Image_Not_Cached.
 	testing.expect_value(t, tag_image(&store2, "nonexistent:latest", "dst:latest"), OCI_Error.Image_Not_Cached)
 }
+
+@(test)
+test_image_config_healthcheck_json_roundtrip :: proc(t: ^testing.T) {
+	cfg := Image_Config{
+		architecture    = "arm64",
+		os              = "linux",
+		diff_ids        = []string{"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+		has_healthcheck = true,
+		healthcheck     = Healthcheck_Config{
+			test           = []string{"CMD-SHELL", "curl -f http://localhost:3000/ || exit 1"},
+			interval       = 30_000_000_000,
+			timeout        = 5_000_000_000,
+			start_period   = 10_000_000_000,
+			start_interval = 2_000_000_000,
+			retries        = 3,
+		},
+	}
+
+	raw := marshal_image_config_json(cfg, "2026-12-22T00:00:00Z")
+	defer delete(raw)
+
+	parsed, perr := parse_image_config(raw)
+	testing.expect_value(t, perr, OCI_Error.None)
+	defer image_config_destroy(&parsed)
+
+	testing.expect(t, parsed.has_healthcheck, "has_healthcheck should round-trip")
+	testing.expect_value(t, len(parsed.healthcheck.test), 2)
+	testing.expect_value(t, parsed.healthcheck.test[0], "CMD-SHELL")
+	testing.expect_value(t, parsed.healthcheck.test[1], "curl -f http://localhost:3000/ || exit 1")
+	testing.expect_value(t, parsed.healthcheck.interval, i64(30_000_000_000))
+	testing.expect_value(t, parsed.healthcheck.timeout, i64(5_000_000_000))
+	testing.expect_value(t, parsed.healthcheck.start_period, i64(10_000_000_000))
+	testing.expect_value(t, parsed.healthcheck.start_interval, i64(2_000_000_000))
+	testing.expect_value(t, parsed.healthcheck.retries, 3)
+
+	// HEALTHCHECK NONE round-trip.
+	cfg_none := Image_Config{
+		architecture    = "arm64",
+		os              = "linux",
+		diff_ids        = []string{"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},
+		has_healthcheck = true,
+		healthcheck     = Healthcheck_Config{
+			test = []string{"NONE"},
+		},
+	}
+	raw_none := marshal_image_config_json(cfg_none, "2026-12-22T00:00:00Z")
+	defer delete(raw_none)
+	parsed_none, perr2 := parse_image_config(raw_none)
+	testing.expect_value(t, perr2, OCI_Error.None)
+	defer image_config_destroy(&parsed_none)
+	testing.expect(t, parsed_none.has_healthcheck, "NONE healthcheck should round-trip")
+	testing.expect_value(t, len(parsed_none.healthcheck.test), 1)
+	testing.expect_value(t, parsed_none.healthcheck.test[0], "NONE")
+	testing.expect_value(t, parsed_none.healthcheck.interval, i64(0))
+	testing.expect_value(t, parsed_none.healthcheck.retries, 0)
+}
