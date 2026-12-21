@@ -294,6 +294,7 @@ test_ps_stop_and_kill_real_os_processes :: proc(t: ^testing.T) {
 		true,
 		false,
 		false,
+		auto_rm = true,
 	)
 	defer delete(m2)
 	defer unregister_container_state(&h2)
@@ -318,7 +319,7 @@ test_ps_stop_and_kill_real_os_processes :: proc(t: ^testing.T) {
 	testing.expect(t, strings.contains(ps_q, h1.id), "ps -q contains h1.id")
 	testing.expect(t, strings.contains(ps_q, h2.id), "ps -q contains h2.id")
 
-	// `dokar stop` sends SIGTERM to sleeper-stop, confirms exit, and removes state file.
+	// `dokar stop` sends SIGTERM to non---rm sleeper-stop, confirms exit, and marks state exited.
 	stop_out, stop_code := stop_containers_in_dir(cdir, []string{"sleeper-stop"}, 5)
 	defer destroy_signal_outcomes(stop_out)
 	testing.expect_value(t, stop_code, 0)
@@ -327,9 +328,12 @@ test_ps_stop_and_kill_real_os_processes :: proc(t: ^testing.T) {
 		testing.expect(t, stop_out[0].ok, "stop sleeper-stop ok")
 	}
 	testing.expect(t, !is_pid_alive(i32(p1.pid)), "sleep #1 terminated by stop")
-	testing.expect(t, !os.is_file(h1.state_path), "sleeper-stop state file removed")
+	testing.expect(t, os.is_file(h1.state_path), "non---rm sleeper-stop retains exited state file")
+	stopped_rec, srok := load_container_record(h1.state_path)
+	defer destroy_container_record(&stopped_rec)
+	testing.expect(t, srok && stopped_rec.status == "exited" && stopped_rec.pid == 0, "sleeper-stop marked exited")
 
-	// `dokar kill` sends SIGKILL to sleeper-kill by ID prefix, confirms exit, and removes state file.
+	// `dokar kill` sends SIGKILL to --rm sleeper-kill by ID prefix, confirms exit, and removes state file.
 	if len(h2.id) >= 6 {
 		prefix2 := h2.id[:6]
 		kill_out, kill_code := kill_containers_in_dir(cdir, []string{prefix2}, .SIGKILL)

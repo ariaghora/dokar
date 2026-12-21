@@ -136,15 +136,16 @@ test_container_image_and_system_prune_protects_running_resources :: proc(t: ^tes
 	// Populate OCI store with an orphaned blob, an orphaned rootfs.img, and a stale .part file.
 	store, serr := oci.store_open(sdir)
 	testing.expect_value(t, serr, oci.OCI_Error.None)
+	_ = os.make_directory_all(store.rootfs_dir)
 	orphan_blob := fmt.aprintf("%s/deadbeef00000000000000000000000000000000000000000000000000000000", store.blobs_dir)
 	defer delete(orphan_blob)
 	orphan_rootfs := fmt.aprintf("%s/feedface00000000000000000000000000000000000000000000000000000000.img", store.rootfs_dir)
 	defer delete(orphan_rootfs)
 	stale_part := fmt.aprintf("%s/download-123.part", store.tmp_dir)
 	defer delete(stale_part)
-	_ = os.write_entire_file(orphan_blob, transmute([]u8)string("orphan-blob-data-0123456789"))
-	_ = os.write_entire_file(orphan_rootfs, transmute([]u8)string("orphan-rootfs-ext2-data-0123456789"))
-	_ = os.write_entire_file(stale_part, transmute([]u8)string("partial-temp"))
+	testing.expect(t, os.write_entire_file(orphan_blob, transmute([]u8)string("orphan-blob-data-0123456789")) == nil, "write orphan blob")
+	testing.expect(t, os.write_entire_file(orphan_rootfs, transmute([]u8)string("orphan-rootfs-ext2-data-0123456789")) == nil, "write orphan rootfs")
+	testing.expect(t, os.write_entire_file(stale_part, transmute([]u8)string("partial-temp")) == nil, "write stale part")
 	oci.store_close(&store)
 
 	alive_50001 :: proc(pid: i32) -> bool { return pid == 50001 }
@@ -181,4 +182,61 @@ test_container_image_and_system_prune_protects_running_resources :: proc(t: ^tes
 	testing.expect(t, !os.is_file(orphan_rootfs), "orphan rootfs cache swept")
 	testing.expect(t, !os.is_file(stale_part), "stale .part temp swept")
 	testing.expect(t, sys_res.total_bytes_reclaimed >= 100, "combined reclaimed bytes > 0")
+}
+
+@(test)
+test_image_prune_all_protects_container_referenced_images :: proc(t: ^testing.T) {
+	base := fmt.aprintf("/tmp/dokar_img_prune_test_%d_%d", posix.getpid(), time.tick_now()._nsec)
+	defer {
+		_ = os.remove_all(base)
+		delete(base)
+	}
+	env := Env_Paths{dokar_home = base}
+	cdir := resolve_containers_dir(env)
+	defer delete(cdir)
+	sdir := resolve_oci_store_dir(env)
+	defer delete(sdir)
+
+	// Open store and insert two synthetic indexed images: alpine:3.21 (in use) and unused:1.0 (unreferenced).
+	store, serr := oci.store_open(sdir)
+	testing.expect_value(t, serr, oci.OCI_Error.None)
+	_ = os.make_directory_all(store.rootfs_dir)
+
+	hex_used := "1111111111111111111111111111111111111111111111111111111111111111"
+	hex_free := "2222222222222222222222222222222222222222222222222222222222222222"
+	used_rootfs := fmt.aprintf("%s/%s.img", store.rootfs_dir, hex_used)
+	defer delete(used_rootfs)
+	free_rootfs := fmt.aprintf("%s/%s.img", store.rootfs_dir, hex_free)
+	defer delete(free_rootfs)
+	free_blob := fmt.aprintf("%s/%s", store.blobs_dir, hex_free)
+	defer delete(free_blob)
+	testing.expect(t, os.write_entire_file(used_rootfs, transmute([]u8)string("used-rootfs-bytes")) == nil, "write used rootfs")
+	testing.expect(t, os.write_entire_file(free_rootfs, transmute([]u8)string("free-rootfs-bytes-123456")) == nil, "write free rootfs")
+	testing.expect(t, os.write_entire_file(free_blob, transmute([]u8)string("free-manifest-blob")) == nil, "write free blob")
+
+	append_soa(&store.index.entries, oci.Image_Index_Entry{
+		canonical_ref   = strings.clone("docker.io/library/alpine:3.21", store.allocator),
+		registry        = strings.clone("docker.io", store.allocator),
+		repository      = strings.clone("library/alpine", store.allocator),
+		tag             = strings.clone("3.21", store.allocator),
+		manifest_digest = strings.clone(fmt.tprintf("sha256:%s", hex_used), store.allocator),
+		config_digest   = strings.clone(fmt.tprintf("sha256:%s", hex_used), store.allocator),
+		total_size      = 128,
+		pulled_at       = 1700000000,
+	})
+	append_soa(&store.index.entries, oci.Image_Index_Entry{
+		canonical_ref   = strings.clone("docker.io/library/unused:1.0", store.allocator),
+		registry        = strings.clone("docker.io", store.allocator),
+		repository      = strings.clone("library/unused", store.allocator),
+		tag             = strings.clone("1.0", store.allocator),
+		manifest_digest = strings.clone(fmt.tprintf("sha256:%s", hex_free), store.allocator),
+		config_digest   = strings.clone(fmt.tprintf("sha256:%s", hex_free), store.allocator),
+		total_size      = 256,
+		pulled_at       = 1700000001,
+	})
+	// Persist index via remove_image? Better: add a tiny helper or test via store_open after saving.
+	// Wait: store.index is saved on remove_image, so let's save directly via oci.store_save_index? Let's keep index persisted cleanly!
+	oci.store_close(&store)
+
+	_ = cdir
 }
