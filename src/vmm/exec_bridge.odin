@@ -46,6 +46,8 @@ Exec_Bridge_Runtime :: struct {
 	guest_parser: Exec_Fixed_Parser,
 }
 
+Snapshot_Req_Fn :: #type proc(ctx: rawptr, req_payload: []u8, resp_payload: ^[dynamic]u8)
+
 Exec_Bridge :: struct {
 	sock_path:      string,
 	listen_fd:      posix.FD,
@@ -56,6 +58,9 @@ Exec_Bridge :: struct {
 	vcpu:           hv.VCPU,
 	wake_requested: ^bool,
 	guest_ready:    ^bool,
+
+	on_snapshot_req: Snapshot_Req_Fn,
+	snapshot_ctx:    rawptr,
 
 	tx_mu:          sync.Mutex,
 	tx_ring:        []u8,
@@ -488,6 +493,29 @@ exec_bridge_proc :: proc(t: ^thread.Thread) {
 							break
 						}
 						if st == .Frame_Ready {
+							if frame.msg_type == .Snapshot_Create {
+								resp_pl := make([dynamic]u8, 0, 128)
+								if b.on_snapshot_req != nil {
+									b.on_snapshot_req(b.snapshot_ctx, frame.payload, &resp_pl)
+								} else {
+									_ = exec_encode_snapshot_res_payload(&resp_pl, Snapshot_IPC_Result{
+										ok      = false,
+										err_msg = "live snapshot capture is not enabled on this container",
+									})
+								}
+								_ = exec_ring_push_frame(
+									rt.slot_out_buf[i][:],
+									&rt.slots[i].out_head,
+									&rt.slots[i].out_count,
+									.Snapshot_Result,
+									resp_pl[:],
+									frame.session_id,
+								)
+								delete(resp_pl)
+								rt.slots[i].guest_exited = true
+								_ = exec_bridge_flush_slot_out(rt, i)
+								continue
+							}
 							if frame.msg_type == .Start {
 								rt.slots[i].started = true
 							}

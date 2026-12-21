@@ -6,6 +6,7 @@ import "core:thread"
 
 import "../device"
 import "../hv"
+import "../snapshot"
 import "../virtio"
 
 MAX_VCPUS           :: 16
@@ -61,6 +62,24 @@ SMP_State :: struct {
 	ready_cond:    sync.Cond,
 	ready_count:   u32,
 	vcpus:         [MAX_VCPUS]VCPU_State,
+
+	// Pause-for-snapshot barrier (primary pauses all secondaries & captures each on its owning thread).
+	pause_requested: bool,
+	pause_mu:        sync.Mutex,
+	pause_cond:      sync.Cond,
+	paused_count:    u32,
+	pause_meta:      ^snapshot.Snapshot_Meta,
+	pause_err:       snapshot.Snapshot_Error,
+
+	// Restore barrier (secondaries create hv_vcpu, wait for primary GIC restore, restore own vCPU, then release).
+	restore_mode:         bool,
+	restore_meta:         ^snapshot.Snapshot_Meta,
+	restore_vtimer_delta: u64,
+	restore_mu:           sync.Mutex,
+	restore_cond:         sync.Cond,
+	restore_phase:        u32,
+	restored_count:       u32,
+	restore_failed:       bool,
 }
 
 VM_Runtime :: struct {
@@ -93,6 +112,32 @@ VM_Runtime :: struct {
 	fs_mus:         [MAX_BIND_MOUNTS]sync.Mutex,
 
 	wake_requested: ^bool,
+
+	// Snapshot runtime state
+	ram_slice:          []u8,
+	rootfs_path:        string,
+	blk_read_only:      bool,
+	blk_use_overlay:    bool,
+	gic_dist_base:      u64,
+	gic_rdist_base:     u64,
+	dtb_gpa:            u64,
+	has_uart2:          bool,
+
+	snap_on_ready:      bool,
+	snap_idle_mode:     bool,
+	snap_ready_pending: bool,
+	snap_dir:           string,
+	snap_name:          string,
+	snap_info:          snapshot.Snapshot_Info,
+	snap_nonzero_pages: u64,
+	snap_disk_bytes:    u64,
+
+	live_snap_mu:       sync.Mutex,
+	live_snap_cond:     sync.Cond,
+	live_snap_pending:  bool,
+	live_snap_done:     bool,
+	live_snap_req:      Snapshot_IPC_Request,
+	live_snap_res:      Snapshot_IPC_Result,
 }
 
 smp_init :: proc(s: ^SMP_State, vcpu_count: u32) {
@@ -253,6 +298,18 @@ smp_request_shutdown :: proc(rt: ^VM_Runtime, caller_idx: u32, reason: Stop_Reas
 		sync.cond_signal(&v.ctrl_cond)
 		sync.mutex_unlock(&v.ctrl_mu)
 	}
+
+	sync.mutex_lock(&smp.pause_mu)
+	sync.cond_broadcast(&smp.pause_cond)
+	sync.mutex_unlock(&smp.pause_mu)
+
+	sync.mutex_lock(&smp.restore_mu)
+	sync.cond_broadcast(&smp.restore_cond)
+	sync.mutex_unlock(&smp.restore_mu)
+
+	sync.mutex_lock(&rt.live_snap_mu)
+	sync.cond_broadcast(&rt.live_snap_cond)
+	sync.mutex_unlock(&rt.live_snap_mu)
 }
 
 @(private)
@@ -369,11 +426,69 @@ smp_secondary_thread_proc :: proc(t: ^thread.Thread) {
 	sync.cond_signal(&smp.ready_cond)
 	sync.mutex_unlock(&smp.ready_mu)
 
+	if smp.restore_mode {
+		sync.mutex_lock(&smp.restore_mu)
+		for !sync.atomic_load(&smp.shutdown) && smp.restore_phase < 1 {
+			sync.cond_wait(&smp.restore_cond, &smp.restore_mu)
+		}
+		if sync.atomic_load(&smp.shutdown) {
+			sync.mutex_unlock(&smp.restore_mu)
+			return
+		}
+		meta := smp.restore_meta
+		vtimer_delta := smp.restore_vtimer_delta
+		sync.mutex_unlock(&smp.restore_mu)
+
+		snap_v := &meta.vcpus[v.vcpu_idx]
+		restore_ok := true
+		if snap_v.online != 0 {
+			if err := snapshot.restore_vcpu_state(vcpu, snap_v, vtimer_delta); err != .None {
+				err_tmp: [128]u8
+				smp_record_stop(smp, .Error, fmt.bprintf(err_tmp[:], "secondary vCPU %d snapshot restore failed: %v", v.vcpu_idx, err))
+				restore_ok = false
+			} else {
+				sync.atomic_store(&v.state, .On)
+			}
+		} else {
+			_ = hv.hv_vcpu_set_vtimer_offset(vcpu, meta.vcpus[0].vtimer_offset + vtimer_delta)
+			sync.atomic_store(&v.state, .Off)
+		}
+
+		sync.mutex_lock(&smp.restore_mu)
+		if !restore_ok {
+			smp.restore_failed = true
+		}
+		smp.restored_count += 1
+		sync.cond_broadcast(&smp.restore_cond)
+		for !sync.atomic_load(&smp.shutdown) && smp.restore_phase < 2 {
+			sync.cond_wait(&smp.restore_cond, &smp.restore_mu)
+		}
+		sync.mutex_unlock(&smp.restore_mu)
+
+		if !restore_ok || sync.atomic_load(&smp.shutdown) {
+			return
+		}
+
+		if sync.atomic_load(&v.state) == .On {
+			stop := run_vcpu_loop(rt, v)
+			if stop != .CPU_Off || sync.atomic_load(&smp.shutdown) {
+				return
+			}
+		}
+	}
+
 	// Park until PSCI_CPU_ON transitions state to .Starting, or VM shuts down.
 	for {
 		sync.mutex_lock(&v.ctrl_mu)
-		for !sync.atomic_load(&smp.shutdown) && sync.atomic_load(&v.state) != .Starting {
+		for !sync.atomic_load(&smp.shutdown) &&
+		    !sync.atomic_load(&smp.pause_requested) &&
+		    sync.atomic_load(&v.state) != .Starting {
 			sync.cond_wait(&v.ctrl_cond, &v.ctrl_mu)
+		}
+		if sync.atomic_load(&smp.pause_requested) && !sync.atomic_load(&smp.shutdown) {
+			sync.mutex_unlock(&v.ctrl_mu)
+			smp_secondary_park_for_pause(rt, v, false)
+			continue
 		}
 		if sync.atomic_load(&smp.shutdown) {
 			sync.mutex_unlock(&v.ctrl_mu)
@@ -464,4 +579,113 @@ smp_aggregate_stats :: proc(smp: ^SMP_State) -> Exit_Stats {
 		total.serial_bytes += st.serial_bytes
 	}
 	return total
+}
+
+@(private)
+smp_secondary_park_for_pause :: proc(rt: ^VM_Runtime, v: ^VCPU_State, is_online: bool) {
+	smp := &rt.smp
+	cerr := snapshot.Snapshot_Error.None
+	if smp.pause_meta != nil {
+		cerr = snapshot.capture_vcpu_state(v.vcpu, &smp.pause_meta.vcpus[v.vcpu_idx], v.vcpu_idx, is_online)
+	}
+	sync.mutex_lock(&smp.pause_mu)
+	if cerr != .None && smp.pause_err == .None {
+		smp.pause_err = cerr
+	}
+	smp.paused_count += 1
+	sync.cond_broadcast(&smp.pause_cond)
+	for sync.atomic_load(&smp.pause_requested) && !sync.atomic_load(&smp.shutdown) {
+		sync.cond_wait(&smp.pause_cond, &smp.pause_mu)
+	}
+	sync.mutex_unlock(&smp.pause_mu)
+}
+
+@(private)
+smp_pause_and_capture_secondaries :: proc(rt: ^VM_Runtime, meta: ^snapshot.Snapshot_Meta) -> snapshot.Snapshot_Error {
+	smp := &rt.smp
+	if smp.vcpu_count <= 1 {
+		return .None
+	}
+
+	sync.mutex_lock(&smp.pause_mu)
+	smp.paused_count = 0
+	smp.pause_meta = meta
+	smp.pause_err = .None
+	sync.atomic_store(&smp.pause_requested, true)
+	sync.mutex_unlock(&smp.pause_mu)
+
+	for i in u32(1) ..< smp.vcpu_count {
+		v := &smp.vcpus[i]
+		sync.mutex_lock(&v.ctrl_mu)
+		if v.has_handle {
+			h := v.vcpu
+			_ = hv.hv_vcpus_exit(&h, 1)
+		}
+		sync.cond_signal(&v.ctrl_cond)
+		sync.mutex_unlock(&v.ctrl_mu)
+	}
+
+	expected := smp.vcpu_count - 1
+	sync.mutex_lock(&smp.pause_mu)
+	for smp.paused_count < expected && !sync.atomic_load(&smp.shutdown) {
+		sync.cond_wait(&smp.pause_cond, &smp.pause_mu)
+	}
+	err := smp.pause_err
+	sync.mutex_unlock(&smp.pause_mu)
+	return err
+}
+
+@(private)
+smp_resume_secondaries :: proc(rt: ^VM_Runtime) {
+	smp := &rt.smp
+	if smp.vcpu_count <= 1 {
+		return
+	}
+	sync.mutex_lock(&smp.pause_mu)
+	sync.atomic_store(&smp.pause_requested, false)
+	smp.pause_meta = nil
+	sync.cond_broadcast(&smp.pause_cond)
+	sync.mutex_unlock(&smp.pause_mu)
+}
+
+@(private)
+smp_spawn_secondaries_for_restore :: proc(rt: ^VM_Runtime, meta: ^snapshot.Snapshot_Meta, vtimer_delta: u64) -> bool {
+	smp := &rt.smp
+	smp.restore_mode = true
+	smp.restore_meta = meta
+	smp.restore_vtimer_delta = vtimer_delta
+	smp.restore_phase = 0
+	smp.restored_count = 0
+	smp.restore_failed = false
+	return smp_spawn_secondaries(rt)
+}
+
+@(private)
+smp_restore_secondaries_regs :: proc(rt: ^VM_Runtime) -> bool {
+	smp := &rt.smp
+	if smp.vcpu_count <= 1 {
+		return true
+	}
+	expected := smp.vcpu_count - 1
+	sync.mutex_lock(&smp.restore_mu)
+	smp.restore_phase = 1
+	sync.cond_broadcast(&smp.restore_cond)
+	for smp.restored_count < expected && !sync.atomic_load(&smp.shutdown) {
+		sync.cond_wait(&smp.restore_cond, &smp.restore_mu)
+	}
+	ok := !smp.restore_failed
+	sync.mutex_unlock(&smp.restore_mu)
+	return ok
+}
+
+@(private)
+smp_release_restored_secondaries :: proc(rt: ^VM_Runtime) {
+	smp := &rt.smp
+	if smp.vcpu_count <= 1 {
+		return
+	}
+	sync.mutex_lock(&smp.restore_mu)
+	smp.restore_phase = 2
+	sync.cond_broadcast(&smp.restore_cond)
+	sync.mutex_unlock(&smp.restore_mu)
 }

@@ -18,17 +18,20 @@ EXEC_FLAG_DETACH     :: u8(1 << 4)
 EXEC_FLAG_HAS_USER_SPEC :: u8(1 << 5)
 
 Exec_Msg_Type :: enum u8 {
-	None      = 0,
-	Start     = 1,
-	Stdin     = 2,
-	Stdin_EOF = 3,
-	Stdout    = 4,
-	Stderr    = 5,
-	Winch     = 6,
-	Signal    = 7,
-	Exit      = 8,
-	Error     = 9,
+	None            = 0,
+	Start           = 1,
+	Stdin           = 2,
+	Stdin_EOF       = 3,
+	Stdout          = 4,
+	Stderr          = 5,
+	Winch           = 6,
+	Signal          = 7,
+	Exit            = 8,
+	Error           = 9,
+	Snapshot_Create = 0x80,
+	Snapshot_Result = 0x81,
 }
+
 
 Exec_Start_Request :: struct {
 	use_tty:    bool,
@@ -432,7 +435,9 @@ exec_parser_feed :: proc(p: ^Exec_Frame_Parser, data: []u8) -> (consumed: int, f
 			return pos, {}, .Protocol_Error
 		}
 		mtype := Exec_Msg_Type(p.hdr[2])
-		if u8(mtype) < u8(Exec_Msg_Type.Start) || u8(mtype) > u8(Exec_Msg_Type.Error) {
+		valid_mtype := (u8(mtype) >= u8(Exec_Msg_Type.Start) && u8(mtype) <= u8(Exec_Msg_Type.Error)) ||
+			mtype == .Snapshot_Create || mtype == .Snapshot_Result
+		if !valid_mtype {
 			exec_parser_reset(p)
 			return pos, {}, .Protocol_Error
 		}
@@ -492,7 +497,9 @@ exec_fixed_parser_feed :: proc(p: ^Exec_Fixed_Parser, data: []u8) -> (consumed: 
 			return pos, {}, .Protocol_Error
 		}
 		mtype := Exec_Msg_Type(p.hdr[2])
-		if u8(mtype) < u8(Exec_Msg_Type.Start) || u8(mtype) > u8(Exec_Msg_Type.Error) {
+		valid_mtype := (u8(mtype) >= u8(Exec_Msg_Type.Start) && u8(mtype) <= u8(Exec_Msg_Type.Error)) ||
+			mtype == .Snapshot_Create || mtype == .Snapshot_Result
+		if !valid_mtype {
 			exec_fixed_parser_reset(p)
 			return pos, {}, .Protocol_Error
 		}
@@ -533,4 +540,110 @@ exec_fixed_parser_feed :: proc(p: ^Exec_Fixed_Parser, data: []u8) -> (consumed: 
 		return pos, f, .Frame_Ready
 	}
 	return pos, {}, .Need_More
+}
+
+Snapshot_IPC_Request :: struct {
+	snapshots_dir: string,
+	snapshot_name: string,
+	source:        string,
+	image:         string,
+}
+
+Snapshot_IPC_Result :: struct {
+	ok:            bool,
+	nonzero_pages: u64,
+	disk_bytes:    u64,
+	err_msg:       string,
+}
+
+destroy_snapshot_ipc_request :: proc(req: ^Snapshot_IPC_Request, allocator := context.allocator) {
+	delete(req.snapshots_dir, allocator)
+	delete(req.snapshot_name, allocator)
+	delete(req.source, allocator)
+	delete(req.image, allocator)
+	req^ = {}
+}
+
+destroy_snapshot_ipc_result :: proc(res: ^Snapshot_IPC_Result, allocator := context.allocator) {
+	delete(res.err_msg, allocator)
+	res^ = {}
+}
+
+exec_encode_snapshot_req_payload :: proc(buf: ^[dynamic]u8, req: Snapshot_IPC_Request) -> bool {
+	if len(req.snapshots_dir) == 0 || len(req.snapshot_name) == 0 ||
+	   len(req.snapshots_dir) > 0xFFFF || len(req.snapshot_name) > 0xFFFF ||
+	   len(req.source) > 0xFFFF || len(req.image) > 0xFFFF {
+		return false
+	}
+	start_len := len(buf)
+	fields := [4]string{req.snapshots_dir, req.snapshot_name, req.source, req.image}
+	for f in fields {
+		exec_append_u16le(buf, u16(len(f)))
+		if len(f) > 0 {
+			append(buf, ..transmute([]u8)f)
+		}
+	}
+	if len(buf) - start_len > EXEC_MAX_PAYLOAD {
+		resize(buf, start_len)
+		return false
+	}
+	return true
+}
+
+exec_decode_snapshot_req_payload :: proc(payload: []u8, allocator := context.allocator) -> (req: Snapshot_IPC_Request, ok: bool) {
+	pos := 0
+	read_str := proc(src: []u8, pos: ^int, allocator: mem.Allocator) -> (string, bool) {
+		n, nok := exec_read_u16le(src, pos)
+		if !nok || pos^ + int(n) > len(src) {
+			return "", false
+		}
+		s := strings.clone(string(src[pos^ : pos^ + int(n)]), allocator) if n > 0 else ""
+		pos^ += int(n)
+		return s, true
+	}
+	ok1, ok2, ok3, ok4: bool
+	req.snapshots_dir, ok1 = read_str(payload, &pos, allocator)
+	req.snapshot_name, ok2 = read_str(payload, &pos, allocator)
+	req.source, ok3 = read_str(payload, &pos, allocator)
+	req.image, ok4 = read_str(payload, &pos, allocator)
+	if !ok1 || !ok2 || !ok3 || !ok4 || len(req.snapshots_dir) == 0 || len(req.snapshot_name) == 0 {
+		destroy_snapshot_ipc_request(&req, allocator)
+		return {}, false
+	}
+	return req, true
+}
+
+exec_encode_snapshot_res_payload :: proc(buf: ^[dynamic]u8, res: Snapshot_IPC_Result) -> bool {
+	if len(res.err_msg) > 0xFFFF {
+		return false
+	}
+	append(buf, u8(1) if res.ok else u8(0))
+	b8: [8]u8
+	endian.put_u64(b8[:], .Little, res.nonzero_pages)
+	append(buf, ..b8[:])
+	endian.put_u64(b8[:], .Little, res.disk_bytes)
+	append(buf, ..b8[:])
+	exec_append_u16le(buf, u16(len(res.err_msg)))
+	if len(res.err_msg) > 0 {
+		append(buf, ..transmute([]u8)res.err_msg)
+	}
+	return true
+}
+
+exec_decode_snapshot_res_payload :: proc(payload: []u8, allocator := context.allocator) -> (res: Snapshot_IPC_Result, ok: bool) {
+	if len(payload) < 19 {
+		return {}, false
+	}
+	res.ok = payload[0] != 0
+	res.nonzero_pages, _ = endian.get_u64(payload[1:9], .Little)
+	res.disk_bytes, _ = endian.get_u64(payload[9:17], .Little)
+	pos := 17
+	elen, eok := exec_read_u16le(payload, &pos)
+	if !eok || pos + int(elen) > len(payload) {
+		return {}, false
+	}
+	if elen > 0 {
+		res.err_msg = strings.clone(string(payload[pos : pos + int(elen)]), allocator)
+	}
+	return res, true
 }

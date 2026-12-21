@@ -16,6 +16,7 @@ import "../fdt"
 import "../hv"
 import "../loader"
 import "../net"
+import "../snapshot"
 import "../virtio"
 
 // Guest Physical Address (IPA) layout — stays comfortably below 4 GiB.
@@ -169,11 +170,19 @@ Boot_Config :: struct {
 	envs:           []string,
 	command:        []string,
 	exec_sock_path: string,
+	enable_uart2:   bool,
 	on_ports_bound:      Ports_Bound_Fn,
 	on_ports_bound_data: rawptr,
 	disable_stdin:       bool,
 	serial_write_fn:     Serial_Write_Fn,
 	serial_write_data:   rawptr,
+
+	// Snapshot capture-on-ready configuration (used by `dokar snapshot create <image> <name>`).
+	snapshot_on_ready:   bool,
+	snapshot_idle_mode:  bool,
+	snapshot_dir:        string,
+	snapshot_name:       string,
+	snapshot_info:       snapshot.Snapshot_Info,
 }
 
 Stop_Reason :: enum {
@@ -182,6 +191,7 @@ Stop_Reason :: enum {
 	System_Reset,
 	CPU_Off,
 	Canceled,
+	Snapshot_Captured,
 	Error,
 }
 
@@ -197,14 +207,17 @@ Exit_Stats :: struct {
 }
 
 Timings :: struct {
-	vm_setup:          time.Duration,
-	image_load:        time.Duration,
-	vcpu_to_serial:    time.Duration,
-	has_first_serial:  bool,
-	vcpu_to_init:      time.Duration,
-	has_init_marker:   bool,
-	vcpu_to_exit:      time.Duration,
-	total_wall:        time.Duration,
+	vm_setup:           time.Duration,
+	image_load:         time.Duration,
+	restore_load_mmap:  time.Duration,
+	restore_hv_gic:     time.Duration,
+	restore_vcpu_dev:   time.Duration,
+	vcpu_to_serial:     time.Duration,
+	has_first_serial:   bool,
+	vcpu_to_init:       time.Duration,
+	has_init_marker:    bool,
+	vcpu_to_exit:       time.Duration,
+	total_wall:         time.Duration,
 }
 
 Boot_Result :: struct {
@@ -219,6 +232,8 @@ Boot_Result :: struct {
 	dtb_size:      int,
 	exit_code:     int,
 	has_exit_code: bool,
+	snapshot_nonzero_pages: u64,
+	snapshot_disk_bytes:    u64,
 	err_msg:       string,
 }
 
@@ -236,6 +251,7 @@ Serial_Tracker :: struct {
 	write_data:       rawptr,
 	has_tee_fd:       bool,
 	tee_fd:           posix.FD,
+	snap_ready_flag:  ^bool,
 	total_bytes:      u64,
 	tx_buf:           [256]u8,
 	tx_len:           int,
@@ -249,6 +265,7 @@ Ctrl_Tracker :: struct {
 	exit_code:     int,
 	has_exit_code: bool,
 	guest_ready:   ^bool,
+	snap_ready_flag: ^bool,
 	line_buf:      [256]u8,
 	line_len:      int,
 	tx_buf:        [256]u8,
@@ -273,6 +290,13 @@ ctrl_on_tx :: proc(ctx: rawptr, ch: u8) {
 		if line == "DOKAR_READY" {
 			if ct.guest_ready != nil {
 				sync.atomic_store(ct.guest_ready, true)
+			}
+			ct.line_len = 0
+			return
+		}
+		if line == "DOKAR_SNAP_READY" {
+			if ct.snap_ready_flag != nil {
+				sync.atomic_store(ct.snap_ready_flag, true)
 			}
 			ct.line_len = 0
 			return
@@ -346,13 +370,18 @@ serial_on_tx :: proc(ctx: rawptr, ch: u8) {
 	st.total_bytes += 1
 
 	// Track current line for init marker detection
-	if !st.has_init_marker && len(st.marker) > 0 {
+	if (!st.has_init_marker && len(st.marker) > 0) || st.snap_ready_flag != nil {
 		if ch == '\n' || ch == '\r' {
+			if st.snap_ready_flag != nil {
+				if string(st.line_buf[:st.line_len]) == "DOKAR_SNAP_READY" {
+					sync.atomic_store(st.snap_ready_flag, true)
+				}
+			}
 			st.line_len = 0
 		} else if st.line_len < len(st.line_buf) {
 			st.line_buf[st.line_len] = ch
 			st.line_len += 1
-			if st.line_len >= len(st.marker) {
+			if !st.has_init_marker && len(st.marker) > 0 && st.line_len >= len(st.marker) {
 				if strings.contains(string(st.line_buf[:st.line_len]), st.marker) {
 					st.init_marker_tick = now
 					st.has_init_marker = true
@@ -416,6 +445,9 @@ build_run_cfg_payload :: proc(cfg: Boot_Config, is_tty: bool, rows, cols: int, a
 	append_rec(&buf, cfg.read_only ? "RO=1" : "RO=0")
 	append_rec(&buf, use_overlay ? "OVERLAY=1" : "OVERLAY=0")
 	append_rec(&buf, cfg.enable_net ? "NET=1" : "NET=0")
+	if cfg.snapshot_idle_mode {
+		append_rec(&buf, "SNAP_IDLE=1")
+	}
 	tmp: [48]u8
 	if cfg.enable_net {
 		if cfg.net_config.guest_ip != {} {
@@ -611,6 +643,26 @@ run_vcpu_loop :: proc(rt: ^VM_Runtime, v: ^VCPU_State) -> Stop_Reason {
 		if multi && sync.atomic_load(&rt.smp.shutdown) {
 			return rt.smp.stop_reason if rt.smp.stop_reason != .None else .Canceled
 		}
+		if !is_primary && sync.atomic_load(&rt.smp.pause_requested) {
+			smp_secondary_park_for_pause(rt, v, true)
+			continue run_loop
+		}
+		if is_primary {
+			if rt.snap_on_ready && sync.atomic_exchange(&rt.snap_ready_pending, false) {
+				nz, disk, emsg, ok := vmm_capture_live_snapshot(rt, rt.snap_dir, rt.snap_name, &rt.snap_info)
+				if !ok {
+					smp_request_shutdown(rt, 0, .Error, emsg)
+					return .Error
+				}
+				rt.snap_nonzero_pages = nz
+				rt.snap_disk_bytes = disk
+				smp_request_shutdown(rt, 0, .Snapshot_Captured, "")
+				return .Snapshot_Captured
+			}
+			if sync.atomic_exchange(&rt.live_snap_pending, false) {
+				vmm_service_live_snapshot_request(rt)
+			}
+		}
 
 		if r := hv.hv_vcpu_run(vcpu); r != .Success {
 			msg := fmt.bprintf(err_buf[:], "vCPU %d hv_vcpu_run failed: %s (0x%x)", v.vcpu_idx, hv.return_string(r), u32(r))
@@ -623,7 +675,14 @@ run_vcpu_loop :: proc(rt: ^VM_Runtime, v: ^VCPU_State) -> Stop_Reason {
 			if sync.atomic_load(&rt.smp.shutdown) {
 				return rt.smp.stop_reason if rt.smp.stop_reason != .None else .Canceled
 			}
+			if !is_primary && sync.atomic_load(&rt.smp.pause_requested) {
+				smp_secondary_park_for_pause(rt, v, true)
+				continue run_loop
+			}
 			if is_primary && sync.atomic_exchange(rt.wake_requested, false) {
+				continue run_loop
+			}
+			if is_primary && sync.atomic_load(&rt.live_snap_pending) {
 				continue run_loop
 			}
 			if !is_primary {
@@ -1105,8 +1164,9 @@ boot :: proc(cfg: Boot_Config) -> (res: Boot_Result) {
 	}
 
 	has_exec := cfg.run_mode && len(cfg.exec_sock_path) > 0
+	has_uart2 := has_exec || (cfg.run_mode && (cfg.enable_uart2 || cfg.snapshot_on_ready))
 	mmio_bus: device.MMIO_Bus
-	setup_mmio_bus(&mmio_bus, cfg.run_mode, has_blk, has_net, mount_count, has_exec)
+	setup_mmio_bus(&mmio_bus, cfg.run_mode, has_blk, has_net, mount_count, has_uart2)
 
 	// =========================================================================
 	// Phase 2: Kernel, Initrd, and Arena-Built FDT Loading
@@ -1219,8 +1279,8 @@ boot :: proc(cfg: Boot_Config) -> (res: Boot_Result) {
 		uart1_base     = UART1_BASE if cfg.run_mode else 0,
 		uart1_size     = UART1_SIZE if cfg.run_mode else 0,
 		uart1_spi_irq  = UART1_SPI_IRQ,
-		uart2_base     = UART2_BASE if has_exec else 0,
-		uart2_size     = UART2_SIZE if has_exec else 0,
+		uart2_base     = UART2_BASE if has_uart2 else 0,
+		uart2_size     = UART2_SIZE if has_uart2 else 0,
 		uart2_spi_irq  = UART2_SPI_IRQ,
 		stdout_uart    = 1 if cfg.run_mode else 0,
 		vtimer_ppi     = vtimer_intid - 16,
@@ -1279,11 +1339,13 @@ boot :: proc(cfg: Boot_Config) -> (res: Boot_Result) {
 		write_data      = cfg.serial_write_data,
 		has_tee_fd      = has_tee_fd,
 		tee_fd          = tee_fd,
+		snap_ready_flag = &rt.snap_ready_pending if cfg.snapshot_on_ready else nil,
 	}
 	guest_ready := false
 	ctrl_tracker := Ctrl_Tracker{
-		verbose_boot = cfg.verbose_boot,
-		guest_ready  = &guest_ready,
+		verbose_boot    = cfg.verbose_boot,
+		guest_ready     = &guest_ready,
+		snap_ready_flag = &rt.snap_ready_pending if cfg.snapshot_on_ready else nil,
 	}
 
 	uart_irq_ctxs := [3]UART_IRQ_Ctx{
@@ -1329,7 +1391,10 @@ boot :: proc(cfg: Boot_Config) -> (res: Boot_Result) {
 	defer net_pump_stop(&net_pump)
 
 	if has_exec {
-		_ = exec_bridge_start(&exec_bridge, cfg.exec_sock_path, &uarts[2], &uart_mu, vcpu, &wake_requested, &guest_ready)
+		if exec_bridge_start(&exec_bridge, cfg.exec_sock_path, &uarts[2], &uart_mu, vcpu, &wake_requested, &guest_ready) {
+			exec_bridge.on_snapshot_req = vmm_handle_snapshot_ipc
+			exec_bridge.snapshot_ctx = rt
+		}
 	}
 	defer exec_bridge_stop(&exec_bridge)
 
@@ -1353,6 +1418,19 @@ boot :: proc(cfg: Boot_Config) -> (res: Boot_Result) {
 	rt.mount_count = mount_count
 	rt.fs_devs = &fs_devs
 	rt.wake_requested = &wake_requested
+	rt.ram_slice = guest_ram
+	rt.rootfs_path = cfg.rootfs_path
+	rt.blk_read_only = cfg.read_only
+	rt.blk_use_overlay = cfg.use_overlay
+	rt.gic_dist_base = gic_dist_base
+	rt.gic_rdist_base = gic_rdist_base
+	rt.dtb_gpa = fdt_gpa
+	rt.has_uart2 = has_uart2
+	rt.snap_on_ready = cfg.snapshot_on_ready
+	rt.snap_idle_mode = cfg.snapshot_idle_mode
+	rt.snap_dir = cfg.snapshot_dir
+	rt.snap_name = cfg.snapshot_name
+	rt.snap_info = cfg.snapshot_info
 
 	t_vcpu_start := time.tick_now()
 	serial_tracker.vcpu_start = t_vcpu_start
@@ -1360,6 +1438,8 @@ boot :: proc(cfg: Boot_Config) -> (res: Boot_Result) {
 	primary_stop := run_vcpu_loop(rt, &rt.smp.vcpus[0])
 	smp_shutdown_and_join(rt)
 
+	res.snapshot_nonzero_pages = rt.snap_nonzero_pages
+	res.snapshot_disk_bytes = rt.snap_disk_bytes
 	res.stop_reason = rt.smp.stop_reason if rt.smp.stop_reason != .None else primary_stop
 	if rt.smp.err_len > 0 {
 		res.err_msg = fmt.tprintf("%s", string(rt.smp.err_buf[:rt.smp.err_len]))
