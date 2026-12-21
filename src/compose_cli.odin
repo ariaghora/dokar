@@ -192,6 +192,7 @@ Compose_Up_Options :: struct {
 	force_recreate:  bool,
 	no_deps:         bool,
 	remove_orphans:  bool,
+	no_color:        bool,
 	timeout_seconds: int,
 	services:        [dynamic]string,
 	show_help:       bool,
@@ -289,6 +290,8 @@ parse_compose_up_args :: proc(args: []string, allocator := context.allocator) ->
 				opts.no_deps = true
 			case "--remove-orphans":
 				opts.remove_orphans = true
+			case "--no-color":
+				opts.no_color = true
 			case "--no-recreate", "--wait":
 				// Accepted Compose flags.
 			case "-t", "--timeout":
@@ -1625,7 +1628,7 @@ cmd_compose_up :: proc(gopts: Compose_Global_Options, cwd: string) -> int {
 
 	// 6. Foreground mode: stream color-prefixed multiplexed logs and stop cleanly on Ctrl-C.
 	fmt.println("Attaching to services (Ctrl-C to stop)...")
-	interrupted := compose_stream_logs(cdir, started_services[:], true, true, 0, false)
+	interrupted := compose_stream_logs(cdir, started_services[:], true, true, 0, opts.no_color)
 	if interrupted {
 		fmt.println("\nGracefully stopping...")
 		rev_targets := make([]string, len(started_services))
