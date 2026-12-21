@@ -37,6 +37,7 @@ Run_Config :: struct {
 	read_only:   bool,
 	use_overlay: bool,
 	enable_net:  bool,
+	snap_idle:   bool,
 	net_ip:      [4]u8,
 	net_mask:    [4]u8,
 	net_gw:      [4]u8,
@@ -151,6 +152,8 @@ parse_run_config :: proc "contextless" (path: cstring, cfg: ^Run_Config) -> bool
 			cfg.use_overlay = (rlen > 8 && rec[8] == '1')
 		} else if has_prefix(rec, "NET=") {
 			cfg.enable_net = (rlen > 4 && rec[4] == '1')
+		} else if has_prefix(rec, "SNAP_IDLE=") {
+			cfg.snap_idle = (rlen > 10 && rec[10] == '1')
 		} else if has_prefix(rec, "NET_IP=") {
 			if ip, ok := parse_ipv4_cfg(rec[7:]); ok {
 				cfg.net_ip = ip

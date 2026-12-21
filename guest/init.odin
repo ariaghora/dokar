@@ -732,7 +732,7 @@ run_container :: proc "contextless" () -> ! {
 	sys_signal_ignore(SIGPIPE)
 
 	in_pipe := [2]i32{-1, -1}
-	if !g_cfg.is_tty {
+	if !g_cfg.snap_idle && !g_cfg.is_tty {
 		if sys_pipe(&in_pipe) != 0 {
 			if app_fd >= 0 {
 				log_err_fd(app_fd, "pipe failed")
@@ -741,12 +741,21 @@ run_container :: proc "contextless" () -> ! {
 		}
 	}
 
-	pid := sys_fork()
-	if pid < 0 {
-		if app_fd >= 0 {
-			log_err_fd(app_fd, "fork failed")
+	pid: i32 = -1
+	if g_cfg.snap_idle {
+		sys_sync()
+		if ctrl_fd >= 0 {
+			write_all_str(ctrl_fd, "\nDOKAR_SNAP_READY\n")
+			tcdrain(ctrl_fd)
 		}
-		report_exit_and_poweroff(ctrl_fd, 125)
+	} else {
+		pid = sys_fork()
+		if pid < 0 {
+			if app_fd >= 0 {
+				log_err_fd(app_fd, "fork failed")
+			}
+			report_exit_and_poweroff(ctrl_fd, 125)
+		}
 	}
 
 	if pid == 0 {
@@ -785,7 +794,7 @@ run_container :: proc "contextless" () -> ! {
 	}
 
 	stdin_open := false
-	if !g_cfg.is_tty {
+	if !g_cfg.snap_idle && !g_cfg.is_tty {
 		_ = sys_close(in_pipe[0])
 		in_pipe[0] = -1
 		stdin_open = true
@@ -807,7 +816,7 @@ run_container :: proc "contextless" () -> ! {
 			if r <= 0 {
 				break
 			}
-			if r == pid {
+			if pid > 0 && r == pid {
 				main_status = wst
 				child_done = true
 			} else {
@@ -927,8 +936,15 @@ run_container :: proc "contextless" () -> ! {
 				} else if cbuf[i] == 'S' {
 					// Graceful host SIGTERM: flush ext2 page cache immediately and forward SIGTERM to container pgrp.
 					sys_sync()
-					_ = sys_kill(-pid, SIGTERM)
-					_ = sys_kill(pid, SIGTERM)
+					if pid > 0 {
+						_ = sys_kill(-pid, SIGTERM)
+						_ = sys_kill(pid, SIGTERM)
+					} else {
+						poweroff_now()
+					}
+				} else if cbuf[i] == 'Q' {
+					// Clean sync + poweroff requested by host (e.g., after snapshot-restored exec completes).
+					poweroff_now()
 				}
 			}
 		}
