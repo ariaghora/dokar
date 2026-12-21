@@ -150,7 +150,7 @@ test_exec_proto_large_payload_and_error_rejection :: proc(t: ^testing.T) {
 
 	// Reject bad magic on decode.
 	exec_parser_reset(&parser)
-	bad_magic := [8]u8{'X', 'Y', 1, 0, 0, 0, 0, 0}
+	bad_magic := [EXEC_HEADER_SIZE]u8{'X', 'Y', 1, 0, 0, 0, 0, 0, 0, 0, 0, 0}
 	_, _, bad_st := exec_parser_feed(&parser, bad_magic[:])
 	testing.expect_value(t, bad_st, Exec_Parse_Result.Protocol_Error)
 }
@@ -201,7 +201,7 @@ test_exec_bridge_unix_socket_roundtrip_and_cleanup :: proc(t: ^testing.T) {
 	nw := posix.write(cfd, raw_data(wire_in[:]), c.size_t(len(wire_in)))
 	testing.expect_value(t, int(nw), len(wire_in))
 
-	// Drain uart2 RX FIFO from simulated guest side and verify exact frame bytes arrived!
+	// Drain uart2 RX FIFO from simulated guest side and verify Start frame arrived with assigned session_id!
 	got_guest := make([dynamic]u8)
 	defer delete(got_guest)
 	deadline := time.tick_now()
@@ -217,13 +217,22 @@ test_exec_bridge_unix_socket_roundtrip_and_cleanup :: proc(t: ^testing.T) {
 		}
 		time.sleep(2 * time.Millisecond)
 	}
-	testing.expect(t, slice.equal(got_guest[:], wire_in[:]), "client frame reached uart2 RX FIFO byte-for-byte")
+	testing.expect_value(t, len(got_guest), len(wire_in))
+
+	gparser: Exec_Fixed_Parser
+	cons_g, gframe, gst := exec_fixed_parser_feed(&gparser, got_guest[:])
+	testing.expect_value(t, cons_g, len(wire_in))
+	testing.expect_value(t, gst, Exec_Parse_Result.Frame_Ready)
+	testing.expect_value(t, gframe.msg_type, Exec_Msg_Type.Start)
+	testing.expect(t, gframe.session_id != 0, "bridge must assign non-zero session_id")
+	testing.expect(t, slice.equal(gframe.payload, start_pl[:]), "start payload preserved byte-for-byte")
+	sid := gframe.session_id
 
 	// Simulate guest writing EXEC_STDOUT + EXEC_EXIT back through uart2 TX -> bridge -> client socket.
 	wire_out := make([dynamic]u8)
 	defer delete(wire_out)
-	_ = exec_encode_frame(&wire_out, .Stdout, transmute([]u8)string("hello-from-guest\n"))
-	_ = exec_encode_exit(&wire_out, 7)
+	_ = exec_encode_frame(&wire_out, .Stdout, transmute([]u8)string("hello-from-guest\n"), 0, sid)
+	_ = exec_encode_exit(&wire_out, 7, sid)
 	sync.mutex_lock(&uart_mu)
 	for b in wire_out {
 		device.pl011_write(&uart2, device.PL011_DR, u64(b))
@@ -265,4 +274,381 @@ test_exec_bridge_unix_socket_roundtrip_and_cleanup :: proc(t: ^testing.T) {
 
 	exec_bridge_stop(&bridge)
 	testing.expect(t, !os.is_file(sock_path), "exec_bridge_stop unlinks socket cleanly")
+}
+
+@(test)
+test_exec_proto_multiplexed_session_ids_and_fixed_parser :: proc(t: ^testing.T) {
+	wire := make([dynamic]u8)
+	defer delete(wire)
+
+	testing.expect(t, exec_encode_frame(&wire, .Stdin, transmute([]u8)string("alpha"), 0, 101))
+	testing.expect(t, exec_encode_frame(&wire, .Stdout, transmute([]u8)string("beta"), 0, 202))
+	testing.expect(t, exec_encode_winch(&wire, 30, 100, 303))
+	testing.expect(t, exec_encode_signal(&wire, 2, 404))
+	testing.expect(t, exec_encode_exit(&wire, 17, 505))
+
+	// Verify fixed-buffer encoder matches dynamic encoder.
+	fixed_buf: [64]u8
+	w_len, w_ok := exec_encode_frame_into(fixed_buf[:], .Stderr, transmute([]u8)string("err!"), 606, 0)
+	testing.expect(t, w_ok && w_len == EXEC_HEADER_SIZE + 4)
+	append(&wire, ..fixed_buf[:w_len])
+
+	fp: Exec_Fixed_Parser
+	got := 0
+	for i := 0; i < len(wire); {
+		cons, f, st := exec_fixed_parser_feed(&fp, wire[i : i + 1])
+		testing.expect(t, st != .Protocol_Error, "fixed parser must accept valid multiplexed frames")
+		testing.expect_value(t, cons, 1)
+		i += cons
+		if st != .Frame_Ready do continue
+		switch got {
+		case 0:
+			testing.expect_value(t, f.msg_type, Exec_Msg_Type.Stdin)
+			testing.expect_value(t, f.session_id, u32(101))
+			testing.expect_value(t, string(f.payload), "alpha")
+		case 1:
+			testing.expect_value(t, f.msg_type, Exec_Msg_Type.Stdout)
+			testing.expect_value(t, f.session_id, u32(202))
+			testing.expect_value(t, string(f.payload), "beta")
+		case 2:
+			testing.expect_value(t, f.msg_type, Exec_Msg_Type.Winch)
+			testing.expect_value(t, f.session_id, u32(303))
+			r, c, wok := exec_decode_winch(f.payload)
+			testing.expect(t, wok && r == 30 && c == 100)
+		case 3:
+			testing.expect_value(t, f.msg_type, Exec_Msg_Type.Signal)
+			testing.expect_value(t, f.session_id, u32(404))
+			s, sok := exec_decode_signal(f.payload)
+			testing.expect(t, sok && s == 2)
+		case 4:
+			testing.expect_value(t, f.msg_type, Exec_Msg_Type.Exit)
+			testing.expect_value(t, f.session_id, u32(505))
+			ec, eok := exec_decode_exit(f.payload)
+			testing.expect(t, eok && ec == 17)
+		case 5:
+			testing.expect_value(t, f.msg_type, Exec_Msg_Type.Stderr)
+			testing.expect_value(t, f.session_id, u32(606))
+			testing.expect_value(t, string(f.payload), "err!")
+		}
+		got += 1
+	}
+	testing.expect_value(t, got, 6)
+}
+
+@(private = "file")
+connect_test_unix_socket :: proc(sock_path: string) -> posix.FD {
+	cfd := posix.socket(.UNIX, .STREAM)
+	if cfd < 0 do return -1
+	addr: posix.sockaddr_un
+	addr.sun_family = .UNIX
+	when ODIN_OS == .Darwin || ODIN_OS == .FreeBSD || ODIN_OS == .NetBSD || ODIN_OS == .OpenBSD {
+		addr.sun_len = c.uchar(size_of(posix.sockaddr_un))
+	}
+	for i in 0 ..< len(sock_path) {
+		addr.sun_path[i] = c.char(sock_path[i])
+	}
+	if posix.connect(cfd, (^posix.sockaddr)(&addr), posix.socklen_t(size_of(addr))) != .OK {
+		posix.close(cfd)
+		return -1
+	}
+	return cfd
+}
+
+@(private = "file")
+Captured_Exec_Frame :: struct {
+	msg_type:   Exec_Msg_Type,
+	session_id: u32,
+	payload:    []u8,
+}
+
+@(private = "file")
+drain_uart_rx_frames :: proc(
+	uart2: ^device.PL011,
+	uart_mu: ^sync.Mutex,
+	parser: ^Exec_Frame_Parser,
+	want_frames: int,
+	timeout_ms: i64,
+	allocator := context.allocator,
+) -> [dynamic]Captured_Exec_Frame {
+	out := make([dynamic]Captured_Exec_Frame, 0, want_frames, allocator)
+	tmp := make([dynamic]u8, 0, 512, allocator)
+	defer delete(tmp)
+	start := time.tick_now()
+	for len(out) < want_frames {
+		clear(&tmp)
+		sync.mutex_lock(uart_mu)
+		for (device.pl011_read(uart2, device.PL011_FR) & u64(device.PL011_FR_RXFE)) == 0 {
+			append(&tmp, u8(device.pl011_read(uart2, device.PL011_DR) & 0xFF))
+		}
+		sync.mutex_unlock(uart_mu)
+		for pos := 0; pos < len(tmp); {
+			cons, f, st := exec_parser_feed(parser, tmp[pos:])
+			if cons <= 0 || st == .Protocol_Error do break
+			pos += cons
+			if st == .Frame_Ready {
+				pl_copy := make([]u8, len(f.payload), allocator)
+				copy(pl_copy, f.payload)
+				append(&out, Captured_Exec_Frame{msg_type = f.msg_type, session_id = f.session_id, payload = pl_copy})
+			}
+		}
+		if len(out) >= want_frames || time.duration_milliseconds(time.tick_since(start)) > f64(timeout_ms) {
+			break
+		}
+		time.sleep(2 * time.Millisecond)
+	}
+	return out
+}
+
+@(test)
+test_exec_bridge_concurrent_multiplexed_sessions :: proc(t: ^testing.T) {
+	sock_path := fmt.aprintf("/tmp/dokar_exec_mux_test_%d_%d.sock", os.get_pid(), time.tick_now()._nsec)
+	defer {
+		_ = os.remove(sock_path)
+		delete(sock_path)
+	}
+
+	uart2: device.PL011
+	uart_mu: sync.Mutex
+	wake_req := false
+	guest_ready := true
+	bridge: Exec_Bridge
+	device.pl011_init(&uart2, exec_uart_on_tx, &bridge)
+	testing.expect(t, exec_bridge_start(&bridge, sock_path, &uart2, &uart_mu, 0, &wake_req, &guest_ready, false))
+	defer exec_bridge_stop(&bridge)
+
+	// Connect 3 concurrent exec clients simultaneously.
+	cfds: [3]posix.FD
+	for i in 0 ..< 3 {
+		cfds[i] = connect_test_unix_socket(sock_path)
+		testing.expect(t, cfds[i] >= 0, "connect concurrent exec client")
+	}
+	defer for fd in cfds {
+		if fd >= 0 do posix.close(fd)
+	}
+
+	// Send Start frames from all 3 clients with partial split writes to test atomic framing!
+	cmds := [3]string{"sess-A", "sess-B", "sess-C"}
+	wires: [3][dynamic]u8
+	defer for &w in wires do delete(w)
+	for i in 0 ..< 3 {
+		pl := make([dynamic]u8)
+		defer delete(pl)
+		_ = exec_encode_start_payload(&pl, Exec_Start_Request{argv = {cmds[i]}})
+		_ = exec_encode_frame(&wires[i], .Start, pl[:])
+		_ = exec_encode_frame(&wires[i], .Stdin, transmute([]u8)cmds[i])
+	}
+
+	// Write first 5 bytes (partial header) of every client first, then the remainder!
+	for i in 0 ..< 3 {
+		_ = posix.write(cfds[i], raw_data(wires[i][:5]), 5)
+	}
+	time.sleep(10 * time.Millisecond)
+	for i in 0 ..< 3 {
+		rem := wires[i][5:]
+		_ = posix.write(cfds[i], raw_data(rem), c.size_t(len(rem)))
+	}
+
+	gparser: Exec_Frame_Parser
+	exec_parser_init(&gparser)
+	defer exec_parser_destroy(&gparser)
+
+	frames := drain_uart_rx_frames(&uart2, &uart_mu, &gparser, 6, 3000)
+	defer {
+		for f in frames do delete(f.payload)
+		delete(frames)
+	}
+	testing.expect_value(t, len(frames), 6)
+
+	// Map each command name ("sess-A"/"sess-B"/"sess-C") to the session_id assigned by the bridge.
+	sids: [3]u32
+	stdin_seen: [3]bool
+	for f in frames {
+		if f.msg_type == .Start {
+			dec, dok := exec_decode_start_payload(f.payload)
+			defer exec_start_request_destroy(&dec)
+			testing.expect(t, dok)
+			if dok && len(dec.argv) == 1 {
+				for i in 0 ..< 3 {
+					if dec.argv[0] == cmds[i] {
+						sids[i] = f.session_id
+					}
+				}
+			}
+		} else if f.msg_type == .Stdin {
+			for i in 0 ..< 3 {
+				if string(f.payload) == cmds[i] {
+					testing.expect_value(t, f.session_id, sids[i])
+					stdin_seen[i] = true
+				}
+			}
+		}
+	}
+	testing.expect(t, sids[0] != 0 && sids[1] != 0 && sids[2] != 0, "all 3 sessions got non-zero session IDs")
+	testing.expect(t, sids[0] != sids[1] && sids[1] != sids[2] && sids[0] != sids[2], "all 3 session IDs distinct")
+	testing.expect(t, stdin_seen[0] && stdin_seen[1] && stdin_seen[2], "all 3 stdin frames matched their session IDs")
+
+	// Interleave guest stdout/stderr/exit across all 3 sessions in scrambled order!
+	tx_wire := make([dynamic]u8)
+	defer delete(tx_wire)
+	_ = exec_encode_frame(&tx_wire, .Stdout, transmute([]u8)string("out-C-1;"), 0, sids[2])
+	_ = exec_encode_frame(&tx_wire, .Stdout, transmute([]u8)string("out-A-1;"), 0, sids[0])
+	_ = exec_encode_frame(&tx_wire, .Stderr, transmute([]u8)string("err-B-1;"), 0, sids[1])
+	_ = exec_encode_frame(&tx_wire, .Stdout, transmute([]u8)string("out-C-2"), 0, sids[2])
+	_ = exec_encode_exit(&tx_wire, 42, sids[2])
+	_ = exec_encode_frame(&tx_wire, .Stdout, transmute([]u8)string("out-B-1"), 0, sids[1])
+	_ = exec_encode_exit(&tx_wire, 7, sids[1])
+	_ = exec_encode_frame(&tx_wire, .Stdout, transmute([]u8)string("out-A-2"), 0, sids[0])
+	_ = exec_encode_exit(&tx_wire, 0, sids[0])
+
+	sync.mutex_lock(&uart_mu)
+	for b in tx_wire {
+		device.pl011_write(&uart2, device.PL011_DR, u64(b))
+	}
+	sync.mutex_unlock(&uart_mu)
+
+	// Verify each client receives ONLY its own isolated stdout/stderr and exact exit code!
+	expected_out := [3]string{"out-A-1;out-A-2", "out-B-1", "out-C-1;out-C-2"}
+	expected_err := [3]string{"", "err-B-1;", ""}
+	expected_exit := [3]i32{0, 7, 42}
+
+	for i in 0 ..< 3 {
+		cp: Exec_Frame_Parser
+		exec_parser_init(&cp)
+		defer exec_parser_destroy(&cp)
+		sout := make([dynamic]u8)
+		defer delete(sout)
+		serr := make([dynamic]u8)
+		defer delete(serr)
+		ec: i32 = -1
+		rbuf: [256]u8
+		for ec < 0 {
+			pfd := posix.pollfd{fd = cfds[i], events = {.IN}}
+			if posix.poll(&pfd, 1, 2000) <= 0 do break
+			nr := posix.read(cfds[i], &rbuf[0], len(rbuf))
+			if nr <= 0 do break
+			for pos := 0; pos < int(nr); {
+				cons, f, st := exec_parser_feed(&cp, rbuf[pos:int(nr)])
+				if cons <= 0 || st == .Protocol_Error do break
+				pos += cons
+				if st == .Frame_Ready {
+					if f.msg_type == .Stdout do append(&sout, ..f.payload)
+					else if f.msg_type == .Stderr do append(&serr, ..f.payload)
+					else if f.msg_type == .Exit do ec, _ = exec_decode_exit(f.payload)
+				}
+			}
+		}
+		testing.expect_value(t, string(sout[:]), expected_out[i])
+		testing.expect_value(t, string(serr[:]), expected_err[i])
+		testing.expect_value(t, ec, expected_exit[i])
+	}
+}
+
+@(test)
+test_exec_bridge_disconnect_abort_isolated_to_session :: proc(t: ^testing.T) {
+	sock_path := fmt.aprintf("/tmp/dokar_exec_abort_test_%d_%d.sock", os.get_pid(), time.tick_now()._nsec)
+	defer {
+		_ = os.remove(sock_path)
+		delete(sock_path)
+	}
+
+	uart2: device.PL011
+	uart_mu: sync.Mutex
+	wake_req := false
+	guest_ready := true
+	bridge: Exec_Bridge
+	device.pl011_init(&uart2, exec_uart_on_tx, &bridge)
+	testing.expect(t, exec_bridge_start(&bridge, sock_path, &uart2, &uart_mu, 0, &wake_req, &guest_ready, false))
+	defer exec_bridge_stop(&bridge)
+
+	c1 := connect_test_unix_socket(sock_path)
+	c2 := connect_test_unix_socket(sock_path)
+	testing.expect(t, c1 >= 0 && c2 >= 0)
+	defer if c2 >= 0 do posix.close(c2)
+
+	w1 := make([dynamic]u8); defer delete(w1)
+	w2 := make([dynamic]u8); defer delete(w2)
+	p1 := make([dynamic]u8); defer delete(p1)
+	p2 := make([dynamic]u8); defer delete(p2)
+	_ = exec_encode_start_payload(&p1, Exec_Start_Request{argv = {"c1"}})
+	_ = exec_encode_start_payload(&p2, Exec_Start_Request{argv = {"c2"}})
+	_ = exec_encode_frame(&w1, .Start, p1[:])
+	_ = exec_encode_frame(&w2, .Start, p2[:])
+	_ = posix.write(c1, raw_data(w1[:]), c.size_t(len(w1)))
+	_ = posix.write(c2, raw_data(w2[:]), c.size_t(len(w2)))
+
+	gp: Exec_Frame_Parser
+	exec_parser_init(&gp)
+	defer exec_parser_destroy(&gp)
+
+	starts := drain_uart_rx_frames(&uart2, &uart_mu, &gp, 2, 2000)
+	defer {
+		for f in starts do delete(f.payload)
+		delete(starts)
+	}
+	testing.expect_value(t, len(starts), 2)
+	sid1, sid2: u32
+	for f in starts {
+		dec, dok := exec_decode_start_payload(f.payload)
+		defer exec_start_request_destroy(&dec)
+		if dok && len(dec.argv) == 1 {
+			if dec.argv[0] == "c1" do sid1 = f.session_id
+			if dec.argv[0] == "c2" do sid2 = f.session_id
+		}
+	}
+	testing.expect(t, sid1 != 0 && sid2 != 0 && sid1 != sid2)
+
+	// Abruptly close c1: bridge must send Stdin_EOF + Signal(SIGKILL) for sid1 ONLY!
+	posix.close(c1)
+	c1 = -1
+
+	aborts := drain_uart_rx_frames(&uart2, &uart_mu, &gp, 2, 2000)
+	defer {
+		for f in aborts do delete(f.payload)
+		delete(aborts)
+	}
+	testing.expect_value(t, len(aborts), 2)
+	if len(aborts) == 2 {
+		testing.expect_value(t, aborts[0].msg_type, Exec_Msg_Type.Stdin_EOF)
+		testing.expect_value(t, aborts[0].session_id, sid1)
+		testing.expect_value(t, aborts[1].msg_type, Exec_Msg_Type.Signal)
+		testing.expect_value(t, aborts[1].session_id, sid1)
+		sig, sok := exec_decode_signal(aborts[1].payload)
+		testing.expect(t, sok && sig == u32(posix.Signal.SIGKILL))
+	}
+
+	// Guest finishes aborted sid1 (stale stdout + exit) and completes sid2 cleanly.
+	tx := make([dynamic]u8); defer delete(tx)
+	_ = exec_encode_frame(&tx, .Stdout, transmute([]u8)string("ignored-from-c1"), 0, sid1)
+	_ = exec_encode_exit(&tx, 137, sid1)
+	_ = exec_encode_frame(&tx, .Stdout, transmute([]u8)string("alive-c2"), 0, sid2)
+	_ = exec_encode_exit(&tx, 0, sid2)
+	sync.mutex_lock(&uart_mu)
+	for b in tx {
+		device.pl011_write(&uart2, device.PL011_DR, u64(b))
+	}
+	sync.mutex_unlock(&uart_mu)
+
+	cp2: Exec_Frame_Parser
+	exec_parser_init(&cp2)
+	defer exec_parser_destroy(&cp2)
+	out2 := make([dynamic]u8); defer delete(out2)
+	ec2: i32 = -1
+	rbuf: [256]u8
+	for ec2 < 0 {
+		pfd := posix.pollfd{fd = c2, events = {.IN}}
+		if posix.poll(&pfd, 1, 2000) <= 0 do break
+		nr := posix.read(c2, &rbuf[0], len(rbuf))
+		if nr <= 0 do break
+		for pos := 0; pos < int(nr); {
+			cons, f, st := exec_parser_feed(&cp2, rbuf[pos:int(nr)])
+			if cons <= 0 || st == .Protocol_Error do break
+			pos += cons
+			if st == .Frame_Ready {
+				if f.msg_type == .Stdout do append(&out2, ..f.payload)
+				else if f.msg_type == .Exit do ec2, _ = exec_decode_exit(f.payload)
+			}
+		}
+	}
+	testing.expect_value(t, string(out2[:]), "alive-c2")
+	testing.expect_value(t, ec2, i32(0))
 }

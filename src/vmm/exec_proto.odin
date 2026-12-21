@@ -4,10 +4,11 @@ import "core:encoding/endian"
 import "core:mem"
 import "core:strings"
 
-EXEC_MAGIC_0     :: u8('D')
-EXEC_MAGIC_1     :: u8('E')
-EXEC_HEADER_SIZE :: 8
-EXEC_MAX_PAYLOAD :: 65536
+EXEC_MAGIC_0      :: u8('D')
+EXEC_MAGIC_1      :: u8('E')
+EXEC_HEADER_SIZE  :: 12
+EXEC_MAX_PAYLOAD  :: 65536
+EXEC_MAX_SESSIONS :: 16
 
 EXEC_FLAG_TTY        :: u8(1 << 0)
 EXEC_FLAG_STDIN_OPEN :: u8(1 << 1)
@@ -46,9 +47,10 @@ Exec_Start_Request :: struct {
 }
 
 Exec_Frame :: struct {
-	msg_type: Exec_Msg_Type,
-	flags:    u8,
-	payload:  []u8,
+	msg_type:   Exec_Msg_Type,
+	flags:      u8,
+	session_id: u32,
+	payload:    []u8,
 }
 
 Exec_Parse_Result :: enum {
@@ -62,9 +64,22 @@ Exec_Frame_Parser :: struct {
 	hdr_pos:     int,
 	msg_type:    Exec_Msg_Type,
 	flags:       u8,
+	session_id:  u32,
 	payload_len: u32,
 	payload_buf: [dynamic]u8,
 	allocator:   mem.Allocator,
+}
+
+// Zero-allocation fixed-capacity frame parser for hot-path bridge multiplexing.
+Exec_Fixed_Parser :: struct {
+	hdr:         [EXEC_HEADER_SIZE]u8,
+	hdr_pos:     int,
+	msg_type:    Exec_Msg_Type,
+	flags:       u8,
+	session_id:  u32,
+	payload_len: u32,
+	payload_pos: int,
+	payload_buf: [EXEC_MAX_PAYLOAD]u8,
 }
 
 exec_start_request_destroy :: proc(req: ^Exec_Start_Request, allocator := context.allocator) {
@@ -90,8 +105,18 @@ exec_parser_reset :: proc(p: ^Exec_Frame_Parser) {
 	p.hdr_pos = 0
 	p.msg_type = .None
 	p.flags = 0
+	p.session_id = 0
 	p.payload_len = 0
 	clear(&p.payload_buf)
+}
+
+exec_fixed_parser_reset :: proc(p: ^Exec_Fixed_Parser) {
+	p.hdr_pos = 0
+	p.msg_type = .None
+	p.flags = 0
+	p.session_id = 0
+	p.payload_len = 0
+	p.payload_pos = 0
 }
 
 @(private)
@@ -128,7 +153,48 @@ exec_read_u32le :: proc(src: []u8, pos: ^int) -> (u32, bool) {
 	return v, true
 }
 
-exec_encode_frame :: proc(buf: ^[dynamic]u8, msg_type: Exec_Msg_Type, payload: []u8, flags: u8 = 0) -> bool {
+exec_encode_header :: proc(
+	hdr: ^[EXEC_HEADER_SIZE]u8,
+	msg_type: Exec_Msg_Type,
+	payload_len: int,
+	session_id: u32 = 0,
+	flags: u8 = 0,
+) -> bool {
+	if msg_type == .None || payload_len < 0 || payload_len > EXEC_MAX_PAYLOAD {
+		return false
+	}
+	hdr[0] = EXEC_MAGIC_0
+	hdr[1] = EXEC_MAGIC_1
+	hdr[2] = u8(msg_type)
+	hdr[3] = flags
+	endian.put_u32(hdr[4:8], .Little, session_id)
+	endian.put_u32(hdr[8:12], .Little, u32(payload_len))
+	return true
+}
+
+exec_encode_frame_into :: proc(
+	dst: []u8,
+	msg_type: Exec_Msg_Type,
+	payload: []u8,
+	session_id: u32 = 0,
+	flags: u8 = 0,
+) -> (written: int, ok: bool) {
+	total := EXEC_HEADER_SIZE + len(payload)
+	if total > len(dst) {
+		return 0, false
+	}
+	hdr: [EXEC_HEADER_SIZE]u8
+	if !exec_encode_header(&hdr, msg_type, len(payload), session_id, flags) {
+		return 0, false
+	}
+	copy(dst[0:EXEC_HEADER_SIZE], hdr[:])
+	if len(payload) > 0 {
+		copy(dst[EXEC_HEADER_SIZE:total], payload)
+	}
+	return total, true
+}
+
+exec_encode_frame :: proc(buf: ^[dynamic]u8, msg_type: Exec_Msg_Type, payload: []u8, flags: u8 = 0, session_id: u32 = 0) -> bool {
 	if msg_type == .None || len(payload) > EXEC_MAX_PAYLOAD {
 		return false
 	}
@@ -137,7 +203,8 @@ exec_encode_frame :: proc(buf: ^[dynamic]u8, msg_type: Exec_Msg_Type, payload: [
 	hdr[1] = EXEC_MAGIC_1
 	hdr[2] = u8(msg_type)
 	hdr[3] = flags
-	endian.put_u32(hdr[4:8], .Little, u32(len(payload)))
+	endian.put_u32(hdr[4:8], .Little, session_id)
+	endian.put_u32(hdr[8:12], .Little, u32(len(payload)))
 	append(buf, ..hdr[:])
 	if len(payload) > 0 {
 		append(buf, ..payload)
@@ -302,11 +369,11 @@ exec_decode_start_payload :: proc(payload: []u8, allocator := context.allocator)
 	return req, true
 }
 
-exec_encode_winch :: proc(buf: ^[dynamic]u8, rows, cols: u16) -> bool {
+exec_encode_winch :: proc(buf: ^[dynamic]u8, rows, cols: u16, session_id: u32 = 0) -> bool {
 	payload: [4]u8
 	endian.put_u16(payload[0:2], .Little, rows)
 	endian.put_u16(payload[2:4], .Little, cols)
-	return exec_encode_frame(buf, .Winch, payload[:])
+	return exec_encode_frame(buf, .Winch, payload[:], 0, session_id)
 }
 
 exec_decode_winch :: proc(payload: []u8) -> (rows, cols: u16, ok: bool) {
@@ -318,10 +385,10 @@ exec_decode_winch :: proc(payload: []u8) -> (rows, cols: u16, ok: bool) {
 	return r, c, true
 }
 
-exec_encode_signal :: proc(buf: ^[dynamic]u8, signo: u32) -> bool {
+exec_encode_signal :: proc(buf: ^[dynamic]u8, signo: u32, session_id: u32 = 0) -> bool {
 	payload: [4]u8
 	endian.put_u32(payload[0:4], .Little, signo)
-	return exec_encode_frame(buf, .Signal, payload[:])
+	return exec_encode_frame(buf, .Signal, payload[:], 0, session_id)
 }
 
 exec_decode_signal :: proc(payload: []u8) -> (signo: u32, ok: bool) {
@@ -332,10 +399,10 @@ exec_decode_signal :: proc(payload: []u8) -> (signo: u32, ok: bool) {
 	return v, true
 }
 
-exec_encode_exit :: proc(buf: ^[dynamic]u8, exit_code: i32) -> bool {
+exec_encode_exit :: proc(buf: ^[dynamic]u8, exit_code: i32, session_id: u32 = 0) -> bool {
 	payload: [4]u8
 	endian.put_u32(payload[0:4], .Little, u32(exit_code))
-	return exec_encode_frame(buf, .Exit, payload[:])
+	return exec_encode_frame(buf, .Exit, payload[:], 0, session_id)
 }
 
 exec_decode_exit :: proc(payload: []u8) -> (exit_code: i32, ok: bool) {
@@ -369,17 +436,19 @@ exec_parser_feed :: proc(p: ^Exec_Frame_Parser, data: []u8) -> (consumed: int, f
 			exec_parser_reset(p)
 			return pos, {}, .Protocol_Error
 		}
-		plen, _ := endian.get_u32(p.hdr[4:8], .Little)
+		sid, _ := endian.get_u32(p.hdr[4:8], .Little)
+		plen, _ := endian.get_u32(p.hdr[8:12], .Little)
 		if plen > EXEC_MAX_PAYLOAD {
 			exec_parser_reset(p)
 			return pos, {}, .Protocol_Error
 		}
 		p.msg_type = mtype
 		p.flags = p.hdr[3]
+		p.session_id = sid
 		p.payload_len = plen
 		clear(&p.payload_buf)
 		if plen == 0 {
-			f := Exec_Frame{msg_type = p.msg_type, flags = p.flags, payload = nil}
+			f := Exec_Frame{msg_type = p.msg_type, flags = p.flags, session_id = p.session_id, payload = nil}
 			p.hdr_pos = 0
 			return pos, f, .Frame_Ready
 		}
@@ -393,11 +462,74 @@ exec_parser_feed :: proc(p: ^Exec_Frame_Parser, data: []u8) -> (consumed: int, f
 	}
 	if len(p.payload_buf) == int(p.payload_len) {
 		f := Exec_Frame{
-			msg_type = p.msg_type,
-			flags    = p.flags,
-			payload  = p.payload_buf[:],
+			msg_type   = p.msg_type,
+			flags      = p.flags,
+			session_id = p.session_id,
+			payload    = p.payload_buf[:],
 		}
 		p.hdr_pos = 0
+		return pos, f, .Frame_Ready
+	}
+	return pos, {}, .Need_More
+}
+
+exec_fixed_parser_feed :: proc(p: ^Exec_Fixed_Parser, data: []u8) -> (consumed: int, frame: Exec_Frame, status: Exec_Parse_Result) {
+	if len(data) == 0 {
+		return 0, {}, .Need_More
+	}
+	pos := 0
+	if p.hdr_pos < EXEC_HEADER_SIZE {
+		need := EXEC_HEADER_SIZE - p.hdr_pos
+		take := min(need, len(data) - pos)
+		copy(p.hdr[p.hdr_pos : p.hdr_pos + take], data[pos : pos + take])
+		p.hdr_pos += take
+		pos += take
+		if p.hdr_pos < EXEC_HEADER_SIZE {
+			return pos, {}, .Need_More
+		}
+		if p.hdr[0] != EXEC_MAGIC_0 || p.hdr[1] != EXEC_MAGIC_1 {
+			exec_fixed_parser_reset(p)
+			return pos, {}, .Protocol_Error
+		}
+		mtype := Exec_Msg_Type(p.hdr[2])
+		if u8(mtype) < u8(Exec_Msg_Type.Start) || u8(mtype) > u8(Exec_Msg_Type.Error) {
+			exec_fixed_parser_reset(p)
+			return pos, {}, .Protocol_Error
+		}
+		sid, _ := endian.get_u32(p.hdr[4:8], .Little)
+		plen, _ := endian.get_u32(p.hdr[8:12], .Little)
+		if plen > EXEC_MAX_PAYLOAD {
+			exec_fixed_parser_reset(p)
+			return pos, {}, .Protocol_Error
+		}
+		p.msg_type = mtype
+		p.flags = p.hdr[3]
+		p.session_id = sid
+		p.payload_len = plen
+		p.payload_pos = 0
+		if plen == 0 {
+			f := Exec_Frame{msg_type = p.msg_type, flags = p.flags, session_id = p.session_id, payload = nil}
+			p.hdr_pos = 0
+			return pos, f, .Frame_Ready
+		}
+	}
+
+	rem := int(p.payload_len) - p.payload_pos
+	if rem > 0 && pos < len(data) {
+		take := min(rem, len(data) - pos)
+		copy(p.payload_buf[p.payload_pos : p.payload_pos + take], data[pos : pos + take])
+		p.payload_pos += take
+		pos += take
+	}
+	if p.payload_pos == int(p.payload_len) {
+		f := Exec_Frame{
+			msg_type   = p.msg_type,
+			flags      = p.flags,
+			session_id = p.session_id,
+			payload    = p.payload_buf[:p.payload_pos],
+		}
+		p.hdr_pos = 0
+		p.payload_pos = 0
 		return pos, f, .Frame_Ready
 	}
 	return pos, {}, .Need_More

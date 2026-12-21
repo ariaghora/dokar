@@ -1,6 +1,7 @@
 package vmm
 
 import "core:c"
+import "core:encoding/endian"
 import "core:os"
 import "core:strings"
 import "core:sync"
@@ -10,10 +11,44 @@ import "core:thread"
 import "../device"
 import "../hv"
 
+EXEC_TX_RING_CAP      :: 512 * 1024 // Power-of-2 ring for guest->host UART2 TX bytes (zero alloc on vCPU thread)
+EXEC_RX_RING_CAP      :: 256 * 1024 // Power-of-2 ring for host->guest UART2 RX frames
+EXEC_SLOT_OUT_CAP     :: 128 * 1024 // Power-of-2 outbound ring per concurrent exec client
+EXEC_RX_READ_HEADROOM :: EXEC_HEADER_SIZE + EXEC_MAX_PAYLOAD + 8192
+
+Exec_Slot_State :: enum u8 {
+	Free     = 0,
+	Active   = 1,
+	Draining = 2,
+}
+
+Exec_Bridge_Slot :: struct {
+	state:         Exec_Slot_State,
+	fd:            posix.FD,
+	session_id:    u32,
+	started:       bool,
+	guest_exited:  bool,
+	client_eof:    bool,
+	abort_pending: bool,
+	out_head:      int,
+	out_count:     int,
+}
+
+// Pre-allocated flat DoD runtime owned by the Exec_Bridge thread (zero heap allocations on hot path).
+Exec_Bridge_Runtime :: struct {
+	slots:        #soa[EXEC_MAX_SESSIONS]Exec_Bridge_Slot,
+	slot_parsers: [EXEC_MAX_SESSIONS]Exec_Fixed_Parser,
+	slot_out_buf: [EXEC_MAX_SESSIONS][EXEC_SLOT_OUT_CAP]u8,
+	rx_buf:       [EXEC_RX_RING_CAP]u8,
+	rx_head:      int,
+	rx_count:     int,
+	local_tx:     [EXEC_TX_RING_CAP]u8,
+	guest_parser: Exec_Fixed_Parser,
+}
+
 Exec_Bridge :: struct {
 	sock_path:      string,
 	listen_fd:      posix.FD,
-	client_fd:      posix.FD,
 	wake_pipe:      [2]posix.FD,
 
 	uart2:          ^device.PL011,
@@ -23,7 +58,9 @@ Exec_Bridge :: struct {
 	guest_ready:    ^bool,
 
 	tx_mu:          sync.Mutex,
-	tx_buf:         [dynamic]u8,
+	tx_ring:        []u8,
+	tx_head:        int,
+	tx_count:       int,
 
 	stop:           bool,
 	started:        bool,
@@ -31,157 +68,315 @@ Exec_Bridge :: struct {
 }
 
 // Called from vCPU thread under uart_mu whenever guest writes a byte to ttyAMA2.
-// Never blocks: appends to tx_buf and edge-triggers wake_pipe.
+// Never blocks and performs zero heap allocations: writes into pre-allocated tx_ring.
 exec_uart_on_tx :: proc(ctx: rawptr, ch: u8) {
 	b := (^Exec_Bridge)(ctx)
 	if b == nil || !b.started {
 		return
 	}
 	sync.mutex_lock(&b.tx_mu)
-	was_empty := len(b.tx_buf) == 0
-	append(&b.tx_buf, ch)
+	was_empty := b.tx_count == 0
+	cap_len := len(b.tx_ring)
+	if cap_len > 0 && b.tx_count < cap_len {
+		tail := (b.tx_head + b.tx_count) & (cap_len - 1)
+		b.tx_ring[tail] = ch
+		b.tx_count += 1
+	}
+	need_wake := was_empty || (b.tx_count == cap_len / 2)
 	sync.mutex_unlock(&b.tx_mu)
-	if was_empty && b.wake_pipe[1] >= 0 {
+	if need_wake && b.wake_pipe[1] >= 0 {
 		w: u8 = 'T'
 		_ = posix.write(b.wake_pipe[1], &w, 1)
 	}
 }
 
 @(private)
-exec_bridge_push_abort :: proc(rx_queue: ^[dynamic]u8) {
-	_ = exec_encode_frame(rx_queue, .Stdin_EOF, nil)
-	_ = exec_encode_signal(rx_queue, u32(posix.Signal.SIGKILL))
+exec_ring_push_slice :: proc(buf: []u8, head: ^int, count: ^int, src: []u8) -> bool {
+	cap_len := len(buf)
+	if len(src) > cap_len - count^ {
+		return false
+	}
+	if len(src) == 0 {
+		return true
+	}
+	mask := cap_len - 1
+	tail := (head^ + count^) & mask
+	first := min(len(src), cap_len - tail)
+	copy(buf[tail : tail + first], src[:first])
+	if first < len(src) {
+		copy(buf[0 : len(src) - first], src[first:])
+	}
+	count^ += len(src)
+	return true
+}
+
+@(private)
+exec_ring_push_frame :: proc(
+	buf: []u8,
+	head: ^int,
+	count: ^int,
+	msg_type: Exec_Msg_Type,
+	payload: []u8,
+	session_id: u32,
+	flags: u8 = 0,
+) -> bool {
+	total := EXEC_HEADER_SIZE + len(payload)
+	if total > len(buf) - count^ {
+		return false
+	}
+	hdr: [EXEC_HEADER_SIZE]u8
+	if !exec_encode_header(&hdr, msg_type, len(payload), session_id, flags) {
+		return false
+	}
+	_ = exec_ring_push_slice(buf, head, count, hdr[:])
+	if len(payload) > 0 {
+		_ = exec_ring_push_slice(buf, head, count, payload)
+	}
+	return true
+}
+
+@(private)
+exec_bridge_try_push_abort :: proc(rt: ^Exec_Bridge_Runtime, session_id: u32) -> bool {
+	needed := EXEC_HEADER_SIZE + (EXEC_HEADER_SIZE + 4)
+	if EXEC_RX_RING_CAP - rt.rx_count < needed {
+		return false
+	}
+	_ = exec_ring_push_frame(rt.rx_buf[:], &rt.rx_head, &rt.rx_count, .Stdin_EOF, nil, session_id)
+	sig_pl: [4]u8
+	endian.put_u32(sig_pl[0:4], .Little, u32(posix.Signal.SIGKILL))
+	_ = exec_ring_push_frame(rt.rx_buf[:], &rt.rx_head, &rt.rx_count, .Signal, sig_pl[:], session_id)
+	return true
+}
+
+@(private)
+exec_bridge_find_slot_by_session :: proc(rt: ^Exec_Bridge_Runtime, session_id: u32) -> int {
+	if session_id == 0 {
+		return -1
+	}
+	for i in 0 ..< EXEC_MAX_SESSIONS {
+		if rt.slots[i].state != .Free && rt.slots[i].session_id == session_id {
+			return i
+		}
+	}
+	return -1
+}
+
+@(private)
+exec_bridge_find_free_slot :: proc(rt: ^Exec_Bridge_Runtime) -> int {
+	for i in 0 ..< EXEC_MAX_SESSIONS {
+		if rt.slots[i].state == .Free {
+			return i
+		}
+	}
+	return -1
+}
+
+@(private)
+exec_bridge_release_slot :: proc(rt: ^Exec_Bridge_Runtime, idx: int) {
+	if rt.slots[idx].fd >= 0 {
+		posix.close(rt.slots[idx].fd)
+	}
+	rt.slots[idx] = Exec_Bridge_Slot{
+		state = .Free,
+		fd    = -1,
+	}
+	exec_fixed_parser_reset(&rt.slot_parsers[idx])
+}
+
+@(private)
+exec_bridge_abort_slot :: proc(rt: ^Exec_Bridge_Runtime, idx: int) {
+	if rt.slots[idx].fd >= 0 {
+		posix.close(rt.slots[idx].fd)
+		rt.slots[idx].fd = -1
+	}
+	rt.slots[idx].out_head = 0
+	rt.slots[idx].out_count = 0
+	exec_fixed_parser_reset(&rt.slot_parsers[idx])
+	if rt.slots[idx].started && !rt.slots[idx].guest_exited {
+		rt.slots[idx].state = .Draining
+		rt.slots[idx].abort_pending = !exec_bridge_try_push_abort(rt, rt.slots[idx].session_id)
+	} else {
+		rt.slots[idx] = Exec_Bridge_Slot{state = .Free, fd = -1}
+	}
+}
+
+@(private)
+exec_bridge_flush_slot_out :: proc(rt: ^Exec_Bridge_Runtime, idx: int) -> bool {
+	if rt.slots[idx].state != .Active || rt.slots[idx].fd < 0 {
+		return false
+	}
+	for rt.slots[idx].out_count > 0 {
+		head := rt.slots[idx].out_head
+		contig := min(rt.slots[idx].out_count, EXEC_SLOT_OUT_CAP - head)
+		n := posix.write(rt.slots[idx].fd, &rt.slot_out_buf[idx][head], c.size_t(contig))
+		if n > 0 {
+			rt.slots[idx].out_head = (head + int(n)) & (EXEC_SLOT_OUT_CAP - 1)
+			rt.slots[idx].out_count -= int(n)
+			if rt.slots[idx].out_count == 0 {
+				rt.slots[idx].out_head = 0
+			}
+			continue
+		}
+		err := posix.errno()
+		if err == .EINTR {
+			continue
+		}
+		if err == .EAGAIN || err == .EWOULDBLOCK {
+			return true
+		}
+		// Client write failed (broken pipe / disconnected).
+		exec_bridge_abort_slot(rt, idx)
+		return false
+	}
+	return true
 }
 
 @(private)
 exec_bridge_proc :: proc(t: ^thread.Thread) {
 	b := (^Exec_Bridge)(t.data)
 
-	local_tx := make([dynamic]u8, 0, 4096)
-	defer delete(local_tx)
+	rt := new(Exec_Bridge_Runtime)
+	defer free(rt)
+	for i in 0 ..< EXEC_MAX_SESSIONS {
+		rt.slots[i].fd = -1
+	}
 
-	rx_queue := make([dynamic]u8, 0, 4096)
-	defer delete(rx_queue)
-	rx_head := 0
-
-	client_out := make([dynamic]u8, 0, 4096)
-	defer delete(client_out)
-	out_head := 0
-
-	guest_parser: Exec_Frame_Parser
-	exec_parser_init(&guest_parser)
-	defer exec_parser_destroy(&guest_parser)
-
-	session_active := false
-	draining_abort := false
-	client_eof := false
-
+	next_session_id: u32 = 1
 	drain_buf: [64]u8
 	read_buf: [4096]u8
 
 	for !sync.atomic_load(&b.stop) {
-		// 1. Drain guest TX bytes (ttyAMA2 -> host socket).
-		clear(&local_tx)
+		// 0. Retry any deferred abort frames when RX ring has room.
+		for i in 0 ..< EXEC_MAX_SESSIONS {
+			if rt.slots[i].state == .Draining && rt.slots[i].abort_pending {
+				if exec_bridge_try_push_abort(rt, rt.slots[i].session_id) {
+					rt.slots[i].abort_pending = false
+				}
+			}
+		}
+
+		// 1. Drain guest TX bytes (ttyAMA2 -> host per-session client sockets).
+		n_tx := 0
 		sync.mutex_lock(&b.tx_mu)
-		if len(b.tx_buf) > 0 {
-			append(&local_tx, ..b.tx_buf[:])
-			clear(&b.tx_buf)
+		if b.tx_count > 0 && len(b.tx_ring) > 0 {
+			cap_len := len(b.tx_ring)
+			first := min(b.tx_count, cap_len - b.tx_head)
+			copy(rt.local_tx[0:first], b.tx_ring[b.tx_head : b.tx_head + first])
+			if first < b.tx_count {
+				rem := b.tx_count - first
+				copy(rt.local_tx[first : first + rem], b.tx_ring[0:rem])
+			}
+			n_tx = b.tx_count
+			b.tx_head = 0
+			b.tx_count = 0
 		}
 		sync.mutex_unlock(&b.tx_mu)
 
-		if len(local_tx) > 0 {
+		if n_tx > 0 {
 			pos := 0
-			for pos < len(local_tx) {
-				consumed, frame, st := exec_parser_feed(&guest_parser, local_tx[pos:])
+			for pos < n_tx {
+				consumed, frame, st := exec_fixed_parser_feed(&rt.guest_parser, rt.local_tx[pos:n_tx])
 				if consumed == 0 {
 					break
 				}
 				pos += consumed
 				if st == .Protocol_Error {
-					exec_parser_reset(&guest_parser)
+					exec_fixed_parser_reset(&rt.guest_parser)
 					continue
 				}
-				if st == .Frame_Ready {
+				if st != .Frame_Ready {
+					continue
+				}
+
+				slot_idx := exec_bridge_find_slot_by_session(rt, frame.session_id)
+				if slot_idx < 0 {
+					continue
+				}
+				if rt.slots[slot_idx].state == .Draining {
 					if frame.msg_type == .Exit {
-						if !draining_abort && b.client_fd >= 0 {
-							_ = exec_encode_frame(&client_out, frame.msg_type, frame.payload, frame.flags)
-						}
-						session_active = false
-						draining_abort = false
-					} else if !draining_abort && b.client_fd >= 0 {
-						_ = exec_encode_frame(&client_out, frame.msg_type, frame.payload, frame.flags)
+						exec_bridge_release_slot(rt, slot_idx)
+					}
+					continue
+				}
+				// Active client slot: route frame to its dedicated outbound ring.
+				if frame.msg_type == .Exit {
+					rt.slots[slot_idx].guest_exited = true
+				}
+				pushed := exec_ring_push_frame(
+					rt.slot_out_buf[slot_idx][:],
+					&rt.slots[slot_idx].out_head,
+					&rt.slots[slot_idx].out_count,
+					frame.msg_type,
+					frame.payload,
+					frame.session_id,
+					frame.flags,
+				)
+				if !pushed {
+					// Try draining socket immediately before declaring client wedged.
+					if exec_bridge_flush_slot_out(rt, slot_idx) {
+						pushed = exec_ring_push_frame(
+							rt.slot_out_buf[slot_idx][:],
+							&rt.slots[slot_idx].out_head,
+							&rt.slots[slot_idx].out_count,
+							frame.msg_type,
+							frame.payload,
+							frame.session_id,
+							frame.flags,
+						)
+					}
+					if !pushed && rt.slots[slot_idx].state == .Active {
+						exec_bridge_abort_slot(rt, slot_idx)
 					}
 				}
 			}
 		}
 
-		// 2. Flush queued guest->host bytes to client_fd.
-		if b.client_fd >= 0 && out_head < len(client_out) {
-			for out_head < len(client_out) {
-				rem_out := len(client_out) - out_head
-				n := posix.write(b.client_fd, &client_out[out_head], c.size_t(rem_out))
-				if n > 0 {
-					out_head += int(n)
-					continue
-				}
-				err := posix.errno()
-				if err == .EINTR {
-					continue
-				}
-				if err == .EAGAIN || err == .EWOULDBLOCK {
-					break
-				}
-				// Client write failed (broken pipe / disconnected).
-				posix.close(b.client_fd)
-				b.client_fd = -1
-				clear(&client_out)
-				out_head = 0
-				if session_active {
-					draining_abort = true
-					exec_bridge_push_abort(&rx_queue)
-				}
-				break
+		// 2. Flush queued guest->host frames to every active client socket.
+		for i in 0 ..< EXEC_MAX_SESSIONS {
+			if rt.slots[i].state != .Active {
+				continue
 			}
-			if out_head >= len(client_out) {
-				clear(&client_out)
-				out_head = 0
+			if rt.slots[i].out_count > 0 {
+				_ = exec_bridge_flush_slot_out(rt, i)
 			}
-		}
-
-		// If client already closed cleanly and session finished & all output flushed, close client_fd.
-		if b.client_fd >= 0 && client_eof && !session_active && out_head >= len(client_out) {
-			posix.close(b.client_fd)
-			b.client_fd = -1
-			client_eof = false
-			clear(&client_out)
-			out_head = 0
+			if rt.slots[i].state == .Active && rt.slots[i].client_eof && rt.slots[i].guest_exited && rt.slots[i].out_count == 0 {
+				exec_bridge_release_slot(rt, i)
+			}
 		}
 
 		// 3. Push queued host->guest bytes into UART2 RX FIFO once guest_ready is true.
 		rx_backpressure := false
-		if rx_head < len(rx_queue) {
+		if rt.rx_count > 0 {
 			if sync.atomic_load(b.guest_ready) {
+				total_pushed := 0
 				sync.mutex_lock(b.uart_mu)
-				space := device.pl011_rx_space(b.uart2)
-				pushed := 0
-				if space > 0 {
-					rem := len(rx_queue) - rx_head
-					pushed = device.pl011_push_rx_slice(b.uart2, rx_queue[rx_head : rx_head + min(rem, space)])
+				for rt.rx_count > 0 {
+					space := device.pl011_rx_space(b.uart2)
+					if space <= 0 {
+						break
+					}
+					contig := min(rt.rx_count, EXEC_RX_RING_CAP - rt.rx_head)
+					take := min(contig, space)
+					pushed := device.pl011_push_rx_slice(b.uart2, rt.rx_buf[rt.rx_head : rt.rx_head + take])
+					if pushed <= 0 {
+						break
+					}
+					rt.rx_head = (rt.rx_head + pushed) & (EXEC_RX_RING_CAP - 1)
+					rt.rx_count -= pushed
+					total_pushed += pushed
+					if rt.rx_count == 0 {
+						rt.rx_head = 0
+					}
 				}
 				sync.mutex_unlock(b.uart_mu)
-				if pushed > 0 {
-					rx_head += pushed
-					if rx_head >= len(rx_queue) {
-						clear(&rx_queue)
-						rx_head = 0
-					}
+				if total_pushed > 0 {
 					sync.atomic_store(b.wake_requested, true)
 					if b.vcpu != 0 {
 						v := b.vcpu
 						_ = hv.hv_vcpus_exit(&v, 1)
 					}
 				}
-				if rx_head < len(rx_queue) {
+				if rt.rx_count > 0 {
 					rx_backpressure = true
 				}
 			} else {
@@ -193,30 +388,39 @@ exec_bridge_proc :: proc(t: ^thread.Thread) {
 			break
 		}
 
-		// 4. Sleep in poll() with zero busy-wait when idle!
-		pfds: [3]posix.pollfd
+		// 4. Sleep in poll() across wake_pipe, listen_fd (if slot free), and all active client sockets.
+		pfds: [2 + EXEC_MAX_SESSIONS]posix.pollfd
+		slot_pfd_idx: [EXEC_MAX_SESSIONS]int
 		nfds := 0
 		wake_idx := nfds
 		pfds[nfds] = posix.pollfd{fd = b.wake_pipe[0], events = {.IN}}
 		nfds += 1
 
 		listen_idx := -1
-		client_idx := -1
-		if b.client_fd < 0 && !draining_abort && b.listen_fd >= 0 {
+		if b.listen_fd >= 0 && exec_bridge_find_free_slot(rt) >= 0 {
 			listen_idx = nfds
 			pfds[nfds] = posix.pollfd{fd = b.listen_fd, events = {.IN}}
 			nfds += 1
-		} else if b.client_fd >= 0 {
-			evs: posix.Poll_Event
-			if !client_eof && (len(rx_queue) - rx_head) < 128 * 1024 {
-				evs += {.IN}
+		}
+
+		rx_free := EXEC_RX_RING_CAP - rt.rx_count
+		for i in 0 ..< EXEC_MAX_SESSIONS {
+			slot_pfd_idx[i] = -1
+			if rt.slots[i].state != .Active || rt.slots[i].fd < 0 {
+				continue
 			}
-			if out_head < len(client_out) {
+			evs: posix.Poll_Event
+			if !rt.slots[i].client_eof {
+				if rt.slots[i].guest_exited || rx_free >= EXEC_RX_READ_HEADROOM {
+					evs += {.IN}
+				}
+			}
+			if rt.slots[i].out_count > 0 {
 				evs += {.OUT}
 			}
 			if evs != {} {
-				client_idx = nfds
-				pfds[nfds] = posix.pollfd{fd = b.client_fd, events = evs}
+				slot_pfd_idx[i] = nfds
+				pfds[nfds] = posix.pollfd{fd = rt.slots[i].fd, events = evs}
 				nfds += 1
 			}
 		}
@@ -232,58 +436,94 @@ exec_bridge_proc :: proc(t: ^thread.Thread) {
 		}
 
 		if listen_idx >= 0 && (.IN in pfds[listen_idx].revents) {
-			cfd := posix.accept(b.listen_fd, nil, nil)
-			if cfd >= 0 {
+			for {
+				free_idx := exec_bridge_find_free_slot(rt)
+				if free_idx < 0 {
+					break
+				}
+				cfd := posix.accept(b.listen_fd, nil, nil)
+				if cfd < 0 {
+					break
+				}
 				set_fd_nonblock(cfd)
-				b.client_fd = cfd
-				session_active = true
-				draining_abort = false
-				client_eof = false
-				clear(&client_out)
-				out_head = 0
-				clear(&rx_queue)
-				rx_head = 0
+				sid := next_session_id
+				next_session_id += 1
+				if next_session_id == 0 {
+					next_session_id = 1
+				}
+				rt.slots[free_idx] = Exec_Bridge_Slot{
+					state      = .Active,
+					fd         = cfd,
+					session_id = sid,
+				}
+				exec_fixed_parser_reset(&rt.slot_parsers[free_idx])
 			}
 		}
 
-		if client_idx >= 0 && b.client_fd >= 0 {
-			if (.IN in pfds[client_idx].revents) || (.HUP in pfds[client_idx].revents) || (.ERR in pfds[client_idx].revents) {
-				n := posix.read(b.client_fd, &read_buf[0], len(read_buf))
+		for i in 0 ..< EXEC_MAX_SESSIONS {
+			pidx := slot_pfd_idx[i]
+			if pidx < 0 || rt.slots[i].state != .Active || rt.slots[i].fd < 0 {
+				continue
+			}
+			rev := pfds[pidx].revents
+			if (.IN in rev) || (.HUP in rev) || (.ERR in rev) {
+				if !rt.slots[i].guest_exited && (EXEC_RX_RING_CAP - rt.rx_count) < EXEC_RX_READ_HEADROOM {
+					continue
+				}
+				n := posix.read(rt.slots[i].fd, &read_buf[0], len(read_buf))
 				if n > 0 {
-					append(&rx_queue, ..read_buf[:n])
+					if rt.slots[i].guest_exited {
+						// Ignore stray trailing bytes after guest already exited.
+						continue
+					}
+					pos := 0
+					for pos < int(n) {
+						cons, frame, st := exec_fixed_parser_feed(&rt.slot_parsers[i], read_buf[pos:int(n)])
+						if cons <= 0 {
+							break
+						}
+						pos += cons
+						if st == .Protocol_Error {
+							exec_bridge_abort_slot(rt, i)
+							break
+						}
+						if st == .Frame_Ready {
+							if frame.msg_type == .Start {
+								rt.slots[i].started = true
+							}
+							_ = exec_ring_push_frame(
+								rt.rx_buf[:],
+								&rt.rx_head,
+								&rt.rx_count,
+								frame.msg_type,
+								frame.payload,
+								rt.slots[i].session_id,
+								frame.flags,
+							)
+						}
+					}
 				} else if n == 0 {
-					client_eof = true
-					if session_active {
-						// Client closed before EXEC_EXIT arrived -> abort guest exec cleanly.
-						posix.close(b.client_fd)
-						b.client_fd = -1
-						client_eof = false
-						clear(&client_out)
-						out_head = 0
-						draining_abort = true
-						exec_bridge_push_abort(&rx_queue)
+					rt.slots[i].client_eof = true
+					if rt.slots[i].started && !rt.slots[i].guest_exited {
+						exec_bridge_abort_slot(rt, i)
+					} else if !rt.slots[i].started || rt.slots[i].out_count == 0 {
+						exec_bridge_release_slot(rt, i)
 					}
 				} else {
 					err := posix.errno()
 					if err != .EINTR && err != .EAGAIN && err != .EWOULDBLOCK {
-						posix.close(b.client_fd)
-						b.client_fd = -1
-						client_eof = false
-						clear(&client_out)
-						out_head = 0
-						if session_active {
-							draining_abort = true
-							exec_bridge_push_abort(&rx_queue)
-						}
+						exec_bridge_abort_slot(rt, i)
 					}
 				}
 			}
 		}
 	}
 
-	if b.client_fd >= 0 {
-		posix.close(b.client_fd)
-		b.client_fd = -1
+	for i in 0 ..< EXEC_MAX_SESSIONS {
+		if rt.slots[i].fd >= 0 {
+			posix.close(rt.slots[i].fd)
+			rt.slots[i].fd = -1
+		}
 	}
 }
 
@@ -299,7 +539,6 @@ exec_bridge_start :: proc(
 ) -> bool {
 	b^ = Exec_Bridge{
 		listen_fd      = -1,
-		client_fd      = -1,
 		wake_pipe      = {-1, -1},
 		uart2          = uart2,
 		uart_mu        = uart_mu,
@@ -341,7 +580,7 @@ exec_bridge_start :: proc(
 		posix.close(lfd)
 		return false
 	}
-	if posix.listen(lfd, 8) != .OK {
+	if posix.listen(lfd, 32) != .OK {
 		posix.close(lfd)
 		_ = os.remove(sock_path)
 		return false
@@ -358,7 +597,8 @@ exec_bridge_start :: proc(
 
 	b.listen_fd = lfd
 	b.sock_path = strings.clone(sock_path)
-	b.tx_buf = make([dynamic]u8, 0, 4096)
+	b.tx_ring = make([]u8, EXEC_TX_RING_CAP)
+
 	if register_signal {
 		register_exec_sock_signal_cleanup(b.sock_path)
 	}
@@ -368,13 +608,13 @@ exec_bridge_start :: proc(
 		if register_signal {
 			unregister_exec_sock_signal_cleanup()
 		}
-		delete(b.tx_buf)
+		delete(b.tx_ring)
 		delete(b.sock_path)
 		posix.close(b.wake_pipe[0])
 		posix.close(b.wake_pipe[1])
 		posix.close(b.listen_fd)
 		_ = os.remove(sock_path)
-		b^ = Exec_Bridge{listen_fd = -1, client_fd = -1, wake_pipe = {-1, -1}}
+		b^ = Exec_Bridge{listen_fd = -1, wake_pipe = {-1, -1}}
 		return false
 	}
 	b.th.data = b
@@ -394,10 +634,6 @@ exec_bridge_stop :: proc(b: ^Exec_Bridge) {
 	}
 	thread.join(b.th)
 	thread.destroy(b.th)
-	if b.client_fd >= 0 {
-		posix.close(b.client_fd)
-		b.client_fd = -1
-	}
 	if b.listen_fd >= 0 {
 		posix.close(b.listen_fd)
 		b.listen_fd = -1
@@ -411,6 +647,9 @@ exec_bridge_stop :: proc(b: ^Exec_Bridge) {
 		delete(b.sock_path)
 		b.sock_path = ""
 	}
-	delete(b.tx_buf)
+	delete(b.tx_ring)
+	b.tx_ring = nil
+	b.tx_head = 0
+	b.tx_count = 0
 	b.started = false
 }
