@@ -296,7 +296,7 @@ test_runtime_flags_state_roundtrip_inspect_and_fg_log_lifecycle :: proc(t: ^test
 		defer strings.builder_destroy(&sb)
 		append_container_inspect_json(&sb, recs[0])
 		jstr := strings.to_string(sb)
-		val, jerr := json.parse(transmute([]u8)jstr)
+		val, jerr := json.parse(transmute([]u8)jstr, parse_integers = true)
 		testing.expect_value(t, jerr, json.Error.None)
 		if jerr == .None {
 			defer json.destroy_value(val)
