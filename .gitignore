@@ -1,0 +1,26 @@
+# Internal workspace files (tracked in Dowel, excluded from public Git)
+design/
+docs/
+AGENTS.md
+
+# Build artifacts & binaries
+build/
+dokar
+*.o
+*.a
+*.dSYM/
+*.app/
+
+# Guest & image caches
+.cache/
+
+# Go / desktop test artifacts
+desktop/dokar-desktop
+*.test
+*.out
+
+# macOS metadata
+.DS_Store
+.AppleDouble
+.LSOverride
+._*

@@ -1,0 +1,597 @@
+package net
+
+import "core:c"
+import "core:sys/posix"
+
+TCP_IDLE_TIMEOUT_NS :: i64(300 * 1_000_000_000)
+TCP_TX_BUF_MASK     :: TCP_TX_BUF_SIZE - 1
+
+TCP_State :: enum u8 {
+	Closed,
+	Connecting,  // Outbound: non-blocking connect() in progress
+	Syn_Sent,    // Inbound (-p): accepted host client, sent SYN to guest
+	Syn_Rcvd,    // Outbound: connected, sent SYN-ACK to guest
+	Established, // Bidirectional data streaming
+	Fin_Wait,    // Host EOF sent FIN to guest, waiting for guest FIN/ACK
+	Close_Wait,  // Guest sent FIN (shutdown WR on host), draining host RX
+	Last_Ack,    // Both sides sent FIN, waiting for guest final ACK
+}
+
+TCP_Flow :: struct {
+	state:          TCP_State,
+	guest_fin_rcvd: bool,
+	host_shut_wr:   bool,
+	fd:             posix.FD,
+	guest_ip:       [4]u8,
+	guest_port:     u16,
+	dst_ip:         [4]u8,
+	dst_port:       u16,
+	mss:            u16,
+	snd_nxt:        u32, // Next sequence number we will send to guest
+	snd_una:        u32, // Oldest unacknowledged sequence number from guest
+	rcv_nxt:        u32, // Next sequence number expected from guest
+	snd_wnd:        u32, // Guest advertised receive window
+	tx_head:        u32, // Ring buffer consumer index (host send)
+	tx_tail:        u32, // Ring buffer producer index (guest write)
+	tx_buf:         [TCP_TX_BUF_SIZE]u8,
+	last_active_ns: i64,
+}
+
+Port_Forward :: struct {
+	active:     bool,
+	listen_fd:  posix.FD,
+	host_port:  u16,
+	guest_port: u16,
+}
+
+@(private)
+tcp_tx_used :: #force_inline proc(s: ^Stack, i: int) -> u32 {
+	return s.tcp_flows.tx_tail[i] - s.tcp_flows.tx_head[i]
+}
+
+@(private)
+tcp_tx_free :: #force_inline proc(s: ^Stack, i: int) -> u32 {
+	return u32(TCP_TX_BUF_SIZE) - tcp_tx_used(s, i)
+}
+
+@(private)
+tcp_close_slot :: proc(s: ^Stack, i: int) {
+	if s.tcp_flows.fd[i] >= 0 {
+		posix.close(s.tcp_flows.fd[i])
+	}
+	s.tcp_flows.fd[i] = -1
+	s.tcp_flows.state[i] = .Closed
+	s.tcp_flows.guest_fin_rcvd[i] = false
+	s.tcp_flows.host_shut_wr[i] = false
+	s.tcp_flows.tx_head[i] = 0
+	s.tcp_flows.tx_tail[i] = 0
+}
+
+@(private)
+tcp_emit :: proc(
+	s: ^Stack,
+	src_ip, dst_ip: [4]u8,
+	src_port, dst_port: u16,
+	seq, ack: u32,
+	flags: u8,
+	window: u16,
+	mss: u16,
+	payload: []u8,
+) -> bool {
+	slot_buf, slot_ok := rx_ring_alloc(&s.rx_ring)
+	if !slot_ok {
+		s.stats.rx_dropped += 1
+		return false
+	}
+	n := build_tcp_frame(
+		slot_buf,
+		s.guest_mac,
+		s.gateway_mac,
+		src_ip,
+		dst_ip,
+		src_port,
+		dst_port,
+		seq,
+		ack,
+		flags,
+		window,
+		mss,
+		payload,
+		next_ip_id(s),
+	)
+	if n <= 0 {
+		return false
+	}
+	rx_ring_commit(&s.rx_ring, u16(n))
+	s.stats.rx_frames += 1
+	s.stats.tcp_rx += 1
+	if (flags & TCP_RST) != 0 {
+		s.stats.tcp_resets += 1
+	}
+	return true
+}
+
+@(private)
+tcp_emit_flow :: proc(s: ^Stack, i: int, flags: u8, mss: u16, payload: []u8) -> bool {
+	wnd := u16(min(tcp_tx_free(s, i), u32(65535)))
+	return tcp_emit(
+		s,
+		s.tcp_flows.dst_ip[i],
+		s.tcp_flows.guest_ip[i],
+		s.tcp_flows.dst_port[i],
+		s.tcp_flows.guest_port[i],
+		s.tcp_flows.snd_nxt[i],
+		s.tcp_flows.rcv_nxt[i],
+		flags,
+		wnd,
+		mss,
+		payload,
+	)
+}
+
+@(private)
+tcp_find_flow :: proc(s: ^Stack, guest_ip: [4]u8, guest_port: u16, dst_ip: [4]u8, dst_port: u16) -> int {
+	for i in 0 ..< MAX_TCP_FLOWS {
+		if s.tcp_flows.state[i] != .Closed &&
+			s.tcp_flows.guest_ip[i] == guest_ip &&
+			s.tcp_flows.guest_port[i] == guest_port &&
+			s.tcp_flows.dst_ip[i] == dst_ip &&
+			s.tcp_flows.dst_port[i] == dst_port {
+			return i
+		}
+	}
+	return -1
+}
+
+@(private)
+tcp_alloc_slot :: proc(s: ^Stack) -> int {
+	oldest_slot := -1
+	oldest_ns := max(i64)
+	for i in 0 ..< MAX_TCP_FLOWS {
+		if s.tcp_flows.state[i] == .Closed {
+			return i
+		}
+		if s.tcp_flows.last_active_ns[i] < oldest_ns {
+			oldest_ns = s.tcp_flows.last_active_ns[i]
+			oldest_slot = i
+		}
+	}
+	if oldest_slot >= 0 {
+		tcp_close_slot(s, oldest_slot)
+	}
+	return oldest_slot
+}
+
+@(private)
+tcp_tx_write :: proc(s: ^Stack, i: int, data: []u8) -> int {
+	avail := int(tcp_tx_free(s, i))
+	to_write := min(len(data), avail)
+	if to_write == 0 {
+		return 0
+	}
+	tail := s.tcp_flows.tx_tail[i]
+	idx := int(tail & TCP_TX_BUF_MASK)
+	first := min(to_write, TCP_TX_BUF_SIZE - idx)
+	copy(s.tcp_flows.tx_buf[i][idx : idx + first], data[:first])
+	if to_write > first {
+		copy(s.tcp_flows.tx_buf[i][0 : to_write - first], data[first:to_write])
+	}
+	s.tcp_flows.tx_tail[i] = tail + u32(to_write)
+	return to_write
+}
+
+@(private)
+tcp_tx_flush :: proc(s: ^Stack, i: int) -> bool {
+	fd := s.tcp_flows.fd[i]
+	if fd < 0 {
+		return false
+	}
+	for tcp_tx_used(s, i) > 0 {
+		head := s.tcp_flows.tx_head[i]
+		used := int(tcp_tx_used(s, i))
+		idx := int(head & TCP_TX_BUF_MASK)
+		contig := min(used, TCP_TX_BUF_SIZE - idx)
+		sent := posix.send(fd, &s.tcp_flows.tx_buf[i][idx], c.size_t(contig), {.NOSIGNAL})
+		if sent > 0 {
+			s.tcp_flows.tx_head[i] = head + u32(sent)
+			continue
+		}
+		if sent < 0 {
+			err := posix.errno()
+			if err == .EAGAIN || err == .EWOULDBLOCK || err == .EINTR {
+				break
+			}
+			// Broken pipe / reset by peer
+			_ = tcp_emit_flow(s, i, TCP_RST | TCP_ACK, 0, nil)
+			tcp_close_slot(s, i)
+			return false
+		}
+		break
+	}
+
+	if tcp_tx_used(s, i) == 0 && s.tcp_flows.guest_fin_rcvd[i] && !s.tcp_flows.host_shut_wr[i] {
+		_ = posix.shutdown(fd, .WR)
+		s.tcp_flows.host_shut_wr[i] = true
+	}
+	return true
+}
+
+@(private)
+tcp_next_isn :: proc(s: ^Stack) -> u32 {
+	s.tcp_isn_counter += 64000
+	return s.tcp_isn_counter
+}
+
+@(private)
+handle_tcp :: proc(s: ^Stack, ip_hdr: IPv4_Header, raw_tcp: []u8) {
+	hdr, payload, ok := parse_tcp(ip_hdr.src_ip, ip_hdr.dst_ip, raw_tcp)
+	if !ok {
+		s.stats.malformed_dropped += 1
+		return
+	}
+	s.stats.tcp_tx += 1
+	now_ns := monotonic_ns()
+
+	slot := tcp_find_flow(s, ip_hdr.src_ip, hdr.src_port, ip_hdr.dst_ip, hdr.dst_port)
+
+	// Handle RST for existing or unknown flow
+	if (hdr.flags & TCP_RST) != 0 {
+		if slot >= 0 {
+			tcp_close_slot(s, slot)
+		}
+		return
+	}
+
+	// New outbound connection (SYN without ACK)
+	if (hdr.flags & TCP_SYN) != 0 && (hdr.flags & TCP_ACK) == 0 {
+		if slot >= 0 {
+			// Duplicate SYN retransmission: re-emit SYN-ACK if already Syn_Rcvd
+			if s.tcp_flows.state[slot] == .Syn_Rcvd {
+				orig_seq := s.tcp_flows.snd_nxt[slot] - 1
+				wnd := u16(min(tcp_tx_free(s, slot), u32(65535)))
+				_ = tcp_emit(
+					s,
+					s.tcp_flows.dst_ip[slot],
+					s.tcp_flows.guest_ip[slot],
+					s.tcp_flows.dst_port[slot],
+					s.tcp_flows.guest_port[slot],
+					orig_seq,
+					s.tcp_flows.rcv_nxt[slot],
+					TCP_SYN | TCP_ACK,
+					wnd,
+					TCP_MSS,
+					nil,
+				)
+			}
+			return
+		}
+
+		slot = tcp_alloc_slot(s)
+		if slot < 0 {
+			_ = tcp_emit(s, ip_hdr.dst_ip, ip_hdr.src_ip, hdr.dst_port, hdr.src_port, 0, hdr.seq + 1, TCP_RST | TCP_ACK, 0, 0, nil)
+			return
+		}
+
+		fd := posix.socket(.INET, .STREAM, .TCP)
+		if fd < 0 {
+			_ = tcp_emit(s, ip_hdr.dst_ip, ip_hdr.src_ip, hdr.dst_port, hdr.src_port, 0, hdr.seq + 1, TCP_RST | TCP_ACK, 0, 0, nil)
+			return
+		}
+		set_nonblocking(fd)
+		set_tcp_socket_opts(fd)
+
+		target_ip := ip_hdr.dst_ip
+		if target_ip == s.gateway_ip {
+			target_ip = {127, 0, 0, 1}
+		}
+		sa := make_sockaddr_in(target_ip, hdr.dst_port)
+		res := posix.connect(fd, (^posix.sockaddr)(&sa), size_of(sa))
+
+		isn := tcp_next_isn(s)
+		s.tcp_flows.fd[slot] = fd
+		s.tcp_flows.guest_ip[slot] = ip_hdr.src_ip
+		s.tcp_flows.guest_port[slot] = hdr.src_port
+		s.tcp_flows.dst_ip[slot] = ip_hdr.dst_ip
+		s.tcp_flows.dst_port[slot] = hdr.dst_port
+		s.tcp_flows.mss[slot] = hdr.mss
+		s.tcp_flows.snd_nxt[slot] = isn
+		s.tcp_flows.snd_una[slot] = isn
+		s.tcp_flows.rcv_nxt[slot] = hdr.seq + 1
+		s.tcp_flows.snd_wnd[slot] = u32(hdr.window)
+		s.tcp_flows.tx_head[slot] = 0
+		s.tcp_flows.tx_tail[slot] = 0
+		s.tcp_flows.guest_fin_rcvd[slot] = false
+		s.tcp_flows.host_shut_wr[slot] = false
+		s.tcp_flows.last_active_ns[slot] = now_ns
+
+		if res == .OK {
+			// Loopback connect completed immediately
+			s.tcp_flows.state[slot] = .Syn_Rcvd
+			_ = tcp_emit_flow(s, slot, TCP_SYN | TCP_ACK, TCP_MSS, nil)
+			s.tcp_flows.snd_nxt[slot] += 1
+		} else if posix.errno() == .EINPROGRESS {
+			s.tcp_flows.state[slot] = .Connecting
+		} else {
+			tcp_close_slot(s, slot)
+			_ = tcp_emit(s, ip_hdr.dst_ip, ip_hdr.src_ip, hdr.dst_port, hdr.src_port, 0, hdr.seq + 1, TCP_RST | TCP_ACK, 0, 0, nil)
+		}
+		return
+	}
+
+	if slot < 0 {
+		// Segment for unknown connection -> reply RST per RFC 793
+		if (hdr.flags & TCP_ACK) != 0 {
+			_ = tcp_emit(s, ip_hdr.dst_ip, ip_hdr.src_ip, hdr.dst_port, hdr.src_port, hdr.ack, 0, TCP_RST, 0, 0, nil)
+		} else {
+			_ = tcp_emit(s, ip_hdr.dst_ip, ip_hdr.src_ip, hdr.dst_port, hdr.src_port, 0, hdr.seq + u32(len(payload)), TCP_RST | TCP_ACK, 0, 0, nil)
+		}
+		return
+	}
+
+	s.tcp_flows.last_active_ns[slot] = now_ns
+	state := s.tcp_flows.state[slot]
+
+	// Inbound port-forward handshake completion: guest replies SYN|ACK to our SYN
+	if state == .Syn_Sent {
+		if (hdr.flags & (TCP_SYN | TCP_ACK)) == (TCP_SYN | TCP_ACK) && hdr.ack == s.tcp_flows.snd_nxt[slot] {
+			s.tcp_flows.rcv_nxt[slot] = hdr.seq + 1
+			s.tcp_flows.snd_una[slot] = hdr.ack
+			s.tcp_flows.snd_wnd[slot] = u32(hdr.window)
+			if hdr.mss >= 536 && hdr.mss < s.tcp_flows.mss[slot] {
+				s.tcp_flows.mss[slot] = hdr.mss
+			}
+			s.tcp_flows.state[slot] = .Established
+			_ = tcp_emit_flow(s, slot, TCP_ACK, 0, nil)
+		}
+		return
+	}
+
+	if (hdr.flags & TCP_ACK) != 0 {
+		// Update snd_una if ack advances within [snd_una, snd_nxt]
+		if i32(hdr.ack - s.tcp_flows.snd_una[slot]) > 0 && i32(s.tcp_flows.snd_nxt[slot] - hdr.ack) >= 0 {
+			s.tcp_flows.snd_una[slot] = hdr.ack
+		}
+		s.tcp_flows.snd_wnd[slot] = u32(hdr.window)
+	}
+
+	if state == .Syn_Rcvd {
+		if (hdr.flags & TCP_ACK) != 0 && hdr.ack == s.tcp_flows.snd_nxt[slot] {
+			s.tcp_flows.state[slot] = .Established
+			state = .Established
+		} else {
+			return
+		}
+	}
+
+	if state == .Last_Ack {
+		if (hdr.flags & TCP_ACK) != 0 && hdr.ack == s.tcp_flows.snd_nxt[slot] {
+			tcp_close_slot(s, slot)
+		}
+		return
+	}
+
+	if state != .Established && state != .Fin_Wait && state != .Close_Wait {
+		return
+	}
+
+	need_ack := false
+
+	// Accept in-order or partially overlapping guest payload bytes
+	if len(payload) > 0 {
+		rcv_nxt := s.tcp_flows.rcv_nxt[slot]
+		delta := i32(rcv_nxt - hdr.seq)
+		if delta >= 0 && int(delta) < len(payload) {
+			fresh := payload[int(delta):]
+			written := tcp_tx_write(s, slot, fresh)
+			s.tcp_flows.rcv_nxt[slot] = rcv_nxt + u32(written)
+			need_ack = true
+			if !tcp_tx_flush(s, slot) {
+				return
+			}
+		} else {
+			// Duplicate or out-of-order segment -> re-ACK current rcv_nxt
+			need_ack = true
+		}
+	}
+
+	// Handle FIN from guest
+	if (hdr.flags & TCP_FIN) != 0 {
+		end_seq := hdr.seq + u32(len(payload))
+		if end_seq == s.tcp_flows.rcv_nxt[slot] {
+			s.tcp_flows.rcv_nxt[slot] += 1
+			s.tcp_flows.guest_fin_rcvd[slot] = true
+			need_ack = true
+			if !tcp_tx_flush(s, slot) {
+				return
+			}
+			if state == .Established {
+				s.tcp_flows.state[slot] = .Close_Wait
+			} else if state == .Fin_Wait {
+				_ = tcp_emit_flow(s, slot, TCP_ACK, 0, nil)
+				tcp_close_slot(s, slot)
+				return
+			}
+		}
+	}
+
+	if need_ack {
+		_ = tcp_emit_flow(s, slot, TCP_ACK, 0, nil)
+	}
+}
+
+@(private)
+tcp_poll_event :: proc(s: ^Stack, slot: int, revents: posix.Poll_Event, now_ns: i64) -> int {
+	state := s.tcp_flows.state[slot]
+	fd := s.tcp_flows.fd[slot]
+	if state == .Closed || fd < 0 {
+		return 0
+	}
+	emitted := 0
+
+	// 1. Outbound non-blocking connect() completion
+	if state == .Connecting {
+		if .OUT in revents || .ERR in revents || .HUP in revents {
+			so_err: c.int = 0
+			elen := posix.socklen_t(size_of(so_err))
+			_ = posix.getsockopt(fd, posix.SOL_SOCKET, .ERROR, &so_err, &elen)
+			if so_err != 0 {
+				_ = tcp_emit(
+					s,
+					s.tcp_flows.dst_ip[slot],
+					s.tcp_flows.guest_ip[slot],
+					s.tcp_flows.dst_port[slot],
+					s.tcp_flows.guest_port[slot],
+					0,
+					s.tcp_flows.rcv_nxt[slot],
+					TCP_RST | TCP_ACK,
+					0,
+					0,
+					nil,
+				)
+				tcp_close_slot(s, slot)
+				return 1
+			}
+			s.tcp_flows.state[slot] = .Syn_Rcvd
+			s.tcp_flows.last_active_ns[slot] = now_ns
+			if tcp_emit_flow(s, slot, TCP_SYN | TCP_ACK, TCP_MSS, nil) {
+				s.tcp_flows.snd_nxt[slot] += 1
+				emitted += 1
+			}
+		}
+		return emitted
+	}
+
+	// 2. Flush buffered guest -> host TX bytes if writable
+	if .OUT in revents && tcp_tx_used(s, slot) > 0 {
+		s.tcp_flows.last_active_ns[slot] = now_ns
+		if !tcp_tx_flush(s, slot) {
+			return 1
+		}
+	}
+
+	// 3. Read host -> guest RX bytes if readable and connection can send to guest
+	if (.IN in revents || .HUP in revents || .ERR in revents) && (state == .Established || state == .Close_Wait) {
+		buf: [TCP_MSS]u8
+		for _ in 0 ..< 4 {
+			if rx_ring_free(&s.rx_ring) < 2 {
+				break
+			}
+			in_flight := s.tcp_flows.snd_nxt[slot] - s.tcp_flows.snd_una[slot]
+			if in_flight >= s.tcp_flows.snd_wnd[slot] {
+				break
+			}
+			avail_wnd := s.tcp_flows.snd_wnd[slot] - in_flight
+			max_chunk := int(min(avail_wnd, u32(s.tcp_flows.mss[slot]), u32(TCP_MSS)))
+			if max_chunk <= 0 {
+				break
+			}
+
+			rn := posix.recv(fd, &buf[0], c.size_t(max_chunk), {})
+			if rn > 0 {
+				s.tcp_flows.last_active_ns[slot] = now_ns
+				if tcp_emit_flow(s, slot, TCP_PSH | TCP_ACK, 0, buf[:rn]) {
+					s.tcp_flows.snd_nxt[slot] += u32(rn)
+					emitted += 1
+				}
+				continue
+			}
+			if rn == 0 {
+				// Host closed write half -> send FIN|ACK to guest
+				s.tcp_flows.last_active_ns[slot] = now_ns
+				if tcp_emit_flow(s, slot, TCP_FIN | TCP_ACK, 0, nil) {
+					s.tcp_flows.snd_nxt[slot] += 1
+					emitted += 1
+				}
+				if state == .Established {
+					s.tcp_flows.state[slot] = .Fin_Wait
+				} else {
+					s.tcp_flows.state[slot] = .Last_Ack
+				}
+				break
+			}
+			// rn < 0
+			err := posix.errno()
+			if err == .EAGAIN || err == .EWOULDBLOCK || err == .EINTR {
+				break
+			}
+			_ = tcp_emit_flow(s, slot, TCP_RST | TCP_ACK, 0, nil)
+			tcp_close_slot(s, slot)
+			emitted += 1
+			break
+		}
+	}
+
+	return emitted
+}
+
+@(private)
+port_forward_accept :: proc(s: ^Stack, pf_slot: int, now_ns: i64) -> int {
+	lfd := s.port_forwards.listen_fd[pf_slot]
+	if !s.port_forwards.active[pf_slot] || lfd < 0 {
+		return 0
+	}
+	emitted := 0
+	for _ in 0 ..< 4 {
+		if rx_ring_free(&s.rx_ring) < 2 {
+			break
+		}
+		peer: posix.sockaddr_in
+		plen := posix.socklen_t(size_of(peer))
+		cfd := posix.accept(lfd, (^posix.sockaddr)(&peer), &plen)
+		if cfd < 0 {
+			break
+		}
+		set_nonblocking(cfd)
+		set_tcp_socket_opts(cfd)
+
+		slot := tcp_alloc_slot(s)
+		if slot < 0 {
+			posix.close(cfd)
+			break
+		}
+
+		peer_port := u16(peer.sin_port)
+		// Avoid 4-tuple collision on ephemeral peer port
+		if peer_port == 0 || tcp_find_flow(s, s.guest_ip, s.port_forwards.guest_port[pf_slot], s.gateway_ip, peer_port) >= 0 {
+			s.pf_port_counter += 1
+			if s.pf_port_counter < 49152 {
+				s.pf_port_counter = 49152
+			}
+			peer_port = s.pf_port_counter
+		}
+
+		isn := tcp_next_isn(s)
+		s.tcp_flows.fd[slot] = cfd
+		s.tcp_flows.state[slot] = .Syn_Sent
+		s.tcp_flows.guest_ip[slot] = s.guest_ip
+		s.tcp_flows.guest_port[slot] = s.port_forwards.guest_port[pf_slot]
+		s.tcp_flows.dst_ip[slot] = s.gateway_ip
+		s.tcp_flows.dst_port[slot] = peer_port
+		s.tcp_flows.mss[slot] = TCP_MSS
+		s.tcp_flows.snd_nxt[slot] = isn
+		s.tcp_flows.snd_una[slot] = isn
+		s.tcp_flows.rcv_nxt[slot] = 0
+		s.tcp_flows.snd_wnd[slot] = 32768
+		s.tcp_flows.tx_head[slot] = 0
+		s.tcp_flows.tx_tail[slot] = 0
+		s.tcp_flows.guest_fin_rcvd[slot] = false
+		s.tcp_flows.host_shut_wr[slot] = false
+		s.tcp_flows.last_active_ns[slot] = now_ns
+
+		s.stats.port_fwd_accepts += 1
+		if tcp_emit_flow(s, slot, TCP_SYN, TCP_MSS, nil) {
+			s.tcp_flows.snd_nxt[slot] += 1
+			emitted += 1
+		}
+	}
+	return emitted
+}
+
+@(private)
+tcp_expire_idle :: proc(s: ^Stack, now_ns: i64) {
+	for i in 0 ..< MAX_TCP_FLOWS {
+		if s.tcp_flows.state[i] != .Closed && now_ns - s.tcp_flows.last_active_ns[i] > TCP_IDLE_TIMEOUT_NS {
+			tcp_close_slot(s, i)
+		}
+	}
+}

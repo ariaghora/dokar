@@ -1,0 +1,853 @@
+package ext2
+
+import "core:encoding/endian"
+import "core:mem"
+import "core:strings"
+
+BLOCK_SIZE       :: u32(4096)
+INODE_SIZE       :: u32(128)
+BLOCKS_PER_GROUP :: u32(BLOCK_SIZE * 8) // 32768 blocks = 128 MiB per block group
+INODES_PER_GROUP :: u32(4096)           // 128 blocks of inode table per group
+INODE_TBL_BLOCKS :: u32((INODES_PER_GROUP * INODE_SIZE) / BLOCK_SIZE)
+
+EXT2_MAGIC       :: u16(0xEF53)
+EXT2_ROOT_INO    :: u32(2)
+EXT2_FIRST_INO   :: u32(11)
+EXT2_VALID_FS    :: u16(1)
+EXT2_ERRORS_CONT :: u16(1)
+
+EXT2_FEATURE_INCOMPAT_FILETYPE     :: u32(0x0002)
+EXT2_FEATURE_RO_COMPAT_SPARSE_SUPER :: u32(0x0001)
+
+// POSIX file mode bits
+S_IFMT  :: u16(0o170000)
+S_IFLNK :: u16(0o120000)
+S_IFREG :: u16(0o100000)
+S_IFDIR :: u16(0o040000)
+
+// Directory entry file_type values (EXT2_FT_*)
+FT_UNKNOWN :: u8(0)
+FT_REG     :: u8(1)
+FT_DIR     :: u8(2)
+FT_SYMLINK :: u8(7)
+
+DIRECT_BLOCKS    :: u32(12)
+PTRS_PER_BLOCK   :: u32(BLOCK_SIZE / 4) // 1024 u32 block pointers per 4 KiB block
+FAST_SYMLINK_MAX :: 60
+
+Dir_Child :: struct {
+	name:      string,
+	ino:       u32,
+	file_type: u8,
+}
+
+Inode_Meta :: struct {
+	ino:         u32,
+	parent_ino:  u32,
+	mode:        u16,
+	uid:         u16,
+	gid:         u16,
+	mtime:       u32,
+	size:        u32,
+	links_count: u16,
+	is_dir:      bool,
+	children:    [dynamic]Dir_Child,
+}
+
+Group_Info :: struct {
+	block_bitmap_blk: u32,
+	inode_bitmap_blk: u32,
+	inode_table_blk:  u32,
+	free_blocks:      u16,
+	free_inodes:      u16,
+	used_dirs:        u16,
+	first_data_blk:   u32,
+	blocks_in_group:  u32,
+}
+
+Builder :: struct {
+	img:              []u8,
+	total_blocks:     u32,
+	total_inodes:     u32,
+	inodes_per_group: u32,
+	inode_tbl_blocks: u32,
+	num_groups:       u32,
+	gdt_blocks:       u32,
+	groups:           [dynamic]Group_Info,
+	inodes:           [dynamic]Inode_Meta, // indexed by ino - 1
+	path_to_ino:      map[string]u32,
+	next_alloc_group: u32,
+	allocator:        mem.Allocator,
+}
+
+@(private)
+is_power_of :: proc(n, base: u32) -> bool {
+	if n == 0 {
+		return false
+	}
+	v := n
+	for v > 1 {
+		if v % base != 0 {
+			return false
+		}
+		v /= base
+	}
+	return true
+}
+
+@(private)
+has_super_backup :: proc(g: u32) -> bool {
+	return g == 0 || g == 1 || is_power_of(g, 3) || is_power_of(g, 5) || is_power_of(g, 7)
+}
+
+@(private)
+bitmap_set :: proc(img: []u8, bitmap_blk: u32, bit_idx: u32) {
+	byte_off := int(bitmap_blk) * int(BLOCK_SIZE) + int(bit_idx >> 3)
+	img[byte_off] |= u8(1) << (bit_idx & 7)
+}
+
+@(private)
+bitmap_is_set :: proc(img: []u8, bitmap_blk: u32, bit_idx: u32) -> bool {
+	byte_off := int(bitmap_blk) * int(BLOCK_SIZE) + int(bit_idx >> 3)
+	return (img[byte_off] & (u8(1) << (bit_idx & 7))) != 0
+}
+
+// Initializes a new ext2 image builder with the requested size in MiB (minimum 4 MiB).
+builder_init :: proc(b: ^Builder, size_mib: u32, allocator := context.allocator) -> bool {
+	return builder_init_with_geometry(b, size_mib, INODES_PER_GROUP, allocator)
+}
+
+// Initializes a new ext2 image builder with explicit size (MiB, >= 4) and inodes_per_group
+// (multiple of 32, between 32 and BLOCK_SIZE * 8 = 32768).
+builder_init_with_geometry :: proc(
+	b: ^Builder,
+	size_mib: u32,
+	inodes_per_group := INODES_PER_GROUP,
+	allocator := context.allocator,
+) -> bool {
+	if size_mib < 4 {
+		return false
+	}
+	if inodes_per_group < 32 || inodes_per_group > BLOCK_SIZE * 8 || (inodes_per_group % 32) != 0 {
+		return false
+	}
+	total_bytes := u64(size_mib) * 1024 * 1024
+	total_blocks := u32(total_bytes / u64(BLOCK_SIZE))
+	num_groups := (total_blocks + BLOCKS_PER_GROUP - 1) / BLOCKS_PER_GROUP
+	gdt_blocks := (num_groups * 32 + BLOCK_SIZE - 1) / BLOCK_SIZE
+	itbl_blocks := (inodes_per_group * INODE_SIZE) / BLOCK_SIZE
+
+	b^ = Builder{
+		img              = make([]u8, int(total_bytes), allocator),
+		total_blocks     = total_blocks,
+		total_inodes     = num_groups * inodes_per_group,
+		inodes_per_group = inodes_per_group,
+		inode_tbl_blocks = itbl_blocks,
+		num_groups       = num_groups,
+		gdt_blocks       = gdt_blocks,
+		groups           = make([dynamic]Group_Info, num_groups, allocator),
+		inodes           = make([dynamic]Inode_Meta, 0, 1024, allocator),
+		path_to_ino      = make(map[string]u32, 1024, allocator),
+		allocator        = allocator,
+	}
+
+	// Lay out each block group's metadata and mark metadata + padding bits used.
+	for g in u32(0) ..< num_groups {
+		g_start := g * BLOCKS_PER_GROUP
+		rem := total_blocks - g_start
+		g_blocks := min(rem, BLOCKS_PER_GROUP)
+
+		cur := g_start
+		if has_super_backup(g) {
+			cur += 1 + gdt_blocks // Superblock block + GDT blocks
+		}
+		bbmp := cur
+		ibmp := cur + 1
+		itbl := cur + 2
+		first_data := itbl + itbl_blocks
+		if first_data >= g_start + g_blocks {
+			builder_destroy(b)
+			return false
+		}
+
+		meta_count := first_data - g_start
+		b.groups[g] = Group_Info{
+			block_bitmap_blk = bbmp,
+			inode_bitmap_blk = ibmp,
+			inode_table_blk  = itbl,
+			free_blocks      = u16(g_blocks - meta_count),
+			free_inodes      = u16(inodes_per_group),
+			used_dirs        = 0,
+			first_data_blk   = first_data,
+			blocks_in_group  = g_blocks,
+		}
+
+		for blk := u32(0); blk < meta_count; blk += 1 {
+			bitmap_set(b.img, bbmp, blk)
+		}
+		// Mark unused tail bits past g_blocks in the last group as allocated.
+		for blk := g_blocks; blk < BLOCKS_PER_GROUP; blk += 1 {
+			bitmap_set(b.img, bbmp, blk)
+		}
+		// Mark unused tail bits past inodes_per_group in inode bitmap as allocated (e2fsck clean).
+		for bit := inodes_per_group; bit < BLOCK_SIZE * 8; bit += 1 {
+			bitmap_set(b.img, ibmp, bit)
+		}
+	}
+
+	// Reserve inodes 1..10 in group 0 (inode 2 is root "/").
+	for ino in u32(1) ..= (EXT2_FIRST_INO - 1) {
+		bitmap_set(b.img, b.groups[0].inode_bitmap_blk, ino - 1)
+		b.groups[0].free_inodes -= 1
+		append(&b.inodes, Inode_Meta{ino = ino})
+	}
+
+	// Initialize root directory at inode 2.
+	root := &b.inodes[EXT2_ROOT_INO - 1]
+	root.ino = EXT2_ROOT_INO
+	root.parent_ino = EXT2_ROOT_INO
+	root.mode = S_IFDIR | 0o755
+	root.links_count = 2
+	root.is_dir = true
+	root.children = make([dynamic]Dir_Child, 0, 32, allocator)
+	b.groups[0].used_dirs += 1
+	b.path_to_ino[""] = EXT2_ROOT_INO
+
+	return true
+}
+
+builder_destroy :: proc(b: ^Builder) {
+	for &inod in b.inodes {
+		for ch in inod.children {
+			delete(ch.name, b.allocator)
+		}
+		delete(inod.children)
+	}
+	delete(b.inodes)
+	for k in b.path_to_ino {
+		if len(k) > 0 {
+			delete(k, b.allocator)
+		}
+	}
+	delete(b.path_to_ino)
+	delete(b.groups)
+	delete(b.img, b.allocator)
+	b^ = Builder{}
+}
+
+@(private)
+alloc_block :: proc(b: ^Builder) -> (u32, bool) {
+	for attempt in u32(0) ..< b.num_groups {
+		g := (b.next_alloc_group + attempt) % b.num_groups
+		gi := &b.groups[g]
+		if gi.free_blocks == 0 {
+			continue
+		}
+		g_start := g * BLOCKS_PER_GROUP
+		start_bit := gi.first_data_blk - g_start
+		for bit := start_bit; bit < gi.blocks_in_group; bit += 1 {
+			if !bitmap_is_set(b.img, gi.block_bitmap_blk, bit) {
+				bitmap_set(b.img, gi.block_bitmap_blk, bit)
+				gi.free_blocks -= 1
+				b.next_alloc_group = g
+				return g_start + bit, true
+			}
+		}
+	}
+	return 0, false
+}
+
+@(private)
+alloc_inode :: proc(b: ^Builder, is_dir: bool) -> (u32, bool) {
+	for g in u32(0) ..< b.num_groups {
+		gi := &b.groups[g]
+		if gi.free_inodes == 0 {
+			continue
+		}
+		start_bit := u32(EXT2_FIRST_INO - 1) if g == 0 else u32(0)
+		for bit := start_bit; bit < b.inodes_per_group; bit += 1 {
+			if !bitmap_is_set(b.img, gi.inode_bitmap_blk, bit) {
+				bitmap_set(b.img, gi.inode_bitmap_blk, bit)
+				gi.free_inodes -= 1
+				if is_dir {
+					gi.used_dirs += 1
+				}
+				ino := g * b.inodes_per_group + bit + 1
+				for u32(len(b.inodes)) < ino {
+					append(&b.inodes, Inode_Meta{ino = u32(len(b.inodes) + 1)})
+				}
+				return ino, true
+			}
+		}
+	}
+	return 0, false
+}
+
+@(private)
+inode_slice :: proc(b: ^Builder, ino: u32) -> []u8 {
+	g := (ino - 1) / b.inodes_per_group
+	idx := (ino - 1) % b.inodes_per_group
+	off := int(b.groups[g].inode_table_blk) * int(BLOCK_SIZE) + int(idx) * int(INODE_SIZE)
+	return b.img[off : off + int(INODE_SIZE)]
+}
+
+@(private)
+block_slice :: proc(b: ^Builder, blk: u32) -> []u8 {
+	off := int(blk) * int(BLOCK_SIZE)
+	return b.img[off : off + int(BLOCK_SIZE)]
+}
+
+@(private)
+normalize_path :: proc(raw: string) -> string {
+	p := raw
+	for {
+		if strings.has_prefix(p, "./") {
+			p = p[2:]
+		} else if strings.has_prefix(p, "/") {
+			p = p[1:]
+		} else {
+			break
+		}
+	}
+	p = strings.trim_right(p, "/")
+	if p == "." {
+		return ""
+	}
+	return p
+}
+
+@(private)
+split_parent_name :: proc(norm: string) -> (parent: string, name: string) {
+	idx := strings.last_index_byte(norm, '/')
+	if idx < 0 {
+		return "", norm
+	}
+	return norm[:idx], norm[idx + 1:]
+}
+
+@(private)
+add_child_unique :: proc(b: ^Builder, parent_ino: u32, name: string, child_ino: u32, file_type: u8) {
+	p := &b.inodes[parent_ino - 1]
+	for &ch in p.children {
+		if ch.name == name {
+			ch.ino = child_ino
+			ch.file_type = file_type
+			return
+		}
+	}
+	append(&p.children, Dir_Child{
+		name      = strings.clone(name, b.allocator),
+		ino       = child_ino,
+		file_type = file_type,
+	})
+}
+
+@(private)
+write_inode_common :: proc(raw: []u8, m: ^Inode_Meta, sector_blocks: u32) {
+	endian.put_u16(raw[0:2], .Little, m.mode)
+	endian.put_u16(raw[2:4], .Little, m.uid)
+	endian.put_u32(raw[4:8], .Little, m.size)
+	endian.put_u32(raw[8:12], .Little, m.mtime)  // i_atime
+	endian.put_u32(raw[12:16], .Little, m.mtime) // i_ctime
+	endian.put_u32(raw[16:20], .Little, m.mtime) // i_mtime
+	endian.put_u32(raw[20:24], .Little, 0)       // i_dtime
+	endian.put_u16(raw[24:26], .Little, m.gid)
+	endian.put_u16(raw[26:28], .Little, m.links_count)
+	endian.put_u32(raw[28:32], .Little, sector_blocks)
+	endian.put_u32(raw[32:36], .Little, 0)       // i_flags
+}
+
+// Writes payload bytes to newly allocated direct, single-indirect, and double-indirect blocks.
+@(private)
+write_inode_data :: proc(b: ^Builder, ino: u32, data: []u8) -> (sector_blocks: u32, ok: bool) {
+	raw := inode_slice(b, ino)
+	if len(data) == 0 {
+		return 0, true
+	}
+
+	num_data_blks := (u32(len(data)) + BLOCK_SIZE - 1) / BLOCK_SIZE
+	max_supported := DIRECT_BLOCKS + PTRS_PER_BLOCK + PTRS_PER_BLOCK * PTRS_PER_BLOCK
+	if num_data_blks > max_supported {
+		return 0, false
+	}
+
+	total_4k_blks: u32 = 0
+	s_ind_blk: u32 = 0
+	d_ind_blk: u32 = 0
+	cur_d_l1: u32 = max(u32)
+	cur_d_l2_blk: u32 = 0
+
+	for idx := u32(0); idx < num_data_blks; idx += 1 {
+		dblk, bok := alloc_block(b)
+		if !bok {
+			return 0, false
+		}
+		total_4k_blks += 1
+
+		src_off := int(idx) * int(BLOCK_SIZE)
+		src_end := min(src_off + int(BLOCK_SIZE), len(data))
+		copy(block_slice(b, dblk), data[src_off:src_end])
+
+		if idx < DIRECT_BLOCKS {
+			p_off := 40 + int(idx) * 4
+			endian.put_u32(raw[p_off : p_off + 4], .Little, dblk)
+		} else if idx < DIRECT_BLOCKS + PTRS_PER_BLOCK {
+			if s_ind_blk == 0 {
+				s_ind_blk, bok = alloc_block(b)
+				if !bok {
+					return 0, false
+				}
+				total_4k_blks += 1
+				endian.put_u32(raw[40 + 12 * 4 : 40 + 13 * 4], .Little, s_ind_blk)
+			}
+			slot := idx - DIRECT_BLOCKS
+			s_slice := block_slice(b, s_ind_blk)
+			endian.put_u32(s_slice[int(slot) * 4 : int(slot) * 4 + 4], .Little, dblk)
+		} else {
+			if d_ind_blk == 0 {
+				d_ind_blk, bok = alloc_block(b)
+				if !bok {
+					return 0, false
+				}
+				total_4k_blks += 1
+				endian.put_u32(raw[40 + 13 * 4 : 40 + 14 * 4], .Little, d_ind_blk)
+			}
+			rem := idx - (DIRECT_BLOCKS + PTRS_PER_BLOCK)
+			l1 := rem / PTRS_PER_BLOCK
+			l2 := rem % PTRS_PER_BLOCK
+			if l1 != cur_d_l1 {
+				cur_d_l2_blk, bok = alloc_block(b)
+				if !bok {
+					return 0, false
+				}
+				total_4k_blks += 1
+				d1_slice := block_slice(b, d_ind_blk)
+				endian.put_u32(d1_slice[int(l1) * 4 : int(l1) * 4 + 4], .Little, cur_d_l2_blk)
+				cur_d_l1 = l1
+			}
+			d2_slice := block_slice(b, cur_d_l2_blk)
+			endian.put_u32(d2_slice[int(l2) * 4 : int(l2) * 4 + 4], .Little, dblk)
+		}
+	}
+
+	return total_4k_blks * (BLOCK_SIZE / 512), true
+}
+
+// Ensures a directory exists at path (creating intermediate parents if needed)
+// and updates its metadata.
+add_dir :: proc(b: ^Builder, raw_path: string, perm: u16 = 0o755, uid: u16 = 0, gid: u16 = 0, mtime: u32 = 0) -> (u32, bool) {
+	norm := normalize_path(raw_path)
+	if ino, exists := b.path_to_ino[norm]; exists {
+		m := &b.inodes[ino - 1]
+		m.mode = S_IFDIR | (perm & 0o7777)
+		m.uid = uid
+		m.gid = gid
+		if mtime != 0 {
+			m.mtime = mtime
+		}
+		return ino, true
+	}
+
+	parent_path, name := split_parent_name(norm)
+	parent_ino, pok := ensure_dir(b, parent_path)
+	if !pok {
+		return 0, false
+	}
+
+	ino, iok := alloc_inode(b, true)
+	if !iok {
+		return 0, false
+	}
+	m := &b.inodes[ino - 1]
+	m.ino = ino
+	m.parent_ino = parent_ino
+	m.mode = S_IFDIR | (perm & 0o7777)
+	m.uid = uid
+	m.gid = gid
+	m.mtime = mtime
+	m.links_count = 2
+	m.is_dir = true
+	m.children = make([dynamic]Dir_Child, 0, 8, b.allocator)
+
+	b.inodes[parent_ino - 1].links_count += 1
+	add_child_unique(b, parent_ino, name, ino, FT_DIR)
+	b.path_to_ino[strings.clone(norm, b.allocator)] = ino
+	return ino, true
+}
+
+@(private)
+ensure_dir :: proc(b: ^Builder, norm_path: string) -> (u32, bool) {
+	if ino, exists := b.path_to_ino[norm_path]; exists {
+		return ino, true
+	}
+	return add_dir(b, norm_path, 0o755, 0, 0, 0)
+}
+
+add_file :: proc(b: ^Builder, raw_path: string, data: []u8, perm: u16 = 0o644, uid: u16 = 0, gid: u16 = 0, mtime: u32 = 0) -> (u32, bool) {
+	norm := normalize_path(raw_path)
+	if len(norm) == 0 {
+		return 0, false
+	}
+	parent_path, name := split_parent_name(norm)
+	parent_ino, pok := ensure_dir(b, parent_path)
+	if !pok {
+		return 0, false
+	}
+
+	ino, iok := alloc_inode(b, false)
+	if !iok {
+		return 0, false
+	}
+	m := &b.inodes[ino - 1]
+	m.ino = ino
+	m.parent_ino = parent_ino
+	m.mode = S_IFREG | (perm & 0o7777)
+	m.uid = uid
+	m.gid = gid
+	m.mtime = mtime
+	m.size = u32(len(data))
+	m.links_count = 1
+
+	sec_blks, dok := write_inode_data(b, ino, data)
+	if !dok {
+		return 0, false
+	}
+	write_inode_common(inode_slice(b, ino), m, sec_blks)
+	add_child_unique(b, parent_ino, name, ino, FT_REG)
+
+	if _, exists := b.path_to_ino[norm]; !exists {
+		b.path_to_ino[strings.clone(norm, b.allocator)] = ino
+	} else {
+		b.path_to_ino[norm] = ino
+	}
+	return ino, true
+}
+
+add_symlink :: proc(b: ^Builder, raw_path: string, target: string, uid: u16 = 0, gid: u16 = 0, mtime: u32 = 0) -> (u32, bool) {
+	norm := normalize_path(raw_path)
+	if len(norm) == 0 {
+		return 0, false
+	}
+	parent_path, name := split_parent_name(norm)
+	parent_ino, pok := ensure_dir(b, parent_path)
+	if !pok {
+		return 0, false
+	}
+
+	ino, iok := alloc_inode(b, false)
+	if !iok {
+		return 0, false
+	}
+	m := &b.inodes[ino - 1]
+	m.ino = ino
+	m.parent_ino = parent_ino
+	m.mode = S_IFLNK | 0o777
+	m.uid = uid
+	m.gid = gid
+	m.mtime = mtime
+	m.size = u32(len(target))
+	m.links_count = 1
+
+	raw := inode_slice(b, ino)
+	target_bytes := transmute([]u8)target
+	sec_blks: u32 = 0
+	if len(target_bytes) <= FAST_SYMLINK_MAX {
+		// Fast symlink: stored directly in i_block[0..14] (bytes 40..100).
+		copy(raw[40 : 40 + len(target_bytes)], target_bytes)
+	} else {
+		dok: bool
+		sec_blks, dok = write_inode_data(b, ino, target_bytes)
+		if !dok {
+			return 0, false
+		}
+	}
+	write_inode_common(raw, m, sec_blks)
+	add_child_unique(b, parent_ino, name, ino, FT_SYMLINK)
+
+	if _, exists := b.path_to_ino[norm]; !exists {
+		b.path_to_ino[strings.clone(norm, b.allocator)] = ino
+	} else {
+		b.path_to_ino[norm] = ino
+	}
+	return ino, true
+}
+
+add_hardlink :: proc(b: ^Builder, raw_path: string, raw_target: string) -> bool {
+	norm := normalize_path(raw_path)
+	target_norm := normalize_path(raw_target)
+	if len(norm) == 0 {
+		return false
+	}
+	target_ino, ok := b.path_to_ino[target_norm]
+	if !ok {
+		return false
+	}
+	parent_path, name := split_parent_name(norm)
+	parent_ino, pok := ensure_dir(b, parent_path)
+	if !pok {
+		return false
+	}
+
+	m := &b.inodes[target_ino - 1]
+	m.links_count += 1
+	// Update links_count in on-disk inode (offset 26).
+	raw := inode_slice(b, target_ino)
+	endian.put_u16(raw[26:28], .Little, m.links_count)
+
+	ft := FT_REG
+	if (m.mode & S_IFMT) == S_IFLNK {
+		ft = FT_SYMLINK
+	} else if m.is_dir {
+		ft = FT_DIR
+	}
+	add_child_unique(b, parent_ino, name, target_ino, ft)
+	if _, exists := b.path_to_ino[norm]; !exists {
+		b.path_to_ino[strings.clone(norm, b.allocator)] = target_ino
+	} else {
+		b.path_to_ino[norm] = target_ino
+	}
+	return true
+}
+
+// Direct parent-inode emission helpers used by the single-pass OCI tree materializer.
+@(private)
+add_dir_under :: proc(b: ^Builder, parent_ino: u32, name: string, perm: u16, uid: u16, gid: u16, mtime: u32) -> (u32, bool) {
+	ino, iok := alloc_inode(b, true)
+	if !iok {
+		return 0, false
+	}
+	m := &b.inodes[ino - 1]
+	m.ino = ino
+	m.parent_ino = parent_ino
+	m.mode = S_IFDIR | (perm & 0o7777)
+	m.uid = uid
+	m.gid = gid
+	m.mtime = mtime
+	m.links_count = 2
+	m.is_dir = true
+	m.children = make([dynamic]Dir_Child, 0, 8, b.allocator)
+
+	b.inodes[parent_ino - 1].links_count += 1
+	add_child_unique(b, parent_ino, name, ino, FT_DIR)
+	return ino, true
+}
+
+@(private)
+add_file_under :: proc(b: ^Builder, parent_ino: u32, name: string, data: []u8, perm: u16, uid: u16, gid: u16, mtime: u32) -> (u32, bool) {
+	ino, iok := alloc_inode(b, false)
+	if !iok {
+		return 0, false
+	}
+	m := &b.inodes[ino - 1]
+	m.ino = ino
+	m.parent_ino = parent_ino
+	m.mode = S_IFREG | (perm & 0o7777)
+	m.uid = uid
+	m.gid = gid
+	m.mtime = mtime
+	m.size = u32(len(data))
+	m.links_count = 1
+
+	sec_blks, dok := write_inode_data(b, ino, data)
+	if !dok {
+		return 0, false
+	}
+	write_inode_common(inode_slice(b, ino), m, sec_blks)
+	add_child_unique(b, parent_ino, name, ino, FT_REG)
+	return ino, true
+}
+
+@(private)
+add_symlink_under :: proc(b: ^Builder, parent_ino: u32, name: string, target: string, uid: u16, gid: u16, mtime: u32) -> (u32, bool) {
+	ino, iok := alloc_inode(b, false)
+	if !iok {
+		return 0, false
+	}
+	m := &b.inodes[ino - 1]
+	m.ino = ino
+	m.parent_ino = parent_ino
+	m.mode = S_IFLNK | 0o777
+	m.uid = uid
+	m.gid = gid
+	m.mtime = mtime
+	m.size = u32(len(target))
+	m.links_count = 1
+
+	raw := inode_slice(b, ino)
+	target_bytes := transmute([]u8)target
+	sec_blks: u32 = 0
+	if len(target_bytes) <= FAST_SYMLINK_MAX {
+		copy(raw[40 : 40 + len(target_bytes)], target_bytes)
+	} else {
+		dok: bool
+		sec_blks, dok = write_inode_data(b, ino, target_bytes)
+		if !dok {
+			return 0, false
+		}
+	}
+	write_inode_common(raw, m, sec_blks)
+	add_child_unique(b, parent_ino, name, ino, FT_SYMLINK)
+	return ino, true
+}
+
+@(private)
+add_hardlink_under :: proc(b: ^Builder, parent_ino: u32, name: string, target_ino: u32) {
+	m := &b.inodes[target_ino - 1]
+	m.links_count += 1
+	raw := inode_slice(b, target_ino)
+	endian.put_u16(raw[26:28], .Little, m.links_count)
+	ft := FT_REG
+	if (m.mode & S_IFMT) == S_IFLNK {
+		ft = FT_SYMLINK
+	} else if m.is_dir {
+		ft = FT_DIR
+	}
+	add_child_unique(b, parent_ino, name, target_ino, ft)
+}
+
+@(private)
+align4 :: proc(v: int) -> int {
+	return (v + 3) & ~int(3)
+}
+
+@(private)
+flush_directory :: proc(b: ^Builder, m: ^Inode_Meta) -> bool {
+	// Build packed 4 KiB directory blocks containing ".", "..", and all children.
+	buf := make([dynamic]u8, 0, int(BLOCK_SIZE), b.allocator)
+	defer delete(buf)
+
+	blk_start := 0
+	last_entry_off := -1
+	resize(&buf, int(BLOCK_SIZE))
+	cur := 0
+
+	emit_entry := proc(buf: ^[dynamic]u8, blk_start: ^int, cur: ^int, last_entry_off: ^int, ino: u32, ft: u8, name: string) {
+		name_len := min(len(name), 255)
+		needed := align4(8 + name_len)
+		blk_end := blk_start^ + int(BLOCK_SIZE)
+		if cur^ + needed > blk_end {
+			// Stretch previous entry's rec_len to fill current block, then start a new block.
+			if last_entry_off^ >= 0 {
+				rem := u16(blk_end - last_entry_off^)
+				endian.put_u16(buf[last_entry_off^ + 4 : last_entry_off^ + 6], .Little, rem)
+			}
+			blk_start^ = blk_end
+			cur^ = blk_start^
+			last_entry_off^ = -1
+			resize(buf, blk_start^ + int(BLOCK_SIZE))
+		}
+		off := cur^
+		endian.put_u32(buf[off : off + 4], .Little, ino)
+		endian.put_u16(buf[off + 4 : off + 6], .Little, u16(needed))
+		buf[off + 6] = u8(name_len)
+		buf[off + 7] = ft
+		copy(buf[off + 8 : off + 8 + name_len], transmute([]u8)name[:name_len])
+		last_entry_off^ = off
+		cur^ += needed
+	}
+
+	emit_entry(&buf, &blk_start, &cur, &last_entry_off, m.ino, FT_DIR, ".")
+	emit_entry(&buf, &blk_start, &cur, &last_entry_off, m.parent_ino, FT_DIR, "..")
+	for ch in m.children {
+		emit_entry(&buf, &blk_start, &cur, &last_entry_off, ch.ino, ch.file_type, ch.name)
+	}
+
+	// Stretch final entry to reach end of final block.
+	if last_entry_off >= 0 {
+		rem := u16(len(buf) - last_entry_off)
+		endian.put_u16(buf[last_entry_off + 4 : last_entry_off + 6], .Little, rem)
+	}
+
+	m.size = u32(len(buf))
+	sec_blks, ok := write_inode_data(b, m.ino, buf[:])
+	if !ok {
+		return false
+	}
+	write_inode_common(inode_slice(b, m.ino), m, sec_blks)
+	return true
+}
+
+@(private)
+write_superblock :: proc(dst: []u8, b: ^Builder, free_blocks, free_inodes: u32, block_group_nr: u16) {
+	endian.put_u32(dst[0:4], .Little, b.total_inodes)
+	endian.put_u32(dst[4:8], .Little, b.total_blocks)
+	endian.put_u32(dst[8:12], .Little, 0)                      // s_r_blocks_count
+	endian.put_u32(dst[12:16], .Little, free_blocks)           // s_free_blocks_count
+	endian.put_u32(dst[16:20], .Little, free_inodes)           // s_free_inodes_count
+	endian.put_u32(dst[20:24], .Little, 0)                     // s_first_data_block (0 for 4 KiB)
+	endian.put_u32(dst[24:28], .Little, 2)                     // s_log_block_size (1024 << 2 = 4096)
+	endian.put_u32(dst[28:32], .Little, 2)                     // s_log_frag_size
+	endian.put_u32(dst[32:36], .Little, BLOCKS_PER_GROUP)      // s_blocks_per_group
+	endian.put_u32(dst[36:40], .Little, BLOCKS_PER_GROUP)      // s_frags_per_group
+	endian.put_u32(dst[40:44], .Little, b.inodes_per_group)    // s_inodes_per_group
+	endian.put_u32(dst[44:48], .Little, 0)                     // s_mtime
+	endian.put_u32(dst[48:52], .Little, 1)                     // s_wtime
+	endian.put_u16(dst[52:54], .Little, 0)                     // s_mnt_count
+	endian.put_u16(dst[54:56], .Little, 0xFFFF)                // s_max_mnt_count
+	endian.put_u16(dst[56:58], .Little, EXT2_MAGIC)            // s_magic
+	endian.put_u16(dst[58:60], .Little, EXT2_VALID_FS)         // s_state
+	endian.put_u16(dst[60:62], .Little, EXT2_ERRORS_CONT)      // s_errors
+	endian.put_u16(dst[62:64], .Little, 0)                     // s_minor_rev_level
+	endian.put_u32(dst[64:68], .Little, 0)                     // s_lastcheck
+	endian.put_u32(dst[68:72], .Little, 0)                     // s_checkinterval
+	endian.put_u32(dst[72:76], .Little, 0)                     // s_creator_os (LINUX)
+	endian.put_u32(dst[76:80], .Little, 1)                     // s_rev_level (DYNAMIC_REV)
+	endian.put_u16(dst[80:82], .Little, 0)                     // s_def_resuid
+	endian.put_u16(dst[82:84], .Little, 0)                     // s_def_resgid
+	endian.put_u32(dst[84:88], .Little, EXT2_FIRST_INO)        // s_first_ino
+	endian.put_u16(dst[88:90], .Little, u16(INODE_SIZE))       // s_inode_size
+	endian.put_u16(dst[90:92], .Little, block_group_nr)        // s_block_group_nr
+	endian.put_u32(dst[92:96], .Little, 0)                     // s_feature_compat
+	endian.put_u32(dst[96:100], .Little, EXT2_FEATURE_INCOMPAT_FILETYPE)
+	endian.put_u32(dst[100:104], .Little, EXT2_FEATURE_RO_COMPAT_SPARSE_SUPER)
+	// Deterministic non-zero UUID ("DOKAR-EXT2-ROOT0")
+	uuid := [16]u8{0x44, 0x4F, 0x4B, 0x41, 0x52, 0x2D, 0x45, 0x58, 0x54, 0x32, 0x2D, 0x52, 0x4F, 0x4F, 0x54, 0x30}
+	copy(dst[104:120], uuid[:])
+	vol := "dokar"
+	copy(dst[120 : 120 + len(vol)], transmute([]u8)vol)
+}
+
+// Finalizes all directories, superblock(s), and group descriptor tables.
+// Returns a slice referencing b.img (valid until builder_destroy).
+finish :: proc(b: ^Builder) -> ([]u8, bool) {
+	// Flush every directory inode.
+	for &m in b.inodes {
+		if m.is_dir {
+			if !flush_directory(b, &m) {
+				return nil, false
+			}
+		}
+	}
+
+	total_free_blocks: u32 = 0
+	total_free_inodes: u32 = 0
+	for g in b.groups {
+		total_free_blocks += u32(g.free_blocks)
+		total_free_inodes += u32(g.free_inodes)
+	}
+
+	// Write primary superblock at byte 1024 and primary GDT at block 1,
+	// plus sparse backups in qualifying groups.
+	for g in u32(0) ..< b.num_groups {
+		if !has_super_backup(g) {
+			continue
+		}
+		sb_off := 1024 if g == 0 else int(g * BLOCKS_PER_GROUP) * int(BLOCK_SIZE)
+		write_superblock(b.img[sb_off : sb_off + 1024], b, total_free_blocks, total_free_inodes, u16(g))
+
+		gdt_blk := u32(1) if g == 0 else g * BLOCKS_PER_GROUP + 1
+		gdt_off := int(gdt_blk) * int(BLOCK_SIZE)
+		for dg in u32(0) ..< b.num_groups {
+			gi := b.groups[dg]
+			off := gdt_off + int(dg) * 32
+			endian.put_u32(b.img[off + 0 : off + 4], .Little, gi.block_bitmap_blk)
+			endian.put_u32(b.img[off + 4 : off + 8], .Little, gi.inode_bitmap_blk)
+			endian.put_u32(b.img[off + 8 : off + 12], .Little, gi.inode_table_blk)
+			endian.put_u16(b.img[off + 12 : off + 14], .Little, gi.free_blocks)
+			endian.put_u16(b.img[off + 14 : off + 16], .Little, gi.free_inodes)
+			endian.put_u16(b.img[off + 16 : off + 18], .Little, gi.used_dirs)
+		}
+	}
+
+	return b.img, true
+}

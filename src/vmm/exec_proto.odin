@@ -1,0 +1,379 @@
+package vmm
+
+import "core:encoding/endian"
+import "core:mem"
+import "core:strings"
+
+EXEC_MAGIC_0     :: u8('D')
+EXEC_MAGIC_1     :: u8('E')
+EXEC_HEADER_SIZE :: 8
+EXEC_MAX_PAYLOAD :: 65536
+
+EXEC_FLAG_TTY        :: u8(1 << 0)
+EXEC_FLAG_STDIN_OPEN :: u8(1 << 1)
+EXEC_FLAG_HAS_UID    :: u8(1 << 2)
+EXEC_FLAG_HAS_GID    :: u8(1 << 3)
+EXEC_FLAG_DETACH     :: u8(1 << 4)
+
+Exec_Msg_Type :: enum u8 {
+	None      = 0,
+	Start     = 1,
+	Stdin     = 2,
+	Stdin_EOF = 3,
+	Stdout    = 4,
+	Stderr    = 5,
+	Winch     = 6,
+	Signal    = 7,
+	Exit      = 8,
+	Error     = 9,
+}
+
+Exec_Start_Request :: struct {
+	use_tty:    bool,
+	stdin_open: bool,
+	has_uid:    bool,
+	has_gid:    bool,
+	detach:     bool,
+	rows:       u16,
+	cols:       u16,
+	uid:        u32,
+	gid:        u32,
+	workdir:    string,
+	argv:       []string,
+	envs:       []string,
+}
+
+Exec_Frame :: struct {
+	msg_type: Exec_Msg_Type,
+	flags:    u8,
+	payload:  []u8,
+}
+
+Exec_Parse_Result :: enum {
+	Need_More,
+	Frame_Ready,
+	Protocol_Error,
+}
+
+Exec_Frame_Parser :: struct {
+	hdr:         [EXEC_HEADER_SIZE]u8,
+	hdr_pos:     int,
+	msg_type:    Exec_Msg_Type,
+	flags:       u8,
+	payload_len: u32,
+	payload_buf: [dynamic]u8,
+	allocator:   mem.Allocator,
+}
+
+exec_start_request_destroy :: proc(req: ^Exec_Start_Request, allocator := context.allocator) {
+	delete(req.workdir, allocator)
+	for a in req.argv do delete(a, allocator)
+	delete(req.argv, allocator)
+	for e in req.envs do delete(e, allocator)
+	delete(req.envs, allocator)
+	req^ = {}
+}
+
+exec_parser_init :: proc(p: ^Exec_Frame_Parser, allocator := context.allocator) {
+	p^ = Exec_Frame_Parser{payload_buf = make([dynamic]u8, 0, 256, allocator), allocator = allocator}
+}
+
+exec_parser_destroy :: proc(p: ^Exec_Frame_Parser) {
+	delete(p.payload_buf)
+	p^ = {}
+}
+
+exec_parser_reset :: proc(p: ^Exec_Frame_Parser) {
+	p.hdr_pos = 0
+	p.msg_type = .None
+	p.flags = 0
+	p.payload_len = 0
+	clear(&p.payload_buf)
+}
+
+@(private)
+exec_append_u16le :: proc(buf: ^[dynamic]u8, v: u16) {
+	b: [2]u8
+	endian.put_u16(b[:], .Little, v)
+	append(buf, ..b[:])
+}
+
+@(private)
+exec_append_u32le :: proc(buf: ^[dynamic]u8, v: u32) {
+	b: [4]u8
+	endian.put_u32(b[:], .Little, v)
+	append(buf, ..b[:])
+}
+
+@(private)
+exec_read_u16le :: proc(src: []u8, pos: ^int) -> (u16, bool) {
+	if pos^ + 2 > len(src) {
+		return 0, false
+	}
+	v, _ := endian.get_u16(src[pos^ : pos^ + 2], .Little)
+	pos^ += 2
+	return v, true
+}
+
+@(private)
+exec_read_u32le :: proc(src: []u8, pos: ^int) -> (u32, bool) {
+	if pos^ + 4 > len(src) {
+		return 0, false
+	}
+	v, _ := endian.get_u32(src[pos^ : pos^ + 4], .Little)
+	pos^ += 4
+	return v, true
+}
+
+exec_encode_frame :: proc(buf: ^[dynamic]u8, msg_type: Exec_Msg_Type, payload: []u8, flags: u8 = 0) -> bool {
+	if msg_type == .None || len(payload) > EXEC_MAX_PAYLOAD {
+		return false
+	}
+	hdr: [EXEC_HEADER_SIZE]u8
+	hdr[0] = EXEC_MAGIC_0
+	hdr[1] = EXEC_MAGIC_1
+	hdr[2] = u8(msg_type)
+	hdr[3] = flags
+	endian.put_u32(hdr[4:8], .Little, u32(len(payload)))
+	append(buf, ..hdr[:])
+	if len(payload) > 0 {
+		append(buf, ..payload)
+	}
+	return true
+}
+
+exec_encode_start_payload :: proc(buf: ^[dynamic]u8, req: Exec_Start_Request) -> bool {
+	if len(req.argv) == 0 || len(req.argv) > 256 || len(req.envs) > 256 || len(req.workdir) > 0xFFFF {
+		return false
+	}
+	start_len := len(buf)
+	flags: u8 = 0
+	if req.use_tty    do flags |= EXEC_FLAG_TTY
+	if req.stdin_open do flags |= EXEC_FLAG_STDIN_OPEN
+	if req.has_uid    do flags |= EXEC_FLAG_HAS_UID
+	if req.has_gid    do flags |= EXEC_FLAG_HAS_GID
+	if req.detach     do flags |= EXEC_FLAG_DETACH
+
+	append(buf, flags, 0)
+	exec_append_u16le(buf, req.rows)
+	exec_append_u16le(buf, req.cols)
+	exec_append_u32le(buf, req.uid)
+	exec_append_u32le(buf, req.gid)
+
+	exec_append_u16le(buf, u16(len(req.workdir)))
+	if len(req.workdir) > 0 {
+		append(buf, ..transmute([]u8)req.workdir)
+	}
+
+	exec_append_u16le(buf, u16(len(req.argv)))
+	for a in req.argv {
+		if len(a) > 0xFFFF {
+			resize(buf, start_len)
+			return false
+		}
+		exec_append_u16le(buf, u16(len(a)))
+		if len(a) > 0 {
+			append(buf, ..transmute([]u8)a)
+		}
+	}
+
+	exec_append_u16le(buf, u16(len(req.envs)))
+	for e in req.envs {
+		if len(e) > 0xFFFF {
+			resize(buf, start_len)
+			return false
+		}
+		exec_append_u16le(buf, u16(len(e)))
+		if len(e) > 0 {
+			append(buf, ..transmute([]u8)e)
+		}
+	}
+
+	if len(buf) - start_len > EXEC_MAX_PAYLOAD {
+		resize(buf, start_len)
+		return false
+	}
+	return true
+}
+
+exec_decode_start_payload :: proc(payload: []u8, allocator := context.allocator) -> (req: Exec_Start_Request, ok: bool) {
+	if len(payload) < 14 {
+		return {}, false
+	}
+	pos := 0
+	flags := payload[0]
+	pos = 2
+	rows, ok_r := exec_read_u16le(payload, &pos)
+	cols, ok_c := exec_read_u16le(payload, &pos)
+	uid, ok_u := exec_read_u32le(payload, &pos)
+	gid, ok_g := exec_read_u32le(payload, &pos)
+	if !ok_r || !ok_c || !ok_u || !ok_g {
+		return {}, false
+	}
+
+	wd_len, ok_wdl := exec_read_u16le(payload, &pos)
+	if !ok_wdl || pos + int(wd_len) > len(payload) {
+		return {}, false
+	}
+	wd_raw := string(payload[pos : pos + int(wd_len)])
+	pos += int(wd_len)
+
+	argc, ok_argc := exec_read_u16le(payload, &pos)
+	if !ok_argc || argc == 0 || argc > 256 {
+		return {}, false
+	}
+
+	argv := make([]string, int(argc), allocator)
+	parsed_argv := 0
+	for i in 0 ..< int(argc) {
+		alen, ok_al := exec_read_u16le(payload, &pos)
+		if !ok_al || pos + int(alen) > len(payload) {
+			for j in 0 ..< parsed_argv do delete(argv[j], allocator)
+			delete(argv, allocator)
+			return {}, false
+		}
+		argv[i] = strings.clone(string(payload[pos : pos + int(alen)]), allocator)
+		pos += int(alen)
+		parsed_argv += 1
+	}
+
+	envc, ok_envc := exec_read_u16le(payload, &pos)
+	if !ok_envc || envc > 256 {
+		for a in argv do delete(a, allocator)
+		delete(argv, allocator)
+		return {}, false
+	}
+
+	envs := make([]string, int(envc), allocator)
+	parsed_envs := 0
+	for i in 0 ..< int(envc) {
+		elen, ok_el := exec_read_u16le(payload, &pos)
+		if !ok_el || pos + int(elen) > len(payload) {
+			for j in 0 ..< parsed_envs do delete(envs[j], allocator)
+			delete(envs, allocator)
+			for a in argv do delete(a, allocator)
+			delete(argv, allocator)
+			return {}, false
+		}
+		envs[i] = strings.clone(string(payload[pos : pos + int(elen)]), allocator)
+		pos += int(elen)
+		parsed_envs += 1
+	}
+
+	req = Exec_Start_Request{
+		use_tty    = (flags & EXEC_FLAG_TTY) != 0,
+		stdin_open = (flags & EXEC_FLAG_STDIN_OPEN) != 0,
+		has_uid    = (flags & EXEC_FLAG_HAS_UID) != 0,
+		has_gid    = (flags & EXEC_FLAG_HAS_GID) != 0,
+		detach     = (flags & EXEC_FLAG_DETACH) != 0,
+		rows       = rows,
+		cols       = cols,
+		uid        = uid,
+		gid        = gid,
+		workdir    = strings.clone(wd_raw, allocator) if len(wd_raw) > 0 else "",
+		argv       = argv,
+		envs       = envs,
+	}
+	return req, true
+}
+
+exec_encode_winch :: proc(buf: ^[dynamic]u8, rows, cols: u16) -> bool {
+	payload: [4]u8
+	endian.put_u16(payload[0:2], .Little, rows)
+	endian.put_u16(payload[2:4], .Little, cols)
+	return exec_encode_frame(buf, .Winch, payload[:])
+}
+
+exec_decode_winch :: proc(payload: []u8) -> (rows, cols: u16, ok: bool) {
+	if len(payload) != 4 {
+		return 0, 0, false
+	}
+	r, _ := endian.get_u16(payload[0:2], .Little)
+	c, _ := endian.get_u16(payload[2:4], .Little)
+	return r, c, true
+}
+
+exec_encode_signal :: proc(buf: ^[dynamic]u8, signo: u32) -> bool {
+	payload: [4]u8
+	endian.put_u32(payload[0:4], .Little, signo)
+	return exec_encode_frame(buf, .Signal, payload[:])
+}
+
+exec_decode_signal :: proc(payload: []u8) -> (signo: u32, ok: bool) {
+	if len(payload) != 4 {
+		return 0, false
+	}
+	v, _ := endian.get_u32(payload[0:4], .Little)
+	return v, true
+}
+
+exec_encode_exit :: proc(buf: ^[dynamic]u8, exit_code: i32) -> bool {
+	payload: [4]u8
+	endian.put_u32(payload[0:4], .Little, u32(exit_code))
+	return exec_encode_frame(buf, .Exit, payload[:])
+}
+
+exec_decode_exit :: proc(payload: []u8) -> (exit_code: i32, ok: bool) {
+	if len(payload) != 4 {
+		return 0, false
+	}
+	v, _ := endian.get_u32(payload[0:4], .Little)
+	return i32(v), true
+}
+
+exec_parser_feed :: proc(p: ^Exec_Frame_Parser, data: []u8) -> (consumed: int, frame: Exec_Frame, status: Exec_Parse_Result) {
+	if len(data) == 0 {
+		return 0, {}, .Need_More
+	}
+	pos := 0
+	if p.hdr_pos < EXEC_HEADER_SIZE {
+		need := EXEC_HEADER_SIZE - p.hdr_pos
+		take := min(need, len(data) - pos)
+		copy(p.hdr[p.hdr_pos : p.hdr_pos + take], data[pos : pos + take])
+		p.hdr_pos += take
+		pos += take
+		if p.hdr_pos < EXEC_HEADER_SIZE {
+			return pos, {}, .Need_More
+		}
+		if p.hdr[0] != EXEC_MAGIC_0 || p.hdr[1] != EXEC_MAGIC_1 {
+			exec_parser_reset(p)
+			return pos, {}, .Protocol_Error
+		}
+		mtype := Exec_Msg_Type(p.hdr[2])
+		if u8(mtype) < u8(Exec_Msg_Type.Start) || u8(mtype) > u8(Exec_Msg_Type.Error) {
+			exec_parser_reset(p)
+			return pos, {}, .Protocol_Error
+		}
+		plen, _ := endian.get_u32(p.hdr[4:8], .Little)
+		if plen > EXEC_MAX_PAYLOAD {
+			exec_parser_reset(p)
+			return pos, {}, .Protocol_Error
+		}
+		p.msg_type = mtype
+		p.flags = p.hdr[3]
+		p.payload_len = plen
+		clear(&p.payload_buf)
+		if plen == 0 {
+			f := Exec_Frame{msg_type = p.msg_type, flags = p.flags, payload = nil}
+			p.hdr_pos = 0
+			return pos, f, .Frame_Ready
+		}
+	}
+
+	rem := int(p.payload_len) - len(p.payload_buf)
+	if rem > 0 && pos < len(data) {
+		take := min(rem, len(data) - pos)
+		append(&p.payload_buf, ..data[pos : pos + take])
+		pos += take
+	}
+	if len(p.payload_buf) == int(p.payload_len) {
+		f := Exec_Frame{
+			msg_type = p.msg_type,
+			flags    = p.flags,
+			payload  = p.payload_buf[:],
+		}
+		p.hdr_pos = 0
+		return pos, f, .Frame_Ready
+	}
+	return pos, {}, .Need_More
+}

@@ -1,0 +1,876 @@
+package dokar
+
+import "core:c"
+import "core:encoding/json"
+import "core:fmt"
+import "core:os"
+import "core:slice"
+import "core:strings"
+import "core:sys/posix"
+import "core:time"
+
+import "vmm"
+
+when ODIN_OS == .Darwin {
+	foreign import libsystem_cstate "system:System.framework"
+
+	@(private = "file")
+	PROC_PIDT_SHORTBSDINFO :: c.int(13)
+	@(private = "file")
+	DARWIN_SZOMB :: u32(5)
+	@(private = "file")
+	DARWIN_PROC_FLAG_INEXIT :: u32(4)
+
+	@(private = "file")
+	Proc_BSD_Short_Info :: struct {
+		pbsi_pid:    u32,
+		pbsi_ppid:   u32,
+		pbsi_pgid:   u32,
+		pbsi_status: u32,
+		pbsi_comm:   [16]u8,
+		pbsi_flags:  u32,
+		pbsi_uid:    u32,
+		pbsi_gid:    u32,
+		pbsi_ruid:   u32,
+		pbsi_rgid:   u32,
+		pbsi_svuid:  u32,
+		pbsi_svgid:  u32,
+		pbsi_rfu:    u32,
+	}
+
+	@(default_calling_convention = "c")
+	foreign libsystem_cstate {
+		arc4random   :: proc() -> u32 ---
+		proc_pidinfo :: proc(pid: c.int, flavor: c.int, arg: u64, buffer: rawptr, buffersize: c.int) -> c.int ---
+	}
+}
+
+Container_Record :: struct {
+	id:           string,
+	name:         string,
+	pid:          i32,
+	image:        string,
+	command:      string,
+	created_unix: i64,
+	finished_unix: i64,
+	mem_mib:      u64,
+	vcpus:        u32,
+	ports:        []string,
+	mounts:       []vmm.Bind_Mount,
+	network_mode: string,
+	read_only:    bool,
+	ephemeral:    bool,
+	detached:     bool,
+	auto_rm:      bool,
+	status:       string,
+	exit_code:    int,
+	log_path:     string,
+	exec_sock_path: string,
+}
+
+Container_State_Handle :: struct {
+	state_path:         string,
+	log_path:           string,
+	exec_sock_path:     string,
+	id:                 string,
+	name:               string,
+	signal_armed:       bool,
+	keep_on_exit:       bool,
+	remove_log_on_exit: bool,
+	active:             bool,
+}
+
+Container_Lookup_Status :: enum {
+	Found,
+	Not_Found,
+	Ambiguous,
+}
+
+Container_Register_Error :: enum {
+	None,
+	Invalid_Name,
+	Duplicate_Name,
+	IO_Error,
+}
+
+PID_Alive_Fn :: #type proc(pid: i32) -> bool
+
+destroy_container_record :: proc(rec: ^Container_Record, allocator := context.allocator) {
+	delete(rec.id, allocator)
+	delete(rec.name, allocator)
+	delete(rec.image, allocator)
+	delete(rec.command, allocator)
+	for p in rec.ports do delete(p, allocator)
+	delete(rec.ports, allocator)
+	destroy_bind_mounts(rec.mounts, allocator)
+	delete(rec.mounts, allocator)
+	delete(rec.network_mode, allocator)
+	delete(rec.status, allocator)
+	delete(rec.log_path, allocator)
+	delete(rec.exec_sock_path, allocator)
+	rec^ = {}
+}
+
+destroy_container_records :: proc(recs: []Container_Record, allocator := context.allocator) {
+	for &r in recs {
+		destroy_container_record(&r, allocator)
+	}
+	delete(recs, allocator)
+}
+
+// Returns <data_dir>/run/containers without creating any directories.
+resolve_containers_dir :: proc(env: Env_Paths, allocator := context.allocator) -> string {
+	data_dir := resolve_data_dir_from_env(env, allocator)
+	defer delete(data_dir, allocator)
+	run_dir := join_dir_file(data_dir, "run", allocator)
+	defer delete(run_dir, allocator)
+	return join_dir_file(run_dir, "containers", allocator)
+}
+
+// Returns <data_dir>/run/logs without creating any directories.
+resolve_logs_dir :: proc(env: Env_Paths, allocator := context.allocator) -> string {
+	data_dir := resolve_data_dir_from_env(env, allocator)
+	defer delete(data_dir, allocator)
+	run_dir := join_dir_file(data_dir, "run", allocator)
+	defer delete(run_dir, allocator)
+	return join_dir_file(run_dir, "logs", allocator)
+}
+
+container_log_path :: proc(logs_dir: string, id: string, allocator := context.allocator) -> string {
+	fname := fmt.aprintf("%s.log", id, allocator = allocator)
+	defer delete(fname, allocator)
+	return join_dir_file(logs_dir, fname, allocator)
+}
+
+// Returns <data_dir>/run/exec without creating any directories.
+resolve_exec_dir :: proc(env: Env_Paths, allocator := context.allocator) -> string {
+	data_dir := resolve_data_dir_from_env(env, allocator)
+	defer delete(data_dir, allocator)
+	run_dir := join_dir_file(data_dir, "run", allocator)
+	defer delete(run_dir, allocator)
+	return join_dir_file(run_dir, "exec", allocator)
+}
+
+container_exec_sock_path :: proc(exec_dir: string, id: string, allocator := context.allocator) -> string {
+	fname := fmt.aprintf("%s.sock", id, allocator = allocator)
+	defer delete(fname, allocator)
+	return join_dir_file(exec_dir, fname, allocator)
+}
+
+// Derives sibling <run_dir>/exec/<id>.sock from <run_dir>/containers.
+exec_sock_path_from_containers_dir :: proc(containers_dir: string, id: string, allocator := context.allocator) -> string {
+	trimmed := trim_trailing_slashes(containers_dir)
+	slash := strings.last_index_byte(trimmed, '/')
+	run_dir := trimmed[:slash] if slash > 0 else trimmed
+	exec_dir := join_dir_file(run_dir, "exec", allocator)
+	defer delete(exec_dir, allocator)
+	return container_exec_sock_path(exec_dir, id, allocator)
+}
+
+// Validates Docker container names: [a-zA-Z0-9][a-zA-Z0-9_.-]*
+is_valid_container_name :: proc(name: string) -> bool {
+	if len(name) == 0 || len(name) > 128 {
+		return false
+	}
+	is_alnum :: proc(b: u8) -> bool {
+		return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+	}
+	if !is_alnum(name[0]) {
+		return false
+	}
+	for i := 1; i < len(name); i += 1 {
+		b := name[i]
+		if !(is_alnum(b) || b == '_' || b == '.' || b == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+generate_container_id :: proc(allocator := context.allocator) -> string {
+	hi: u64
+	lo: u64
+	when ODIN_OS == .Darwin {
+		hi = u64(arc4random())
+		lo = u64(arc4random())
+	} else {
+		hi = u64(time.tick_now()._nsec)
+		lo = u64(posix.getpid()) * 2654435761
+	}
+	mixed := ((hi << 32) | lo) & 0x0000_FFFF_FFFF_FFFF
+	return fmt.aprintf("%012x", mixed, allocator = allocator)
+}
+
+generate_container_name :: proc(id: string, allocator := context.allocator) -> string {
+	n := min(6, len(id))
+	return fmt.aprintf("dokar-%s", id[:n], allocator = allocator)
+}
+
+// Checks whether a host process PID is alive (treating macOS zombies / exiting processes as dead).
+is_pid_alive :: proc(pid: i32) -> bool {
+	if pid <= 0 {
+		return false
+	}
+	rc := posix.kill(posix.pid_t(pid), .NONE)
+	if rc != .OK {
+		err := posix.errno()
+		return err == .EPERM
+	}
+	when ODIN_OS == .Darwin {
+		info: Proc_BSD_Short_Info
+		n := proc_pidinfo(c.int(pid), PROC_PIDT_SHORTBSDINFO, 0, &info, c.int(size_of(info)))
+		if n <= 0 {
+			// On macOS, kill(pid, 0) succeeds for un-reaped zombies while proc_pidinfo returns 0.
+			return posix.errno() == .EPERM
+		}
+		if info.pbsi_status == DARWIN_SZOMB || (info.pbsi_flags & DARWIN_PROC_FLAG_INEXIT) != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+format_port_forwards_for_state :: proc(pfs: []vmm.Port_Forward, allocator := context.allocator) -> []string {
+	if len(pfs) == 0 {
+		return nil
+	}
+	out := make([]string, len(pfs), allocator)
+	for pf, i in pfs {
+		out[i] = fmt.aprintf("127.0.0.1:%d->%d/tcp", pf.host_port, pf.guest_port, allocator = allocator)
+	}
+	return out
+}
+
+format_command_for_state :: proc(
+	has_entrypoint: bool,
+	entrypoint: string,
+	command: []string,
+	allocator := context.allocator,
+) -> string {
+	sb := strings.builder_make(allocator)
+	first := true
+	if has_entrypoint && len(entrypoint) > 0 {
+		strings.write_string(&sb, entrypoint)
+		first = false
+	}
+	for arg in command {
+		if !first {
+			strings.write_byte(&sb, ' ')
+		}
+		strings.write_string(&sb, arg)
+		first = false
+	}
+	if first {
+		strings.write_string(&sb, "/bin/sh")
+	}
+	return strings.to_string(sb)
+}
+
+@(private)
+write_json_escaped_string :: proc(b: ^strings.Builder, s: string) {
+	strings.write_byte(b, '"')
+	for i := 0; i < len(s); i += 1 {
+		ch := s[i]
+		switch ch {
+		case '"':
+			strings.write_string(b, `\"`)
+		case '\\':
+			strings.write_string(b, `\\`)
+		case '\b':
+			strings.write_string(b, `\b`)
+		case '\f':
+			strings.write_string(b, `\f`)
+		case '\n':
+			strings.write_string(b, `\n`)
+		case '\r':
+			strings.write_string(b, `\r`)
+		case '\t':
+			strings.write_string(b, `\t`)
+		case:
+			if ch < 0x20 {
+				fmt.sbprintf(b, "\\u%04x", ch)
+			} else {
+				strings.write_byte(b, ch)
+			}
+		}
+	}
+	strings.write_byte(b, '"')
+}
+
+@(private)
+marshal_container_record_json :: proc(rec: Container_Record, allocator := context.allocator) -> string {
+	eff_vcpus := rec.vcpus if rec.vcpus > 0 else 1
+	eff_status := rec.status if len(rec.status) > 0 else "running"
+	sb := strings.builder_make(allocator)
+	strings.write_string(&sb, "{\n")
+	strings.write_string(&sb, `  "id": `)
+	write_json_escaped_string(&sb, rec.id)
+	strings.write_string(&sb, ",\n  \"name\": ")
+	write_json_escaped_string(&sb, rec.name)
+	fmt.sbprintf(&sb, ",\n  \"pid\": %d,\n  \"image\": ", rec.pid)
+	write_json_escaped_string(&sb, rec.image)
+	strings.write_string(&sb, ",\n  \"command\": ")
+	write_json_escaped_string(&sb, rec.command)
+	fmt.sbprintf(
+		&sb,
+		",\n  \"created_unix\": %d,\n  \"finished_unix\": %d,\n  \"mem_mib\": %d,\n  \"vcpus\": %d,\n  \"ports\": [",
+		rec.created_unix, rec.finished_unix, rec.mem_mib, eff_vcpus,
+	)
+	for p, i in rec.ports {
+		if i > 0 {
+			strings.write_string(&sb, ", ")
+		}
+		write_json_escaped_string(&sb, p)
+	}
+	strings.write_string(&sb, "],\n  \"mounts\": [")
+	for m, i in rec.mounts {
+		if i > 0 {
+			strings.write_string(&sb, ", ")
+		}
+		strings.write_string(&sb, `{"source": `)
+		write_json_escaped_string(&sb, m.host_path)
+		strings.write_string(&sb, `, "destination": `)
+		write_json_escaped_string(&sb, m.guest_path)
+		fmt.sbprintf(&sb, `, "read_only": %s}`, "true" if m.read_only else "false")
+	}
+	strings.write_string(&sb, "],\n  \"network_mode\": ")
+	write_json_escaped_string(&sb, rec.network_mode)
+	fmt.sbprintf(
+		&sb,
+		",\n  \"read_only\": %s,\n  \"ephemeral\": %s,\n  \"detached\": %s,\n  \"auto_rm\": %s,\n  \"status\": ",
+		"true" if rec.read_only else "false",
+		"true" if rec.ephemeral else "false",
+		"true" if rec.detached else "false",
+		"true" if rec.auto_rm else "false",
+	)
+	write_json_escaped_string(&sb, eff_status)
+	fmt.sbprintf(&sb, ",\n  \"exit_code\": %d,\n  \"log_path\": ", rec.exit_code)
+	write_json_escaped_string(&sb, rec.log_path)
+	strings.write_string(&sb, ",\n  \"exec_sock_path\": ")
+	write_json_escaped_string(&sb, rec.exec_sock_path)
+	strings.write_string(&sb, "\n}\n")
+	return strings.to_string(sb)
+}
+
+@(private)
+json_obj_string :: proc(obj: json.Object, key: string, allocator := context.allocator) -> string {
+	val, ok := obj[key]
+	if !ok {
+		return ""
+	}
+	s, is_s := val.(json.String)
+	if !is_s {
+		return ""
+	}
+	return strings.clone(s, allocator)
+}
+
+@(private)
+json_obj_i64 :: proc(obj: json.Object, key: string) -> i64 {
+	val, ok := obj[key]
+	if !ok {
+		return 0
+	}
+	#partial switch v in val {
+	case json.Integer:
+		return i64(v)
+	case json.Float:
+		return i64(v)
+	}
+	return 0
+}
+
+@(private)
+json_obj_bool :: proc(obj: json.Object, key: string) -> bool {
+	val, ok := obj[key]
+	if !ok {
+		return false
+	}
+	b, is_b := val.(json.Boolean)
+	return b if is_b else false
+}
+
+save_container_record :: proc(
+	containers_dir: string,
+	rec: Container_Record,
+	allocator := context.allocator,
+) -> (path: string, ok: bool) {
+	if len(containers_dir) == 0 || len(rec.id) == 0 {
+		return "", false
+	}
+	if !os.is_dir(containers_dir) {
+		if mk_err := os.make_directory_all(containers_dir); mk_err != nil && !os.is_dir(containers_dir) {
+			return "", false
+		}
+	}
+	json_str := marshal_container_record_json(rec, allocator)
+	defer delete(json_str, allocator)
+
+	final_name := fmt.aprintf("%s.json", rec.id, allocator = allocator)
+	defer delete(final_name, allocator)
+	final_path := join_dir_file(containers_dir, final_name, allocator)
+
+	tmp_name := fmt.aprintf(".tmp-%s-%d.json", rec.id, posix.getpid(), allocator = allocator)
+	defer delete(tmp_name, allocator)
+	tmp_path := join_dir_file(containers_dir, tmp_name, allocator)
+	defer delete(tmp_path, allocator)
+
+	if werr := os.write_entire_file(tmp_path, transmute([]u8)json_str); werr != nil {
+		_ = os.remove(tmp_path)
+		delete(final_path, allocator)
+		return "", false
+	}
+	if rerr := os.rename(tmp_path, final_path); rerr != nil {
+		_ = os.remove(tmp_path)
+		delete(final_path, allocator)
+		return "", false
+	}
+	return final_path, true
+}
+
+load_container_record :: proc(path: string, allocator := context.allocator) -> (rec: Container_Record, ok: bool) {
+	data, rerr := os.read_entire_file(path, allocator)
+	if rerr != nil {
+		return {}, false
+	}
+	defer delete(data, allocator)
+
+	val, jerr := json.parse(data, allocator = allocator)
+	if jerr != .None {
+		return {}, false
+	}
+	defer json.destroy_value(val, allocator)
+
+	obj, is_obj := val.(json.Object)
+	if !is_obj {
+		return {}, false
+	}
+
+	rec.id = json_obj_string(obj, "id", allocator)
+	rec.name = json_obj_string(obj, "name", allocator)
+	rec.pid = i32(json_obj_i64(obj, "pid"))
+	rec.image = json_obj_string(obj, "image", allocator)
+	rec.command = json_obj_string(obj, "command", allocator)
+	rec.created_unix = json_obj_i64(obj, "created_unix")
+	rec.finished_unix = json_obj_i64(obj, "finished_unix")
+	rec.mem_mib = u64(max(json_obj_i64(obj, "mem_mib"), 0))
+	vcpus_raw := json_obj_i64(obj, "vcpus")
+	rec.vcpus = u32(vcpus_raw) if vcpus_raw > 0 else 1
+	rec.network_mode = json_obj_string(obj, "network_mode", allocator)
+	rec.read_only = json_obj_bool(obj, "read_only")
+	rec.ephemeral = json_obj_bool(obj, "ephemeral")
+	rec.detached = json_obj_bool(obj, "detached")
+	rec.auto_rm = json_obj_bool(obj, "auto_rm")
+	rec.exit_code = int(json_obj_i64(obj, "exit_code"))
+	rec.log_path = json_obj_string(obj, "log_path", allocator)
+	rec.exec_sock_path = json_obj_string(obj, "exec_sock_path", allocator)
+
+	st := json_obj_string(obj, "status", allocator)
+	if len(st) == 0 {
+		delete(st, allocator)
+		st = strings.clone("running", allocator)
+	}
+	rec.status = st
+
+	if ports_val, has_ports := obj["ports"]; has_ports {
+		if parr, is_arr := ports_val.(json.Array); is_arr && len(parr) > 0 {
+			plist := make([dynamic]string, 0, len(parr), allocator)
+			for elem in parr {
+				if ps, is_s := elem.(json.String); is_s {
+					append(&plist, strings.clone(ps, allocator))
+				}
+			}
+			rec.ports = plist[:]
+		}
+	}
+
+	if mounts_val, has_mounts := obj["mounts"]; has_mounts {
+		if marr, is_arr := mounts_val.(json.Array); is_arr && len(marr) > 0 {
+			mlist := make([dynamic]vmm.Bind_Mount, 0, len(marr), allocator)
+			for elem in marr {
+				if mobj, is_mobj := elem.(json.Object); is_mobj {
+					src := json_obj_string(mobj, "source", allocator)
+					dst := json_obj_string(mobj, "destination", allocator)
+					ro := json_obj_bool(mobj, "read_only")
+					if len(src) > 0 && len(dst) > 0 {
+						append(&mlist, vmm.Bind_Mount{host_path = src, guest_path = dst, read_only = ro})
+					} else {
+						delete(src, allocator)
+						delete(dst, allocator)
+					}
+				}
+			}
+			rec.mounts = mlist[:]
+		}
+	}
+
+	if len(rec.id) == 0 || (rec.status != "exited" && rec.pid <= 0) {
+		destroy_container_record(&rec, allocator)
+		return {}, false
+	}
+	return rec, true
+}
+
+list_live_containers_with :: proc(
+	containers_dir: string,
+	alive_fn: PID_Alive_Fn,
+	allocator := context.allocator,
+) -> []Container_Record {
+	return list_containers_with(containers_dir, false, alive_fn, allocator)
+}
+
+list_live_containers :: proc(containers_dir: string, allocator := context.allocator) -> []Container_Record {
+	return list_live_containers_with(containers_dir, is_pid_alive, allocator)
+}
+
+// Scans containers_dir, prunes stale dead-PID running records and corrupt JSON files,
+// and returns matching records (running only, or running + recorded exited) sorted newest-first.
+// Does NOT create containers_dir if it does not exist.
+list_containers_with :: proc(
+	containers_dir: string,
+	include_exited: bool,
+	alive_fn: PID_Alive_Fn,
+	allocator := context.allocator,
+) -> []Container_Record {
+	if len(containers_dir) == 0 || !os.is_dir(containers_dir) {
+		return nil
+	}
+	entries, derr := os.read_all_directory_by_path(containers_dir, allocator)
+	if derr != nil {
+		return nil
+	}
+	defer os.file_info_slice_delete(entries, allocator)
+
+	out := make([dynamic]Container_Record, 0, len(entries), allocator)
+	for fi in entries {
+		if fi.type == .Directory {
+			continue
+		}
+		if strings.has_prefix(fi.name, ".tmp-") || !strings.has_suffix(fi.name, ".json") {
+			continue
+		}
+		full_path := join_dir_file(containers_dir, fi.name, allocator)
+		rec, lok := load_container_record(full_path, allocator)
+		if !lok {
+			_ = os.remove(full_path)
+			delete(full_path, allocator)
+			continue
+		}
+		if rec.status == "exited" {
+			delete(full_path, allocator)
+			if include_exited {
+				append(&out, rec)
+			} else {
+				destroy_container_record(&rec, allocator)
+			}
+			continue
+		}
+		alive := alive_fn(rec.pid) if alive_fn != nil else is_pid_alive(rec.pid)
+		if !alive {
+			// Process died without recording an exited status (crash / SIGKILL): prune stale state.
+			_ = os.remove(full_path)
+			if rec.auto_rm && len(rec.log_path) > 0 {
+				_ = os.remove(rec.log_path)
+			}
+			if len(rec.exec_sock_path) > 0 {
+				_ = os.remove(rec.exec_sock_path)
+			} else {
+				sp := exec_sock_path_from_containers_dir(containers_dir, rec.id, allocator)
+				_ = os.remove(sp)
+				delete(sp, allocator)
+			}
+			destroy_container_record(&rec, allocator)
+			delete(full_path, allocator)
+			continue
+		}
+		delete(full_path, allocator)
+		append(&out, rec)
+	}
+
+	slice.sort_by(out[:], proc(a, b: Container_Record) -> bool {
+		if a.created_unix != b.created_unix {
+			return a.created_unix > b.created_unix
+		}
+		return a.id > b.id
+	})
+
+	return out[:]
+}
+
+list_all_containers_with :: proc(
+	containers_dir: string,
+	alive_fn: PID_Alive_Fn,
+	allocator := context.allocator,
+) -> []Container_Record {
+	return list_containers_with(containers_dir, true, alive_fn, allocator)
+}
+
+list_all_containers :: proc(containers_dir: string, allocator := context.allocator) -> []Container_Record {
+	return list_all_containers_with(containers_dir, is_pid_alive, allocator)
+}
+
+mark_container_exited :: proc(
+	containers_dir: string,
+	id: string,
+	exit_code: int,
+	finished_unix: i64,
+	allocator := context.allocator,
+) -> bool {
+	fname := fmt.aprintf("%s.json", id, allocator = allocator)
+	defer delete(fname, allocator)
+	fpath := join_dir_file(containers_dir, fname, allocator)
+	defer delete(fpath, allocator)
+
+	rec, ok := load_container_record(fpath, allocator)
+	if !ok {
+		return false
+	}
+	defer destroy_container_record(&rec, allocator)
+
+	delete(rec.status, allocator)
+	rec.status = strings.clone("exited", allocator)
+	rec.pid = 0
+	rec.exit_code = exit_code
+	rec.finished_unix = finished_unix
+
+	saved_path, sok := save_container_record(containers_dir, rec, allocator)
+	if !sok {
+		return false
+	}
+	delete(saved_path, allocator)
+	return true
+}
+
+allocate_container_identity :: proc(
+	containers_dir: string,
+	requested_name: string,
+	allocator := context.allocator,
+) -> (id: string, name: string, err: Container_Register_Error, err_msg: string) {
+	if len(requested_name) > 0 && !is_valid_container_name(requested_name) {
+		return "", "", .Invalid_Name, fmt.aprintf(
+			"invalid container name '%s' (expected [a-zA-Z0-9][a-zA-Z0-9_.-]*)",
+			requested_name,
+			allocator = allocator,
+		)
+	}
+
+	// Prune stale dead-PID records and check for name/id conflicts across running & exited containers.
+	existing := list_all_containers(containers_dir, allocator)
+	defer destroy_container_records(existing, allocator)
+
+	if len(requested_name) > 0 {
+		for r in existing {
+			if r.name == requested_name {
+				if r.status == "exited" {
+					return "", "", .Duplicate_Name, fmt.aprintf(
+						"conflict: container name '%s' is already in use by exited container %s (remove it with 'dokar rm %s')",
+						requested_name, r.id, requested_name,
+						allocator = allocator,
+					)
+				}
+				return "", "", .Duplicate_Name, fmt.aprintf(
+					"conflict: container name '%s' is already in use by running container %s (pid %d)",
+					requested_name, r.id, r.pid,
+					allocator = allocator,
+				)
+			}
+		}
+	}
+
+	for _ in 0 ..< 8 {
+		cand := generate_container_id(allocator)
+		collision := false
+		for r in existing {
+			if r.id == cand {
+				collision = true
+				break
+			}
+		}
+		if !collision {
+			id = cand
+			break
+		}
+		delete(cand, allocator)
+	}
+	if len(id) == 0 {
+		return "", "", .IO_Error, strings.clone("failed to allocate unique container ID", allocator)
+	}
+
+	name = strings.clone(requested_name, allocator) if len(requested_name) > 0 else generate_container_name(id, allocator)
+	return id, name, .None, ""
+}
+
+register_container_state :: proc(
+	containers_dir: string,
+	requested_name: string,
+	pid: i32,
+	image: string,
+	command: string,
+	mem_mib: u64,
+	ports: []string,
+	network_mode: string,
+	read_only: bool,
+	ephemeral: bool,
+	arm_signal := true,
+	allocator := context.allocator,
+	mounts: []vmm.Bind_Mount = nil,
+	vcpus: u32 = 1,
+	detached := false,
+	auto_rm := false,
+	log_path := "",
+	pre_id := "",
+	pre_name := "",
+	exec_sock_path := "",
+) -> (handle: Container_State_Handle, err: Container_Register_Error, err_msg: string) {
+	id: string
+	name: string
+	if len(pre_id) > 0 {
+		id = strings.clone(pre_id, allocator)
+		name = strings.clone(pre_name, allocator) if len(pre_name) > 0 else generate_container_name(id, allocator)
+	} else {
+		alloc_id, alloc_name, alloc_err, alloc_msg := allocate_container_identity(containers_dir, requested_name, allocator)
+		if alloc_err != .None {
+			return {}, alloc_err, alloc_msg
+		}
+		id = alloc_id
+		name = alloc_name
+	}
+
+	eff_vcpus := vcpus if vcpus > 0 else 1
+	rec := Container_Record{
+		id           = id,
+		name         = name,
+		pid          = pid,
+		image        = image,
+		command      = command,
+		created_unix = time.to_unix_seconds(time.now()),
+		mem_mib      = mem_mib,
+		vcpus        = eff_vcpus,
+		ports        = ports,
+		mounts       = mounts,
+		network_mode = network_mode,
+		read_only    = read_only,
+		ephemeral    = ephemeral,
+		detached     = detached,
+		auto_rm      = auto_rm,
+		status       = "running",
+		log_path     = log_path,
+		exec_sock_path = exec_sock_path,
+	}
+
+	state_path, sok := save_container_record(containers_dir, rec, allocator)
+	if !sok {
+		delete(id, allocator)
+		delete(name, allocator)
+		return {}, .IO_Error, fmt.aprintf("failed to write container state under '%s'", containers_dir, allocator = allocator)
+	}
+
+	keep_on_exit := detached && !auto_rm
+	remove_log_on_exit := detached && auto_rm
+	armed := arm_signal && !keep_on_exit
+	if armed {
+		vmm.register_extra_signal_cleanup(state_path)
+	}
+
+	return Container_State_Handle{
+		state_path         = state_path,
+		log_path           = strings.clone(log_path, allocator) if len(log_path) > 0 else "",
+		exec_sock_path     = strings.clone(exec_sock_path, allocator) if len(exec_sock_path) > 0 else "",
+		id                 = id,
+		name               = name,
+		signal_armed       = armed,
+		keep_on_exit       = keep_on_exit,
+		remove_log_on_exit = remove_log_on_exit,
+		active             = true,
+	}, .None, ""
+}
+
+finish_container_state :: proc(handle: ^Container_State_Handle, exit_code: int, allocator := context.allocator) {
+	if !handle.active {
+		return
+	}
+	if handle.signal_armed {
+		vmm.unregister_extra_signal_cleanup()
+		handle.signal_armed = false
+	}
+	if handle.keep_on_exit && len(handle.state_path) > 0 {
+		slash := strings.last_index_byte(handle.state_path, '/')
+		if slash > 0 {
+			cdir := handle.state_path[:slash]
+			_ = mark_container_exited(cdir, handle.id, exit_code, time.to_unix_seconds(time.now()), allocator)
+		}
+	} else {
+		if len(handle.state_path) > 0 {
+			_ = os.remove(handle.state_path)
+		}
+		if handle.remove_log_on_exit && len(handle.log_path) > 0 {
+			_ = os.remove(handle.log_path)
+		}
+	}
+	if len(handle.exec_sock_path) > 0 {
+		_ = os.remove(handle.exec_sock_path)
+	}
+	delete(handle.state_path, allocator)
+	delete(handle.log_path, allocator)
+	delete(handle.exec_sock_path, allocator)
+	delete(handle.id, allocator)
+	delete(handle.name, allocator)
+	handle^ = {}
+}
+
+unregister_container_state :: proc(handle: ^Container_State_Handle, allocator := context.allocator) {
+	if !handle.active {
+		return
+	}
+	if handle.signal_armed {
+		vmm.unregister_extra_signal_cleanup()
+		handle.signal_armed = false
+	}
+	if len(handle.state_path) > 0 {
+		_ = os.remove(handle.state_path)
+		delete(handle.state_path, allocator)
+	}
+	if len(handle.exec_sock_path) > 0 {
+		_ = os.remove(handle.exec_sock_path)
+	}
+	delete(handle.log_path, allocator)
+	delete(handle.exec_sock_path, allocator)
+	delete(handle.id, allocator)
+	delete(handle.name, allocator)
+	handle^ = {}
+}
+
+// Lookup order: exact name -> exact id -> unique id prefix.
+resolve_container_target :: proc(
+	recs: []Container_Record,
+	query: string,
+) -> (idx: int, status: Container_Lookup_Status) {
+	if len(query) == 0 {
+		return -1, .Not_Found
+	}
+	for r, i in recs {
+		if r.name == query {
+			return i, .Found
+		}
+	}
+	for r, i in recs {
+		if r.id == query {
+			return i, .Found
+		}
+	}
+	match_idx := -1
+	matches := 0
+	for r, i in recs {
+		if strings.has_prefix(r.id, query) {
+			match_idx = i
+			matches += 1
+		}
+	}
+	if matches == 1 {
+		return match_idx, .Found
+	}
+	if matches > 1 {
+		return -1, .Ambiguous
+	}
+	return -1, .Not_Found
+}

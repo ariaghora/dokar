@@ -1,0 +1,584 @@
+package net
+
+import "core:c"
+import "core:sys/posix"
+import "core:time"
+
+FRAME_BUF_SIZE    :: 2048
+RX_RING_CAP       :: 256
+RX_RING_MASK      :: RX_RING_CAP - 1
+MAX_UDP_FLOWS     :: 128
+MAX_ICMP_FLOWS    :: 32
+MAX_TCP_FLOWS     :: 128
+MAX_PORT_FORWARDS :: 32
+TCP_TX_BUF_SIZE   :: 4096
+MAX_POLL_FDS      :: MAX_UDP_FLOWS + MAX_ICMP_FLOWS + MAX_TCP_FLOWS + MAX_PORT_FORWARDS
+
+// Pre-allocated fixed 2 KiB packet buffer ring pool (zero heap allocs on TX/RX).
+RX_Ring :: struct {
+	frames: [RX_RING_CAP][FRAME_BUF_SIZE]u8,
+	lens:   [RX_RING_CAP]u16,
+	head:   u32,
+	tail:   u32,
+}
+
+@(private)
+Poll_Kind :: enum u8 {
+	UDP,
+	ICMP,
+	TCP,
+	Port_Forward,
+}
+
+@(private)
+Poll_Meta :: struct {
+	kind: Poll_Kind,
+	slot: u16,
+}
+
+Stack_Config :: struct {
+	gateway_ip:        [4]u8,
+	guest_ip:          [4]u8,
+	dns_ip:            [4]u8,
+	netmask:           [4]u8,
+	gateway_mac:       [6]u8,
+	guest_mac:         [6]u8,
+	upstream_dns_ip:   [4]u8,
+	upstream_dns_port: u16,
+}
+
+Stack_Stats :: struct {
+	tx_frames:         u64,
+	rx_frames:         u64,
+	rx_dropped:        u64,
+	malformed_dropped: u64,
+	arp_replies:       u64,
+	dhcp_replies:      u64,
+	icmp_replies:      u64,
+	udp_tx:            u64,
+	udp_rx:            u64,
+	tcp_tx:            u64,
+	tcp_rx:            u64,
+	tcp_resets:        u64,
+	port_fwd_accepts:  u64,
+}
+
+Stack :: struct {
+	gateway_ip:        [4]u8,
+	guest_ip:          [4]u8,
+	dns_ip:            [4]u8,
+	netmask:           [4]u8,
+	gateway_mac:       [6]u8,
+	guest_mac:         [6]u8,
+	upstream_dns_ip:   [4]u8,
+	upstream_dns_port: u16,
+	ip_id_counter:     u16,
+	tcp_isn_counter:   u32,
+	pf_port_counter:   u16,
+
+	// Pre-allocated flat SoA NAT tables & packet ring pool
+	rx_ring:       RX_Ring,
+	udp_flows:     #soa[MAX_UDP_FLOWS]UDP_Flow,
+	icmp_flows:    #soa[MAX_ICMP_FLOWS]ICMP_Flow,
+	tcp_flows:     #soa[MAX_TCP_FLOWS]TCP_Flow,
+	port_forwards: #soa[MAX_PORT_FORWARDS]Port_Forward,
+
+	// Inline poll arrays -> zero heap allocations in stack_poll()
+	poll_fds:  [MAX_POLL_FDS]posix.pollfd,
+	poll_meta: [MAX_POLL_FDS]Poll_Meta,
+
+	stats: Stack_Stats,
+}
+
+@(private)
+rx_ring_count :: #force_inline proc(r: ^RX_Ring) -> int {
+	return int(r.tail - r.head)
+}
+
+@(private)
+rx_ring_free :: #force_inline proc(r: ^RX_Ring) -> int {
+	return RX_RING_CAP - rx_ring_count(r)
+}
+
+@(private)
+rx_ring_alloc :: proc(r: ^RX_Ring) -> ([]u8, bool) {
+	if rx_ring_free(r) == 0 {
+		return nil, false
+	}
+	idx := r.tail & RX_RING_MASK
+	return r.frames[idx][:], true
+}
+
+@(private)
+rx_ring_commit :: proc(r: ^RX_Ring, length: u16) {
+	idx := r.tail & RX_RING_MASK
+	r.lens[idx] = length
+	r.tail += 1
+}
+
+@(private)
+next_ip_id :: #force_inline proc(s: ^Stack) -> u16 {
+	s.ip_id_counter += 1
+	return s.ip_id_counter
+}
+
+@(private)
+monotonic_ns :: #force_inline proc() -> i64 {
+	return time.tick_now()._nsec
+}
+
+@(private)
+set_nonblocking :: proc(fd: posix.FD) {
+	flags := posix.fcntl(fd, .GETFL)
+	if flags >= 0 {
+		_ = posix.fcntl(fd, .SETFL, flags | posix.O_NONBLOCK)
+	}
+}
+
+@(private)
+set_tcp_socket_opts :: proc(fd: posix.FD) {
+	one: c.int = 1
+	_ = posix.setsockopt(fd, c.int(posix.Protocol.TCP), posix.Sock_Option(posix.TCP_NODELAY), &one, size_of(one))
+	when ODIN_OS == .Darwin {
+		SO_NOSIGPIPE :: posix.Sock_Option(0x1022)
+		_ = posix.setsockopt(fd, posix.SOL_SOCKET, SO_NOSIGPIPE, &one, size_of(one))
+	}
+}
+
+@(private)
+make_sockaddr_in :: proc(ip: [4]u8, port: u16) -> posix.sockaddr_in {
+	sa: posix.sockaddr_in
+	when ODIN_OS == .Darwin {
+		sa.sin_len = size_of(posix.sockaddr_in)
+	}
+	sa.sin_family = .INET
+	sa.sin_port = posix.in_port_t(port)
+	raw_ip := (u32(ip[0]) << 24) | (u32(ip[1]) << 16) | (u32(ip[2]) << 8) | u32(ip[3])
+	sa.sin_addr.s_addr = posix.in_addr_t(raw_ip)
+	return sa
+}
+
+@(private)
+parse_ipv4_ascii :: proc(s: []u8) -> (ip: [4]u8, ok: bool) {
+	octet_idx := 0
+	val: u32 = 0
+	digits := 0
+	for ch in s {
+		if ch >= '0' && ch <= '9' {
+			val = val * 10 + u32(ch - '0')
+			if val > 255 {
+				return {}, false
+			}
+			digits += 1
+		} else if ch == '.' {
+			if digits == 0 || octet_idx >= 3 {
+				return {}, false
+			}
+			ip[octet_idx] = u8(val)
+			octet_idx += 1
+			val = 0
+			digits = 0
+		} else if ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' || ch == '#' {
+			break
+		} else {
+			return {}, false
+		}
+	}
+	if digits == 0 || octet_idx != 3 {
+		return {}, false
+	}
+	ip[3] = u8(val)
+	return ip, true
+}
+
+// Reads /etc/resolv.conf into a stack buffer (zero heap allocations) to discover
+// the host's first IPv4 nameserver; falls back to 1.1.1.1.
+@(private)
+detect_upstream_dns :: proc() -> [4]u8 {
+	fallback := [4]u8{1, 1, 1, 1}
+	fd := posix.open("/etc/resolv.conf", {})
+	if fd < 0 {
+		return fallback
+	}
+	defer posix.close(fd)
+
+	buf: [4096]u8
+	n := posix.read(fd, &buf[0], len(buf))
+	if n <= 0 {
+		return fallback
+	}
+	data := buf[:n]
+	prefix := "nameserver"
+	i := 0
+	for i < len(data) {
+		line_start := i
+		for i < len(data) && data[i] != '\n' {
+			i += 1
+		}
+		line := data[line_start:i]
+		if i < len(data) {
+			i += 1
+		}
+		// Skip leading whitespace
+		p := 0
+		for p < len(line) && (line[p] == ' ' || line[p] == '\t') {
+			p += 1
+		}
+		if p + len(prefix) >= len(line) {
+			continue
+		}
+		match := true
+		for k in 0 ..< len(prefix) {
+			if line[p + k] != prefix[k] {
+				match = false
+				break
+			}
+		}
+		if !match {
+			continue
+		}
+		p += len(prefix)
+		if line[p] != ' ' && line[p] != '\t' {
+			continue
+		}
+		for p < len(line) && (line[p] == ' ' || line[p] == '\t') {
+			p += 1
+		}
+		if ip, ok := parse_ipv4_ascii(line[p:]); ok && ip != {0, 0, 0, 0} {
+			return ip
+		}
+	}
+	return fallback
+}
+
+stack_init :: proc(s: ^Stack, cfg: Stack_Config = {}) {
+	s^ = {}
+	s.gateway_ip = cfg.gateway_ip if cfg.gateway_ip != {} else DEFAULT_GATEWAY_IP
+	s.guest_ip = cfg.guest_ip if cfg.guest_ip != {} else DEFAULT_GUEST_IP
+	s.dns_ip = cfg.dns_ip if cfg.dns_ip != {} else DEFAULT_DNS_IP
+	s.netmask = cfg.netmask if cfg.netmask != {} else DEFAULT_NETMASK
+	s.gateway_mac = cfg.gateway_mac if cfg.gateway_mac != {} else DEFAULT_GATEWAY_MAC
+	s.guest_mac = cfg.guest_mac if cfg.guest_mac != {} else DEFAULT_GUEST_MAC
+	s.upstream_dns_ip = cfg.upstream_dns_ip if cfg.upstream_dns_ip != {} else detect_upstream_dns()
+	s.upstream_dns_port = cfg.upstream_dns_port if cfg.upstream_dns_port != 0 else 53
+	s.tcp_isn_counter = 0x4100_0000
+	s.pf_port_counter = 49152
+
+	for i in 0 ..< MAX_UDP_FLOWS {
+		s.udp_flows.fd[i] = -1
+	}
+	for i in 0 ..< MAX_ICMP_FLOWS {
+		s.icmp_flows.fd[i] = -1
+	}
+	for i in 0 ..< MAX_TCP_FLOWS {
+		s.tcp_flows.fd[i] = -1
+	}
+	for i in 0 ..< MAX_PORT_FORWARDS {
+		s.port_forwards.listen_fd[i] = -1
+	}
+}
+
+stack_destroy :: proc(s: ^Stack) {
+	for i in 0 ..< MAX_UDP_FLOWS {
+		udp_close_slot(s, i)
+	}
+	for i in 0 ..< MAX_ICMP_FLOWS {
+		icmp_close_slot(s, i)
+	}
+	for i in 0 ..< MAX_TCP_FLOWS {
+		tcp_close_slot(s, i)
+	}
+	for i in 0 ..< MAX_PORT_FORWARDS {
+		if s.port_forwards.active[i] {
+			if s.port_forwards.listen_fd[i] >= 0 {
+				posix.close(s.port_forwards.listen_fd[i])
+			}
+			s.port_forwards.active[i] = false
+			s.port_forwards.listen_fd[i] = -1
+		}
+	}
+}
+
+// Binds a non-blocking TCP listener on bind_ip:host_port (pass host_port=0 for an
+// ephemeral port) and forwards accepted connections to guest_ip:guest_port.
+stack_add_port_forward :: proc(
+	s: ^Stack,
+	host_port: u16,
+	guest_port: u16,
+	bind_ip := [4]u8{127, 0, 0, 1},
+) -> (bound_port: u16, ok: bool) {
+	slot := -1
+	for i in 0 ..< MAX_PORT_FORWARDS {
+		if !s.port_forwards.active[i] {
+			slot = i
+			break
+		}
+	}
+	if slot < 0 || guest_port == 0 {
+		return 0, false
+	}
+
+	fd := posix.socket(.INET, .STREAM, .TCP)
+	if fd < 0 {
+		return 0, false
+	}
+	one: c.int = 1
+	_ = posix.setsockopt(fd, posix.SOL_SOCKET, .REUSEADDR, &one, size_of(one))
+	set_nonblocking(fd)
+
+	sa := make_sockaddr_in(bind_ip, host_port)
+	if posix.bind(fd, (^posix.sockaddr)(&sa), size_of(sa)) != .OK {
+		posix.close(fd)
+		return 0, false
+	}
+	if posix.listen(fd, 16) != .OK {
+		posix.close(fd)
+		return 0, false
+	}
+
+	bound: posix.sockaddr_in
+	blen := posix.socklen_t(size_of(bound))
+	if posix.getsockname(fd, (^posix.sockaddr)(&bound), &blen) != .OK {
+		posix.close(fd)
+		return 0, false
+	}
+	actual_port := u16(bound.sin_port)
+
+	s.port_forwards.active[slot] = true
+	s.port_forwards.listen_fd[slot] = fd
+	s.port_forwards.host_port[slot] = actual_port
+	s.port_forwards.guest_port[slot] = guest_port
+	return actual_port, true
+}
+
+@(private)
+handle_arp :: proc(s: ^Stack, data: []u8) {
+	arp, ok := parse_arp(data)
+	if !ok {
+		s.stats.malformed_dropped += 1
+		return
+	}
+	if arp.htype != 1 || arp.ptype != ETH_TYPE_IPV4 || arp.hlen != 6 || arp.plen != 4 {
+		return
+	}
+	if (arp.sha[0] & 1) == 0 && arp.sha != {} {
+		s.guest_mac = arp.sha
+	}
+	if arp.oper != ARP_OP_REQUEST {
+		return
+	}
+	if arp.tpa != s.gateway_ip && arp.tpa != s.dns_ip {
+		return
+	}
+
+	slot_buf, slot_ok := rx_ring_alloc(&s.rx_ring)
+	if !slot_ok {
+		s.stats.rx_dropped += 1
+		return
+	}
+	n := build_arp_frame(
+		slot_buf,
+		arp.sha,
+		s.gateway_mac,
+		ARP_OP_REPLY,
+		s.gateway_mac,
+		arp.tpa,
+		arp.sha,
+		arp.spa,
+	)
+	if n > 0 {
+		rx_ring_commit(&s.rx_ring, u16(n))
+		s.stats.rx_frames += 1
+		s.stats.arp_replies += 1
+	}
+}
+
+// Ingests a raw Ethernet frame transmitted by the guest (zero heap allocations).
+// Immediate replies (ARP, DHCP, gateway ICMP, TCP ACK/SYN-ACK) are queued in rx_ring.
+stack_push_tx_frame :: proc(s: ^Stack, eth_frame: []u8) {
+	s.stats.tx_frames += 1
+	eth, payload, ok := parse_eth(eth_frame)
+	if !ok {
+		s.stats.malformed_dropped += 1
+		return
+	}
+	// Learn unicast guest MAC from incoming frames
+	if (eth.src_mac[0] & 1) == 0 && eth.src_mac != {} {
+		s.guest_mac = eth.src_mac
+	}
+
+	switch eth.ethertype {
+	case ETH_TYPE_ARP:
+		handle_arp(s, payload)
+	case ETH_TYPE_IPV4:
+		ip_hdr, ip_pay, iok := parse_ipv4(payload)
+		if !iok {
+			s.stats.malformed_dropped += 1
+			return
+		}
+		switch ip_hdr.proto {
+		case IP_PROTO_ICMP:
+			handle_icmp(s, ip_hdr, ip_pay)
+		case IP_PROTO_UDP:
+			handle_udp(s, ip_hdr, ip_pay)
+		case IP_PROTO_TCP:
+			handle_tcp(s, ip_hdr, ip_pay)
+		}
+	}
+}
+
+@(private)
+stack_fill_poll_fds :: proc(s: ^Stack, out_fds: []posix.pollfd, fill_meta: bool) -> int {
+	nfds := 0
+	cap_fds := len(out_fds)
+	has_rx_room := rx_ring_free(&s.rx_ring) >= 2
+
+	for i in 0 ..< MAX_PORT_FORWARDS {
+		if nfds >= cap_fds {
+			return nfds
+		}
+		if s.port_forwards.active[i] && s.port_forwards.listen_fd[i] >= 0 && has_rx_room {
+			out_fds[nfds] = posix.pollfd{fd = s.port_forwards.listen_fd[i], events = {.IN}}
+			if fill_meta {
+				s.poll_meta[nfds] = Poll_Meta{kind = .Port_Forward, slot = u16(i)}
+			}
+			nfds += 1
+		}
+	}
+
+	for i in 0 ..< MAX_UDP_FLOWS {
+		if nfds >= cap_fds {
+			return nfds
+		}
+		if s.udp_flows.active[i] && s.udp_flows.fd[i] >= 0 && has_rx_room {
+			out_fds[nfds] = posix.pollfd{fd = s.udp_flows.fd[i], events = {.IN}}
+			if fill_meta {
+				s.poll_meta[nfds] = Poll_Meta{kind = .UDP, slot = u16(i)}
+			}
+			nfds += 1
+		}
+	}
+
+	for i in 0 ..< MAX_ICMP_FLOWS {
+		if nfds >= cap_fds {
+			return nfds
+		}
+		if s.icmp_flows.active[i] && s.icmp_flows.fd[i] >= 0 && has_rx_room {
+			out_fds[nfds] = posix.pollfd{fd = s.icmp_flows.fd[i], events = {.IN}}
+			if fill_meta {
+				s.poll_meta[nfds] = Poll_Meta{kind = .ICMP, slot = u16(i)}
+			}
+			nfds += 1
+		}
+	}
+
+	for i in 0 ..< MAX_TCP_FLOWS {
+		if nfds >= cap_fds {
+			return nfds
+		}
+		st := s.tcp_flows.state[i]
+		if st == .Closed || s.tcp_flows.fd[i] < 0 {
+			continue
+		}
+		ev: posix.Poll_Event = {}
+		if st == .Connecting {
+			ev |= {.OUT}
+		} else {
+			if tcp_tx_used(s, i) > 0 {
+				ev |= {.OUT}
+			}
+			if (st == .Established || st == .Close_Wait) && has_rx_room {
+				in_flight := s.tcp_flows.snd_nxt[i] - s.tcp_flows.snd_una[i]
+				if in_flight < s.tcp_flows.snd_wnd[i] {
+					ev |= {.IN}
+				}
+			}
+		}
+		if ev != {} {
+			out_fds[nfds] = posix.pollfd{fd = s.tcp_flows.fd[i], events = ev}
+			if fill_meta {
+				s.poll_meta[nfds] = Poll_Meta{kind = .TCP, slot = u16(i)}
+			}
+			nfds += 1
+		}
+	}
+
+	return nfds
+}
+
+// Copies the currently active pollfd descriptors into out so an external poll
+// thread can block in posix.poll() without holding the device mutex.
+stack_collect_poll_fds :: proc(s: ^Stack, out: []posix.pollfd) -> int {
+	return stack_fill_poll_fds(s, out, false)
+}
+
+// Polls all active host sockets (UDP, ICMP, TCP, port-forward listeners) with a
+// single poll() syscall and emits ready inbound frames into rx_ring. Zero heap allocs.
+stack_poll :: proc(s: ^Stack, timeout_ms: i32) -> int {
+	nfds := stack_fill_poll_fds(s, s.poll_fds[:], true)
+
+	if nfds == 0 {
+		return 0
+	}
+
+	ready := posix.poll(&s.poll_fds[0], posix.nfds_t(nfds), c.int(timeout_ms))
+	now_ns := monotonic_ns()
+	emitted := 0
+
+	if ready > 0 {
+		for idx in 0 ..< nfds {
+			rev := s.poll_fds[idx].revents
+			if rev == {} {
+				continue
+			}
+			meta := s.poll_meta[idx]
+			switch meta.kind {
+			case .Port_Forward:
+				emitted += port_forward_accept(s, int(meta.slot), now_ns)
+			case .UDP:
+				emitted += udp_poll_ready(s, int(meta.slot), now_ns)
+			case .ICMP:
+				emitted += icmp_poll_ready(s, int(meta.slot), now_ns)
+			case .TCP:
+				emitted += tcp_poll_event(s, int(meta.slot), rev, now_ns)
+			}
+		}
+	}
+
+	udp_expire_idle(s, now_ns)
+	icmp_expire_idle(s, now_ns)
+	tcp_expire_idle(s, now_ns)
+	return emitted
+}
+
+stack_rx_pending :: proc(s: ^Stack) -> int {
+	return rx_ring_count(&s.rx_ring)
+}
+
+// Returns a zero-copy slice of the next queued RX frame without removing it.
+stack_peek_rx_frame :: proc(s: ^Stack) -> ([]u8, bool) {
+	if rx_ring_count(&s.rx_ring) == 0 {
+		return nil, false
+	}
+	idx := s.rx_ring.head & RX_RING_MASK
+	return s.rx_ring.frames[idx][:s.rx_ring.lens[idx]], true
+}
+
+// Advances the RX ring consumer head after stack_peek_rx_frame().
+stack_consume_rx_frame :: proc(s: ^Stack) {
+	if rx_ring_count(&s.rx_ring) > 0 {
+		s.rx_ring.head += 1
+	}
+}
+
+// Copies the next queued RX frame into out and advances the RX ring.
+stack_pop_rx_frame :: proc(s: ^Stack, out: []u8) -> (int, bool) {
+	frame, ok := stack_peek_rx_frame(s)
+	if !ok {
+		return 0, false
+	}
+	n := min(len(frame), len(out))
+	copy(out[:n], frame[:n])
+	stack_consume_rx_frame(s)
+	return n, true
+}

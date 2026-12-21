@@ -1,0 +1,730 @@
+#!/bin/sh
+set -eu
+
+# Out-of-tree installer/uninstaller for dokar.
+# Builds dokar, signs it with Hypervisor.framework entitlements, cross-compiles
+# the static ARM64 Linux /init binary, packs initramfs.cpio, and fetches the
+# Alpine ARM64 guest kernel — without creating or modifying any files inside
+# the repository directory.
+
+SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+REPO_ROOT="$(CDPATH= cd -- "${SCRIPT_DIR}/.." && pwd)"
+
+strip_trailing_slashes() {
+    p="$1"
+    while [ "${#p}" -gt 1 ] && [ "${p%/}" != "${p}" ]; do
+        p="${p%/}"
+    done
+    printf '%s' "${p}"
+}
+
+print_help() {
+    cat <<'EOF'
+Usage: scripts/install.sh [options]
+
+Build and install Dokar out-of-tree without writing into the repository.
+By default, builds a self-contained Dokar.app bundle (GUI + signed dokar CLI +
+guest runtime: kernel Image + initramfs.cpio + modules) in ${APP_DIR} and
+symlinks ${BIN_DIR}/dokar into the bundle. Container images pull on demand via
+OCI (`dokar run alpine` / `dokar pull`).
+
+Options:
+  --bin-dir <dir>    Install directory for the dokar CLI symlink/binary
+                     (default: ${DOKAR_BIN_DIR:-$HOME/.local/bin})
+  --data-dir <dir>   Runtime data directory ($DOKAR_HOME); also stores guest
+                     assets in --cli-only mode
+                     (default: ${DOKAR_HOME:-${XDG_DATA_HOME:-$HOME/.local/share}/dokar})
+  --skip-kernel      Skip downloading the Alpine ARM64 Linux kernel Image
+  --force-kernel     Re-download the guest kernel even if already cached
+  --with-alpine      Also fetch & build optional local alpine.img ext2 rootfs (~64 MiB)
+  --skip-rootfs      Skip building optional alpine.img (default; images pull via OCI)
+  --force-rootfs     Rebuild optional local alpine.img (implies --with-alpine)
+  --docker-shim      Install a ${BIN_DIR}/docker -> dokar drop-in symlink
+                     (refuses to overwrite a non-dokar docker unless --force)
+  --force, --force-docker-shim
+                     Overwrite an existing docker binary/symlink when installing --docker-shim
+  --uninstall-docker-shim Remove ${BIN_DIR}/docker only if it is a dokar-managed symlink
+  --app              Build and bundle self-contained Dokar.app in ${APP_DIR} (default)
+  --cli-only         Install standalone dokar CLI + guest assets in ${DATA_DIR}
+                     without building Dokar.app (useful for headless/CI setups)
+  --app-dir <dir>    Install directory for Dokar.app
+                     (default: ${DOKAR_APP_DIR:-$HOME/Applications})
+  --uninstall-app    Remove installed ${APP_DIR}/Dokar.app
+  --uninstall        Remove installed dokar binary and dokar-managed data files
+  -h, --help         Show this help message
+EOF
+}
+
+# Defaults (overridable via env vars or CLI flags)
+BIN_DIR="${DOKAR_BIN_DIR:-${HOME}/.local/bin}"
+APP_DIR="${DOKAR_APP_DIR:-${HOME}/Applications}"
+if [ -n "${DOKAR_HOME:-}" ]; then
+    DATA_DIR="${DOKAR_HOME}"
+elif [ -n "${XDG_DATA_HOME:-}" ]; then
+    DATA_DIR="$(strip_trailing_slashes "${XDG_DATA_HOME}")/dokar"
+else
+    DATA_DIR="${HOME}/.local/share/dokar"
+fi
+
+SKIP_KERNEL=0
+FORCE_KERNEL=0
+WITH_ALPINE=0
+FORCE_ROOTFS=0
+DOCKER_SHIM=0
+FORCE_DOCKER_SHIM=0
+UNINSTALL_DOCKER_SHIM=0
+BUILD_APP=1
+UNINSTALL_APP=0
+UNINSTALL=0
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --bin-dir)
+            if [ "$#" -lt 2 ]; then
+                echo "error: --bin-dir requires a directory path" >&2
+                exit 2
+            fi
+            BIN_DIR="$2"
+            shift 2
+            ;;
+        --bin-dir=*)
+            BIN_DIR="${1#--bin-dir=}"
+            shift
+            ;;
+        --data-dir)
+            if [ "$#" -lt 2 ]; then
+                echo "error: --data-dir requires a directory path" >&2
+                exit 2
+            fi
+            DATA_DIR="$2"
+            shift 2
+            ;;
+        --data-dir=*)
+            DATA_DIR="${1#--data-dir=}"
+            shift
+            ;;
+        --skip-kernel)
+            SKIP_KERNEL=1
+            shift
+            ;;
+        --force-kernel)
+            FORCE_KERNEL=1
+            shift
+            ;;
+        --with-alpine)
+            WITH_ALPINE=1
+            shift
+            ;;
+        --skip-rootfs)
+            WITH_ALPINE=0
+            shift
+            ;;
+        --force-rootfs)
+            WITH_ALPINE=1
+            FORCE_ROOTFS=1
+            shift
+            ;;
+        --docker-shim)
+            DOCKER_SHIM=1
+            shift
+            ;;
+        --force)
+            FORCE_DOCKER_SHIM=1
+            shift
+            ;;
+        --force-docker-shim)
+            DOCKER_SHIM=1
+            FORCE_DOCKER_SHIM=1
+            shift
+            ;;
+        --uninstall-docker-shim)
+            UNINSTALL_DOCKER_SHIM=1
+            shift
+            ;;
+        --app)
+            BUILD_APP=1
+            shift
+            ;;
+        --cli-only)
+            BUILD_APP=0
+            shift
+            ;;
+        --app-dir)
+            if [ "$#" -lt 2 ]; then
+                echo "error: --app-dir requires a directory path" >&2
+                exit 2
+            fi
+            APP_DIR="$2"
+            shift 2
+            ;;
+        --app-dir=*)
+            APP_DIR="${1#--app-dir=}"
+            shift
+            ;;
+        --uninstall-app)
+            UNINSTALL_APP=1
+            shift
+            ;;
+        --uninstall)
+            UNINSTALL=1
+            shift
+            ;;
+        -h|--help)
+            print_help
+            exit 0
+            ;;
+        *)
+            echo "error: unknown option '$1'" >&2
+            echo "Run '$0 --help' for usage." >&2
+            exit 2
+            ;;
+    esac
+done
+
+if [ -z "${BIN_DIR}" ]; then
+    echo "error: --bin-dir cannot be empty" >&2
+    exit 2
+fi
+if [ -z "${DATA_DIR}" ]; then
+    echo "error: --data-dir cannot be empty" >&2
+    exit 2
+fi
+
+BIN_DIR="$(strip_trailing_slashes "${BIN_DIR}")"
+DATA_DIR="$(strip_trailing_slashes "${DATA_DIR}")"
+APP_DIR="$(strip_trailing_slashes "${APP_DIR}")"
+
+is_dokar_docker_shim() {
+    shim_path="$1"
+    if [ ! -L "${shim_path}" ]; then
+        return 1
+    fi
+    target="$(readlink "${shim_path}")"
+    case "${target}" in
+        dokar|./dokar|"${BIN_DIR}/dokar"|*/Dokar.app/Contents/Helpers/dokar|*/Dokar.app/Contents/MacOS/dokar)
+            return 0
+            ;;
+    esac
+    return 1
+}
+
+# -----------------------------------------------------------------------------
+# Uninstall docker shim only (no build tools required)
+# -----------------------------------------------------------------------------
+if [ "${UNINSTALL_DOCKER_SHIM}" -eq 1 ] && [ "${UNINSTALL}" -eq 0 ]; then
+    shim_path="${BIN_DIR}/docker"
+    if [ ! -e "${shim_path}" ] && [ ! -L "${shim_path}" ]; then
+        echo "No docker shim installed at ${shim_path}."
+        exit 0
+    fi
+    if is_dokar_docker_shim "${shim_path}"; then
+        rm -f "${shim_path}"
+        echo "Removed dokar docker shim: ${shim_path}"
+        exit 0
+    fi
+    echo "error: refusing to remove '${shim_path}' because it is not a dokar-managed symlink" >&2
+    exit 1
+fi
+
+# -----------------------------------------------------------------------------
+# Uninstall Dokar.app only (no build tools required)
+# -----------------------------------------------------------------------------
+if [ "${UNINSTALL_APP}" -eq 1 ] && [ "${UNINSTALL}" -eq 0 ]; then
+    app_path="${APP_DIR}/Dokar.app"
+    removed_any=0
+    if [ -e "${app_path}" ]; then
+        rm -rf "${app_path}"
+        echo "Removed: ${app_path}"
+        removed_any=1
+    fi
+    if [ -L "${BIN_DIR}/dokar" ]; then
+        cli_target="$(readlink "${BIN_DIR}/dokar")"
+        case "${cli_target}" in
+            "${app_path}/Contents/Helpers/dokar"|*/Dokar.app/Contents/Helpers/dokar)
+                rm -f "${BIN_DIR}/dokar"
+                echo "Removed bundle CLI symlink: ${BIN_DIR}/dokar"
+                removed_any=1
+                ;;
+        esac
+    fi
+    if [ "${removed_any}" -eq 0 ]; then
+        echo "No Dokar.app installed at ${app_path}."
+    fi
+    exit 0
+fi
+
+# -----------------------------------------------------------------------------
+# Uninstall mode (no build tools required)
+# -----------------------------------------------------------------------------
+if [ "${UNINSTALL}" -eq 1 ]; then
+    removed=0
+
+    if [ -e "${APP_DIR}/Dokar.app" ]; then
+        rm -rf "${APP_DIR}/Dokar.app"
+        echo "Removed: ${APP_DIR}/Dokar.app"
+        removed=1
+    fi
+
+    if is_dokar_docker_shim "${BIN_DIR}/docker"; then
+        rm -f "${BIN_DIR}/docker"
+        echo "Removed dokar docker shim: ${BIN_DIR}/docker"
+        removed=1
+    fi
+
+    if [ -e "${BIN_DIR}/dokar" ] || [ -L "${BIN_DIR}/dokar" ]; then
+        rm -f "${BIN_DIR}/dokar"
+        echo "Removed: ${BIN_DIR}/dokar"
+        removed=1
+    fi
+
+    for managed in Image initramfs.cpio kernel.version alpine.img rootfs.version; do
+        target="${DATA_DIR}/${managed}"
+        if [ -e "${target}" ] || [ -L "${target}" ]; then
+            rm -f "${target}"
+            echo "Removed: ${target}"
+            removed=1
+        fi
+    done
+
+    if [ -d "${DATA_DIR}/modules" ]; then
+        rm -rf "${DATA_DIR}/modules"
+        echo "Removed: ${DATA_DIR}/modules"
+        removed=1
+    fi
+
+    if [ -d "${DATA_DIR}/run" ]; then
+        rm -rf "${DATA_DIR}/run"
+        echo "Removed: ${DATA_DIR}/run"
+        removed=1
+    fi
+
+    if [ -d "${DATA_DIR}" ]; then
+        if rmdir "${DATA_DIR}" 2>/dev/null; then
+            echo "Removed empty directory: ${DATA_DIR}"
+            removed=1
+        fi
+    fi
+
+    if [ "${removed}" -eq 0 ]; then
+        echo "Nothing to uninstall in ${BIN_DIR} or ${DATA_DIR}."
+    else
+        echo "Uninstall complete."
+    fi
+    exit 0
+fi
+
+# -----------------------------------------------------------------------------
+# Up-front docker-shim safety check (fail fast before building)
+# -----------------------------------------------------------------------------
+if [ "${DOCKER_SHIM}" -eq 1 ]; then
+    shim_path="${BIN_DIR}/docker"
+    if [ -e "${shim_path}" ] || [ -L "${shim_path}" ]; then
+        if ! is_dokar_docker_shim "${shim_path}" && [ "${FORCE_DOCKER_SHIM}" -eq 0 ]; then
+            echo "error: '${shim_path}' already exists and is not managed by dokar" >&2
+            echo "  hint: pass '--force' (or '--force-docker-shim') to replace it, or omit '--docker-shim'" >&2
+            exit 1
+        fi
+    fi
+fi
+
+# -----------------------------------------------------------------------------
+# Up-front tool checks
+# -----------------------------------------------------------------------------
+missing=0
+
+check_tool() {
+    tool="$1"
+    hint="$2"
+    if ! command -v "${tool}" >/dev/null 2>&1; then
+        echo "error: required tool '${tool}' not found in PATH (${hint})" >&2
+        missing=1
+    fi
+}
+
+find_ld_lld() {
+    if [ -n "${LD_LLD:-}" ] && [ -x "${LD_LLD}" ]; then
+        printf '%s' "${LD_LLD}"
+        return 0
+    fi
+    if command -v ld.lld >/dev/null 2>&1; then
+        command -v ld.lld
+        return 0
+    fi
+    for cand in \
+        /opt/homebrew/bin/ld.lld \
+        /opt/homebrew/opt/lld/bin/ld.lld \
+        /opt/homebrew/opt/lld@*/bin/ld.lld \
+        /usr/local/bin/ld.lld \
+        /usr/local/opt/lld/bin/ld.lld \
+        /usr/local/opt/lld@*/bin/ld.lld
+    do
+        if [ -x "${cand}" ]; then
+            printf '%s' "${cand}"
+            return 0
+        fi
+    done
+    return 1
+}
+
+check_tool odin     "install via Homebrew: brew install odin"
+check_tool codesign "requires macOS Xcode Command Line Tools: xcode-select --install"
+
+LD_LLD_BIN="$(find_ld_lld || true)"
+if [ -z "${LD_LLD_BIN}" ]; then
+    echo "error: required tool 'ld.lld' not found in PATH or Homebrew lld paths (needed to link the static ARM64 Linux guest /init; install via Homebrew: brew install lld)" >&2
+    missing=1
+fi
+
+if [ "${SKIP_KERNEL}" -eq 0 ] || [ "${WITH_ALPINE}" -eq 1 ]; then
+    check_tool curl "needed to download the Alpine Linux ARM64 kernel, or pass --skip-kernel"
+    check_tool tar  "needed to extract the Alpine Linux ARM64 kernel, or pass --skip-kernel"
+fi
+
+if [ "${BUILD_APP}" -eq 1 ]; then
+    check_tool go "needed to build Dokar.app (or pass --cli-only); install Go 1.27+"
+fi
+
+if [ "${missing}" -ne 0 ]; then
+    exit 1
+fi
+
+# -----------------------------------------------------------------------------
+# Temp workspace & atomic staging cleanup
+# -----------------------------------------------------------------------------
+TMP_WORK="$(mktemp -d "$(strip_trailing_slashes "${TMPDIR:-/tmp}")/dokar-install.XXXXXX")"
+BIN_STAGE=""
+INITRD_STAGE=""
+
+cleanup() {
+    if [ -n "${TMP_WORK}" ] && [ -d "${TMP_WORK}" ]; then
+        rm -rf "${TMP_WORK}"
+    fi
+    if [ -n "${BIN_STAGE}" ] && [ -e "${BIN_STAGE}" ]; then
+        rm -f "${BIN_STAGE}"
+    fi
+    if [ -n "${INITRD_STAGE}" ] && [ -e "${INITRD_STAGE}" ]; then
+        rm -f "${INITRD_STAGE}"
+    fi
+}
+trap cleanup EXIT INT TERM
+
+# -----------------------------------------------------------------------------
+# 1. Build and codesign Odin dokar CLI binary in temp workspace
+# -----------------------------------------------------------------------------
+echo "Building dokar..."
+odin build "${REPO_ROOT}/src" -out:"${TMP_WORK}/dokar-cli" -o:speed
+chmod 755 "${TMP_WORK}/dokar-cli"
+
+echo "Signing dokar with Hypervisor.framework entitlement..."
+codesign --entitlements "${REPO_ROOT}/packaging/entitlements.plist" --force -s - "${TMP_WORK}/dokar-cli"
+codesign --verify "${TMP_WORK}/dokar-cli"
+
+if [ "${BUILD_APP}" -eq 0 ]; then
+    # Standalone CLI mode (--cli-only): atomically install binary into ${BIN_DIR}/dokar
+    mkdir -p "${BIN_DIR}"
+    BIN_STAGE="$(mktemp "${BIN_DIR}/.dokar.tmp.XXXXXX")"
+    cp "${TMP_WORK}/dokar-cli" "${BIN_STAGE}"
+    chmod 755 "${BIN_STAGE}"
+    codesign --entitlements "${REPO_ROOT}/packaging/entitlements.plist" --force -s - "${BIN_STAGE}"
+    codesign --verify "${BIN_STAGE}"
+
+    # Atomic rename replaces the inode so macOS Apple Silicon AMFI/vnode codesign
+    # cache never holds a stale signature for an overwritten executable.
+    mv -f "${BIN_STAGE}" "${BIN_DIR}/dokar"
+    BIN_STAGE=""
+    WORK_CLI="${BIN_DIR}/dokar"
+    ASSET_DIR="${DATA_DIR}"
+    mkdir -p "${ASSET_DIR}"
+else
+    # Default all-in-one Dokar.app mode: stage guest assets in TMP_WORK (reusing
+    # existing cached assets from Dokar.app or DATA_DIR so re-installs stay fast)
+    # without duplicating guest runtime assets into ${DATA_DIR}.
+    WORK_CLI="${TMP_WORK}/dokar-cli"
+    ASSET_DIR="${TMP_WORK}/guest"
+    mkdir -p "${ASSET_DIR}"
+
+    existing_bundle_guest="${APP_DIR}/Dokar.app/Contents/Resources/guest"
+    if [ "${SKIP_KERNEL}" -eq 0 ] && [ "${FORCE_KERNEL}" -eq 0 ]; then
+        kernel_cache_src=""
+        if [ -f "${existing_bundle_guest}/Image" ] && [ -d "${existing_bundle_guest}/modules" ]; then
+            kernel_cache_src="${existing_bundle_guest}"
+        elif [ -f "${DATA_DIR}/Image" ] && [ -d "${DATA_DIR}/modules" ]; then
+            kernel_cache_src="${DATA_DIR}"
+        fi
+        if [ -n "${kernel_cache_src}" ]; then
+            cp -p "${kernel_cache_src}/Image" "${ASSET_DIR}/Image"
+            cp -Rp "${kernel_cache_src}/modules" "${ASSET_DIR}/modules"
+            if [ -f "${kernel_cache_src}/kernel.version" ]; then
+                cp -p "${kernel_cache_src}/kernel.version" "${ASSET_DIR}/kernel.version"
+            fi
+        fi
+    fi
+
+    if [ "${WITH_ALPINE}" -eq 1 ] && [ "${FORCE_ROOTFS}" -eq 0 ]; then
+        rootfs_cache_src=""
+        if [ -f "${existing_bundle_guest}/alpine.img" ]; then
+            rootfs_cache_src="${existing_bundle_guest}"
+        elif [ -f "${DATA_DIR}/alpine.img" ]; then
+            rootfs_cache_src="${DATA_DIR}"
+        fi
+        if [ -n "${rootfs_cache_src}" ]; then
+            cp -p "${rootfs_cache_src}/alpine.img" "${ASSET_DIR}/alpine.img"
+            if [ -f "${rootfs_cache_src}/rootfs.version" ]; then
+                cp -p "${rootfs_cache_src}/rootfs.version" "${ASSET_DIR}/rootfs.version"
+            fi
+        fi
+    fi
+fi
+
+# -----------------------------------------------------------------------------
+# 2. Fetch (or reuse cached) Alpine Linux ARM64 guest kernel & minimal modules
+# -----------------------------------------------------------------------------
+if [ "${SKIP_KERNEL}" -eq 1 ]; then
+    echo "Skipping guest kernel fetch (--skip-kernel)."
+elif [ "${FORCE_KERNEL}" -eq 1 ]; then
+    FORCE_FETCH=1 sh "${REPO_ROOT}/scripts/fetch-kernel.sh" "${ASSET_DIR}"
+else
+    sh "${REPO_ROOT}/scripts/fetch-kernel.sh" "${ASSET_DIR}"
+fi
+
+# -----------------------------------------------------------------------------
+# 3. Cross-compile pure-Odin static ARM64 Linux /init and pack initramfs.cpio
+# -----------------------------------------------------------------------------
+echo "Building pure-Odin static ARM64 Linux guest /init..."
+odin build "${REPO_ROOT}/guest" \
+    -target:linux_arm64 -build-mode:obj \
+    -bedrock -no-crt -no-thread-local -default-to-nil-allocator -no-entry-point -no-rtti \
+    -o:size -out:"${TMP_WORK}/init.o"
+"${LD_LLD_BIN}" -static -s --gc-sections -e _start "${TMP_WORK}/init.o" -o "${TMP_WORK}/init"
+
+echo "Packing initramfs.cpio..."
+if [ -d "${ASSET_DIR}/modules" ]; then
+    "${WORK_CLI}" pack-initrd --init "${TMP_WORK}/init" --modules-dir "${ASSET_DIR}/modules" --out "${TMP_WORK}/initramfs.cpio"
+else
+    "${WORK_CLI}" pack-initrd --init "${TMP_WORK}/init" --out "${TMP_WORK}/initramfs.cpio"
+fi
+
+INITRD_STAGE="$(mktemp "${ASSET_DIR}/.initramfs.cpio.tmp.XXXXXX")"
+cp "${TMP_WORK}/initramfs.cpio" "${INITRD_STAGE}"
+chmod 644 "${INITRD_STAGE}"
+mv -f "${INITRD_STAGE}" "${ASSET_DIR}/initramfs.cpio"
+INITRD_STAGE=""
+
+# -----------------------------------------------------------------------------
+# 4. Optional: Fetch & build local Alpine Linux ARM64 ext2 rootfs (--with-alpine)
+# -----------------------------------------------------------------------------
+if [ "${WITH_ALPINE}" -eq 1 ]; then
+    if [ "${FORCE_ROOTFS}" -eq 1 ]; then
+        FORCE_FETCH=1 sh "${REPO_ROOT}/scripts/fetch-rootfs.sh" "${ASSET_DIR}" "${WORK_CLI}"
+    else
+        sh "${REPO_ROOT}/scripts/fetch-rootfs.sh" "${ASSET_DIR}" "${WORK_CLI}"
+    fi
+fi
+
+# -----------------------------------------------------------------------------
+# 5. Build and bundle self-contained Dokar.app out-of-tree (default)
+# -----------------------------------------------------------------------------
+build_app_bundle() {
+    echo "Building Dokar.app desktop GUI..."
+    GOCACHE="${TMP_WORK}/go-build-cache" \
+        go -C "${REPO_ROOT}/desktop" build -trimpath -ldflags="-s -w" \
+        -o "${TMP_WORK}/dokar-gui" ./cmd/dokar-desktop
+
+    app_stage="${TMP_WORK}/Dokar.app"
+    mkdir -p "${app_stage}/Contents/MacOS" "${app_stage}/Contents/Helpers" "${app_stage}/Contents/Resources/guest"
+
+    cp "${TMP_WORK}/dokar-gui" "${app_stage}/Contents/MacOS/Dokar"
+    chmod 755 "${app_stage}/Contents/MacOS/Dokar"
+
+    # Bundle the Hypervisor-entitled Odin dokar CLI inside Contents/Helpers/dokar
+    # (kept outside Contents/MacOS/ because macOS APFS is case-insensitive and would collide with Dokar).
+    cp "${TMP_WORK}/dokar-cli" "${app_stage}/Contents/Helpers/dokar"
+    chmod 755 "${app_stage}/Contents/Helpers/dokar"
+    codesign --entitlements "${REPO_ROOT}/packaging/entitlements.plist" --force -s - "${app_stage}/Contents/Helpers/dokar"
+    codesign --verify "${app_stage}/Contents/Helpers/dokar"
+
+    # Bundle required guest runtime assets inside Contents/Resources/guest
+    # (container images pull on demand via OCI; alpine.img is included only with --with-alpine)
+    bundle_assets="Image initramfs.cpio kernel.version"
+    if [ "${WITH_ALPINE}" -eq 1 ]; then
+        bundle_assets="${bundle_assets} alpine.img rootfs.version"
+    fi
+    for asset in ${bundle_assets}; do
+        if [ -f "${ASSET_DIR}/${asset}" ]; then
+            cp "${ASSET_DIR}/${asset}" "${app_stage}/Contents/Resources/guest/${asset}"
+            chmod 644 "${app_stage}/Contents/Resources/guest/${asset}"
+        fi
+    done
+    if [ -d "${ASSET_DIR}/modules" ]; then
+        cp -Rp "${ASSET_DIR}/modules" "${app_stage}/Contents/Resources/guest/modules"
+    fi
+
+    # Generate macOS AppIcon.icns out-of-tree from the compiled binary
+    icon_png="${TMP_WORK}/icon-1024.png"
+    if "${app_stage}/Contents/MacOS/Dokar" --render-icon "${icon_png}" 2>/dev/null && \
+       command -v sips >/dev/null 2>&1 && command -v iconutil >/dev/null 2>&1; then
+        iconset="${TMP_WORK}/AppIcon.iconset"
+        mkdir -p "${iconset}"
+        sips -z 16 16     "${icon_png}" --out "${iconset}/icon_16x16.png"      >/dev/null
+        sips -z 32 32     "${icon_png}" --out "${iconset}/icon_16x16@2x.png"   >/dev/null
+        sips -z 32 32     "${icon_png}" --out "${iconset}/icon_32x32.png"      >/dev/null
+        sips -z 64 64     "${icon_png}" --out "${iconset}/icon_32x32@2x.png"   >/dev/null
+        sips -z 128 128   "${icon_png}" --out "${iconset}/icon_128x128.png"    >/dev/null
+        sips -z 256 256   "${icon_png}" --out "${iconset}/icon_128x128@2x.png" >/dev/null
+        sips -z 256 256   "${icon_png}" --out "${iconset}/icon_256x256.png"    >/dev/null
+        sips -z 512 512   "${icon_png}" --out "${iconset}/icon_256x256@2x.png" >/dev/null
+        sips -z 512 512   "${icon_png}" --out "${iconset}/icon_512x512.png"    >/dev/null
+        cp "${icon_png}" "${iconset}/icon_512x512@2x.png"
+        iconutil -c icns "${iconset}" -o "${app_stage}/Contents/Resources/AppIcon.icns"
+    fi
+
+    cat > "${app_stage}/Contents/Info.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>en</string>
+    <key>CFBundleDisplayName</key>
+    <string>Dokar</string>
+    <key>CFBundleExecutable</key>
+    <string>Dokar</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
+    <key>CFBundleIdentifier</key>
+    <string>dev.dokar.desktop</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleName</key>
+    <string>Dokar</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>0.2.0</string>
+    <key>CFBundleVersion</key>
+    <string>0.2.0</string>
+    <key>LSApplicationCategoryType</key>
+    <string>public.app-category.developer-tools</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>13.0</string>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+    <key>NSPrincipalClass</key>
+    <string>NSApplication</string>
+    <key>NSSupportsAutomaticGraphicsSwitching</key>
+    <true/>
+</dict>
+</plist>
+PLIST
+
+    # Sign GUI binary and outer .app bundle without --deep so dokar keeps its Hypervisor entitlement.
+    codesign --force -s - "${app_stage}/Contents/MacOS/Dokar"
+    codesign --force -s - "${app_stage}"
+    codesign --verify "${app_stage}/Contents/Helpers/dokar"
+    codesign --verify "${app_stage}"
+
+    mkdir -p "${APP_DIR}"
+    APP_DIR="$(CDPATH= cd -- "${APP_DIR}" && pwd)"
+    app_dest="${APP_DIR}/Dokar.app"
+    app_tmp="${APP_DIR}/.Dokar.app.tmp.$$"
+    rm -rf "${app_tmp}"
+    cp -Rp "${app_stage}" "${app_tmp}"
+    codesign --verify "${app_tmp}/Contents/Helpers/dokar"
+    codesign --verify "${app_tmp}"
+    rm -rf "${app_dest}"
+    mv "${app_tmp}" "${app_dest}"
+
+    # Single source of truth: symlink ${BIN_DIR}/dokar -> Dokar.app/Contents/Helpers/dokar
+    mkdir -p "${BIN_DIR}"
+    link_stage="${BIN_DIR}/.dokar.link.tmp.$$"
+    rm -f "${link_stage}"
+    ln -s "${app_dest}/Contents/Helpers/dokar" "${link_stage}"
+    mv -f "${link_stage}" "${BIN_DIR}/dokar"
+}
+
+if [ "${BUILD_APP}" -eq 1 ]; then
+    build_app_bundle
+fi
+
+# -----------------------------------------------------------------------------
+# 6. Optional: Install docker CLI shim (${BIN_DIR}/docker -> dokar)
+# -----------------------------------------------------------------------------
+if [ "${DOCKER_SHIM}" -eq 1 ]; then
+    shim_path="${BIN_DIR}/docker"
+    rm -f "${shim_path}"
+    ln -s dokar "${shim_path}"
+    echo "Installed docker shim: ${shim_path} -> dokar"
+fi
+
+# -----------------------------------------------------------------------------
+# Summary & PATH check
+# -----------------------------------------------------------------------------
+format_size() {
+    bytes="$(wc -c < "$1" | tr -d ' ')"
+    awk -v b="${bytes}" 'BEGIN {
+        if (b >= 1048576) {
+            printf "%.1f MiB, %d bytes", b / 1048576.0, b
+        } else if (b >= 1024) {
+            printf "%.1f KiB, %d bytes", b / 1024.0, b
+        } else {
+            printf "%d bytes", b
+        }
+    }'
+}
+
+is_in_path() {
+    target="$1"
+    rest="${PATH:-}"
+    while [ -n "${rest}" ]; do
+        case "${rest}" in
+            *:*)
+                entry="${rest%%:*}"
+                rest="${rest#*:}"
+                ;;
+            *)
+                entry="${rest}"
+                rest=""
+                ;;
+        esac
+        entry="$(strip_trailing_slashes "${entry}")"
+        if [ "${entry}" = "${target}" ]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+echo ""
+echo "dokar installed:"
+if [ "${BUILD_APP}" -eq 1 ] && [ -d "${APP_DIR}/Dokar.app" ]; then
+    summary_guest="${APP_DIR}/Dokar.app/Contents/Resources/guest"
+    printf '  app:       %s\n' "${APP_DIR}/Dokar.app"
+    printf '  cli:       %s -> %s (%s)\n' "${BIN_DIR}/dokar" "$(readlink "${BIN_DIR}/dokar")" "$(format_size "${APP_DIR}/Dokar.app/Contents/Helpers/dokar")"
+else
+    summary_guest="${DATA_DIR}"
+    printf '  binary:    %s (%s)\n' "${BIN_DIR}/dokar" "$(format_size "${BIN_DIR}/dokar")"
+fi
+if is_dokar_docker_shim "${BIN_DIR}/docker"; then
+    printf '  shim:      %s -> dokar\n' "${BIN_DIR}/docker"
+fi
+if [ -f "${summary_guest}/initramfs.cpio" ]; then
+    printf '  initramfs: %s (%s)\n' "${summary_guest}/initramfs.cpio" "$(format_size "${summary_guest}/initramfs.cpio")"
+fi
+if [ -f "${summary_guest}/Image" ]; then
+    printf '  kernel:    %s (%s)\n' "${summary_guest}/Image" "$(format_size "${summary_guest}/Image")"
+else
+    printf '  kernel:    not installed (skipped)\n'
+fi
+if [ -f "${summary_guest}/alpine.img" ]; then
+    printf '  rootfs:    %s (%s)\n' "${summary_guest}/alpine.img" "$(format_size "${summary_guest}/alpine.img")"
+fi
+if [ "${BUILD_APP}" -eq 1 ]; then
+    printf '  state:     %s (containers, logs, OCI images)\n' "${DATA_DIR}"
+fi
+
+BIN_DIR_REAL="$(CDPATH= cd -- "${BIN_DIR}" && pwd)"
+if ! is_in_path "${BIN_DIR}" && ! is_in_path "${BIN_DIR_REAL}"; then
+    echo ""
+    echo "Note: ${BIN_DIR} is not in your PATH. Add it with:"
+    printf '  export PATH="%s:$PATH"\n' "${BIN_DIR}"
+fi

@@ -1,0 +1,487 @@
+package dokar
+
+import "core:strings"
+import "core:testing"
+
+@(private)
+exists_none :: proc(path: string) -> bool {
+	return false
+}
+
+@(private)
+exists_all :: proc(path: string) -> bool {
+	return true
+}
+
+@(private)
+exists_only_local_cache :: proc(path: string) -> bool {
+	return path == ".cache/Image" || path == ".cache/initramfs.cpio"
+}
+
+@(test)
+test_resolve_data_dir_precedence :: proc(t: ^testing.T) {
+	// DOKAR_HOME takes precedence over XDG_DATA_HOME and HOME.
+	d1 := resolve_data_dir_from_env(Env_Paths{
+		dokar_home    = "/opt/dokar-data/",
+		xdg_data_home = "/xdg/data",
+		home          = "/Users/alice",
+	})
+	defer delete(d1)
+	testing.expect_value(t, d1, "/opt/dokar-data")
+
+	// XDG_DATA_HOME/dokar takes precedence over HOME when DOKAR_HOME is empty.
+	d2 := resolve_data_dir_from_env(Env_Paths{
+		dokar_home    = "",
+		xdg_data_home = "/xdg/data/",
+		home          = "/Users/alice",
+	})
+	defer delete(d2)
+	testing.expect_value(t, d2, "/xdg/data/dokar")
+
+	// HOME/.local/share/dokar is used when DOKAR_HOME and XDG_DATA_HOME are empty.
+	d3 := resolve_data_dir_from_env(Env_Paths{
+		dokar_home    = "",
+		xdg_data_home = "",
+		home          = "/Users/alice/",
+	})
+	defer delete(d3)
+	testing.expect_value(t, d3, "/Users/alice/.local/share/dokar")
+
+	// Falls back to .cache if all env vars are empty.
+	d4 := resolve_data_dir_from_env(Env_Paths{})
+	defer delete(d4)
+	testing.expect_value(t, d4, ".cache")
+}
+
+@(test)
+test_resolve_asset_prefers_data_dir_over_local_cache :: proc(t: ^testing.T) {
+	// Even when both data dir and .cache exist, data dir wins.
+	k1 := resolve_asset_path_with(
+		"", false, DEFAULT_KERNEL_NAME,
+		Env_Paths{dokar_home = "/custom/dokar", xdg_data_home = "/xdg", home = "/Users/alice"},
+		exists_all,
+	)
+	defer delete(k1)
+	testing.expect_value(t, k1, "/custom/dokar/Image")
+
+	i1 := resolve_asset_path_with(
+		"", false, DEFAULT_INITRD_NAME,
+		Env_Paths{xdg_data_home = "/xdg", home = "/Users/alice"},
+		exists_all,
+	)
+	defer delete(i1)
+	testing.expect_value(t, i1, "/xdg/dokar/initramfs.cpio")
+
+	k2 := resolve_asset_path_with(
+		"", false, DEFAULT_KERNEL_NAME,
+		Env_Paths{home = "/Users/alice"},
+		exists_all,
+	)
+	defer delete(k2)
+	testing.expect_value(t, k2, "/Users/alice/.local/share/dokar/Image")
+}
+
+@(test)
+test_resolve_asset_falls_back_to_local_cache :: proc(t: ^testing.T) {
+	env := Env_Paths{
+		dokar_home = "/nonexistent/dokar",
+		home       = "/Users/alice",
+	}
+
+	k := resolve_asset_path_with("", false, DEFAULT_KERNEL_NAME, env, exists_only_local_cache)
+	defer delete(k)
+	testing.expect_value(t, k, ".cache/Image")
+
+	i := resolve_asset_path_with("", false, DEFAULT_INITRD_NAME, env, exists_only_local_cache)
+	defer delete(i)
+	testing.expect_value(t, i, ".cache/initramfs.cpio")
+}
+
+@(test)
+test_resolve_asset_returns_default_path_when_neither_exists :: proc(t: ^testing.T) {
+	env := Env_Paths{
+		home = "/Users/alice",
+	}
+
+	k := resolve_asset_path_with("", false, DEFAULT_KERNEL_NAME, env, exists_none)
+	defer delete(k)
+	testing.expect_value(t, k, "/Users/alice/.local/share/dokar/Image")
+
+	i := resolve_asset_path_with("", false, DEFAULT_INITRD_NAME, env, exists_none)
+	defer delete(i)
+	testing.expect_value(t, i, "/Users/alice/.local/share/dokar/initramfs.cpio")
+}
+
+@(test)
+test_resolve_asset_explicit_flag_takes_precedence :: proc(t: ^testing.T) {
+	env := Env_Paths{
+		dokar_home    = "/custom/dokar",
+		xdg_data_home = "/xdg",
+		home          = "/Users/alice",
+	}
+
+	// Explicit --kernel overrides everything even if the path does not exist yet.
+	k := resolve_asset_path_with("/tmp/my-Image", true, DEFAULT_KERNEL_NAME, env, exists_none)
+	defer delete(k)
+	testing.expect_value(t, k, "/tmp/my-Image")
+
+	// Explicit --initrd overrides everything.
+	i := resolve_asset_path_with("/tmp/my-initrd.cpio", true, DEFAULT_INITRD_NAME, env, exists_all)
+	defer delete(i)
+	testing.expect_value(t, i, "/tmp/my-initrd.cpio")
+
+	// Explicit empty --initrd "" stays empty (allows booting without an initrd).
+	empty_initrd := resolve_asset_path_with("", true, DEFAULT_INITRD_NAME, env, exists_all)
+	defer delete(empty_initrd)
+	testing.expect_value(t, empty_initrd, "")
+}
+
+@(private)
+exists_only_bundled_guest :: proc(path: string) -> bool {
+	return path == "/Users/alice/Applications/Dokar.app/Contents/Resources/guest/Image" ||
+		path == "/Users/alice/Applications/Dokar.app/Contents/Resources/guest/initramfs.cpio"
+}
+
+@(private)
+exists_data_dir_and_bundled :: proc(path: string) -> bool {
+	return path == "/tmp/clean-dokar/Image" || exists_only_bundled_guest(path)
+}
+
+@(test)
+test_resolve_asset_falls_back_to_bundled_guest_dir :: proc(t: ^testing.T) {
+	// Derive ../Resources/guest from bundled CLI canonical path.
+	b1 := bundled_guest_dir_from_exe_path("/Users/alice/Applications/Dokar.app/Contents/Helpers/dokar")
+	defer delete(b1)
+	testing.expect_value(t, b1, "/Users/alice/Applications/Dokar.app/Contents/Resources/guest")
+
+	b_empty := bundled_guest_dir_from_exe_path("dokar")
+	defer delete(b_empty)
+	testing.expect_value(t, b_empty, "")
+
+	// On a clean DOKAR_HOME with no local files, bundled guest runtime assets are used for Image and initramfs.cpio.
+	env := Env_Paths{
+		dokar_home        = "/tmp/clean-dokar",
+		bundled_guest_dir = b1,
+	}
+
+	k := resolve_asset_path_with("", false, DEFAULT_KERNEL_NAME, env, exists_only_bundled_guest)
+	defer delete(k)
+	testing.expect_value(t, k, "/Users/alice/Applications/Dokar.app/Contents/Resources/guest/Image")
+
+	i := resolve_asset_path_with("", false, DEFAULT_INITRD_NAME, env, exists_only_bundled_guest)
+	defer delete(i)
+	testing.expect_value(t, i, "/Users/alice/Applications/Dokar.app/Contents/Resources/guest/initramfs.cpio")
+
+	// Lean bundle does not include alpine.img; resolution falls back to $DOKAR_HOME so OCI pull takes over.
+	r := resolve_asset_path_with("", false, DEFAULT_ROOTFS_NAME, env, exists_only_bundled_guest)
+	defer delete(r)
+	testing.expect_value(t, r, "/tmp/clean-dokar/alpine.img")
+
+	// $DOKAR_HOME still takes precedence over bundled guest assets when an asset exists there.
+	k_override := resolve_asset_path_with("", false, DEFAULT_KERNEL_NAME, env, exists_data_dir_and_bundled)
+	defer delete(k_override)
+	testing.expect_value(t, k_override, "/tmp/clean-dokar/Image")
+
+	// Real canonical executable path resolution returns a non-empty path without leaking.
+	exe := resolve_canonical_executable_path()
+	defer delete(exe)
+	when ODIN_OS == .Darwin {
+		testing.expect(t, len(exe) > 0 && exe[0] == '/', "canonical executable path should be absolute on macOS")
+	}
+}
+
+@(test)
+test_parse_run_args_supports_dokar_and_docker_dropin_flags :: proc(t: ^testing.T) {
+	args1 := []string{"--rootfs", "/tmp/a.img", "--mem", "256", "--ro", "--no-tty", "--verbose-boot", "--", "sh", "-c", "exit 42"}
+	o1, ok1 := parse_run_args(args1)
+	testing.expect(t, ok1, "parse standard dokar run args")
+	testing.expect_value(t, o1.has_explicit_rootfs, true)
+	testing.expect_value(t, o1.explicit_rootfs, "/tmp/a.img")
+	testing.expect_value(t, o1.mem_mib, u64(256))
+	testing.expect_value(t, o1.read_only, true)
+	testing.expect_value(t, o1.no_tty, true)
+	testing.expect_value(t, o1.verbose_boot, true)
+	testing.expect_value(t, len(o1.command), 3)
+	testing.expect_value(t, o1.command[0], "sh")
+	testing.expect_value(t, o1.command[1], "-c")
+	testing.expect_value(t, o1.command[2], "exit 42")
+
+	args2 := []string{"-it", "--rm", "-m", "1g", "--read-only", "--", "echo", "hello"}
+	o2, ok2 := parse_run_args(args2)
+	testing.expect(t, ok2, "parse docker-compatible run args")
+	testing.expect_value(t, o2.mem_mib, u64(1024))
+	testing.expect_value(t, o2.read_only, true)
+	testing.expect_value(t, len(o2.command), 2)
+	testing.expect_value(t, o2.command[0], "echo")
+	testing.expect_value(t, o2.command[1], "hello")
+
+	_, ok_bad_flag := parse_run_args([]string{"--bogus-flag"})
+	testing.expect(t, !ok_bad_flag, "unknown flag must fail")
+	_, ok_bad_mem := parse_run_args([]string{"--mem", "16"})
+	testing.expect(t, !ok_bad_mem, "mem < 32 MiB must fail")
+	_, ok_missing_val := parse_run_args([]string{"--rootfs"})
+	testing.expect(t, !ok_missing_val, "--rootfs without value must fail")
+}
+
+@(test)
+test_parse_run_args_resolves_docker_positional_image_and_rootfs :: proc(t: ^testing.T) {
+	// Docker-style positional alpine image with command.
+	o1, ok1 := parse_run_args([]string{"--rm", "alpine", "true"})
+	testing.expect(t, ok1, "parse dokar run --rm alpine true")
+	testing.expect_value(t, o1.has_explicit_rootfs, false)
+	testing.expect_value(t, len(o1.command), 1)
+	testing.expect_value(t, o1.command[0], "true")
+
+	// Docker-style tagged alpine image with explicit shell command.
+	o2, ok2 := parse_run_args([]string{"--rm", "-it", "alpine:latest", "/bin/sh"})
+	testing.expect(t, ok2, "parse dokar run --rm -it alpine:latest /bin/sh")
+	testing.expect_value(t, o2.has_explicit_rootfs, false)
+	testing.expect_value(t, len(o2.command), 1)
+	testing.expect_value(t, o2.command[0], "/bin/sh")
+
+	// Docker-style interactive alpine with no trailing command -> empty command (default /bin/sh).
+	o3, ok3 := parse_run_args([]string{"--rm", "-it", "alpine"})
+	testing.expect(t, ok3, "parse dokar run --rm -it alpine")
+	testing.expect_value(t, o3.has_explicit_rootfs, false)
+	testing.expect_value(t, len(o3.command), 0)
+
+	// Canonical library/ and docker.io/library/ alpine refs resolve identically.
+	alpine_refs := [?]string{
+		"library/alpine",
+		"library/alpine:latest",
+		"docker.io/library/alpine",
+		"docker.io/library/alpine:latest",
+	}
+	for ref in alpine_refs {
+		o, ok := parse_run_args([]string{"--rm", ref, "echo", "hi"})
+		testing.expect(t, ok, "canonical alpine ref must parse")
+		testing.expect_value(t, o.has_explicit_rootfs, false)
+		testing.expect_value(t, len(o.command), 2)
+		testing.expect_value(t, o.command[0], "echo")
+		testing.expect_value(t, o.command[1], "hi")
+	}
+
+	// Positional rootfs image path (.img / .ext2 / .ext4) sets explicit_rootfs.
+	o4, ok4 := parse_run_args([]string{"--rm", "/tmp/custom.img", "echo", "hi"})
+	testing.expect(t, ok4, "parse positional .img rootfs path")
+	testing.expect_value(t, o4.has_explicit_rootfs, true)
+	testing.expect_value(t, o4.explicit_rootfs, "/tmp/custom.img")
+	testing.expect_value(t, len(o4.command), 2)
+	testing.expect_value(t, o4.command[0], "echo")
+	testing.expect_value(t, o4.command[1], "hi")
+
+	o4b, ok4b := parse_run_args([]string{"/tmp/root.ext4"})
+	testing.expect(t, ok4b, "parse positional .ext4 rootfs with default shell")
+	testing.expect_value(t, o4b.has_explicit_rootfs, true)
+	testing.expect_value(t, o4b.explicit_rootfs, "/tmp/root.ext4")
+	testing.expect_value(t, len(o4b.command), 0)
+
+	// Everything after `--` is strictly command, never treated as an image name.
+	o5, ok5 := parse_run_args([]string{"--", "alpine", "true"})
+	testing.expect(t, ok5, "parse dokar run -- alpine true")
+	testing.expect_value(t, o5.has_explicit_rootfs, false)
+	testing.expect_value(t, len(o5.command), 2)
+	testing.expect_value(t, o5.command[0], "alpine")
+	testing.expect_value(t, o5.command[1], "true")
+
+	// When --rootfs was already given, positional `alpine` is treated as command.
+	o6, ok6 := parse_run_args([]string{"--rootfs", "/tmp/base.img", "alpine", "true"})
+	testing.expect(t, ok6, "parse --rootfs followed by positional command")
+	testing.expect_value(t, o6.has_explicit_rootfs, true)
+	testing.expect_value(t, o6.explicit_rootfs, "/tmp/base.img")
+	testing.expect_value(t, len(o6.command), 2)
+	testing.expect_value(t, o6.command[0], "alpine")
+	testing.expect_value(t, o6.command[1], "true")
+}
+
+@(private)
+mock_lookup_env :: proc(key: string, allocator := context.allocator) -> (string, bool) {
+	switch key {
+	case "INHERITED":
+		return strings.clone("ok", allocator), true
+	case "EMPTY_HOST":
+		return strings.clone("", allocator), true
+	}
+	return "", false
+}
+
+@(test)
+test_parse_run_args_docker_runtime_flags :: proc(t: ^testing.T) {
+	args := []string{
+		"-e", "FOO=bar",
+		"--env", "BAZ=qux=1",
+		"-e", "INHERITED",
+		"-e", "EMPTY_HOST",
+		"-e", "UNSET_VAR",
+		"--env=INLINE=yes",
+		"-w", "/tmp",
+		"--entrypoint", "/bin/echo",
+		"--hostname", "mybox",
+		"-u", "1000:1000",
+		"--persist",
+		"--init",
+		"--platform", "linux/arm64",
+		"alpine",
+		"hello-ep",
+	}
+	o, ok := parse_run_args_with_env(args, mock_lookup_env)
+	defer destroy_run_cli_options(&o)
+	testing.expect(t, ok, "parse all drop-in docker runtime flags")
+	testing.expect_value(t, len(o.envs), 5)
+	if len(o.envs) == 5 {
+		testing.expect_value(t, o.envs[0], "FOO=bar")
+		testing.expect_value(t, o.envs[1], "BAZ=qux=1")
+		testing.expect_value(t, o.envs[2], "INHERITED=ok")
+		testing.expect_value(t, o.envs[3], "EMPTY_HOST=")
+		testing.expect_value(t, o.envs[4], "INLINE=yes")
+	}
+	testing.expect_value(t, o.workdir, "/tmp")
+	testing.expect_value(t, o.has_entrypoint, true)
+	testing.expect_value(t, o.entrypoint, "/bin/echo")
+	testing.expect_value(t, o.hostname, "mybox")
+	testing.expect_value(t, o.has_uid, true)
+	testing.expect_value(t, o.uid, u32(1000))
+	testing.expect_value(t, o.has_gid, true)
+	testing.expect_value(t, o.gid, u32(1000))
+	testing.expect_value(t, o.persist, true)
+	testing.expect_value(t, o.read_only, false)
+	testing.expect_value(t, len(o.command), 1)
+	testing.expect_value(t, o.command[0], "hello-ep")
+
+	// Numeric uid only (no :gid), --entrypoint="" clears entrypoint, = syntax for flags.
+	o2, ok2 := parse_run_args_with_env(
+		[]string{"--workdir=/var/tmp", "--hostname=box2", "--user=500", "--entrypoint=", "--platform=linux/arm64/v8", "alpine", "id"},
+		mock_lookup_env,
+	)
+	defer destroy_run_cli_options(&o2)
+	testing.expect(t, ok2, "parse =value docker flags and empty entrypoint")
+	testing.expect_value(t, o2.workdir, "/var/tmp")
+	testing.expect_value(t, o2.hostname, "box2")
+	testing.expect_value(t, o2.has_uid, true)
+	testing.expect_value(t, o2.uid, u32(500))
+	testing.expect_value(t, o2.has_gid, false)
+	testing.expect_value(t, o2.has_entrypoint, true)
+	testing.expect_value(t, o2.entrypoint, "")
+	testing.expect_value(t, len(o2.command), 1)
+	testing.expect_value(t, o2.command[0], "id")
+
+	// Validation failures must fail cleanly and leak zero env allocations.
+	bad_cases := [?][]string{
+		{"--platform", "linux/amd64", "alpine", "true"},
+		{"-e", "A=1", "--persist", "--read-only", "alpine", "true"},
+		{"-e", "", "alpine", "true"},
+		{"-e", "=val", "alpine", "true"},
+		{"-u", "abc", "alpine", "true"},
+		{"-u", "1000:", "alpine", "true"},
+		{"-u", ":1000", "alpine", "true"},
+		{"-u", "1:2:3", "alpine", "true"},
+		{"-w"},
+		{"--hostname"},
+		{"--entrypoint"},
+		{"-u"},
+		{"--platform"},
+	}
+	for bad in bad_cases {
+		bo, bok := parse_run_args_with_env(bad, mock_lookup_env)
+		defer destroy_run_cli_options(&bo)
+		testing.expect(t, !bok, "invalid docker flag combination must fail")
+	}
+}
+
+@(test)
+test_resolve_ephemeral_run_dir_never_writes_into_repo :: proc(t: ^testing.T) {
+	r1 := resolve_ephemeral_run_dir(Env_Paths{
+		dokar_home = "/opt/dokar/",
+		home       = "/Users/alice",
+	})
+	defer delete(r1)
+	testing.expect_value(t, r1, "/opt/dokar/run")
+
+	r2 := resolve_ephemeral_run_dir(Env_Paths{
+		xdg_data_home = "/xdg/data/",
+		home          = "/Users/alice",
+	})
+	defer delete(r2)
+	testing.expect_value(t, r2, "/xdg/data/dokar/run")
+
+	r3 := resolve_ephemeral_run_dir(Env_Paths{
+		home = "/Users/alice",
+	})
+	defer delete(r3)
+	testing.expect_value(t, r3, "/Users/alice/.local/share/dokar/run")
+
+	r4 := resolve_ephemeral_run_dir(Env_Paths{})
+	defer delete(r4)
+	testing.expect_value(t, r4, "/tmp/dokar-run")
+}
+
+@(test)
+test_parse_run_args_network_and_publish_flags :: proc(t: ^testing.T) {
+	// Default: networking enabled, no port forwards.
+	o_def, ok_def := parse_run_args_with_env([]string{"--rm", "alpine", "true"}, mock_lookup_env)
+	defer destroy_run_cli_options(&o_def)
+	testing.expect(t, ok_def, "default run args must parse")
+	testing.expect_value(t, o_def.enable_net, true)
+	testing.expect_value(t, len(o_def.port_forwards), 0)
+
+	// Repeatable -p / --publish and explicit --network modes.
+	o_pf, ok_pf := parse_run_args_with_env([]string{
+		"-p", "8080:80",
+		"--publish", "127.0.0.1:9090:8080",
+		"-p=10080:80/tcp",
+		"--publish=localhost:11080:3000",
+		"--network", "user",
+		"alpine", "sh",
+	}, mock_lookup_env)
+	defer destroy_run_cli_options(&o_pf)
+	testing.expect(t, ok_pf, "publish and network=user flags must parse")
+	testing.expect_value(t, o_pf.enable_net, true)
+	testing.expect_value(t, len(o_pf.port_forwards), 4)
+	if len(o_pf.port_forwards) == 4 {
+		testing.expect_value(t, o_pf.port_forwards[0].host_port, u16(8080))
+		testing.expect_value(t, o_pf.port_forwards[0].guest_port, u16(80))
+		testing.expect_value(t, o_pf.port_forwards[1].host_port, u16(9090))
+		testing.expect_value(t, o_pf.port_forwards[1].guest_port, u16(8080))
+		testing.expect_value(t, o_pf.port_forwards[2].host_port, u16(10080))
+		testing.expect_value(t, o_pf.port_forwards[2].guest_port, u16(80))
+		testing.expect_value(t, o_pf.port_forwards[3].host_port, u16(11080))
+		testing.expect_value(t, o_pf.port_forwards[3].guest_port, u16(3000))
+	}
+
+	// --network=bridge, --net=default, --network=none, --net none.
+	for mode in ([?]string{"bridge", "default"}) {
+		om, okm := parse_run_args_with_env([]string{"--net", mode, "alpine", "true"}, mock_lookup_env)
+		defer destroy_run_cli_options(&om)
+		testing.expect(t, okm && om.enable_net, "bridge/default must enable networking")
+	}
+
+	o_none1, ok_none1 := parse_run_args_with_env([]string{"--network=none", "alpine", "true"}, mock_lookup_env)
+	defer destroy_run_cli_options(&o_none1)
+	testing.expect(t, ok_none1 && !o_none1.enable_net, "--network=none disables networking")
+
+	o_none2, ok_none2 := parse_run_args_with_env([]string{"--net", "none", "alpine", "true"}, mock_lookup_env)
+	defer destroy_run_cli_options(&o_none2)
+	testing.expect(t, ok_none2 && !o_none2.enable_net, "--net none disables networking")
+
+	// Invalid combinations and malformed port specs must fail cleanly with zero leaks.
+	bad_cases := [?][]string{
+		{"-p", "8080:80", "--network=none", "alpine", "true"},
+		{"--network=none", "-p", "8080:80", "alpine", "true"},
+		{"--network", "host", "alpine", "true"},
+		{"--network"},
+		{"-p"},
+		{"-p", "8080", "alpine", "true"},
+		{"-p", "0:80", "alpine", "true"},
+		{"-p", "8080:0", "alpine", "true"},
+		{"-p", "70000:80", "alpine", "true"},
+		{"-p", "abc:80", "alpine", "true"},
+		{"-p", "8080:80/udp", "alpine", "true"},
+		{"-p", "10.0.0.1:8080:80", "alpine", "true"},
+		{"-p", "1:2:3:4", "alpine", "true"},
+	}
+	for bad in bad_cases {
+		bo, bok := parse_run_args_with_env(bad, mock_lookup_env)
+		defer destroy_run_cli_options(&bo)
+		testing.expect(t, !bok, "invalid network/publish spec must fail")
+	}
+}

@@ -1,0 +1,406 @@
+package oci
+
+import "../ext2"
+import "core:fmt"
+import "core:mem"
+import "core:os"
+import "core:strings"
+import "core:sync"
+import "core:time"
+
+// =============================================================================
+// Content-Addressed Immutable Ext2 Rootfs Cache & Docker-Spec Exec Resolver
+// =============================================================================
+
+Rootfs_Result :: struct {
+	path:       string,
+	cache_hit:  bool,
+	size_bytes: i64,
+	stats:      ext2.OCI_Build_Stats,
+}
+
+Exec_Overrides :: struct {
+	has_entrypoint: bool,
+	entrypoint:     string,
+	cmd:            []string,
+	env:            []string,
+	workdir:        string,
+	user:           string,
+	hostname:       string,
+}
+
+Resolved_Exec :: struct {
+	argv:     []string,
+	env:      []string,
+	workdir:  string,
+	user:     string,
+	hostname: string,
+}
+
+rootfs_result_destroy :: proc(res: ^Rootfs_Result, allocator := context.allocator) {
+	delete(res.path, allocator)
+	res^ = {}
+}
+
+resolved_exec_destroy :: proc(res: ^Resolved_Exec, allocator := context.allocator) {
+	for s in res.argv do delete(s, allocator)
+	delete(res.argv, allocator)
+	for s in res.env do delete(s, allocator)
+	delete(res.env, allocator)
+	delete(res.workdir, allocator)
+	delete(res.user, allocator)
+	delete(res.hostname, allocator)
+	res^ = {}
+}
+
+@(private = "file")
+store_rootfs_dir :: proc(store: ^Store, allocator: mem.Allocator) -> string {
+	if len(store.rootfs_dir) > 0 {
+		return store.rootfs_dir
+	}
+	return fmt.aprintf("%s/rootfs", strings.trim_right(store.root_dir, "/"), allocator = allocator)
+}
+
+// Returns the content-addressed ext2 cache path: <store.root_dir>/rootfs/<manifest-hex>.img.
+rootfs_image_path :: proc(store: ^Store, manifest_digest: string, allocator := context.allocator) -> (path: string, ok: bool) {
+	if store == nil {
+		return "", false
+	}
+	algo, hex_str, valid := split_digest(manifest_digest)
+	if !valid || algo != "sha256" {
+		return "", false
+	}
+	rdir := store.rootfs_dir
+	if len(rdir) > 0 {
+		return fmt.aprintf("%s/%s.img", rdir, hex_str, allocator = allocator), true
+	}
+	trimmed := strings.trim_right(store.root_dir, "/")
+	if len(trimmed) == 0 {
+		return "", false
+	}
+	return fmt.aprintf("%s/rootfs/%s.img", trimmed, hex_str, allocator = allocator), true
+}
+
+@(private = "file")
+Rootfs_Progress_Bridge :: struct {
+	cb:            Progress_Proc,
+	userdata:      rawptr,
+	layer_digests: []string,
+}
+
+@(private = "file")
+rootfs_ext2_progress_cb :: proc(user_data: rawptr, ev: ext2.OCI_Build_Progress) {
+	if user_data == nil do return
+	b := (^Rootfs_Progress_Bridge)(user_data)
+	if b.cb == nil do return
+	dig := ""
+	if ev.layer_index >= 0 && ev.layer_index < len(b.layer_digests) {
+		dig = b.layer_digests[ev.layer_index]
+	}
+	phase: Progress_Phase
+	switch ev.phase {
+	case .Decompress_Layer:
+		phase = .Rootfs_Decompress_Layer
+	case .Extract_Layer:
+		phase = .Rootfs_Extract_Layer
+	case .Build_Ext2:
+		phase = .Rootfs_Build_Ext2
+	}
+	b.cb(b.userdata, Progress_Event{
+		phase          = phase,
+		digest         = dig,
+		index          = ev.layer_index,
+		total          = ev.layer_count,
+		bytes_done     = ev.bytes_done,
+		bytes_total    = ev.bytes_total,
+		entries_done   = ev.entries_done,
+		entries_total  = ev.entries_total,
+		image_size_mib = ev.image_size_mib,
+		done           = ev.done,
+	})
+}
+
+// Ensures the immutable base ext2 image for manifest_digest exists in <store.root_dir>/rootfs/.
+// Cache hit fast path: returns immediately without touching layer blobs when <manifest-hex>.img
+// already exists and is non-empty.
+// Cache miss path: validates all ordered layer blobs exist, materializes them via
+// ext2.build_ext2_from_oci_layers, and publishes the image atomically via temp file + rename.
+ensure_image_rootfs :: proc(
+	store: ^Store,
+	manifest_digest: string,
+	layer_digests: []string,
+	opts := ext2.OCI_Build_Options{},
+	allocator := context.allocator,
+	progress_cb: Progress_Proc = nil,
+	progress_userdata: rawptr = nil,
+) -> (
+	res: Rootfs_Result,
+	err: OCI_Error,
+) {
+	if store == nil {
+		return {}, .Store_IO_Failed
+	}
+
+	final_path, pok := rootfs_image_path(store, manifest_digest, allocator)
+	if !pok {
+		return {}, .Invalid_Manifest
+	}
+	defer if err != .None {
+		delete(final_path, allocator)
+	}
+
+	arena: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&arena)
+	defer mem.dynamic_arena_destroy(&arena)
+	a := mem.dynamic_arena_allocator(&arena)
+
+	// 1. O(1) cache hit fast path — never touch layer blobs if materialized image already exists.
+	if os.is_file(final_path) {
+		fi, serr := os.stat(final_path, a)
+		if serr == nil {
+			sz := fi.size
+			os.file_info_delete(fi, a)
+			if sz > 0 {
+				return Rootfs_Result{
+					path       = final_path,
+					cache_hit  = true,
+					size_bytes = sz,
+				}, .None
+			}
+		}
+	}
+
+	// 2. Ensure <store.root_dir>/rootfs directory exists.
+	rdir := store_rootfs_dir(store, a)
+	if !ensure_dir(rdir) {
+		return {}, .Store_IO_Failed
+	}
+
+	// 3. Resolve & validate every ordered layer blob on disk before building.
+	sources := make([]ext2.Layer_Source, len(layer_digests), a)
+	for d, i in layer_digests {
+		lpath, lpok := store_blob_path(store, d, a)
+		if !lpok {
+			return {}, .Invalid_Manifest
+		}
+		if !os.is_file(lpath) {
+			return {}, .Missing_Blob
+		}
+		sources[i] = lpath
+	}
+
+	// 4. Materialize multi-layer OCI tree into immutable rev-1 ext2 image in a single pass.
+	build_opts := opts
+	bridge := Rootfs_Progress_Bridge{
+		cb            = progress_cb,
+		userdata      = progress_userdata,
+		layer_digests = layer_digests,
+	}
+	if progress_cb != nil && build_opts.progress_cb == nil {
+		build_opts.layer_labels = layer_digests
+		build_opts.progress_cb = rootfs_ext2_progress_cb
+		build_opts.progress_userdata = rawptr(&bridge)
+	}
+
+	img, stats, build_ok := ext2.build_ext2_from_oci_layers(sources, build_opts, allocator)
+	if !build_ok || len(img) == 0 {
+		delete(img, allocator)
+		return {}, .Rootfs_Build_Failed
+	}
+	defer delete(img, allocator)
+
+	// 5. Publish atomically via same-directory temp file + rename so concurrent processes
+	// never observe a half-written image.
+	_, mhex, _ := split_digest(manifest_digest)
+	seq := sync.atomic_add(&store.tmp_seq, 1) + 1
+	tmp_path := fmt.aprintf(
+		"%s/.tmp-%s-%d-%d-%x.img",
+		rdir,
+		mhex,
+		os.get_pid(),
+		seq,
+		u64(time.now()._nsec),
+		allocator = a,
+	)
+	defer _ = os.remove(tmp_path) // no-op after successful atomic rename
+
+	emit_progress(progress_cb, progress_userdata, Progress_Event{
+		phase       = .Rootfs_Write_Start,
+		digest      = manifest_digest,
+		bytes_total = u64(len(img)),
+	})
+
+	if werr := os.write_entire_file(tmp_path, img); werr != nil {
+		return {}, .Store_IO_Failed
+	}
+	if rerr := os.rename(tmp_path, final_path); rerr != nil {
+		return {}, .Store_IO_Failed
+	}
+
+	emit_progress(progress_cb, progress_userdata, Progress_Event{
+		phase       = .Rootfs_Write_Done,
+		digest      = manifest_digest,
+		bytes_done  = u64(len(img)),
+		bytes_total = u64(len(img)),
+		done        = true,
+	})
+
+	return Rootfs_Result{
+		path       = final_path,
+		cache_hit  = false,
+		size_bytes = i64(len(img)),
+		stats      = stats,
+	}, .None
+}
+
+// Convenience wrapper to ensure the cached ext2 rootfs for an already-pulled or looked-up image.
+ensure_pulled_image_rootfs :: proc(
+	store: ^Store,
+	img: Pulled_Image,
+	opts := ext2.OCI_Build_Options{},
+	allocator := context.allocator,
+	progress_cb: Progress_Proc = nil,
+	progress_userdata: rawptr = nil,
+) -> (
+	res: Rootfs_Result,
+	err: OCI_Error,
+) {
+	return ensure_image_rootfs(store, img.manifest_digest, img.layer_digests, opts, allocator, progress_cb, progress_userdata)
+}
+
+// Convenience wrapper to ensure the cached ext2 rootfs directly from a stored image reference.
+ensure_ref_rootfs :: proc(
+	store: ^Store,
+	ref_str: string,
+	opts := ext2.OCI_Build_Options{},
+	allocator := context.allocator,
+) -> (
+	res: Rootfs_Result,
+	err: OCI_Error,
+) {
+	if store == nil {
+		return {}, .Store_IO_Failed
+	}
+	arena: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&arena)
+	defer mem.dynamic_arena_destroy(&arena)
+	a := mem.dynamic_arena_allocator(&arena)
+
+	ref, ref_err := parse_image_ref(ref_str, a)
+	if ref_err != .None {
+		return {}, .Invalid_Reference
+	}
+	idx := index_find(&store.index, ref.canonical)
+	if idx < 0 {
+		return {}, .Image_Not_Cached
+	}
+	entry := store.index.entries[idx]
+	start := int(entry.layer_start)
+	end := start + int(entry.layer_count)
+	return ensure_image_rootfs(store, entry.manifest_digest, store.index.layer_digests[start:end], opts, allocator)
+}
+
+// =============================================================================
+// Docker / OCI Runtime Spec Execution Resolver
+// =============================================================================
+
+@(private = "file")
+env_entry_key :: proc(entry: string) -> string {
+	if eq := strings.index_byte(entry, '='); eq >= 0 {
+		return entry[:eq]
+	}
+	return entry
+}
+
+// Resolves container argv, env, working directory, user, and hostname according to
+// Docker / OCI Runtime Spec precedence rules.
+resolve_container_exec :: proc(
+	cfg: Image_Config,
+	overrides: Exec_Overrides,
+	allocator := context.allocator,
+) -> (
+	res: Resolved_Exec,
+	ok: bool,
+) {
+	// 1. Entrypoint & Cmd resolution (exact Docker precedence):
+	//    - has_entrypoint: effective entrypoint is [overrides.entrypoint] if non-empty, else [];
+	//      image cfg.cmd is cleared.
+	//    - !has_entrypoint: effective entrypoint is cfg.entrypoint.
+	//    - effective cmd: overrides.cmd if non-empty, else (only when !has_entrypoint) cfg.cmd.
+	//    - final argv = effective_entrypoint ++ effective_cmd, falling back to ["/bin/sh"] if empty.
+	argv_dyn := make([dynamic]string, 0, len(cfg.entrypoint) + len(cfg.cmd) + len(overrides.cmd) + 1, allocator)
+
+	if overrides.has_entrypoint {
+		if len(overrides.entrypoint) > 0 {
+			append(&argv_dyn, strings.clone(overrides.entrypoint, allocator))
+		}
+		for c in overrides.cmd {
+			append(&argv_dyn, strings.clone(c, allocator))
+		}
+	} else {
+		for ep in cfg.entrypoint {
+			append(&argv_dyn, strings.clone(ep, allocator))
+		}
+		effective_cmd := overrides.cmd if len(overrides.cmd) > 0 else cfg.cmd
+		for c in effective_cmd {
+			append(&argv_dyn, strings.clone(c, allocator))
+		}
+	}
+
+	if len(argv_dyn) == 0 {
+		append(&argv_dyn, strings.clone("/bin/sh", allocator))
+	}
+
+	// 2. Env merge: preserve cfg.env order, replace matching keys in place, append new keys.
+	env_dyn := make([dynamic]string, 0, len(cfg.env) + len(overrides.env), allocator)
+	for e in cfg.env {
+		append(&env_dyn, strings.clone(e, allocator))
+	}
+	for ov in overrides.env {
+		if len(ov) == 0 {
+			continue
+		}
+		k := env_entry_key(ov)
+		replaced := false
+		for i := 0; i < len(env_dyn); {
+			if env_entry_key(env_dyn[i]) == k {
+				if !replaced {
+					delete(env_dyn[i], allocator)
+					env_dyn[i] = strings.clone(ov, allocator)
+					replaced = true
+					i += 1
+				} else {
+					delete(env_dyn[i], allocator)
+					ordered_remove(&env_dyn, i)
+				}
+			} else {
+				i += 1
+			}
+		}
+		if !replaced {
+			append(&env_dyn, strings.clone(ov, allocator))
+		}
+	}
+
+	// 3. WorkingDir: overrides.workdir -> cfg.working_dir -> "/".
+	workdir_src := "/"
+	if len(overrides.workdir) > 0 {
+		workdir_src = overrides.workdir
+	} else if len(cfg.working_dir) > 0 {
+		workdir_src = cfg.working_dir
+	}
+
+	// 4. User: overrides.user -> cfg.user.
+	user_src := overrides.user if len(overrides.user) > 0 else cfg.user
+
+	// 5. Hostname: overrides.hostname -> "" (runtime default handled by caller).
+	hostname_src := overrides.hostname if len(overrides.hostname) > 0 else ""
+
+	return Resolved_Exec{
+		argv     = argv_dyn[:],
+		env      = env_dyn[:],
+		workdir  = strings.clone(workdir_src, allocator),
+		user     = strings.clone(user_src, allocator),
+		hostname = strings.clone(hostname_src, allocator),
+	}, true
+}

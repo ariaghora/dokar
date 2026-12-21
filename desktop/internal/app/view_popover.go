@@ -1,0 +1,224 @@
+package app
+
+import (
+	"fmt"
+
+	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/ui"
+)
+
+// ViewPopover builds the compact menu bar companion popover matching 03 — Menu Bar in design/dokar-desktop.design.json.
+func (a *App) ViewPopover(c *ui.Context) {
+	c.SetTheme(dokarTheme())
+
+	if c.Shortcut(0, ui.KeyEscape) {
+		if a.popoverWin != nil {
+			a.popoverWin.Hide()
+		}
+	}
+
+	running := a.runningContainers()
+	var totalMemMiB uint64
+	for _, rec := range running {
+		totalMemMiB += rec.EffectiveMemMiB()
+	}
+
+	ui.Column(c).
+		Fill().
+		Background(colPane).
+		Border(1, colPaneLine).
+		Radius(radiusPane).
+		Clip().
+		Padding(8).
+		Gap(4).
+		Children(func() {
+			// Popover Header (h=28, pad 0 8)
+			ui.Row(c).
+				FillWidth().
+				Height(28).
+				Padding(0, 8).
+				Justify(ui.SpaceBetween).
+				AlignItems(ui.Center).
+				Children(func() {
+					ui.Text(c, "Containers").FontSize(13).FontWeight(600).TextColor(colText)
+					if len(running) > 0 {
+						ui.Textf(c, "%d MiB", totalMemMiB).FontSize(11).FontWeight(400).TextColor(colMuted).FontFeatures("tnum")
+					} else {
+						ui.Text(c, "0 running").FontSize(11).FontWeight(400).TextColor(colMuted).FontFeatures("tnum")
+					}
+				})
+
+			if len(running) == 0 {
+				ui.Row(c).FillWidth().Height(44).Padding(0, 8).AlignItems(ui.Center).Justify(ui.Center).Children(func() {
+					ui.Text(c, "No running containers").FontSize(12.5).TextColor(colMuted)
+				})
+			} else {
+				ui.Scroll(c.Key("popover-list")).Shrink(1).MaxHeight(240).Gap(4).Children(func() {
+					for _, rec := range running {
+						r := rec
+						ports := r.ParsedPorts()
+						row := ui.Row(c.Key("pop-" + r.ID)).
+							FillWidth().
+							Height(44).
+							Padding(0, 8).
+							Gap(8).
+							Radius(radiusSm).
+							Justify(ui.SpaceBetween).
+							AlignItems(ui.Center).
+							Cursor(ui.CursorPointer)
+						hovered := row.Hovered()
+						if hovered {
+							row.Background(colRowHover)
+						}
+
+						var subAction bool
+						row.Children(func() {
+							ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Gap(0).Children(func() {
+								ui.Text(c, r.Name).FontSize(13).FontWeight(500).TextColor(colText).SingleLine()
+								img := r.Image
+								if img == "" {
+									img = "alpine"
+								}
+								sub := img
+								if hovered && len(ports) > 0 && ports[0].HostPort > 0 {
+									sub = fmt.Sprintf("%s · %s", img, ports[0].ShortLabel())
+								}
+								ui.Text(c, sub).FontSize(11).FontWeight(400).TextColor(colMuted).SingleLine()
+							})
+
+							if hovered {
+								ui.Row(c).Gap(4).AlignItems(ui.Center).Shrink(0).Children(func() {
+									if len(ports) > 0 && ports[0].HostPort > 0 {
+										pm := ports[0]
+										if popoverRowIcon(c.Key("pop-open-"+r.ID), iconArrowUR, colSecondary, "Open "+pm.URL()).Clicked() {
+											subAction = true
+											a.openExternalURL(pm.URL())
+										}
+									}
+									if popoverRowIcon(c.Key("pop-term-"+r.ID), iconTerminal, colSecondary, "Open shell in "+a.prefs.PreferredTerminal).Clicked() {
+										subAction = true
+										if a.popoverWin != nil {
+											a.popoverWin.Hide()
+										}
+										a.openExternalTerminal(r.Name)
+									}
+									if popoverRowIcon(c.Key("pop-stop-"+r.ID), iconSquare, colMuted, "Stop "+r.Name).Clicked() {
+										subAction = true
+										a.stopContainer(r.ID)
+									}
+								})
+							} else if len(ports) > 0 && ports[0].HostPort > 0 {
+								pm := ports[0]
+								pBtn := ui.ButtonBase(c.Key("pop-port-" + r.ID)).
+									Padding(2, 5).
+									Radius(4).
+									Cursor(ui.CursorPointer).
+									Label("Open " + pm.URL())
+								pBtn.Children(func() {
+									ui.Text(c, pm.ShortLabel()).FontSize(11).FontWeight(400).TextColor(colMuted).FontFeatures("tnum").SingleLine()
+								})
+								if pBtn.Clicked() {
+									subAction = true
+									a.openExternalURL(pm.URL())
+								}
+							}
+						})
+
+						if !subAction && row.Clicked() {
+							if a.popoverWin != nil {
+								a.popoverWin.Hide()
+							}
+							a.page = PageContainers
+							a.selectContainer(r.ID)
+							a.containerTab = TabLogs
+							a.showMainWindow()
+							a.invalidateMain()
+						}
+					}
+				})
+			}
+
+			// Menu Actions (top hairline, pad [4,0])
+			ui.Column(c).
+				FillWidth().
+				Padding(4, 0).
+				BorderWidth(1, 0, 0, 0).
+				BorderColor(colHairline).
+				Children(func() {
+					popoverMenuRow(c, "Run Container…", "⌘N", colText, func() {
+						if a.popoverWin != nil {
+							a.popoverWin.Hide()
+						}
+						a.showMainWindow()
+						a.openRunSheet("")
+						a.invalidateMain()
+					})
+					popoverMenuRow(c, "Open Dokar", "⌘O", colText, func() {
+						if a.popoverWin != nil {
+							a.popoverWin.Hide()
+						}
+						a.showMainWindow()
+					})
+				})
+
+			// Menu Footer (top hairline, Quit Dokar + "CLI stays active")
+			ui.Column(c).
+				FillWidth().
+				Padding(4, 0, 0, 0).
+				BorderWidth(1, 0, 0, 0).
+				BorderColor(colHairline).
+				Children(func() {
+					popoverMenuRow(c, "Quit Dokar", "CLI stays active", colSecondary, func() {
+						mygo.App.Quit()
+					})
+				})
+		})
+}
+
+func popoverRowIcon(c *ui.Context, svg *ui.SVG, color ui.Color, label string) ui.Element {
+	b := ui.ButtonBase(c).
+		Size(24, 24).
+		Radius(6).
+		AlignItems(ui.Center).
+		Justify(ui.Center).
+		Cursor(ui.CursorPointer).
+		Label(label).
+		Tooltip(label)
+	ic := color
+	if b.Hovered() {
+		b.Background(colChip)
+		ic = colText
+	}
+	b.Children(func() {
+		ui.Icon(c, svg).Size(12, 12).TextColor(ic)
+	})
+	return b
+}
+
+func popoverMenuRow(c *ui.Context, label, trailing string, labelColor ui.Color, onClick func()) {
+	b := ui.ButtonBase(c).
+		FillWidth().
+		Height(32).
+		Padding(0, 8).
+		Radius(radiusSm).
+		Justify(ui.SpaceBetween).
+		AlignItems(ui.Center).
+		Cursor(ui.CursorPointer).
+		Label(label)
+	if b.Hovered() {
+		b.Background(colRowHover)
+	}
+	b.Children(func() {
+		tc := labelColor
+		if b.Hovered() {
+			tc = colText
+		}
+		ui.Text(c, label).FontSize(13).FontWeight(400).TextColor(tc).SingleLine()
+		if trailing != "" {
+			ui.Text(c, trailing).FontSize(11).FontWeight(400).TextColor(colMuted).SingleLine()
+		}
+	})
+	if b.Clicked() && onClick != nil {
+		onClick()
+	}
+}

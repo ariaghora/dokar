@@ -1,0 +1,747 @@
+package guest
+
+// Pure-Odin freestanding Linux ARM64 PID 1 /init for dokar microVMs.
+// Zero libc, zero C, zero Zig, zero heap allocations.
+
+g_sigchld_write_fd: i32 = -1
+g_cfg: Run_Config
+g_exec_rx: Exec_Rx_Parser
+
+on_sigchld :: proc "c" (signo: i32) {
+	_ = signo
+	fd := g_sigchld_write_fd
+	if fd >= 0 {
+		b := u8('C')
+		_ = sys_write(fd, &b, 1)
+	}
+}
+
+poweroff_now :: proc "contextless" () -> ! {
+	sys_sync()
+	_ = sys_reboot_poweroff()
+	for {
+		sys_pause()
+	}
+}
+
+report_exit_and_poweroff :: proc "contextless" (ctrl_fd: i32, exit_code: i32) -> ! {
+	if ctrl_fd >= 0 {
+		line: [64]u8
+		p := append_str(line[:], 0, "\nDOKAR_EXIT:")
+		p = append_u64(line[:], p, u64(u32(exit_code) & 0xFF))
+		p = append_str(line[:], p, "\n")
+		write_all(ctrl_fd, line[:p])
+		tcdrain(ctrl_fd)
+	}
+	poweroff_now()
+}
+
+load_module_if_present :: proc "contextless" (path: cstring) {
+	fd := sys_open(path, O_RDONLY | O_CLOEXEC)
+	if fd < 0 {
+		return
+	}
+	_ = sys_finit_module(fd, "", 0)
+	_ = sys_close(fd)
+}
+
+mount_root_blk :: proc "contextless" (dev, target: cstring, flags: uintptr) -> int {
+	if r := sys_mount(dev, target, "ext4", flags, nil); r == 0 {
+		return 0
+	}
+	return sys_mount(dev, target, "ext2", flags, nil)
+}
+
+ensure_mount_dir :: proc "contextless" (root, guest_path: cstring, out_buf: []u8) -> int {
+	if root == nil || guest_path == nil {
+		return -EINVAL
+	}
+	rb := cstr_bytes(root)
+	gb := cstr_bytes(guest_path)
+	if len(gb) == 0 || gb[0] != '/' {
+		return -EINVAL
+	}
+	if len(rb) + len(gb) + 1 > len(out_buf) {
+		return -ENAMETOOLONG
+	}
+	copy_bytes(out_buf, rb)
+	copy_bytes(out_buf[len(rb):], gb)
+	total := len(rb) + len(gb)
+	out_buf[total] = 0
+
+	st: Stat
+	if sys_stat(cstring(&out_buf[0]), &st) == 0 {
+		if is_dir_mode(st.st_mode) {
+			return 0
+		}
+		return -ENOTDIR
+	}
+
+	for i := len(rb) + 1; i < total; i += 1 {
+		if out_buf[i] == '/' && out_buf[i - 1] != '/' {
+			out_buf[i] = 0
+			r := sys_mkdir(cstring(&out_buf[0]), 0o755)
+			if r != 0 && -r != EEXIST && -r != EROFS {
+				return r
+			}
+			out_buf[i] = '/'
+		}
+	}
+	if out_buf[total - 1] != '/' {
+		r := sys_mkdir(cstring(&out_buf[0]), 0o755)
+		if r != 0 && -r != EEXIST {
+			return r
+		}
+	}
+	return 0
+}
+
+mount_virtiofs_retry :: proc "contextless" (tag, target: cstring, read_only: bool) -> int {
+	flags := read_only ? MS_RDONLY : uintptr(0)
+	for attempt := 0; attempt < 100; attempt += 1 {
+		r := sys_mount(tag, target, "virtiofs", flags, nil)
+		if r == 0 {
+			return 0
+		}
+		if -r != ENODEV {
+			return r
+		}
+		ts := Timespec{tv_sec = 0, tv_nsec = 2_000_000}
+		_ = sys_nanosleep(&ts)
+	}
+	return -ENODEV
+}
+
+exec_container_child :: proc "contextless" (cfg: ^Run_Config) -> ! {
+	if cfg.has_uid || cfg.has_gid {
+		if r := sys_setgroups(0, nil); r != 0 {
+			write_child_err("setgroups failed", nil, -r)
+			sys_exit(125)
+		}
+	}
+	if cfg.has_gid {
+		if r := sys_setgid(cfg.gid); r != 0 {
+			write_child_err("setgid failed", nil, -r)
+			sys_exit(125)
+		}
+	}
+	if cfg.has_uid {
+		if r := sys_setuid(cfg.uid); r != 0 {
+			write_child_err("setuid failed", nil, -r)
+			sys_exit(125)
+		}
+	}
+	if cfg.workdir != nil && cstr_len(cfg.workdir) > 0 {
+		if r := sys_chdir(cfg.workdir); r != 0 {
+			write_child_err("chdir failed for", cfg.workdir, -r)
+			sys_exit(125)
+		}
+	}
+	err := execvp_with_env(cfg.argv[0], &cfg.argv[0], &g_env)
+	write_child_err("exec failed for", cfg.argv[0], err)
+	sys_exit(err == ENOENT ? 127 : 126)
+}
+
+run_container :: proc "contextless" () -> ! {
+	if !parse_run_config("/dokar.cfg", &g_cfg) {
+		poweroff_now()
+	}
+
+	_ = sys_mkdir("/dev", 0o755)
+	_ = sys_mount("devtmpfs", "/dev", "devtmpfs", 0, nil)
+	_ = sys_mkdir("/proc", 0o755)
+	_ = sys_mount("proc", "/proc", "proc", 0, nil)
+	_ = sys_mkdir("/sys", 0o755)
+	_ = sys_mount("sysfs", "/sys", "sysfs", 0, nil)
+	_ = sys_mkdir("/mnt", 0o755)
+
+	ctrl_fd := sys_open("/dev/ttyAMA1", O_RDWR | O_NOCTTY | O_CLOEXEC)
+	if ctrl_fd >= 0 {
+		set_fd_raw(ctrl_fd)
+	}
+
+	exec_fd := sys_open("/dev/ttyAMA2", O_RDWR | O_NOCTTY | O_CLOEXEC)
+	if exec_fd >= 0 {
+		set_fd_raw(exec_fd)
+		_ = sys_fcntl(exec_fd, F_SETFL, uintptr(O_NONBLOCK))
+	}
+
+	app_fd := sys_open("/dev/ttyAMA0", O_RDWR | O_NOCTTY)
+	if app_fd < 0 {
+		app_fd = sys_open("/dev/console", O_RDWR | O_NOCTTY)
+	}
+
+	load_module_if_present("/lib/modules/virtio_mmio.ko")
+	load_module_if_present("/lib/modules/virtio_blk.ko")
+	load_module_if_present("/lib/modules/crc16.ko")
+	load_module_if_present("/lib/modules/mbcache.ko")
+	load_module_if_present("/lib/modules/jbd2.ko")
+	load_module_if_present("/lib/modules/ext4.ko")
+
+	want_overlay := g_cfg.use_overlay && !g_cfg.read_only
+	if want_overlay {
+		load_module_if_present("/lib/modules/overlay.ko")
+	}
+	if g_cfg.enable_net {
+		load_module_if_present("/lib/modules/failover.ko")
+		load_module_if_present("/lib/modules/net_failover.ko")
+		load_module_if_present("/lib/modules/virtio_net.ko")
+	}
+	if g_cfg.mount_count > 0 {
+		load_module_if_present("/lib/modules/fuse.ko")
+		load_module_if_present("/lib/modules/virtiofs.ko")
+	}
+
+	st: Stat
+	dev_ready := false
+	for attempt := 0; attempt < 2000; attempt += 1 {
+		if sys_stat(g_cfg.root_dev, &st) == 0 {
+			dev_ready = true
+			break
+		}
+		ts := Timespec{tv_sec = 0, tv_nsec = 1_000_000}
+		_ = sys_nanosleep(&ts)
+	}
+	if !dev_ready {
+		if app_fd >= 0 {
+			emsg: [128]u8
+			p := append_str(emsg[:], 0, "root block device ")
+			p = append_cstr(emsg[:], p, g_cfg.root_dev)
+			p = append_str(emsg[:], p, " did not appear")
+			log_err_bytes_fd(app_fd, emsg[:p])
+			tcdrain(app_fd)
+		}
+		report_exit_and_poweroff(ctrl_fd, 125)
+	}
+
+	new_root: cstring = want_overlay ? "/mnt/root" : "/mnt"
+
+	if want_overlay {
+		_ = sys_mkdir("/mnt/lower", 0o755)
+		_ = sys_mkdir("/mnt/upper", 0o755)
+		_ = sys_mkdir("/mnt/root", 0o755)
+
+		if r := mount_root_blk(g_cfg.root_dev, "/mnt/lower", MS_RDONLY); r != 0 {
+			if app_fd >= 0 {
+				log_err_errno_fd(app_fd, "failed to mount lower rootfs read-only", -r)
+				tcdrain(app_fd)
+			}
+			report_exit_and_poweroff(ctrl_fd, 125)
+		}
+		if r := sys_mount("tmpfs", "/mnt/upper", "tmpfs", 0, nil); r != 0 {
+			if app_fd >= 0 {
+				log_err_errno_fd(app_fd, "failed to mount tmpfs for overlay upper", -r)
+				tcdrain(app_fd)
+			}
+			report_exit_and_poweroff(ctrl_fd, 125)
+		}
+		r1 := sys_mkdir("/mnt/upper/upper", 0o755)
+		r2 := sys_mkdir("/mnt/upper/work", 0o755)
+		if (r1 != 0 && -r1 != EEXIST) || (r2 != 0 && -r2 != EEXIST) {
+			err := (r1 != 0 && -r1 != EEXIST) ? -r1 : -r2
+			if app_fd >= 0 {
+				log_err_errno_fd(app_fd, "failed to create overlay upper/work dirs", err)
+				tcdrain(app_fd)
+			}
+			report_exit_and_poweroff(ctrl_fd, 125)
+		}
+		if r := sys_mount(
+			"overlay",
+			"/mnt/root",
+			"overlay",
+			0,
+			"lowerdir=/mnt/lower,upperdir=/mnt/upper/upper,workdir=/mnt/upper/work",
+		); r != 0 {
+			if app_fd >= 0 {
+				log_err_errno_fd(app_fd, "failed to mount overlayfs on /mnt/root", -r)
+				tcdrain(app_fd)
+			}
+			report_exit_and_poweroff(ctrl_fd, 125)
+		}
+	} else {
+		mflags := g_cfg.read_only ? MS_RDONLY : uintptr(0)
+		if r := mount_root_blk(g_cfg.root_dev, "/mnt", mflags); r != 0 {
+			if app_fd >= 0 {
+				log_err_errno_fd(app_fd, "failed to mount rootfs", -r)
+				tcdrain(app_fd)
+			}
+			report_exit_and_poweroff(ctrl_fd, 125)
+		}
+	}
+
+	{
+		mp: [64]u8
+		p := join_root_path(mp[:], new_root, "/dev")
+		_ = sys_mkdir(p, 0o755)
+		_ = sys_mount("/dev", p, nil, MS_BIND, nil)
+
+		p = join_root_path(mp[:], new_root, "/dev/pts")
+		_ = sys_mkdir(p, 0o755)
+		_ = sys_mount("devpts", p, "devpts", 0, "gid=5,mode=620,ptmxmode=0666")
+
+		p = join_root_path(mp[:], new_root, "/proc")
+		_ = sys_mkdir(p, 0o755)
+		_ = sys_mount("proc", p, "proc", 0, nil)
+
+		p = join_root_path(mp[:], new_root, "/sys")
+		_ = sys_mkdir(p, 0o755)
+		_ = sys_mount("sysfs", p, "sysfs", 0, nil)
+	}
+
+	for i := 0; i < g_cfg.mount_count; i += 1 {
+		m := &g_cfg.mounts[i]
+		target: [1024]u8
+		if r := ensure_mount_dir(new_root, m.guest_path, target[:]); r != 0 {
+			log_fd := (app_fd >= 0) ? app_fd : ctrl_fd
+			if log_fd >= 0 {
+				emsg: [256]u8
+				ep := append_str(emsg[:], 0, "failed to prepare bind mount target ")
+				ep = append_cstr(emsg[:], ep, m.guest_path)
+				log_err_bytes_errno_fd(log_fd, emsg[:ep], -r)
+				tcdrain(log_fd)
+			}
+			report_exit_and_poweroff(ctrl_fd, 125)
+		}
+		if r := mount_virtiofs_retry(m.tag, cstring(&target[0]), m.read_only); r != 0 {
+			log_fd := (app_fd >= 0) ? app_fd : ctrl_fd
+			if log_fd >= 0 {
+				emsg: [256]u8
+				ep := append_str(emsg[:], 0, "failed to mount virtiofs ")
+				ep = append_cstr(emsg[:], ep, m.tag)
+				ep = append_str(emsg[:], ep, " at ")
+				ep = append_cstr(emsg[:], ep, m.guest_path)
+				log_err_bytes_errno_fd(log_fd, emsg[:ep], -r)
+				tcdrain(log_fd)
+			}
+			report_exit_and_poweroff(ctrl_fd, 125)
+		}
+	}
+
+	setup_guest_network(g_cfg.enable_net)
+
+	if app_fd >= 0 {
+		if g_cfg.rows > 0 && g_cfg.cols > 0 {
+			ws := Winsize{
+				ws_row = u16(g_cfg.rows),
+				ws_col = u16(g_cfg.cols),
+			}
+			_ = sys_ioctl(app_fd, TIOCSWINSZ, uintptr(&ws))
+		}
+		if g_cfg.is_tty {
+			set_fd_cooked_tty(app_fd)
+		} else {
+			set_fd_raw(app_fd)
+		}
+	}
+
+	// Notify VMM that ttyAMA0/ttyAMA1 are open and ready for host stdin/EOF.
+	if ctrl_fd >= 0 {
+		write_all_str(ctrl_fd, "\nDOKAR_READY\n")
+		tcdrain(ctrl_fd)
+	}
+
+	if r1 := sys_chdir(new_root); r1 != 0 {
+		if app_fd >= 0 {
+			log_err_errno_fd(app_fd, "failed to chroot into rootfs", -r1)
+			tcdrain(app_fd)
+		}
+		report_exit_and_poweroff(ctrl_fd, 125)
+	}
+	if r2 := sys_chroot(new_root); r2 != 0 {
+		if app_fd >= 0 {
+			log_err_errno_fd(app_fd, "failed to chroot into rootfs", -r2)
+			tcdrain(app_fd)
+		}
+		report_exit_and_poweroff(ctrl_fd, 125)
+	}
+	if r3 := sys_chdir("/"); r3 != 0 {
+		if app_fd >= 0 {
+			log_err_errno_fd(app_fd, "failed to chroot into rootfs", -r3)
+			tcdrain(app_fd)
+		}
+		report_exit_and_poweroff(ctrl_fd, 125)
+	}
+
+	if g_cfg.enable_net {
+		rfd := sys_open("/etc/resolv.conf", O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0o644)
+		if rfd >= 0 {
+			write_all_str(rfd, "nameserver 10.0.2.3\n")
+			_ = sys_close(rfd)
+		}
+	}
+
+	if g_cfg.hostname != nil && cstr_len(g_cfg.hostname) > 0 {
+		hb := cstr_bytes(g_cfg.hostname)
+		if r := sys_sethostname(&hb[0], len(hb)); r != 0 {
+			if app_fd >= 0 {
+				log_err_errno_fd(app_fd, "sethostname failed", -r)
+				tcdrain(app_fd)
+			}
+			report_exit_and_poweroff(ctrl_fd, 125)
+		}
+	}
+
+	env_reset(&g_env)
+	is_root := !g_cfg.has_uid || g_cfg.uid == 0
+	env_set_str(&g_env, "PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
+	env_set_str(&g_env, "TERM", "xterm-256color")
+	env_set_str(&g_env, "HOME", is_root ? "/root" : "/")
+	if is_root {
+		env_set_str(&g_env, "USER", "root")
+	} else {
+		env_unset(&g_env, "USER")
+	}
+	if g_cfg.hostname != nil && cstr_len(g_cfg.hostname) > 0 {
+		hb := cstr_bytes(g_cfg.hostname)
+		key := "HOSTNAME"
+		env_set_kv(&g_env, ([^]u8)(raw_data(key))[:len(key)], hb)
+	}
+	for i := 0; i < g_cfg.envc; i += 1 {
+		env_set_entry_cstr(&g_env, g_cfg.envs[i])
+	}
+
+	sig_pipe := [2]i32{-1, -1}
+	if sys_pipe(&sig_pipe, O_NONBLOCK) != 0 {
+		if app_fd >= 0 {
+			log_err_fd(app_fd, "pipe failed")
+		}
+		report_exit_and_poweroff(ctrl_fd, 125)
+	}
+	g_sigchld_write_fd = sig_pipe[1]
+
+	sa := Kernel_Sigaction{
+		handler = rawptr(on_sigchld),
+		flags   = SA_RESTART,
+	}
+	_ = sys_sigaction(SIGCHLD, &sa)
+	sys_signal_ignore(SIGPIPE)
+
+	in_pipe := [2]i32{-1, -1}
+	if !g_cfg.is_tty {
+		if sys_pipe(&in_pipe) != 0 {
+			if app_fd >= 0 {
+				log_err_fd(app_fd, "pipe failed")
+			}
+			report_exit_and_poweroff(ctrl_fd, 125)
+		}
+	}
+
+	pid := sys_fork()
+	if pid < 0 {
+		if app_fd >= 0 {
+			log_err_fd(app_fd, "fork failed")
+		}
+		report_exit_and_poweroff(ctrl_fd, 125)
+	}
+
+	if pid == 0 {
+		sys_signal_default(SIGCHLD)
+		sys_signal_default(SIGPIPE)
+		_ = sys_close(sig_pipe[0])
+		_ = sys_close(sig_pipe[1])
+		if exec_fd >= 0 {
+			_ = sys_close(exec_fd)
+		}
+		if g_cfg.is_tty {
+			_ = sys_setsid()
+			if app_fd >= 0 {
+				_ = sys_ioctl(app_fd, TIOCSCTTY, 0)
+				_ = sys_dup2(app_fd, STDIN_FILENO)
+				_ = sys_dup2(app_fd, STDOUT_FILENO)
+				_ = sys_dup2(app_fd, STDERR_FILENO)
+				if app_fd > 2 {
+					_ = sys_close(app_fd)
+				}
+			}
+		} else {
+			_ = sys_dup2(in_pipe[0], STDIN_FILENO)
+			if app_fd >= 0 {
+				_ = sys_dup2(app_fd, STDOUT_FILENO)
+				_ = sys_dup2(app_fd, STDERR_FILENO)
+				if app_fd > 2 {
+					_ = sys_close(app_fd)
+				}
+			}
+			_ = sys_close(in_pipe[0])
+			_ = sys_close(in_pipe[1])
+		}
+		exec_container_child(&g_cfg)
+	}
+
+	stdin_open := false
+	if !g_cfg.is_tty {
+		_ = sys_close(in_pipe[0])
+		in_pipe[0] = -1
+		stdin_open = true
+	}
+
+	eof_requested := false
+	child_done := false
+	main_status: i32 = 0
+	io_buf: [4096]u8
+
+	g_exec_rx = {}
+	exec_sess := Exec_Session{
+		pid    = -1,
+		in_fd  = -1,
+		out_fd = -1,
+		err_fd = -1,
+	}
+
+	for !child_done {
+		// Reap any exited children (main container, active exec, or orphans).
+		for {
+			wst: i32 = 0
+			r := sys_waitpid(-1, &wst, WNOHANG)
+			if r <= 0 {
+				break
+			}
+			if r == pid {
+				main_status = wst
+				child_done = true
+			} else if exec_sess.active && r == exec_sess.pid {
+				exec_sess.child_exited = true
+				if wifexited(wst) {
+					exec_sess.exit_code = wexitstatus(wst)
+				} else if wifsignaled(wst) {
+					exec_sess.exit_code = 128 + wtermsig(wst)
+				} else {
+					exec_sess.exit_code = 1
+				}
+				if exec_sess.in_fd >= 0 && !exec_sess.use_tty {
+					_ = sys_close(exec_sess.in_fd)
+					exec_sess.in_fd = -1
+				}
+			}
+		}
+		if child_done {
+			break
+		}
+
+		exec_session_maybe_finish(&exec_sess, exec_fd)
+
+		pfds: [6]Pollfd
+		nfds := 0
+		sig_idx := -1
+		app_idx := -1
+		ctrl_idx := -1
+		exec_idx := -1
+		eout_idx := -1
+		eerr_idx := -1
+
+		sig_idx = nfds
+		pfds[nfds] = Pollfd{fd = sig_pipe[0], events = POLLIN}
+		nfds += 1
+
+		if !g_cfg.is_tty && stdin_open && app_fd >= 0 {
+			app_idx = nfds
+			pfds[nfds] = Pollfd{fd = app_fd, events = POLLIN}
+			nfds += 1
+		}
+		if !g_cfg.is_tty && stdin_open && !eof_requested && ctrl_fd >= 0 {
+			ctrl_idx = nfds
+			pfds[nfds] = Pollfd{fd = ctrl_fd, events = POLLIN}
+			nfds += 1
+		}
+		if exec_fd >= 0 {
+			exec_idx = nfds
+			pfds[nfds] = Pollfd{fd = exec_fd, events = POLLIN}
+			nfds += 1
+		}
+		if exec_sess.active && exec_sess.out_fd >= 0 {
+			eout_idx = nfds
+			pfds[nfds] = Pollfd{fd = exec_sess.out_fd, events = POLLIN}
+			nfds += 1
+		}
+		if exec_sess.active && exec_sess.err_fd >= 0 {
+			eerr_idx = nfds
+			pfds[nfds] = Pollfd{fd = exec_sess.err_fd, events = POLLIN}
+			nfds += 1
+		}
+
+		pr := sys_poll(&pfds[0], nfds, -1)
+		if pr < 0 && -pr == EINTR {
+			continue
+		}
+
+		if sig_idx >= 0 && (pfds[sig_idx].revents & POLLIN) != 0 {
+			drain: [32]u8
+			for sys_read(sig_pipe[0], &drain[0], len(drain)) > 0 {}
+		}
+
+		if app_idx >= 0 && (pfds[app_idx].revents & POLLIN) != 0 {
+			n := sys_read(app_fd, &io_buf[0], len(io_buf))
+			if n > 0 && stdin_open {
+				off := 0
+				for off < n {
+					wn := sys_write(in_pipe[1], &io_buf[off], n - off)
+					if wn <= 0 {
+						if wn < 0 && -wn == EINTR {
+							continue
+						}
+						_ = sys_close(in_pipe[1])
+						in_pipe[1] = -1
+						stdin_open = false
+						break
+					}
+					off += wn
+				}
+			}
+		}
+
+		if ctrl_idx >= 0 && (pfds[ctrl_idx].revents & POLLIN) != 0 {
+			cbuf: [16]u8
+			n := sys_read(ctrl_fd, &cbuf[0], len(cbuf))
+			for i := 0; i < n; i += 1 {
+				if cbuf[i] == 'E' {
+					eof_requested = true
+				}
+			}
+		}
+
+		if !g_cfg.is_tty && stdin_open && eof_requested {
+			chk := Pollfd{fd = app_fd, events = POLLIN}
+			if app_fd < 0 || sys_poll(&chk, 1, 0) <= 0 {
+				_ = sys_close(in_pipe[1])
+				in_pipe[1] = -1
+				stdin_open = false
+			}
+		}
+
+		if eout_idx >= 0 && (pfds[eout_idx].revents & (POLLIN | POLLHUP | POLLERR)) != 0 {
+			for {
+				n := sys_read(exec_sess.out_fd, &io_buf[0], len(io_buf))
+				if n > 0 {
+					exec_send_frame(exec_fd, EXEC_MSG_STDOUT, io_buf[:n])
+				} else if n < 0 && (-n == EAGAIN || -n == EINTR) {
+					break
+				} else {
+					fd_to_close := exec_sess.out_fd
+					exec_sess.out_fd = -1
+					if exec_sess.in_fd == fd_to_close {
+						exec_sess.in_fd = -1
+					}
+					_ = sys_close(fd_to_close)
+					break
+				}
+			}
+		}
+
+		if eerr_idx >= 0 && (pfds[eerr_idx].revents & (POLLIN | POLLHUP | POLLERR)) != 0 {
+			for {
+				n := sys_read(exec_sess.err_fd, &io_buf[0], len(io_buf))
+				if n > 0 {
+					exec_send_frame(exec_fd, EXEC_MSG_STDERR, io_buf[:n])
+				} else if n < 0 && (-n == EAGAIN || -n == EINTR) {
+					break
+				} else {
+					_ = sys_close(exec_sess.err_fd)
+					exec_sess.err_fd = -1
+					break
+				}
+			}
+		}
+
+		if exec_idx >= 0 && (pfds[exec_idx].revents & POLLIN) != 0 {
+			ebuf: [1024]u8
+			for {
+				n := sys_read(exec_fd, &ebuf[0], len(ebuf))
+				if n <= 0 {
+					break
+				}
+				exec_feed_bytes(
+					&g_exec_rx, &exec_sess, exec_fd, &g_cfg, ebuf[:n],
+					app_fd, ctrl_fd, in_pipe[1], sig_pipe[0], sig_pipe[1],
+				)
+			}
+		}
+
+		exec_session_maybe_finish(&exec_sess, exec_fd)
+	}
+
+	if exec_sess.active {
+		if exec_sess.pid > 0 && !exec_sess.child_exited {
+			_ = sys_kill(-exec_sess.pid, SIGKILL)
+		}
+		exec_session_close_fds(&exec_sess)
+	}
+	if stdin_open && in_pipe[1] >= 0 {
+		_ = sys_close(in_pipe[1])
+	}
+	if exec_fd >= 0 {
+		_ = sys_close(exec_fd)
+	}
+	g_sigchld_write_fd = -1
+	_ = sys_close(sig_pipe[0])
+	_ = sys_close(sig_pipe[1])
+
+	exit_code: i32 = 1
+	if wifexited(main_status) {
+		exit_code = wexitstatus(main_status)
+	} else if wifsignaled(main_status) {
+		exit_code = 128 + wtermsig(main_status)
+	}
+
+	if app_fd >= 0 {
+		tcdrain(app_fd)
+	}
+
+	for sys_waitpid(-1, nil, WNOHANG) > 0 {}
+
+	report_exit_and_poweroff(ctrl_fd, exit_code)
+}
+
+boot_smoke_test :: proc "contextless" () -> ! {
+	ts: Timespec
+	_ = sys_clock_gettime(CLOCK_MONOTONIC, &ts)
+
+	// Ensure console output works even if /dev/console was not pre-opened.
+	fd := STDOUT_FILENO
+	if sys_fcntl(fd, F_GETFD) < 0 {
+		_ = sys_mkdir("/dev", 0o755)
+		_ = sys_mount("devtmpfs", "/dev", "devtmpfs", 0, nil)
+		cfd := sys_open("/dev/console", O_WRONLY)
+		if cfd >= 0 {
+			fd = cfd
+		}
+	}
+
+	ms := u64(ts.tv_sec) * 1000 + u64(ts.tv_nsec) / 1_000_000
+	us_rem := (u64(ts.tv_nsec) % 1_000_000) / 1000
+
+	uts: Utsname
+	has_uts := sys_uname(&uts) == 0
+
+	// Format into a single buffer so console output is emitted in one write().
+	msg: [256]u8
+	p := append_str(msg[:], 0, "\nDOKAR_INIT_OK: hello from dokar guest /init (guest_uptime=")
+	p = append_u64(msg[:], p, ms)
+	p = append_str(msg[:], p, ".")
+	if us_rem < 100 { p = append_str(msg[:], p, "0") }
+	if us_rem < 10  { p = append_str(msg[:], p, "0") }
+	p = append_u64(msg[:], p, us_rem)
+	p = append_str(msg[:], p, "ms")
+	if has_uts {
+		p = append_str(msg[:], p, ", kernel=")
+		p = append_cstr(msg[:], p, cstring(&uts.release[0]))
+		p = append_str(msg[:], p, ", arch=")
+		p = append_cstr(msg[:], p, cstring(&uts.machine[0]))
+	}
+	p = append_str(msg[:], p, ")\n")
+	write_all(fd, msg[:p])
+
+	poweroff_now()
+}
+
+@(export, link_name="_start")
+_start :: proc "c" () -> ! {
+	if sys_access("/dokar.cfg", R_OK) == 0 {
+		run_container()
+	}
+	boot_smoke_test()
+}
+
+when ODIN_OS != .Linux {
+	// Allows host-side `odin check guest` without `-no-entry-point`.
+	main :: proc() {}
+}

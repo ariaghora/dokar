@@ -1,0 +1,1725 @@
+package dokar
+
+import "core:fmt"
+import "core:io"
+import "core:os"
+import "core:strconv"
+import "core:strings"
+import "core:sync"
+import "core:sys/posix"
+import "core:time"
+
+import "oci"
+
+DOKAR_VERSION :: "0.2.0"
+
+PS_CLI_Options :: struct {
+	all:       bool,
+	quiet:     bool,
+	no_trunc:  bool,
+	show_help: bool,
+	err_msg:   string,
+}
+
+Stop_CLI_Options :: struct {
+	timeout_seconds: int,
+	targets:         [dynamic]string,
+	show_help:       bool,
+	err_msg:         string,
+}
+
+Kill_CLI_Options :: struct {
+	sig:       posix.Signal,
+	targets:   [dynamic]string,
+	show_help: bool,
+	err_msg:   string,
+}
+
+Inspect_Mode :: enum {
+	Auto,
+	Container_Only,
+	Image_Only,
+}
+
+Inspect_CLI_Options :: struct {
+	mode:      Inspect_Mode,
+	targets:   [dynamic]string,
+	show_help: bool,
+	err_msg:   string,
+}
+
+Signal_Target_Outcome :: struct {
+	target:  string,
+	ok:      bool,
+	err_msg: string,
+}
+
+Logs_CLI_Options :: struct {
+	follow:     bool,
+	tail_all:   bool,
+	tail_lines: int,
+	target:     string,
+	show_help:  bool,
+	err_msg:    string,
+}
+
+Wait_CLI_Options :: struct {
+	targets:   [dynamic]string,
+	show_help: bool,
+	err_msg:   string,
+}
+
+Rm_CLI_Options :: struct {
+	force:     bool,
+	targets:   [dynamic]string,
+	show_help: bool,
+	err_msg:   string,
+}
+
+Wait_Target_Outcome :: struct {
+	target:    string,
+	exit_code: int,
+	ok:        bool,
+	err_msg:   string,
+}
+
+destroy_stop_cli_options :: proc(opts: ^Stop_CLI_Options) {
+	delete(opts.targets)
+	opts.targets = nil
+}
+
+destroy_kill_cli_options :: proc(opts: ^Kill_CLI_Options) {
+	delete(opts.targets)
+	opts.targets = nil
+}
+
+destroy_inspect_cli_options :: proc(opts: ^Inspect_CLI_Options) {
+	delete(opts.targets)
+	opts.targets = nil
+}
+
+destroy_signal_outcomes :: proc(outcomes: []Signal_Target_Outcome, allocator := context.allocator) {
+	for o in outcomes do delete(o.err_msg, allocator)
+	delete(outcomes, allocator)
+}
+
+destroy_wait_cli_options :: proc(opts: ^Wait_CLI_Options) {
+	delete(opts.targets)
+	opts.targets = nil
+}
+
+destroy_rm_cli_options :: proc(opts: ^Rm_CLI_Options) {
+	delete(opts.targets)
+	opts.targets = nil
+}
+
+destroy_wait_outcomes :: proc(outcomes: []Wait_Target_Outcome, allocator := context.allocator) {
+	for o in outcomes do delete(o.err_msg, allocator)
+	delete(outcomes, allocator)
+}
+
+parse_logs_args :: proc(args: []string) -> (opts: Logs_CLI_Options, ok: bool) {
+	opts.tail_all = true
+	for i := 0; i < len(args); i += 1 {
+		arg := args[i]
+		if arg == "-h" || arg == "--help" {
+			opts.show_help = true
+			return opts, true
+		}
+		if strings.has_prefix(arg, "-") {
+			flag, inline_val, has_eq := split_flag_eq(arg)
+			switch flag {
+			case "-f", "--follow":
+				if has_eq {
+					opts.err_msg = arg
+					return opts, false
+				}
+				opts.follow = true
+			case "--tail", "-n":
+				val := inline_val
+				if !has_eq {
+					if i + 1 >= len(args) {
+						opts.err_msg = "--tail (-n) requires a non-negative integer or 'all'"
+						return opts, false
+					}
+					i += 1
+					val = args[i]
+				}
+				if val == "all" {
+					opts.tail_all = true
+					opts.tail_lines = 0
+				} else {
+					n, nok := strconv.parse_int(val)
+					if !nok || n < 0 {
+						opts.err_msg = "invalid --tail value (expected integer >= 0 or 'all')"
+						return opts, false
+					}
+					opts.tail_all = false
+					opts.tail_lines = n
+				}
+			case:
+				opts.err_msg = arg
+				return opts, false
+			}
+			continue
+		}
+		if len(opts.target) > 0 {
+			opts.err_msg = "logs accepts exactly 1 container name or ID"
+			return opts, false
+		}
+		opts.target = arg
+	}
+	if len(opts.target) == 0 {
+		opts.err_msg = "logs requires a container name or ID"
+		return opts, false
+	}
+	return opts, true
+}
+
+parse_wait_args :: proc(args: []string, allocator := context.allocator) -> (opts: Wait_CLI_Options, ok: bool) {
+	opts.targets = make([dynamic]string, 0, len(args), allocator)
+	for arg in args {
+		if arg == "-h" || arg == "--help" {
+			destroy_wait_cli_options(&opts)
+			opts.show_help = true
+			return opts, true
+		}
+		if strings.has_prefix(arg, "-") {
+			destroy_wait_cli_options(&opts)
+			opts.err_msg = arg
+			return opts, false
+		}
+		append(&opts.targets, arg)
+	}
+	if len(opts.targets) == 0 {
+		destroy_wait_cli_options(&opts)
+		opts.err_msg = "wait requires at least 1 container name or ID"
+		return opts, false
+	}
+	return opts, true
+}
+
+parse_rm_args :: proc(args: []string, allocator := context.allocator) -> (opts: Rm_CLI_Options, ok: bool) {
+	opts.targets = make([dynamic]string, 0, len(args), allocator)
+	for arg in args {
+		if arg == "-h" || arg == "--help" {
+			destroy_rm_cli_options(&opts)
+			opts.show_help = true
+			return opts, true
+		}
+		if strings.has_prefix(arg, "-") {
+			switch arg {
+			case "-f", "--force":
+				opts.force = true
+			case:
+				destroy_rm_cli_options(&opts)
+				opts.err_msg = arg
+				return opts, false
+			}
+			continue
+		}
+		append(&opts.targets, arg)
+	}
+	if len(opts.targets) == 0 {
+		destroy_rm_cli_options(&opts)
+		opts.err_msg = "rm requires at least 1 container name or ID"
+		return opts, false
+	}
+	return opts, true
+}
+
+slice_tail_lines :: proc(data: []u8, n: int) -> []u8 {
+	if n <= 0 || len(data) == 0 {
+		return data[len(data):]
+	}
+	end := len(data)
+	if data[end - 1] == '\n' {
+		end -= 1
+	}
+	lines := 0
+	for i := end - 1; i >= 0; i -= 1 {
+		if data[i] == '\n' {
+			lines += 1
+			if lines == n {
+				return data[i + 1:]
+			}
+		}
+	}
+	return data
+}
+
+read_container_logs_in_dir :: proc(
+	containers_dir: string,
+	target: string,
+	tail_all: bool,
+	tail_lines: int,
+	allocator := context.allocator,
+) -> (content: []u8, err_msg: string, ok: bool) {
+	recs := list_all_containers(containers_dir, allocator)
+	defer destroy_container_records(recs, allocator)
+
+	idx, status := resolve_container_target(recs, target)
+	if status != .Found {
+		if status == .Ambiguous {
+			return nil, fmt.aprintf("multiple containers match prefix '%s'", target, allocator = allocator), false
+		}
+		return nil, fmt.aprintf("No such container: %s", target, allocator = allocator), false
+	}
+
+	rec := recs[idx]
+	if len(rec.log_path) == 0 || !os.is_file(rec.log_path) {
+		return nil, fmt.aprintf("no log file recorded for container '%s' (start detached with 'dokar run -d')", target, allocator = allocator), false
+	}
+
+	raw, rerr := os.read_entire_file(rec.log_path, allocator)
+	if rerr != nil {
+		return nil, fmt.aprintf("failed to read log file '%s': %v", rec.log_path, rerr, allocator = allocator), false
+	}
+	if tail_all {
+		return raw, "", true
+	}
+	sliced := slice_tail_lines(raw, tail_lines)
+	out := make([]u8, len(sliced), allocator)
+	copy(out, sliced)
+	delete(raw, allocator)
+	return out, "", true
+}
+
+wait_containers_in_dir :: proc(
+	containers_dir: string,
+	targets: []string,
+	allocator := context.allocator,
+) -> (outcomes: []Wait_Target_Outcome, exit_code: int) {
+	recs := list_all_containers(containers_dir, allocator)
+	defer destroy_container_records(recs, allocator)
+
+	out := make([]Wait_Target_Outcome, len(targets), allocator)
+	had_error := false
+
+	for target, i in targets {
+		idx, status := resolve_container_target(recs, target)
+		if status != .Found {
+			msg: string
+			if status == .Ambiguous {
+				msg = fmt.aprintf("multiple containers match prefix '%s'", target, allocator = allocator)
+			} else {
+				msg = fmt.aprintf("No such container: %s", target, allocator = allocator)
+			}
+			out[i] = Wait_Target_Outcome{target = target, ok = false, err_msg = msg}
+			had_error = true
+			continue
+		}
+
+		rec := recs[idx]
+		if rec.status == "exited" {
+			out[i] = Wait_Target_Outcome{target = target, exit_code = rec.exit_code, ok = true}
+			continue
+		}
+
+		fname := fmt.aprintf("%s.json", rec.id, allocator = allocator)
+		fpath := join_dir_file(containers_dir, fname, allocator)
+		delete(fname, allocator)
+		defer delete(fpath, allocator)
+
+		for is_pid_alive(rec.pid) {
+			if latest, lok := load_container_record(fpath, allocator); lok {
+				is_exited := latest.status == "exited"
+				destroy_container_record(&latest, allocator)
+				if is_exited {
+					break
+				}
+			}
+			time.sleep(25 * time.Millisecond)
+		}
+
+		// Allow brief flush window for child to atomically update state file to "exited".
+		final_code := 0
+		for _ in 0 ..< 25 {
+			if !os.is_file(fpath) {
+				break
+			}
+			if latest, lok := load_container_record(fpath, allocator); lok {
+				is_exited := latest.status == "exited"
+				code := latest.exit_code
+				destroy_container_record(&latest, allocator)
+				if is_exited {
+					final_code = code
+					break
+				}
+			}
+			time.sleep(10 * time.Millisecond)
+		}
+
+		out[i] = Wait_Target_Outcome{target = target, exit_code = final_code, ok = true}
+	}
+
+	return out, 1 if had_error else 0
+}
+
+rm_containers_in_dir :: proc(
+	containers_dir: string,
+	targets: []string,
+	force: bool,
+	allocator := context.allocator,
+) -> (outcomes: []Signal_Target_Outcome, exit_code: int) {
+	recs := list_all_containers(containers_dir, allocator)
+	defer destroy_container_records(recs, allocator)
+
+	out := make([]Signal_Target_Outcome, len(targets), allocator)
+	had_error := false
+
+	for target, i in targets {
+		idx, status := resolve_container_target(recs, target)
+		if status != .Found {
+			msg: string
+			if status == .Ambiguous {
+				msg = fmt.aprintf("multiple containers match prefix '%s'", target, allocator = allocator)
+			} else {
+				msg = fmt.aprintf("No such container: %s", target, allocator = allocator)
+			}
+			out[i] = Signal_Target_Outcome{target = target, ok = false, err_msg = msg}
+			had_error = true
+			continue
+		}
+
+		rec := recs[idx]
+		running := rec.status != "exited" && is_pid_alive(rec.pid)
+		if running {
+			if !force {
+				out[i] = Signal_Target_Outcome{
+					target  = target,
+					ok      = false,
+					err_msg = fmt.aprintf("cannot remove running container '%s': stop the container before attempting removal or force remove with -f", target, allocator = allocator),
+				}
+				had_error = true
+				continue
+			}
+			rc := posix.kill(posix.pid_t(rec.pid), .SIGTERM)
+			if rc == .OK {
+				if !wait_for_pid_exit(rec.pid, 2000, 25) {
+					_ = posix.kill(posix.pid_t(rec.pid), .SIGKILL)
+					_ = wait_for_pid_exit(rec.pid, 500, 10)
+				}
+			}
+		}
+
+		remove_container_state_file(containers_dir, rec.id, allocator)
+		if len(rec.log_path) > 0 {
+			_ = os.remove(rec.log_path)
+		}
+		if len(rec.exec_sock_path) > 0 {
+			_ = os.remove(rec.exec_sock_path)
+		} else {
+			sp := exec_sock_path_from_containers_dir(containers_dir, rec.id, allocator)
+			_ = os.remove(sp)
+			delete(sp, allocator)
+		}
+		out[i] = Signal_Target_Outcome{target = target, ok = true}
+	}
+
+	return out, 1 if had_error else 0
+}
+
+parse_ps_args :: proc(args: []string) -> (opts: PS_CLI_Options, ok: bool) {
+	for arg in args {
+		switch arg {
+		case "-h", "--help":
+			opts.show_help = true
+			return opts, true
+		case "-a", "--all":
+			opts.all = true
+		case "-q", "--quiet":
+			opts.quiet = true
+		case "-aq", "-qa":
+			opts.all = true
+			opts.quiet = true
+		case "--no-trunc":
+			opts.no_trunc = true
+		case:
+			opts.err_msg = arg
+			return opts, false
+		}
+	}
+	return opts, true
+}
+
+parse_stop_args :: proc(args: []string, allocator := context.allocator) -> (opts: Stop_CLI_Options, ok: bool) {
+	opts.timeout_seconds = 10
+	opts.targets = make([dynamic]string, 0, len(args), allocator)
+	for i := 0; i < len(args); i += 1 {
+		arg := args[i]
+		if arg == "-h" || arg == "--help" {
+			destroy_stop_cli_options(&opts)
+			opts.show_help = true
+			return opts, true
+		}
+		if strings.has_prefix(arg, "-") {
+			flag, inline_val, has_eq := split_flag_eq(arg)
+			switch flag {
+			case "-t", "--time", "--timeout":
+				val := inline_val
+				if !has_eq {
+					if i + 1 >= len(args) {
+						destroy_stop_cli_options(&opts)
+						opts.err_msg = "--time (-t) requires seconds (integer >= 0)"
+						return opts, false
+					}
+					i += 1
+					val = args[i]
+				}
+				secs, sok := strconv.parse_int(val)
+				if !sok || secs < 0 {
+					destroy_stop_cli_options(&opts)
+					opts.err_msg = "invalid --time value (expected integer >= 0)"
+					return opts, false
+				}
+				opts.timeout_seconds = secs
+			case:
+				destroy_stop_cli_options(&opts)
+				opts.err_msg = arg
+				return opts, false
+			}
+			continue
+		}
+		append(&opts.targets, arg)
+	}
+	if len(opts.targets) == 0 {
+		destroy_stop_cli_options(&opts)
+		opts.err_msg = "stop requires at least 1 container name or ID"
+		return opts, false
+	}
+	return opts, true
+}
+
+parse_signal_spec :: proc(s: string) -> (posix.Signal, bool) {
+	if len(s) == 0 {
+		return .NONE, false
+	}
+	up := strings.to_upper(s, context.temp_allocator)
+	switch up {
+	case "KILL", "SIGKILL", "9":
+		return .SIGKILL, true
+	case "TERM", "SIGTERM", "15":
+		return .SIGTERM, true
+	case "INT", "SIGINT", "2":
+		return .SIGINT, true
+	case "HUP", "SIGHUP", "1":
+		return .SIGHUP, true
+	}
+	return .NONE, false
+}
+
+parse_kill_args :: proc(args: []string, allocator := context.allocator) -> (opts: Kill_CLI_Options, ok: bool) {
+	opts.sig = .SIGKILL
+	opts.targets = make([dynamic]string, 0, len(args), allocator)
+	for i := 0; i < len(args); i += 1 {
+		arg := args[i]
+		if arg == "-h" || arg == "--help" {
+			destroy_kill_cli_options(&opts)
+			opts.show_help = true
+			return opts, true
+		}
+		if strings.has_prefix(arg, "-") {
+			flag, inline_val, has_eq := split_flag_eq(arg)
+			switch flag {
+			case "-s", "--signal":
+				val := inline_val
+				if !has_eq {
+					if i + 1 >= len(args) {
+						destroy_kill_cli_options(&opts)
+						opts.err_msg = "--signal (-s) requires a signal (KILL, TERM, INT, HUP, or number)"
+						return opts, false
+					}
+					i += 1
+					val = args[i]
+				}
+				sig, sok := parse_signal_spec(val)
+				if !sok {
+					destroy_kill_cli_options(&opts)
+					opts.err_msg = "unsupported --signal value (supported: KILL/9, TERM/15, INT/2, HUP/1)"
+					return opts, false
+				}
+				opts.sig = sig
+			case:
+				destroy_kill_cli_options(&opts)
+				opts.err_msg = arg
+				return opts, false
+			}
+			continue
+		}
+		append(&opts.targets, arg)
+	}
+	if len(opts.targets) == 0 {
+		destroy_kill_cli_options(&opts)
+		opts.err_msg = "kill requires at least 1 container name or ID"
+		return opts, false
+	}
+	return opts, true
+}
+
+parse_inspect_args :: proc(
+	args: []string,
+	default_mode := Inspect_Mode.Auto,
+	allocator := context.allocator,
+) -> (opts: Inspect_CLI_Options, ok: bool) {
+	opts.mode = default_mode
+	opts.targets = make([dynamic]string, 0, len(args), allocator)
+	for i := 0; i < len(args); i += 1 {
+		arg := args[i]
+		if arg == "-h" || arg == "--help" {
+			destroy_inspect_cli_options(&opts)
+			opts.show_help = true
+			return opts, true
+		}
+		if strings.has_prefix(arg, "-") {
+			flag, inline_val, has_eq := split_flag_eq(arg)
+			switch flag {
+			case "--type":
+				val := inline_val
+				if !has_eq {
+					if i + 1 >= len(args) {
+						destroy_inspect_cli_options(&opts)
+						opts.err_msg = "--type requires 'container' or 'image'"
+						return opts, false
+					}
+					i += 1
+					val = args[i]
+				}
+				switch val {
+				case "container":
+					opts.mode = .Container_Only
+				case "image":
+					opts.mode = .Image_Only
+				case:
+					destroy_inspect_cli_options(&opts)
+					opts.err_msg = "invalid --type value (expected 'container' or 'image')"
+					return opts, false
+				}
+			case:
+				destroy_inspect_cli_options(&opts)
+				opts.err_msg = arg
+				return opts, false
+			}
+			continue
+		}
+		append(&opts.targets, arg)
+	}
+	if len(opts.targets) == 0 {
+		destroy_inspect_cli_options(&opts)
+		opts.err_msg = "inspect requires at least 1 container or image target"
+		return opts, false
+	}
+	return opts, true
+}
+
+@(private)
+format_relative_span :: proc(elapsed: i64, allocator := context.allocator) -> string {
+	secs := max(elapsed, 0)
+	if secs < 1 {
+		return strings.clone("Less than a second", allocator)
+	}
+	if secs == 1 {
+		return strings.clone("1 second", allocator)
+	}
+	if secs < 60 {
+		return fmt.aprintf("%d seconds", secs, allocator = allocator)
+	}
+	mins := secs / 60
+	if mins == 1 {
+		return strings.clone("About a minute", allocator)
+	}
+	if mins < 60 {
+		return fmt.aprintf("%d minutes", mins, allocator = allocator)
+	}
+	hours := mins / 60
+	if hours == 1 {
+		return strings.clone("About an hour", allocator)
+	}
+	if hours < 24 {
+		return fmt.aprintf("%d hours", hours, allocator = allocator)
+	}
+	days := hours / 24
+	if days == 1 {
+		return strings.clone("1 day", allocator)
+	}
+	return fmt.aprintf("%d days", days, allocator = allocator)
+}
+
+@(private)
+format_quoted_command :: proc(cmd: string, no_trunc: bool, allocator := context.allocator) -> string {
+	if no_trunc || len(cmd) <= 20 {
+		return fmt.aprintf(`"%s"`, cmd, allocator = allocator)
+	}
+	return fmt.aprintf(`"%s..."`, cmd[:17], allocator = allocator)
+}
+
+format_ps_output :: proc(
+	recs: []Container_Record,
+	opts: PS_CLI_Options,
+	now_unix: i64,
+	allocator := context.allocator,
+) -> string {
+	sb := strings.builder_make(allocator)
+
+	if opts.quiet {
+		for r in recs {
+			strings.write_string(&sb, r.id)
+			strings.write_byte(&sb, '\n')
+		}
+		return strings.to_string(sb)
+	}
+
+	Row :: struct {
+		id:      string,
+		image:   string,
+		command: string,
+		created: string,
+		status:  string,
+		ports:   string,
+		name:    string,
+	}
+
+	rows := make([dynamic]Row, 0, len(recs), allocator)
+	defer {
+		for r in rows {
+			delete(r.command, allocator)
+			delete(r.created, allocator)
+			delete(r.status, allocator)
+			delete(r.ports, allocator)
+		}
+		delete(rows)
+	}
+
+	w_id := len("CONTAINER ID")
+	w_img := len("IMAGE")
+	w_cmd := len("COMMAND")
+	w_crt := len("CREATED")
+	w_st := len("STATUS")
+	w_prt := len("PORTS")
+
+	for r in recs {
+		elapsed := now_unix - r.created_unix
+		span := format_relative_span(elapsed, allocator)
+		created := fmt.aprintf("%s ago", span, allocator = allocator)
+		status: string
+		ports_s: string
+		if r.status == "exited" {
+			fin := r.finished_unix if r.finished_unix > 0 else r.created_unix
+			fin_span := format_relative_span(now_unix - fin, allocator)
+			status = fmt.aprintf("Exited (%d) %s ago", r.exit_code, fin_span, allocator = allocator)
+			delete(fin_span, allocator)
+			ports_s = strings.clone("", allocator)
+		} else {
+			status = fmt.aprintf("Up %s", span, allocator = allocator)
+			ports_s = strings.join(r.ports, ", ", allocator) if len(r.ports) > 0 else strings.clone("", allocator)
+		}
+		delete(span, allocator)
+
+		cmd_s := format_quoted_command(r.command, opts.no_trunc, allocator)
+
+		append(&rows, Row{
+			id      = r.id,
+			image   = r.image,
+			command = cmd_s,
+			created = created,
+			status  = status,
+			ports   = ports_s,
+			name    = r.name,
+		})
+		if len(r.id) > w_id do w_id = len(r.id)
+		if len(r.image) > w_img do w_img = len(r.image)
+		if len(cmd_s) > w_cmd do w_cmd = len(cmd_s)
+		if len(created) > w_crt do w_crt = len(created)
+		if len(status) > w_st do w_st = len(status)
+		if len(ports_s) > w_prt do w_prt = len(ports_s)
+	}
+
+	write_padded_col(&sb, "CONTAINER ID", w_id + 3)
+	write_padded_col(&sb, "IMAGE", w_img + 3)
+	write_padded_col(&sb, "COMMAND", w_cmd + 3)
+	write_padded_col(&sb, "CREATED", w_crt + 3)
+	write_padded_col(&sb, "STATUS", w_st + 3)
+	write_padded_col(&sb, "PORTS", w_prt + 3)
+	strings.write_string(&sb, "NAMES\n")
+
+	for r in rows {
+		write_padded_col(&sb, r.id, w_id + 3)
+		write_padded_col(&sb, r.image, w_img + 3)
+		write_padded_col(&sb, r.command, w_cmd + 3)
+		write_padded_col(&sb, r.created, w_crt + 3)
+		write_padded_col(&sb, r.status, w_st + 3)
+		write_padded_col(&sb, r.ports, w_prt + 3)
+		strings.write_string(&sb, r.name)
+		strings.write_byte(&sb, '\n')
+	}
+
+	return strings.to_string(sb)
+}
+
+@(private)
+remove_container_state_file :: proc(containers_dir: string, id: string, allocator := context.allocator) {
+	fname := fmt.aprintf("%s.json", id, allocator = allocator)
+	defer delete(fname, allocator)
+	fpath := join_dir_file(containers_dir, fname, allocator)
+	defer delete(fpath, allocator)
+	_ = os.remove(fpath)
+}
+
+@(private)
+wait_for_pid_exit :: proc(pid: i32, max_wait_ms: i64, poll_ms: i64) -> bool {
+	if !is_pid_alive(pid) {
+		return true
+	}
+	if max_wait_ms <= 0 {
+		return !is_pid_alive(pid)
+	}
+	start := time.tick_now()
+	for {
+		time.sleep(time.Duration(poll_ms) * time.Millisecond)
+		if !is_pid_alive(pid) {
+			return true
+		}
+		elapsed_ms := time.duration_nanoseconds(time.tick_since(start)) / 1_000_000
+		if elapsed_ms >= max_wait_ms {
+			return false
+		}
+	}
+}
+
+stop_containers_in_dir :: proc(
+	containers_dir: string,
+	targets: []string,
+	timeout_seconds: int,
+	allocator := context.allocator,
+) -> (outcomes: []Signal_Target_Outcome, exit_code: int) {
+	recs := list_all_containers(containers_dir, allocator)
+	defer destroy_container_records(recs, allocator)
+
+	out := make([]Signal_Target_Outcome, len(targets), allocator)
+	had_error := false
+
+	for target, i in targets {
+		idx, status := resolve_container_target(recs, target)
+		if status != .Found {
+			msg: string
+			if status == .Ambiguous {
+				msg = fmt.aprintf("multiple containers match prefix '%s'", target, allocator = allocator)
+			} else {
+				msg = fmt.aprintf("No such container: %s", target, allocator = allocator)
+			}
+			out[i] = Signal_Target_Outcome{target = target, ok = false, err_msg = msg}
+			had_error = true
+			continue
+		}
+
+		rec := recs[idx]
+		if rec.status == "exited" {
+			out[i] = Signal_Target_Outcome{target = target, ok = true}
+			continue
+		}
+
+		escalated_kill := false
+		rc := posix.kill(posix.pid_t(rec.pid), .SIGTERM)
+		if rc != .OK {
+			err := posix.errno()
+			if err != .ESRCH {
+				out[i] = Signal_Target_Outcome{
+					target  = target,
+					ok      = false,
+					err_msg = fmt.aprintf("failed to signal container '%s' (pid %d): %v", target, rec.pid, err, allocator = allocator),
+				}
+				had_error = true
+				continue
+			}
+		} else {
+			exited := wait_for_pid_exit(rec.pid, i64(timeout_seconds) * 1000, 25)
+			if !exited {
+				escalated_kill = true
+				_ = posix.kill(posix.pid_t(rec.pid), .SIGKILL)
+				_ = wait_for_pid_exit(rec.pid, 500, 10)
+			}
+		}
+
+		if rec.detached && !rec.auto_rm {
+			fname := fmt.aprintf("%s.json", rec.id, allocator = allocator)
+			fpath := join_dir_file(containers_dir, fname, allocator)
+			delete(fname, allocator)
+			already_exited := false
+			if latest, lok := load_container_record(fpath, allocator); lok {
+				already_exited = latest.status == "exited"
+				destroy_container_record(&latest, allocator)
+			}
+			delete(fpath, allocator)
+			if !already_exited {
+				sig_code := 137 if escalated_kill else 143
+				_ = mark_container_exited(containers_dir, rec.id, sig_code, time.to_unix_seconds(time.now()), allocator)
+			}
+		} else {
+			remove_container_state_file(containers_dir, rec.id, allocator)
+			if len(rec.log_path) > 0 {
+				_ = os.remove(rec.log_path)
+			}
+		}
+		if len(rec.exec_sock_path) > 0 {
+			_ = os.remove(rec.exec_sock_path)
+		} else {
+			sp := exec_sock_path_from_containers_dir(containers_dir, rec.id, allocator)
+			_ = os.remove(sp)
+			delete(sp, allocator)
+		}
+		out[i] = Signal_Target_Outcome{target = target, ok = true}
+	}
+
+	return out, 1 if had_error else 0
+}
+
+kill_containers_in_dir :: proc(
+	containers_dir: string,
+	targets: []string,
+	sig: posix.Signal,
+	allocator := context.allocator,
+) -> (outcomes: []Signal_Target_Outcome, exit_code: int) {
+	recs := list_live_containers(containers_dir, allocator)
+	defer destroy_container_records(recs, allocator)
+
+	out := make([]Signal_Target_Outcome, len(targets), allocator)
+	had_error := false
+
+	for target, i in targets {
+		idx, status := resolve_container_target(recs, target)
+		if status != .Found {
+			msg: string
+			if status == .Ambiguous {
+				msg = fmt.aprintf("multiple containers match prefix '%s'", target, allocator = allocator)
+			} else {
+				msg = fmt.aprintf("No such container: %s", target, allocator = allocator)
+			}
+			out[i] = Signal_Target_Outcome{target = target, ok = false, err_msg = msg}
+			had_error = true
+			continue
+		}
+
+		rec := recs[idx]
+		rc := posix.kill(posix.pid_t(rec.pid), sig)
+		if rc != .OK {
+			err := posix.errno()
+			if err != .ESRCH {
+				out[i] = Signal_Target_Outcome{
+					target  = target,
+					ok      = false,
+					err_msg = fmt.aprintf("failed to kill container '%s' (pid %d): %v", target, rec.pid, err, allocator = allocator),
+				}
+				had_error = true
+				continue
+			}
+		}
+
+		if wait_for_pid_exit(rec.pid, 250, 10) {
+			if rec.detached && !rec.auto_rm {
+				_ = mark_container_exited(containers_dir, rec.id, 128 + int(sig), time.to_unix_seconds(time.now()), allocator)
+			} else {
+				remove_container_state_file(containers_dir, rec.id, allocator)
+				if len(rec.log_path) > 0 {
+					_ = os.remove(rec.log_path)
+				}
+			}
+			if len(rec.exec_sock_path) > 0 {
+				_ = os.remove(rec.exec_sock_path)
+			} else {
+				sp := exec_sock_path_from_containers_dir(containers_dir, rec.id, allocator)
+				_ = os.remove(sp)
+				delete(sp, allocator)
+			}
+		}
+		out[i] = Signal_Target_Outcome{target = target, ok = true}
+	}
+
+	return out, 1 if had_error else 0
+}
+
+// Converts Unix epoch seconds to RFC3339 UTC timestamp ("YYYY-MM-DDTHH:MM:SSZ").
+@(private)
+format_unix_rfc3339 :: proc(epoch: i64, allocator := context.allocator) -> string {
+	secs_per_day :: i64(86400)
+	z := epoch / secs_per_day
+	rem := epoch % secs_per_day
+	if rem < 0 {
+		rem += secs_per_day
+		z -= 1
+	}
+	// Howard Hinnant's civil-from-days algorithm.
+	z += 719468
+	era := (z if z >= 0 else z - 146096) / 146097
+	doe := z - era * 146097
+	yoe := (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+	y := yoe + era * 400
+	doy := doe - (365 * yoe + yoe / 4 - yoe / 100)
+	mp := (5 * doy + 2) / 153
+	d := doy - (153 * mp + 2) / 5 + 1
+	m := mp + (3 if mp < 10 else -9)
+	if m <= 2 {
+		y += 1
+	}
+	hh := rem / 3600
+	mm := (rem % 3600) / 60
+	ss := rem % 60
+	return fmt.aprintf("%04d-%02d-%02dT%02d:%02d:%02dZ", y, m, d, hh, mm, ss, allocator = allocator)
+}
+
+@(private)
+write_json_string_array :: proc(sb: ^strings.Builder, items: []string) {
+	strings.write_byte(sb, '[')
+	for item, i in items {
+		if i > 0 {
+			strings.write_string(sb, ", ")
+		}
+		write_json_escaped_string(sb, item)
+	}
+	strings.write_byte(sb, ']')
+}
+
+@(private)
+append_container_inspect_json :: proc(sb: ^strings.Builder, rec: Container_Record, allocator := context.allocator) {
+	created_iso := format_unix_rfc3339(rec.created_unix, allocator)
+	defer delete(created_iso, allocator)
+
+	cmd_parts := strings.fields(rec.command, allocator)
+	defer delete(cmd_parts, allocator)
+
+	name_with_slash := fmt.aprintf("/%s", rec.name, allocator = allocator)
+	defer delete(name_with_slash, allocator)
+
+	is_running := rec.status != "exited"
+	eff_vcpus := rec.vcpus if rec.vcpus > 0 else 1
+	finished_iso := format_unix_rfc3339(rec.finished_unix, allocator) if (!is_running && rec.finished_unix > 0) else strings.clone("0001-01-01T00:00:00Z", allocator)
+	defer delete(finished_iso, allocator)
+
+	strings.write_string(sb, "  {\n")
+	strings.write_string(sb, `    "Id": `)
+	write_json_escaped_string(sb, rec.id)
+	strings.write_string(sb, ",\n    \"Name\": ")
+	write_json_escaped_string(sb, name_with_slash)
+	strings.write_string(sb, ",\n    \"Created\": ")
+	write_json_escaped_string(sb, created_iso)
+	strings.write_string(sb, ",\n    \"State\": {\n")
+	fmt.sbprintf(sb, "      \"Status\": \"%s\",\n", "running" if is_running else "exited")
+	fmt.sbprintf(sb, "      \"Running\": %s,\n", "true" if is_running else "false")
+	fmt.sbprintf(sb, "      \"Pid\": %d,\n", rec.pid if is_running else 0)
+	fmt.sbprintf(sb, "      \"ExitCode\": %d,\n", rec.exit_code)
+	strings.write_string(sb, `      "FinishedAt": `)
+	write_json_escaped_string(sb, finished_iso)
+	strings.write_string(sb, "\n")
+	strings.write_string(sb, "    },\n")
+	strings.write_string(sb, `    "Image": `)
+	write_json_escaped_string(sb, rec.image)
+	strings.write_string(sb, ",\n    \"Config\": {\n")
+	strings.write_string(sb, `      "Cmd": `)
+	write_json_string_array(sb, cmd_parts)
+	strings.write_string(sb, ",\n      \"Image\": ")
+	write_json_escaped_string(sb, rec.image)
+	strings.write_string(sb, "\n    },\n")
+	strings.write_string(sb, "    \"HostConfig\": {\n")
+	fmt.sbprintf(sb, "      \"Memory\": %d,\n", rec.mem_mib * 1024 * 1024)
+	fmt.sbprintf(sb, "      \"NanoCpus\": %d,\n", u64(eff_vcpus) * 1_000_000_000)
+	fmt.sbprintf(sb, "      \"ReadonlyRootfs\": %s,\n", "true" if rec.read_only else "false")
+	strings.write_string(sb, `      "NetworkMode": `)
+	write_json_escaped_string(sb, rec.network_mode)
+	strings.write_string(sb, ",\n      \"PortBindings\": ")
+	write_json_string_array(sb, rec.ports)
+	strings.write_string(sb, "\n    },\n")
+	if len(rec.mounts) == 0 {
+		strings.write_string(sb, "    \"Mounts\": []\n")
+	} else {
+		strings.write_string(sb, "    \"Mounts\": [\n")
+		for m, i in rec.mounts {
+			if i > 0 {
+				strings.write_string(sb, ",\n")
+			}
+			strings.write_string(sb, "      {\n")
+			strings.write_string(sb, "        \"Type\": \"bind\",\n")
+			strings.write_string(sb, `        "Source": `)
+			write_json_escaped_string(sb, m.host_path)
+			strings.write_string(sb, ",\n        \"Destination\": ")
+			write_json_escaped_string(sb, m.guest_path)
+			fmt.sbprintf(sb, ",\n        \"Mode\": \"%s\",\n", "ro" if m.read_only else "rw")
+			fmt.sbprintf(sb, "        \"RW\": %s\n", "false" if m.read_only else "true")
+			strings.write_string(sb, "      }")
+		}
+		strings.write_string(sb, "\n    ]\n")
+	}
+	strings.write_string(sb, "  }")
+}
+
+@(private)
+append_image_inspect_json :: proc(
+	sb: ^strings.Builder,
+	img: oci.Pulled_Image,
+	repo_tags: []string,
+) {
+	arch := img.config.architecture if len(img.config.architecture) > 0 else "arm64"
+	os_name := img.config.os if len(img.config.os) > 0 else "linux"
+	layers := img.config.diff_ids if len(img.config.diff_ids) > 0 else img.layer_digests
+
+	strings.write_string(sb, "  {\n")
+	strings.write_string(sb, `    "Id": `)
+	write_json_escaped_string(sb, img.manifest_digest)
+	strings.write_string(sb, ",\n    \"RepoTags\": ")
+	write_json_string_array(sb, repo_tags)
+	strings.write_string(sb, ",\n    \"Architecture\": ")
+	write_json_escaped_string(sb, arch)
+	strings.write_string(sb, ",\n    \"Os\": ")
+	write_json_escaped_string(sb, os_name)
+	fmt.sbprintf(sb, ",\n    \"Size\": %d,\n", img.total_size)
+	strings.write_string(sb, "    \"Config\": {\n")
+	strings.write_string(sb, `      "Entrypoint": `)
+	write_json_string_array(sb, img.config.entrypoint)
+	strings.write_string(sb, ",\n      \"Cmd\": ")
+	write_json_string_array(sb, img.config.cmd)
+	strings.write_string(sb, ",\n      \"Env\": ")
+	write_json_string_array(sb, img.config.env)
+	strings.write_string(sb, ",\n      \"WorkingDir\": ")
+	write_json_escaped_string(sb, img.config.working_dir)
+	strings.write_string(sb, ",\n      \"User\": ")
+	write_json_escaped_string(sb, img.config.user)
+	strings.write_string(sb, "\n    },\n")
+	strings.write_string(sb, "    \"RootFS\": {\n")
+	strings.write_string(sb, "      \"Type\": \"layers\",\n")
+	strings.write_string(sb, `      "Layers": `)
+	write_json_string_array(sb, layers)
+	strings.write_string(sb, "\n    }\n")
+	strings.write_string(sb, "  }")
+}
+
+@(private)
+find_oci_image_for_inspect :: proc(
+	store: ^oci.Store,
+	summaries: []oci.Image_Summary,
+	query: string,
+	allocator := context.allocator,
+) -> (img: oci.Pulled_Image, repo_tags: []string, found: bool, ambiguous: bool) {
+	// 1. Direct canonical/parsed reference lookup.
+	if looked, lerr := oci.lookup_image(store, query, allocator); lerr == .None {
+		tags := collect_repo_tags_for_manifest(summaries, looked.manifest_digest, allocator)
+		return looked, tags, true, false
+	}
+
+	// 2. Match against manifest_digest or config_digest (full sha256:... or hex prefix).
+	q_hex := query
+	if _, h, ok := oci.split_digest(query); ok {
+		q_hex = h
+	}
+
+	matched_ref := ""
+	matched_manifest := ""
+	distinct_manifests := 0
+
+	for s in summaries {
+		hit := false
+		if s.manifest_digest == query || s.config_digest == query {
+			hit = true
+		} else if len(q_hex) >= 3 {
+			if _, mh, ok := oci.split_digest(s.manifest_digest); ok && strings.has_prefix(mh, q_hex) {
+				hit = true
+			} else if _, ch, ok := oci.split_digest(s.config_digest); ok && strings.has_prefix(ch, q_hex) {
+				hit = true
+			}
+		}
+		if hit {
+			if distinct_manifests == 0 {
+				matched_ref = s.canonical_ref
+				matched_manifest = s.manifest_digest
+				distinct_manifests = 1
+			} else if s.manifest_digest != matched_manifest {
+				distinct_manifests += 1
+			}
+		}
+	}
+
+	if distinct_manifests > 1 {
+		return {}, nil, false, true
+	}
+	if distinct_manifests == 1 {
+		if looked, lerr := oci.lookup_image(store, matched_ref, allocator); lerr == .None {
+			tags := collect_repo_tags_for_manifest(summaries, looked.manifest_digest, allocator)
+			return looked, tags, true, false
+		}
+	}
+	return {}, nil, false, false
+}
+
+@(private)
+collect_repo_tags_for_manifest :: proc(
+	summaries: []oci.Image_Summary,
+	manifest_digest: string,
+	allocator := context.allocator,
+) -> []string {
+	tags := make([dynamic]string, 0, 2, allocator)
+	for s in summaries {
+		if s.manifest_digest != manifest_digest {
+			continue
+		}
+		repo := s.display_name if len(s.display_name) > 0 else s.repository
+		if len(s.tag) > 0 {
+			append(&tags, fmt.aprintf("%s:%s", repo, s.tag, allocator = allocator))
+		} else {
+			append(&tags, strings.clone(repo, allocator))
+		}
+	}
+	return tags[:]
+}
+
+build_inspect_json :: proc(
+	env: Env_Paths,
+	targets: []string,
+	mode := Inspect_Mode.Auto,
+	allocator := context.allocator,
+) -> (json_out: string, errors: []string, exit_code: int) {
+	cdir := resolve_containers_dir(env, allocator)
+	defer delete(cdir, allocator)
+
+	live: []Container_Record
+	if mode != .Image_Only {
+		live = list_all_containers(cdir, allocator)
+	}
+	defer destroy_container_records(live, allocator)
+
+	// Lazily open OCI store only if index.dat exists and we may inspect images.
+	store: oci.Store
+	store_open_ok := false
+	summaries: []oci.Image_Summary
+	if mode != .Container_Only {
+		store_dir := resolve_oci_store_dir(env, allocator)
+		defer delete(store_dir, allocator)
+		idx_path := join_dir_file(store_dir, "index.dat", allocator)
+		has_idx := os.is_file(idx_path)
+		delete(idx_path, allocator)
+		if has_idx {
+			if s, serr := oci.store_open(store_dir, allocator); serr == .None {
+				store = s
+				store_open_ok = true
+				summaries = oci.list_images(&store, allocator)
+			}
+		}
+	}
+	defer {
+		oci.image_summaries_destroy(summaries, allocator)
+		if store_open_ok {
+			oci.store_close(&store)
+		}
+	}
+
+	sb := strings.builder_make(allocator)
+	err_list := make([dynamic]string, 0, 0, allocator)
+	emitted := 0
+
+	strings.write_string(&sb, "[\n")
+	for target in targets {
+		resolved := false
+
+		if mode != .Image_Only {
+			idx, st := resolve_container_target(live, target)
+			if st == .Found {
+				if emitted > 0 {
+					strings.write_string(&sb, ",\n")
+				}
+				append_container_inspect_json(&sb, live[idx], allocator)
+				emitted += 1
+				resolved = true
+			} else if st == .Ambiguous {
+				append(&err_list, fmt.aprintf("multiple containers match prefix '%s'", target, allocator = allocator))
+				resolved = true
+			}
+		}
+
+		if !resolved && mode != .Container_Only && store_open_ok {
+			img, tags, found, ambig := find_oci_image_for_inspect(&store, summaries, target, allocator)
+			if found {
+				defer oci.pulled_image_destroy(&img, allocator)
+				defer {
+					for tg in tags do delete(tg, allocator)
+					delete(tags, allocator)
+				}
+				if emitted > 0 {
+					strings.write_string(&sb, ",\n")
+				}
+				append_image_inspect_json(&sb, img, tags)
+				emitted += 1
+				resolved = true
+			} else if ambig {
+				append(&err_list, fmt.aprintf("multiple images match prefix '%s'", target, allocator = allocator))
+				resolved = true
+			}
+		}
+
+		if !resolved {
+			append(&err_list, fmt.aprintf("No such object: %s", target, allocator = allocator))
+		}
+	}
+
+	if emitted > 0 {
+		strings.write_byte(&sb, '\n')
+	}
+	strings.write_string(&sb, "]\n")
+
+	return strings.to_string(sb), err_list[:], 1 if len(err_list) > 0 else 0
+}
+
+format_version_output :: proc(allocator := context.allocator) -> string {
+	return fmt.aprintf(
+		"dokar version %s\n OS/Arch (Host):  darwin/arm64\n OS/Arch (Guest): linux/arm64\n Backend:         Apple Hypervisor.framework (daemonless)\n",
+		DOKAR_VERSION,
+		allocator = allocator,
+	)
+}
+
+format_info_output :: proc(env: Env_Paths, allocator := context.allocator) -> string {
+	data_dir := resolve_data_dir_from_env(env, allocator)
+	defer delete(data_dir, allocator)
+
+	cdir := resolve_containers_dir(env, allocator)
+	defer delete(cdir, allocator)
+	live := list_live_containers(cdir, allocator)
+	n_containers := len(live)
+	destroy_container_records(live, allocator)
+
+	n_images := 0
+	store_dir := resolve_oci_store_dir(env, allocator)
+	defer delete(store_dir, allocator)
+	idx_path := join_dir_file(store_dir, "index.dat", allocator)
+	has_idx := os.is_file(idx_path)
+	delete(idx_path, allocator)
+	if has_idx {
+		if s, serr := oci.store_open(store_dir, allocator); serr == .None {
+			defer oci.store_close(&s)
+			summaries := oci.list_images(&s, allocator)
+			n_images = len(summaries)
+			oci.image_summaries_destroy(summaries, allocator)
+		}
+	}
+
+	return fmt.aprintf(
+		"Client / Runtime:    dokar %s\n"+
+		" Containers Running: %d\n"+
+		" Images:             %d\n"+
+		" Daemonless:         true (0 MB idle)\n"+
+		" Storage Root:       %s\n"+
+		" Default Rootfs Mode: Ephemeral APFS CoW\n"+
+		" OS/Arch:            darwin/arm64 -> linux/arm64\n"+
+		" Backend:            Apple Hypervisor.framework\n",
+		DOKAR_VERSION,
+		n_containers,
+		n_images,
+		data_dir,
+		allocator = allocator,
+	)
+}
+
+// =============================================================================
+// CLI Subcommand Entrypoints
+// =============================================================================
+
+cmd_ps :: proc(args: []string) -> int {
+	opts, ok := parse_ps_args(args)
+	if !ok {
+		fmt.eprintf("error: unknown ps option '%s'\n", opts.err_msg)
+		fmt.eprintln("Usage: dokar ps [-a|--all] [-q|--quiet] [--no-trunc]")
+		return 2
+	}
+	if opts.show_help {
+		fmt.println("Usage: dokar ps [-a|--all] [-q|--quiet] [--no-trunc]")
+		fmt.println("List running containers (daemonless).")
+		return 0
+	}
+
+	env := read_env_paths(context.allocator)
+	defer destroy_env_paths(env, context.allocator)
+
+	cdir := resolve_containers_dir(env, context.allocator)
+	defer delete(cdir)
+
+	recs := list_all_containers(cdir, context.allocator) if opts.all else list_live_containers(cdir, context.allocator)
+	defer destroy_container_records(recs, context.allocator)
+
+	out := format_ps_output(recs, opts, time.to_unix_seconds(time.now()), context.allocator)
+	defer delete(out)
+	fmt.print(out)
+	return 0
+}
+
+cmd_stop :: proc(args: []string) -> int {
+	opts, ok := parse_stop_args(args, context.allocator)
+	defer destroy_stop_cli_options(&opts)
+	if !ok {
+		if strings.has_prefix(opts.err_msg, "-") && !strings.contains(opts.err_msg, " ") {
+			fmt.eprintf("error: unknown stop option '%s'\n", opts.err_msg)
+		} else {
+			fmt.eprintf("error: %s\n", opts.err_msg)
+		}
+		fmt.eprintln("Usage: dokar stop [-t|--time <seconds>] <container...>")
+		return 2
+	}
+	if opts.show_help {
+		fmt.println("Usage: dokar stop [-t|--time <seconds>] <container...>")
+		fmt.println("Stop one or more running containers (SIGTERM, then SIGKILL after timeout).")
+		return 0
+	}
+
+	env := read_env_paths(context.allocator)
+	defer destroy_env_paths(env, context.allocator)
+
+	cdir := resolve_containers_dir(env, context.allocator)
+	defer delete(cdir)
+
+	outcomes, code := stop_containers_in_dir(cdir, opts.targets[:], opts.timeout_seconds, context.allocator)
+	defer destroy_signal_outcomes(outcomes, context.allocator)
+
+	for o in outcomes {
+		if o.ok {
+			fmt.println(o.target)
+		} else {
+			fmt.eprintf("error: %s\n", o.err_msg)
+		}
+	}
+	return code
+}
+
+cmd_kill :: proc(args: []string) -> int {
+	opts, ok := parse_kill_args(args, context.allocator)
+	defer destroy_kill_cli_options(&opts)
+	if !ok {
+		if strings.has_prefix(opts.err_msg, "-") && !strings.contains(opts.err_msg, " ") {
+			fmt.eprintf("error: unknown kill option '%s'\n", opts.err_msg)
+		} else {
+			fmt.eprintf("error: %s\n", opts.err_msg)
+		}
+		fmt.eprintln("Usage: dokar kill [-s|--signal <sig>] <container...>")
+		return 2
+	}
+	if opts.show_help {
+		fmt.println("Usage: dokar kill [-s|--signal <sig>] <container...>")
+		fmt.println("Send a signal (default SIGKILL) to one or more running containers.")
+		return 0
+	}
+
+	env := read_env_paths(context.allocator)
+	defer destroy_env_paths(env, context.allocator)
+
+	cdir := resolve_containers_dir(env, context.allocator)
+	defer delete(cdir)
+
+	outcomes, code := kill_containers_in_dir(cdir, opts.targets[:], opts.sig, context.allocator)
+	defer destroy_signal_outcomes(outcomes, context.allocator)
+
+	for o in outcomes {
+		if o.ok {
+			fmt.println(o.target)
+		} else {
+			fmt.eprintf("error: %s\n", o.err_msg)
+		}
+	}
+	return code
+}
+
+cmd_inspect :: proc(args: []string, default_mode := Inspect_Mode.Auto) -> int {
+	opts, ok := parse_inspect_args(args, default_mode, context.allocator)
+	defer destroy_inspect_cli_options(&opts)
+	if !ok {
+		if strings.has_prefix(opts.err_msg, "-") && !strings.contains(opts.err_msg, " ") {
+			fmt.eprintf("error: unknown inspect option '%s'\n", opts.err_msg)
+		} else {
+			fmt.eprintf("error: %s\n", opts.err_msg)
+		}
+		fmt.eprintln("Usage: dokar inspect [--type <container|image>] <target...>")
+		return 2
+	}
+	if opts.show_help {
+		fmt.println("Usage: dokar inspect [--type <container|image>] <target...>")
+		fmt.println("Return low-level JSON information on running containers or cached OCI images.")
+		return 0
+	}
+
+	env := read_env_paths(context.allocator)
+	defer destroy_env_paths(env, context.allocator)
+
+	out_json, errs, code := build_inspect_json(env, opts.targets[:], opts.mode, context.allocator)
+	defer {
+		delete(out_json)
+		for e in errs do delete(e)
+		delete(errs)
+	}
+
+	fmt.print(out_json)
+	for e in errs {
+		fmt.eprintf("Error: %s\n", e)
+	}
+	return code
+}
+
+@(private)
+g_logs_follow_stop: bool
+
+@(private)
+on_logs_follow_signal :: proc "c" (_: posix.Signal) {
+	sync.atomic_store(&g_logs_follow_stop, true)
+}
+
+cmd_logs :: proc(args: []string) -> int {
+	opts, ok := parse_logs_args(args)
+	if !ok {
+		if strings.has_prefix(opts.err_msg, "-") && !strings.contains(opts.err_msg, " ") {
+			fmt.eprintf("error: unknown logs option '%s'\n", opts.err_msg)
+		} else {
+			fmt.eprintf("error: %s\n", opts.err_msg)
+		}
+		fmt.eprintln("Usage: dokar logs [-f|--follow] [--tail <N|all>] [-n <N>] <container>")
+		return 2
+	}
+	if opts.show_help {
+		fmt.println("Usage: dokar logs [-f|--follow] [--tail <N|all>] [-n <N>] <container>")
+		fmt.println("Fetch or stream logs of a detached container.")
+		return 0
+	}
+
+	env := read_env_paths(context.allocator)
+	defer destroy_env_paths(env, context.allocator)
+
+	cdir := resolve_containers_dir(env, context.allocator)
+	defer delete(cdir)
+
+	if !opts.follow {
+		data, emsg, rok := read_container_logs_in_dir(cdir, opts.target, opts.tail_all, opts.tail_lines, context.allocator)
+		defer delete(data)
+		defer delete(emsg)
+		if !rok {
+			fmt.eprintf("error: %s\n", emsg)
+			return 1
+		}
+		if len(data) > 0 {
+			_, _ = os.write(os.stdout, data)
+		}
+		return 0
+	}
+
+	// Follow mode: stream existing tail + newly appended bytes until container exits or SIGINT/SIGTERM.
+	recs := list_all_containers(cdir, context.allocator)
+	defer destroy_container_records(recs, context.allocator)
+
+	idx, status := resolve_container_target(recs, opts.target)
+	if status != .Found {
+		if status == .Ambiguous {
+			fmt.eprintf("error: multiple containers match prefix '%s'\n", opts.target)
+		} else {
+			fmt.eprintf("error: No such container: %s\n", opts.target)
+		}
+		return 1
+	}
+
+	rec := recs[idx]
+	if len(rec.log_path) == 0 || !os.is_file(rec.log_path) {
+		fmt.eprintf("error: no log file recorded for container '%s' (start detached with 'dokar run -d')\n", opts.target)
+		return 1
+	}
+
+	f, ferr := os.open(rec.log_path, {.Read})
+	if ferr != nil {
+		fmt.eprintf("error: failed to open log file '%s': %v\n", rec.log_path, ferr)
+		return 1
+	}
+	defer os.close(f)
+
+	init_data, ierr := os.read_entire_file(rec.log_path, context.allocator)
+	if ierr != nil {
+		fmt.eprintf("error: failed to read log file '%s': %v\n", rec.log_path, ierr)
+		return 1
+	}
+	offset := i64(len(init_data))
+	to_write := init_data if opts.tail_all else slice_tail_lines(init_data, opts.tail_lines)
+	if len(to_write) > 0 {
+		_, _ = os.write(os.stdout, to_write)
+	}
+	delete(init_data)
+
+	if rec.status == "exited" || !is_pid_alive(rec.pid) {
+		return 0
+	}
+
+	_, _ = os.seek(f, offset, io.Seek_From.Start)
+
+	sync.atomic_store(&g_logs_follow_stop, false)
+	posix.signal(.SIGINT, on_logs_follow_signal)
+	posix.signal(.SIGTERM, on_logs_follow_signal)
+	defer {
+		posix.signal(.SIGINT, cast(proc "c" (posix.Signal))posix.SIG_DFL)
+		posix.signal(.SIGTERM, cast(proc "c" (posix.Signal))posix.SIG_DFL)
+	}
+
+	fname := fmt.aprintf("%s.json", rec.id)
+	fpath := join_dir_file(cdir, fname)
+	delete(fname)
+	defer delete(fpath)
+
+	buf: [4096]u8
+	drain_log :: proc(f: ^os.File, buf: []u8) {
+		for {
+			n, rerr := os.read(f, buf)
+			if n > 0 {
+				_, _ = os.write(os.stdout, buf[:n])
+			}
+			if n <= 0 || rerr != nil {
+				break
+			}
+		}
+	}
+
+	for !sync.atomic_load(&g_logs_follow_stop) {
+		drain_log(f, buf[:])
+		done := !is_pid_alive(rec.pid)
+		if !done {
+			if latest, lok := load_container_record(fpath, context.allocator); lok {
+				done = latest.status == "exited"
+				destroy_container_record(&latest, context.allocator)
+			}
+		}
+		if done {
+			drain_log(f, buf[:])
+			break
+		}
+		time.sleep(25 * time.Millisecond)
+	}
+	return 0
+}
+
+cmd_wait :: proc(args: []string) -> int {
+	opts, ok := parse_wait_args(args, context.allocator)
+	defer destroy_wait_cli_options(&opts)
+	if !ok {
+		if strings.has_prefix(opts.err_msg, "-") && !strings.contains(opts.err_msg, " ") {
+			fmt.eprintf("error: unknown wait option '%s'\n", opts.err_msg)
+		} else {
+			fmt.eprintf("error: %s\n", opts.err_msg)
+		}
+		fmt.eprintln("Usage: dokar wait <container...>")
+		return 2
+	}
+	if opts.show_help {
+		fmt.println("Usage: dokar wait <container...>")
+		fmt.println("Block until one or more containers stop, then print their exit codes.")
+		return 0
+	}
+
+	env := read_env_paths(context.allocator)
+	defer destroy_env_paths(env, context.allocator)
+
+	cdir := resolve_containers_dir(env, context.allocator)
+	defer delete(cdir)
+
+	outcomes, code := wait_containers_in_dir(cdir, opts.targets[:], context.allocator)
+	defer destroy_wait_outcomes(outcomes, context.allocator)
+
+	for o in outcomes {
+		if o.ok {
+			fmt.println(o.exit_code)
+		} else {
+			fmt.eprintf("error: %s\n", o.err_msg)
+		}
+	}
+	return code
+}
+
+cmd_rm :: proc(args: []string) -> int {
+	opts, ok := parse_rm_args(args, context.allocator)
+	defer destroy_rm_cli_options(&opts)
+	if !ok {
+		if strings.has_prefix(opts.err_msg, "-") && !strings.contains(opts.err_msg, " ") {
+			fmt.eprintf("error: unknown rm option '%s'\n", opts.err_msg)
+		} else {
+			fmt.eprintf("error: %s\n", opts.err_msg)
+		}
+		fmt.eprintln("Usage: dokar rm [-f|--force] <container...>")
+		return 2
+	}
+	if opts.show_help {
+		fmt.println("Usage: dokar rm [-f|--force] <container...>")
+		fmt.println("Remove one or more stopped containers (use -f to force-remove running containers).")
+		return 0
+	}
+
+	env := read_env_paths(context.allocator)
+	defer destroy_env_paths(env, context.allocator)
+
+	cdir := resolve_containers_dir(env, context.allocator)
+	defer delete(cdir)
+
+	outcomes, code := rm_containers_in_dir(cdir, opts.targets[:], opts.force, context.allocator)
+	defer destroy_signal_outcomes(outcomes, context.allocator)
+
+	for o in outcomes {
+		if o.ok {
+			fmt.println(o.target)
+		} else {
+			fmt.eprintf("error: %s\n", o.err_msg)
+		}
+	}
+	return code
+}
+
+cmd_container :: proc(args: []string) -> int {
+	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" {
+		fmt.println("Usage: dokar container <ls|ps|exec|logs|wait|rm|stop|kill|inspect> [options]")
+		fmt.println("  dokar container ls [-a|--all] [-q|--quiet] [--no-trunc]")
+		fmt.println("  dokar container ps [-a|--all] [-q|--quiet] [--no-trunc]")
+		fmt.println("  dokar container exec [options] <container> <command> [args...]")
+		fmt.println("  dokar container logs [-f|--follow] [--tail <N|all>] <container>")
+		fmt.println("  dokar container wait <container...>")
+		fmt.println("  dokar container rm [-f|--force] <container...>")
+		fmt.println("  dokar container stop [-t|--time <seconds>] <container...>")
+		fmt.println("  dokar container kill [-s|--signal <sig>] <container...>")
+		fmt.println("  dokar container inspect <container...>")
+		return 0
+	}
+	switch args[0] {
+	case "ls", "list", "ps":
+		return cmd_ps(args[1:])
+	case "exec":
+		return cmd_exec(args[1:])
+	case "logs":
+		return cmd_logs(args[1:])
+	case "wait":
+		return cmd_wait(args[1:])
+	case "rm", "remove":
+		return cmd_rm(args[1:])
+	case "stop":
+		return cmd_stop(args[1:])
+	case "kill":
+		return cmd_kill(args[1:])
+	case "inspect":
+		return cmd_inspect(args[1:], .Container_Only)
+	case:
+		fmt.eprintf("error: unknown container subcommand '%s' (supported: ls, ps, exec, logs, wait, rm, stop, kill, inspect)\n", args[0])
+		return 2
+	}
+}
+
+cmd_version :: proc(args: []string) -> int {
+	if len(args) > 0 && (args[0] == "-h" || args[0] == "--help") {
+		fmt.println("Usage: dokar version")
+		return 0
+	}
+	out := format_version_output(context.allocator)
+	defer delete(out)
+	fmt.print(out)
+	return 0
+}
+
+cmd_info :: proc(args: []string) -> int {
+	if len(args) > 0 && (args[0] == "-h" || args[0] == "--help") {
+		fmt.println("Usage: dokar info")
+		return 0
+	}
+	env := read_env_paths(context.allocator)
+	defer destroy_env_paths(env, context.allocator)
+	out := format_info_output(env, context.allocator)
+	defer delete(out)
+	fmt.print(out)
+	return 0
+}

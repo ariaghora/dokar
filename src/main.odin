@@ -1,0 +1,2115 @@
+package dokar
+
+import "core:c"
+import "core:fmt"
+import "core:os"
+import "core:strconv"
+import "core:strings"
+import "core:sys/posix"
+import "core:time"
+
+import "cpio"
+import "ext2"
+import "vmm"
+
+DEFAULT_KERNEL_NAME :: "Image"
+DEFAULT_INITRD_NAME :: "initramfs.cpio"
+DEFAULT_ROOTFS_NAME :: "alpine.img"
+LOCAL_CACHE_DIR     :: ".cache"
+LOCAL_CACHE_KERNEL  :: ".cache/Image"
+LOCAL_CACHE_INITRD  :: ".cache/initramfs.cpio"
+LOCAL_CACHE_ROOTFS  :: ".cache/alpine.img"
+DEFAULT_CMDLINE     :: "console=ttyAMA0 earlycon=pl011,0x09000000 rdinit=/init panic=-1"
+RUN_CMDLINE_QUIET   :: "console=ttyAMA1 rdinit=/init panic=-1 quiet loglevel=0"
+RUN_CMDLINE_VERBOSE :: "console=ttyAMA1 earlycon=pl011,0x09010000 rdinit=/init panic=-1"
+DEFAULT_MARKER      :: "DOKAR_INIT_OK"
+DEFAULT_MEM_MIB     :: u64(128)
+DEFAULT_ROOTFS_MIB  :: u32(64)
+
+print_usage :: proc() {
+	fmt.println(`dokar — minimal Apple Silicon microVM runtime in Odin
+
+Usage:
+  dokar run [options] [image] [--] [command args...]
+  dokar pull [-q|--quiet] [--platform linux/arm64] <image>
+  dokar images [-q|--quiet] [--no-trunc] [repository]
+  dokar image <ls|rm|inspect> [options]
+  dokar rmi [-f|--force] <image...>
+  dokar ps [-a|--all] [-q|--quiet] [--no-trunc]
+  dokar exec [-i] [-t] [-d] [-e K[=V]] [--env-file <path>] [-w <dir>] [-u <u[:g]>] <container> [--] <cmd> [args...]
+  dokar logs [-f|--follow] [--tail <N|all>] [-n <N>] <container>
+  dokar wait <container...>
+  dokar rm [-f|--force] <container...>
+  dokar stop [-t|--time <seconds>] <container...>
+  dokar kill [-s|--signal <sig>] <container...>
+  dokar inspect [--type <container|image>] <target...>
+  dokar container <ls|ps|exec|logs|wait|rm|stop|kill|inspect> [options]
+  dokar version | -v | --version
+  dokar info
+  dokar boot [options]
+  dokar mkrootfs --tar <rootfs.tar.gz> --out <image.img> [--size <MiB>]
+  dokar pack-initrd --init <path> [--modules-dir <dir>] --out <path>
+  dokar --help
+
+Examples:
+  dokar run --rm alpine echo hi
+  dokar run --rm -it alpine
+  dokar run --rm alpine:3.21 cat /etc/os-release
+  dokar pull busybox:1.37 && dokar run --rm busybox:1.37 uname -a
+  dokar run --rm --name web -p 8080:80 alpine httpd -f -p 80
+  dokar run --rm --cpus 4 alpine nproc
+  dokar run -d --name bg-web --cpus 2 -p 8080:80 alpine sh -c 'echo ready; sleep 5'
+  dokar ps && dokar logs -f bg-web && dokar wait bg-web && dokar rm bg-web
+  dokar run --rm -v "$PWD":/workspace -w /workspace alpine ls -la
+  dokar run --rm --mount type=bind,src=/tmp,dst=/mnt/tmp,readonly --env-file .env alpine env
+  dokar run -e FOO=bar -w /tmp --hostname mybox alpine sh -c 'echo "$FOO:$(pwd):$(hostname)"'
+  dokar run --rm --network=none alpine ip link
+  dokar run -- /bin/sh
+
+Run options:
+  -d, --detach        Run container in background (daemonless) and print container ID
+  --name <name>       Assign a name to the running container ([a-zA-Z0-9][a-zA-Z0-9_.-]*)
+  --pull <policy>     Pull policy for OCI images: missing (default), always, or never
+  --rootfs <path>     Path to custom ext2/ext4 rootfs image
+                      (optional; omit to run an OCI image such as 'alpine')
+  --cpus <N>          Number of guest vCPUs, 1..16 (accepts fractional Docker values, default: 1)
+  --mem, --memory, -m <size> Guest RAM in MiB, or with m/g suffix (default: 128)
+  -e, --env <K[=V]>   Set container env var (repeatable; -e KEY inherits from host if set)
+  --env-file <path>   Read env vars from a Docker .env file (repeatable; -e overrides)
+  -v, --volume <spec> Bind-mount host directory: <host>:<guest>[:ro|rw] (repeatable)
+  --mount <csv>       Bind-mount host directory: type=bind,src=<host>,dst=<guest>[,readonly]
+  -w, --workdir <dir> Working directory inside the container
+  --entrypoint <prog> Override container entrypoint ("" clears entrypoint)
+  --hostname <name>   Set container hostname (also sets default HOSTNAME env)
+  -u, --user <u[:g]>  Run as numeric uid or uid:gid
+  -p, --publish <spec> Forward host loopback port to guest: [127.0.0.1:]<host>:<guest>[/tcp]
+  --network, --net <m> Network mode: user, bridge, default (default), or none (disable eth0)
+  --ro, --read-only   Attach rootfs block device strictly read-only (no writable overlay)
+  --persist           Attach rootfs image read-write in place (default is ephemeral CoW)
+  --no-tty            Force non-interactive mode (no host raw TTY)
+  -i, -t, -it, --rm   Accepted Docker-compatible flags (all runs are ephemeral by default)
+  --init              Accepted Docker-compatible flag (guest /init always reaps zombies)
+  --platform <plat>   Target platform (only linux/arm64 is supported)
+  --kernel <path>     Override ARM64 Linux kernel Image path
+  --initrd <path>     Override initramfs.cpio path
+  --verbose-boot      Print guest kernel boot logs to stderr
+
+Boot options:
+  --kernel <path>     Path to ARM64 Linux Image/vmlinuz
+                      (default: $DOKAR_HOME/Image, $XDG_DATA_HOME/dokar/Image,
+                       ~/.local/share/dokar/Image, or .cache/Image)
+  --initrd <path>     Path to cpio initramfs archive
+                      (default: $DOKAR_HOME/initramfs.cpio, $XDG_DATA_HOME/dokar/initramfs.cpio,
+                       ~/.local/share/dokar/initramfs.cpio, or .cache/initramfs.cpio)
+  --cpus <N>          Number of guest vCPUs, 1..16 (default: 1)
+  --mem, --memory <size> Guest RAM in MiB, >= 32 (default: 128)
+  --cmdline <str>     Kernel command line
+  --marker <str>      Serial marker string timed for /init (default: DOKAR_INIT_OK)
+  --quiet-serial      Suppress guest serial console output
+  -h, --help          Show this help message
+
+Environment:
+  DOKAR_HOME          Directory for runtime state, OCI images, and optional guest assets
+                      (default: $XDG_DATA_HOME/dokar or ~/.local/share/dokar)`)
+}
+
+duration_ms :: proc(d: time.Duration) -> f64 {
+	return f64(time.duration_nanoseconds(d)) / 1_000_000.0
+}
+
+when ODIN_OS == .Darwin {
+	foreign import libsystem_exec "system:System.framework"
+
+	@(private = "file")
+	@(default_calling_convention = "c")
+	foreign libsystem_exec {
+		_NSGetExecutablePath :: proc(buf: [^]u8, bufsize: ^u32) -> c.int ---
+	}
+}
+
+Env_Paths :: struct {
+	dokar_home:        string,
+	xdg_data_home:     string,
+	home:              string,
+	bundled_guest_dir: string,
+}
+
+trim_trailing_slashes :: proc(p: string) -> string {
+	trimmed := strings.trim_right(p, "/")
+	if len(trimmed) == 0 && len(p) > 0 {
+		return "/"
+	}
+	return trimmed
+}
+
+join_dir_file :: proc(dir, name: string, allocator := context.allocator) -> string {
+	if len(dir) == 0 {
+		return strings.clone(name, allocator)
+	}
+	trimmed := trim_trailing_slashes(dir)
+	if trimmed == "/" {
+		return fmt.aprintf("/%s", name, allocator = allocator)
+	}
+	return fmt.aprintf("%s/%s", trimmed, name, allocator = allocator)
+}
+
+resolve_data_dir_from_env :: proc(env: Env_Paths, allocator := context.allocator) -> string {
+	if len(env.dokar_home) > 0 {
+		return strings.clone(trim_trailing_slashes(env.dokar_home), allocator)
+	}
+	if len(env.xdg_data_home) > 0 {
+		return join_dir_file(env.xdg_data_home, "dokar", allocator)
+	}
+	if len(env.home) > 0 {
+		return join_dir_file(env.home, ".local/share/dokar", allocator)
+	}
+	return strings.clone(LOCAL_CACHE_DIR, allocator)
+}
+
+resolve_ephemeral_run_dir :: proc(env: Env_Paths, allocator := context.allocator) -> string {
+	if len(env.dokar_home) > 0 || len(env.xdg_data_home) > 0 || len(env.home) > 0 {
+		data_dir := resolve_data_dir_from_env(env, allocator)
+		defer delete(data_dir, allocator)
+		return join_dir_file(data_dir, "run", allocator)
+	}
+	return strings.clone("/tmp/dokar-run", allocator)
+}
+
+// Resolves the canonical filesystem path of the running executable (following symlinks
+// such as ~/.local/bin/dokar -> ~/Applications/Dokar.app/Contents/Helpers/dokar).
+resolve_canonical_executable_path :: proc(allocator := context.allocator) -> string {
+	when ODIN_OS == .Darwin {
+		stack_buf: [4096]u8
+		bufsize := u32(len(stack_buf))
+		rc := _NSGetExecutablePath(&stack_buf[0], &bufsize)
+		raw_cstr: cstring = nil
+		heap_buf: []u8
+		defer if len(heap_buf) > 0 {
+			delete(heap_buf, allocator)
+		}
+		if rc == 0 {
+			raw_cstr = cstring(&stack_buf[0])
+		} else if bufsize > 0 {
+			heap_buf = make([]u8, int(bufsize) + 1, allocator)
+			bufsize_retry := u32(len(heap_buf))
+			if _NSGetExecutablePath(&heap_buf[0], &bufsize_retry) == 0 {
+				raw_cstr = cstring(&heap_buf[0])
+			}
+		}
+		if raw_cstr == nil {
+			return ""
+		}
+		resolved_buf: [4096]u8
+		res := posix.realpath(raw_cstr, &resolved_buf[0])
+		if res != nil {
+			return strings.clone(string(res), allocator)
+		}
+		return strings.clone(string(raw_cstr), allocator)
+	} else {
+		return ""
+	}
+}
+
+// Derives "<exe_dir>/../Resources/guest" from a canonical executable path.
+bundled_guest_dir_from_exe_path :: proc(exe_path: string, allocator := context.allocator) -> string {
+	trimmed := trim_trailing_slashes(exe_path)
+	if len(trimmed) == 0 {
+		return ""
+	}
+	exe_slash := strings.last_index_byte(trimmed, '/')
+	if exe_slash <= 0 {
+		return ""
+	}
+	exe_dir := trimmed[:exe_slash]
+	parent_slash := strings.last_index_byte(exe_dir, '/')
+	if parent_slash < 0 {
+		return ""
+	}
+	parent_dir := "/" if parent_slash == 0 else exe_dir[:parent_slash]
+	return join_dir_file(parent_dir, "Resources/guest", allocator)
+}
+
+resolve_bundled_guest_dir :: proc(allocator := context.allocator) -> string {
+	exe_path := resolve_canonical_executable_path(allocator)
+	defer delete(exe_path, allocator)
+	if len(exe_path) == 0 {
+		return ""
+	}
+	return bundled_guest_dir_from_exe_path(exe_path, allocator)
+}
+
+resolve_asset_path_with :: proc(
+	explicit_path: string,
+	has_explicit: bool,
+	filename: string,
+	env: Env_Paths,
+	exists_fn: proc(path: string) -> bool,
+	local_cache_dir := LOCAL_CACHE_DIR,
+	allocator := context.allocator,
+) -> string {
+	if has_explicit {
+		return strings.clone(explicit_path, allocator)
+	}
+
+	data_dir := resolve_data_dir_from_env(env, allocator)
+	defer delete(data_dir, allocator)
+
+	default_path := join_dir_file(data_dir, filename, allocator)
+	if exists_fn(default_path) {
+		return default_path
+	}
+
+	if len(env.bundled_guest_dir) > 0 {
+		bundled_path := join_dir_file(env.bundled_guest_dir, filename, allocator)
+		if exists_fn(bundled_path) {
+			delete(default_path, allocator)
+			return bundled_path
+		}
+		delete(bundled_path, allocator)
+	}
+
+	local_path := join_dir_file(local_cache_dir, filename, allocator)
+	if exists_fn(local_path) {
+		delete(default_path, allocator)
+		return local_path
+	}
+
+	delete(local_path, allocator)
+	return default_path
+}
+
+read_env_paths :: proc(allocator := context.allocator) -> Env_Paths {
+	return Env_Paths{
+		dokar_home        = os.get_env("DOKAR_HOME", allocator),
+		xdg_data_home     = os.get_env("XDG_DATA_HOME", allocator),
+		home              = os.get_env("HOME", allocator),
+		bundled_guest_dir = resolve_bundled_guest_dir(allocator),
+	}
+}
+
+destroy_env_paths :: proc(env: Env_Paths, allocator := context.allocator) {
+	delete(env.dokar_home, allocator)
+	delete(env.xdg_data_home, allocator)
+	delete(env.home, allocator)
+	delete(env.bundled_guest_dir, allocator)
+}
+
+cmd_pack_initrd :: proc(args: []string) -> int {
+	init_path := ""
+	modules_dir := ""
+	out_path := ""
+
+	for i := 0; i < len(args); i += 1 {
+		arg := args[i]
+		switch arg {
+		case "--init":
+			if i + 1 >= len(args) {
+				fmt.eprintln("error: --init requires a path")
+				return 2
+			}
+			i += 1
+			init_path = args[i]
+		case "--modules-dir":
+			if i + 1 >= len(args) {
+				fmt.eprintln("error: --modules-dir requires a directory path")
+				return 2
+			}
+			i += 1
+			modules_dir = args[i]
+		case "--out":
+			if i + 1 >= len(args) {
+				fmt.eprintln("error: --out requires a path")
+				return 2
+			}
+			i += 1
+			out_path = args[i]
+		case "-h", "--help":
+			fmt.println("Usage: dokar pack-initrd --init <binary> [--modules-dir <dir>] --out <initramfs.cpio>")
+			return 0
+		case:
+			fmt.eprintf("error: unknown pack-initrd flag '%s'\n", arg)
+			return 2
+		}
+	}
+
+	if len(init_path) == 0 || len(out_path) == 0 {
+		fmt.eprintln("error: pack-initrd requires --init <path> and --out <path>")
+		return 2
+	}
+
+	init_bytes, r_err := os.read_entire_file(init_path, context.allocator)
+	if r_err != nil {
+		fmt.eprintf("error: failed to read '%s': %v\n", init_path, r_err)
+		return 1
+	}
+	defer delete(init_bytes)
+
+	modules := make([dynamic]cpio.Module_File)
+	defer {
+		for m in modules {
+			delete(m.name)
+			delete(m.data)
+		}
+		delete(modules)
+	}
+
+	if len(modules_dir) > 0 && os.is_dir(modules_dir) {
+		entries, d_err := os.read_all_directory_by_path(modules_dir, context.allocator)
+		if d_err != nil {
+			fmt.eprintf("error: failed to read modules directory '%s': %v\n", modules_dir, d_err)
+			return 1
+		}
+		defer os.file_info_slice_delete(entries, context.allocator)
+
+		for fi in entries {
+			if fi.type != .Regular || !strings.has_suffix(fi.name, ".ko") {
+				continue
+			}
+			full := join_dir_file(modules_dir, fi.name, context.allocator)
+			defer delete(full)
+			data, m_err := os.read_entire_file(full, context.allocator)
+			if m_err != nil {
+				fmt.eprintf("error: failed to read module '%s': %v\n", full, m_err)
+				return 1
+			}
+			append(&modules, cpio.Module_File{
+				name = strings.clone(fi.name),
+				data = data,
+			})
+		}
+	}
+
+	archive: []u8
+	if len(modules) > 0 {
+		archive = cpio.pack_initramfs_with_modules(init_bytes, modules[:], context.allocator)
+	} else {
+		archive = cpio.pack_minimal_initramfs(init_bytes, context.allocator)
+	}
+	defer delete(archive)
+
+	if w_err := os.write_entire_file(out_path, archive); w_err != nil {
+		fmt.eprintf("error: failed to write '%s': %v\n", out_path, w_err)
+		return 1
+	}
+
+	fmt.printf("Packed %s (%d bytes, %d modules) -> %s (%d bytes, newc cpio)\n", init_path, len(init_bytes), len(modules), out_path, len(archive))
+	return 0
+}
+
+cmd_mkrootfs :: proc(args: []string) -> int {
+	tar_path := ""
+	out_path := ""
+	size_mib := DEFAULT_ROOTFS_MIB
+
+	for i := 0; i < len(args); i += 1 {
+		arg := args[i]
+		switch arg {
+		case "--tar":
+			if i + 1 >= len(args) {
+				fmt.eprintln("error: --tar requires a path to a .tar or .tar.gz archive")
+				return 2
+			}
+			i += 1
+			tar_path = args[i]
+		case "--out":
+			if i + 1 >= len(args) {
+				fmt.eprintln("error: --out requires an output image path")
+				return 2
+			}
+			i += 1
+			out_path = args[i]
+		case "--size":
+			if i + 1 >= len(args) {
+				fmt.eprintln("error: --size requires an integer (MiB)")
+				return 2
+			}
+			i += 1
+			v, ok := strconv.parse_u64(args[i])
+			if !ok || v < 4 || v > 4096 {
+				fmt.eprintf("error: invalid --size '%s' (expected 4..4096 MiB)\n", args[i])
+				return 2
+			}
+			size_mib = u32(v)
+		case "-h", "--help":
+			fmt.println("Usage: dokar mkrootfs --tar <rootfs.tar.gz> --out <image.img> [--size <MiB>]")
+			return 0
+		case:
+			fmt.eprintf("error: unknown mkrootfs flag '%s'\n", arg)
+			return 2
+		}
+	}
+
+	if len(tar_path) == 0 || len(out_path) == 0 {
+		fmt.eprintln("error: mkrootfs requires --tar <path> and --out <path>")
+		return 2
+	}
+
+	tar_bytes, r_err := os.read_entire_file(tar_path, context.allocator)
+	if r_err != nil {
+		fmt.eprintf("error: failed to read '%s': %v\n", tar_path, r_err)
+		return 1
+	}
+	defer delete(tar_bytes)
+
+	b: ext2.Builder
+	if !ext2.builder_init(&b, size_mib, context.allocator) {
+		fmt.eprintf("error: failed to initialize %d MiB ext2 image\n", size_mib)
+		return 1
+	}
+	defer ext2.builder_destroy(&b)
+
+	stats, uok := ext2.unpack_tar_bytes(&b, tar_bytes, context.allocator)
+	if !uok {
+		fmt.eprintf("error: failed to unpack '%s' into %d MiB ext2 image (try a larger --size)\n", tar_path, size_mib)
+		return 1
+	}
+
+	img, fok := ext2.finish(&b)
+	if !fok {
+		fmt.eprintln("error: failed to finalize ext2 filesystem metadata")
+		return 1
+	}
+
+	if w_err := os.write_entire_file(out_path, img); w_err != nil {
+		fmt.eprintf("error: failed to write '%s': %v\n", out_path, w_err)
+		return 1
+	}
+
+	fmt.printf("Built ext2 rootfs %s (%d MiB: %d dirs, %d files, %d symlinks, %d hardlinks)\n",
+		out_path, size_mib, stats.dirs, stats.files, stats.symlinks, stats.hardlinks)
+	return 0
+}
+
+Env_Lookup_Fn :: #type proc(key: string, allocator := context.allocator) -> (string, bool)
+
+Run_CLI_Options :: struct {
+	explicit_kernel:     string,
+	has_explicit_kernel: bool,
+	explicit_initrd:     string,
+	has_explicit_initrd: bool,
+	explicit_rootfs:     string,
+	has_explicit_rootfs: bool,
+	image_ref:           string,
+	has_image_ref:       bool,
+	pull_policy:         Pull_Policy,
+	progress_mode:       Progress_Mode,
+	has_progress_mode:   bool,
+	name:                string,
+	mem_mib:             u64,
+	cpus:                u32,
+	detach:              bool,
+	auto_rm:             bool,
+	read_only:           bool,
+	persist:             bool,
+	no_tty:              bool,
+	verbose_boot:        bool,
+	enable_net:          bool,
+	port_forwards:       [dynamic]vmm.Port_Forward,
+	mounts:              [dynamic]vmm.Bind_Mount,
+	show_help:           bool,
+	workdir:             string,
+	hostname:            string,
+	entrypoint:          string,
+	has_entrypoint:      bool,
+	uid:                 u32,
+	has_uid:             bool,
+	gid:                 u32,
+	has_gid:             bool,
+	envs:                [dynamic]string,
+	command:             []string,
+	err_msg:             string,
+	err_msg_owned:       bool,
+	err_exit_code:       int,
+}
+
+destroy_run_cli_options :: proc(opts: ^Run_CLI_Options, allocator := context.allocator) {
+	for e in opts.envs {
+		delete(e, allocator)
+	}
+	delete(opts.envs)
+	opts.envs = nil
+	delete(opts.port_forwards)
+	opts.port_forwards = nil
+	destroy_bind_mounts(opts.mounts[:], allocator)
+	delete(opts.mounts)
+	opts.mounts = nil
+	if opts.err_msg_owned {
+		delete(opts.err_msg, allocator)
+		opts.err_msg = ""
+		opts.err_msg_owned = false
+	}
+}
+
+parse_mem_mib :: proc(s: string) -> (u64, bool) {
+	if len(s) == 0 {
+		return 0, false
+	}
+	last := s[len(s) - 1]
+	mult: u64 = 1
+	num_str := s
+	switch last {
+	case 'm', 'M':
+		mult = 1
+		num_str = s[:len(s) - 1]
+	case 'g', 'G':
+		mult = 1024
+		num_str = s[:len(s) - 1]
+	}
+	v, ok := strconv.parse_u64(num_str)
+	if !ok || v == 0 {
+		return 0, false
+	}
+	return v * mult, true
+}
+
+// Parses Docker-style --cpus values: positive integers 1..vmm.MAX_VCPUS or positive
+// decimal values (e.g. "2.0", "1.5", "0.5") rounded to nearest integer >= 1.
+parse_cpus :: proc(s: string) -> (vcpus: u32, ok: bool) {
+	if len(s) == 0 {
+		return 0, false
+	}
+	dots := 0
+	digits := 0
+	for i := 0; i < len(s); i += 1 {
+		ch := s[i]
+		if ch >= '0' && ch <= '9' {
+			digits += 1
+		} else if ch == '.' {
+			dots += 1
+			if dots > 1 {
+				return 0, false
+			}
+		} else {
+			return 0, false
+		}
+	}
+	if digits == 0 {
+		return 0, false
+	}
+	val, fok := strconv.parse_f64(s)
+	if !fok || val <= 0.0 || val > f64(vmm.MAX_VCPUS) {
+		return 0, false
+	}
+	rounded := u32(val + 0.5)
+	if rounded < 1 {
+		rounded = 1
+	}
+	if rounded > vmm.MAX_VCPUS {
+		return 0, false
+	}
+	return rounded, true
+}
+
+Boot_CLI_Options :: struct {
+	explicit_kernel:     string,
+	has_explicit_kernel: bool,
+	explicit_initrd:     string,
+	has_explicit_initrd: bool,
+	mem_mib:             u64,
+	vcpu_count:          u32,
+	cmdline:             string,
+	init_marker:         string,
+	quiet_serial:        bool,
+	show_help:           bool,
+	err_msg:             string,
+}
+
+parse_boot_args :: proc(args: []string) -> (opts: Boot_CLI_Options, ok: bool) {
+	opts.cmdline = DEFAULT_CMDLINE
+	opts.mem_mib = DEFAULT_MEM_MIB
+	opts.vcpu_count = 1
+	opts.init_marker = DEFAULT_MARKER
+
+	for i := 0; i < len(args); i += 1 {
+		arg := args[i]
+		flag, inline_val, has_eq := split_flag_eq(arg)
+		switch flag {
+		case "--kernel":
+			val := inline_val
+			if !has_eq {
+				if i + 1 >= len(args) {
+					opts.err_msg = "--kernel requires a path"
+					return opts, false
+				}
+				i += 1
+				val = args[i]
+			}
+			opts.explicit_kernel = val
+			opts.has_explicit_kernel = true
+		case "--initrd":
+			val := inline_val
+			if !has_eq {
+				if i + 1 >= len(args) {
+					opts.err_msg = "--initrd requires a path"
+					return opts, false
+				}
+				i += 1
+				val = args[i]
+			}
+			opts.explicit_initrd = val
+			opts.has_explicit_initrd = true
+		case "--mem", "-m", "--memory":
+			val := inline_val
+			if !has_eq {
+				if i + 1 >= len(args) {
+					opts.err_msg = "--mem requires a size (MiB, >= 32)"
+					return opts, false
+				}
+				i += 1
+				val = args[i]
+			}
+			v, mok := parse_mem_mib(val)
+			if !mok || v < 32 {
+				opts.err_msg = "invalid memory size (minimum 32 MiB)"
+				return opts, false
+			}
+			opts.mem_mib = v
+		case "--cpus":
+			val := inline_val
+			if !has_eq {
+				if i + 1 >= len(args) {
+					opts.err_msg = "--cpus requires a value (1..16)"
+					return opts, false
+				}
+				i += 1
+				val = args[i]
+			}
+			v, cok := parse_cpus(val)
+			if !cok {
+				opts.err_msg = "invalid --cpus value (expected positive number 1..16)"
+				return opts, false
+			}
+			opts.vcpu_count = v
+		case "--cmdline":
+			val := inline_val
+			if !has_eq {
+				if i + 1 >= len(args) {
+					opts.err_msg = "--cmdline requires a string"
+					return opts, false
+				}
+				i += 1
+				val = args[i]
+			}
+			opts.cmdline = val
+		case "--marker":
+			val := inline_val
+			if !has_eq {
+				if i + 1 >= len(args) {
+					opts.err_msg = "--marker requires a string"
+					return opts, false
+				}
+				i += 1
+				val = args[i]
+			}
+			opts.init_marker = val
+		case "--quiet-serial":
+			if has_eq {
+				opts.err_msg = arg
+				return opts, false
+			}
+			opts.quiet_serial = true
+		case "-h", "--help":
+			opts.show_help = true
+			return opts, true
+		case:
+			opts.err_msg = arg
+			return opts, false
+		}
+	}
+	return opts, true
+}
+
+is_alpine_image_ref :: proc(s: string) -> bool {
+	switch s {
+	case "alpine",
+		"alpine:latest",
+		"library/alpine",
+		"library/alpine:latest",
+		"docker.io/library/alpine",
+		"docker.io/library/alpine:latest":
+		return true
+	}
+	return false
+}
+
+is_rootfs_image_path :: proc(s: string) -> bool {
+	return strings.has_suffix(s, ".img") ||
+		strings.has_suffix(s, ".ext2") ||
+		strings.has_suffix(s, ".ext4")
+}
+
+parse_user_spec :: proc(s: string) -> (uid: u32, has_uid: bool, gid: u32, has_gid: bool, ok: bool) {
+	if len(s) == 0 {
+		return 0, false, 0, false, false
+	}
+	colon := strings.index_byte(s, ':')
+	if colon < 0 {
+		u, uok := strconv.parse_u64(s)
+		if !uok || u > u64(max(u32)) {
+			return 0, false, 0, false, false
+		}
+		return u32(u), true, 0, false, true
+	}
+	uid_str := s[:colon]
+	gid_str := s[colon + 1:]
+	if len(uid_str) == 0 || len(gid_str) == 0 || strings.index_byte(gid_str, ':') >= 0 {
+		return 0, false, 0, false, false
+	}
+	u, uok := strconv.parse_u64(uid_str)
+	g, gok := strconv.parse_u64(gid_str)
+	if !uok || !gok || u > u64(max(u32)) || g > u64(max(u32)) {
+		return 0, false, 0, false, false
+	}
+	return u32(u), true, u32(g), true, true
+}
+
+is_supported_platform :: proc(p: string) -> bool {
+	switch p {
+	case "linux/arm64", "linux/arm64/v8", "arm64", "aarch64", "linux/aarch64":
+		return true
+	}
+	return false
+}
+
+@(private)
+append_env_flag :: proc(
+	envs: ^[dynamic]string,
+	spec: string,
+	lookup_env: Env_Lookup_Fn,
+	allocator := context.allocator,
+) -> bool {
+	if len(spec) == 0 {
+		return false
+	}
+	if eq_idx := strings.index_byte(spec, '='); eq_idx >= 0 {
+		if eq_idx == 0 {
+			return false
+		}
+		append(envs, strings.clone(spec, allocator))
+		return true
+	}
+	if lookup_env != nil {
+		if val, found := lookup_env(spec, allocator); found {
+			defer delete(val, allocator)
+			append(envs, fmt.aprintf("%s=%s", spec, val, allocator = allocator))
+		}
+	}
+	return true
+}
+
+@(private)
+split_flag_eq :: proc(arg: string) -> (flag: string, val: string, has_eq: bool) {
+	if strings.has_prefix(arg, "-") {
+		if idx := strings.index_byte(arg, '='); idx > 0 {
+			return arg[:idx], arg[idx + 1:], true
+		}
+	}
+	return arg, "", false
+}
+
+@(private)
+finalize_run_opts :: proc(
+	opts: ^Run_CLI_Options,
+	env_files: []string,
+	lookup_env: Env_Lookup_Fn,
+	allocator := context.allocator,
+) -> bool {
+	if opts.persist && opts.read_only {
+		destroy_run_cli_options(opts, allocator)
+		opts.err_msg = "--persist cannot be combined with --read-only"
+		return false
+	}
+	if !opts.enable_net && len(opts.port_forwards) > 0 {
+		destroy_run_cli_options(opts, allocator)
+		opts.err_msg = "--publish (-p) cannot be combined with --network=none"
+		return false
+	}
+	if len(opts.mounts) > vmm.MAX_BIND_MOUNTS {
+		cnt := len(opts.mounts)
+		destroy_run_cli_options(opts, allocator)
+		opts.err_msg = fmt.aprintf("too many bind mounts (%d specified, maximum is %d)", cnt, vmm.MAX_BIND_MOUNTS, allocator = allocator)
+		opts.err_msg_owned = true
+		opts.err_exit_code = 125
+		return false
+	}
+	for i := 0; i < len(opts.mounts); i += 1 {
+		for j := i + 1; j < len(opts.mounts); j += 1 {
+			if opts.mounts[i].guest_path == opts.mounts[j].guest_path {
+				dup := strings.clone(opts.mounts[i].guest_path, allocator)
+				destroy_run_cli_options(opts, allocator)
+				opts.err_msg = fmt.aprintf("duplicate mount destination '%s'", dup, allocator = allocator)
+				delete(dup, allocator)
+				opts.err_msg_owned = true
+				opts.err_exit_code = 125
+				return false
+			}
+		}
+	}
+	if len(env_files) > 0 {
+		merged := make([dynamic]string, 0, len(opts.envs), allocator)
+		for path in env_files {
+			emsg, eok := load_env_file_into(path, lookup_env, &merged, allocator)
+			if !eok {
+				for e in merged do delete(e, allocator)
+				delete(merged)
+				destroy_run_cli_options(opts, allocator)
+				opts.err_msg = emsg
+				opts.err_msg_owned = true
+				opts.err_exit_code = 125
+				return false
+			}
+		}
+		for kv in opts.envs {
+			upsert_env_entry(&merged, kv, allocator)
+		}
+		for e in opts.envs do delete(e, allocator)
+		delete(opts.envs)
+		opts.envs = merged
+	}
+	return true
+}
+
+parse_run_args_with_env :: proc(
+	args: []string,
+	lookup_env: Env_Lookup_Fn,
+	allocator := context.allocator,
+) -> (opts: Run_CLI_Options, ok: bool) {
+	cwd, cwd_err := os.get_working_directory(allocator)
+	defer if cwd_err == nil {
+		delete(cwd, allocator)
+	}
+	eff_cwd := cwd if cwd_err == nil else ""
+	return parse_run_args_with_context(args, lookup_env, eff_cwd, allocator)
+}
+
+parse_run_args_with_context_impl :: proc(
+	args: []string,
+	lookup_env: Env_Lookup_Fn,
+	cwd: string,
+	allocator := context.allocator,
+) -> (opts: Run_CLI_Options, ok: bool) {
+	opts.mem_mib = DEFAULT_MEM_MIB
+	opts.cpus = 1
+	opts.enable_net = true
+	opts.envs = make([dynamic]string, 0, 0, allocator)
+	opts.port_forwards = make([dynamic]vmm.Port_Forward, 0, 0, allocator)
+	opts.mounts = make([dynamic]vmm.Bind_Mount, 0, 0, allocator)
+
+	env_files := make([dynamic]string, 0, 0, allocator)
+	defer delete(env_files)
+
+	i := 0
+	for i < len(args) {
+		arg := args[i]
+		if arg == "--" {
+			opts.command = args[i + 1:]
+			if !finalize_run_opts(&opts, env_files[:], lookup_env, allocator) {
+				return opts, false
+			}
+			return opts, true
+		}
+		if !strings.has_prefix(arg, "-") {
+			if !opts.has_explicit_rootfs {
+				if is_rootfs_image_path(arg) {
+					opts.explicit_rootfs = arg
+					opts.has_explicit_rootfs = true
+					rest := args[i + 1:]
+					if len(rest) > 0 && rest[0] == "--" {
+						rest = rest[1:]
+					}
+					opts.command = rest
+					if !finalize_run_opts(&opts, env_files[:], lookup_env, allocator) {
+						return opts, false
+					}
+					return opts, true
+				}
+				if strings.has_prefix(arg, "/") {
+					opts.command = args[i:]
+					if !finalize_run_opts(&opts, env_files[:], lookup_env, allocator) {
+						return opts, false
+					}
+					return opts, true
+				}
+				opts.image_ref = arg
+				opts.has_image_ref = true
+				rest := args[i + 1:]
+				if len(rest) > 0 && rest[0] == "--" {
+					rest = rest[1:]
+				}
+				opts.command = rest
+				if !finalize_run_opts(&opts, env_files[:], lookup_env, allocator) {
+					return opts, false
+				}
+				return opts, true
+			}
+			opts.command = args[i:]
+			if !finalize_run_opts(&opts, env_files[:], lookup_env, allocator) {
+				return opts, false
+			}
+			return opts, true
+		}
+
+		flag, inline_val, has_eq := split_flag_eq(arg)
+		switch flag {
+		case "--rootfs":
+			val := inline_val
+			if !has_eq {
+				if i + 1 >= len(args) {
+					destroy_run_cli_options(&opts, allocator)
+					opts.err_msg = "--rootfs requires a path"
+					return opts, false
+				}
+				i += 1
+				val = args[i]
+			}
+			opts.explicit_rootfs = val
+			opts.has_explicit_rootfs = true
+		case "--kernel":
+			val := inline_val
+			if !has_eq {
+				if i + 1 >= len(args) {
+					destroy_run_cli_options(&opts, allocator)
+					opts.err_msg = "--kernel requires a path"
+					return opts, false
+				}
+				i += 1
+				val = args[i]
+			}
+			opts.explicit_kernel = val
+			opts.has_explicit_kernel = true
+		case "--initrd":
+			val := inline_val
+			if !has_eq {
+				if i + 1 >= len(args) {
+					destroy_run_cli_options(&opts, allocator)
+					opts.err_msg = "--initrd requires a path"
+					return opts, false
+				}
+				i += 1
+				val = args[i]
+			}
+			opts.explicit_initrd = val
+			opts.has_explicit_initrd = true
+		case "--mem", "-m", "--memory":
+			val := inline_val
+			if !has_eq {
+				if i + 1 >= len(args) {
+					destroy_run_cli_options(&opts, allocator)
+					opts.err_msg = "--mem requires a size (MiB, e.g. 128 or 256m)"
+					return opts, false
+				}
+				i += 1
+				val = args[i]
+			}
+			v, mok := parse_mem_mib(val)
+			if !mok || v < 32 {
+				destroy_run_cli_options(&opts, allocator)
+				opts.err_msg = "invalid memory size (minimum 32 MiB)"
+				return opts, false
+			}
+			opts.mem_mib = v
+		case "--cpus":
+			val := inline_val
+			if !has_eq {
+				if i + 1 >= len(args) {
+					destroy_run_cli_options(&opts, allocator)
+					opts.err_msg = "--cpus requires a value (1..16)"
+					return opts, false
+				}
+				i += 1
+				val = args[i]
+			}
+			v, cok := parse_cpus(val)
+			if !cok {
+				destroy_run_cli_options(&opts, allocator)
+				opts.err_msg = "invalid --cpus value (expected positive number 1..16)"
+				return opts, false
+			}
+			opts.cpus = v
+		case "-e", "--env":
+			val := inline_val
+			if !has_eq {
+				if i + 1 >= len(args) {
+					destroy_run_cli_options(&opts, allocator)
+					opts.err_msg = "--env requires KEY=VAL or KEY"
+					return opts, false
+				}
+				i += 1
+				val = args[i]
+			}
+			if !append_env_flag(&opts.envs, val, lookup_env, allocator) {
+				destroy_run_cli_options(&opts, allocator)
+				opts.err_msg = "invalid --env specification (expected KEY=VAL or KEY)"
+				return opts, false
+			}
+		case "--env-file":
+			val := inline_val
+			if !has_eq {
+				if i + 1 >= len(args) {
+					destroy_run_cli_options(&opts, allocator)
+					opts.err_msg = "--env-file requires a file path"
+					return opts, false
+				}
+				i += 1
+				val = args[i]
+			}
+			if len(val) == 0 {
+				destroy_run_cli_options(&opts, allocator)
+				opts.err_msg = "--env-file requires a non-empty file path"
+				return opts, false
+			}
+			append(&env_files, val)
+		case "-v", "--volume":
+			val := inline_val
+			if !has_eq {
+				if i + 1 >= len(args) {
+					destroy_run_cli_options(&opts, allocator)
+					opts.err_msg = "--volume (-v) requires <host_path>:<container_path>[:ro|rw]"
+					return opts, false
+				}
+				i += 1
+				val = args[i]
+			}
+			m, merr, mok := parse_volume_spec(val, cwd, allocator)
+			if !mok {
+				destroy_run_cli_options(&opts, allocator)
+				opts.err_msg = merr
+				opts.err_msg_owned = true
+				opts.err_exit_code = 125
+				return opts, false
+			}
+			append(&opts.mounts, m)
+		case "--mount":
+			val := inline_val
+			if !has_eq {
+				if i + 1 >= len(args) {
+					destroy_run_cli_options(&opts, allocator)
+					opts.err_msg = "--mount requires type=bind,source=<host>,target=<guest>[,readonly]"
+					return opts, false
+				}
+				i += 1
+				val = args[i]
+			}
+			m, merr, mok := parse_mount_spec(val, cwd, allocator)
+			if !mok {
+				destroy_run_cli_options(&opts, allocator)
+				opts.err_msg = merr
+				opts.err_msg_owned = true
+				opts.err_exit_code = 125
+				return opts, false
+			}
+			append(&opts.mounts, m)
+		case "-w", "--workdir":
+			val := inline_val
+			if !has_eq {
+				if i + 1 >= len(args) {
+					destroy_run_cli_options(&opts, allocator)
+					opts.err_msg = "--workdir requires a path"
+					return opts, false
+				}
+				i += 1
+				val = args[i]
+			}
+			if len(val) == 0 {
+				destroy_run_cli_options(&opts, allocator)
+				opts.err_msg = "--workdir requires a non-empty path"
+				return opts, false
+			}
+			opts.workdir = val
+		case "--entrypoint":
+			val := inline_val
+			if !has_eq {
+				if i + 1 >= len(args) {
+					destroy_run_cli_options(&opts, allocator)
+					opts.err_msg = "--entrypoint requires a value (use \"\" to clear)"
+					return opts, false
+				}
+				i += 1
+				val = args[i]
+			}
+			opts.entrypoint = val
+			opts.has_entrypoint = true
+		case "--hostname":
+			val := inline_val
+			if !has_eq {
+				if i + 1 >= len(args) {
+					destroy_run_cli_options(&opts, allocator)
+					opts.err_msg = "--hostname requires a name"
+					return opts, false
+				}
+				i += 1
+				val = args[i]
+			}
+			if len(val) == 0 {
+				destroy_run_cli_options(&opts, allocator)
+				opts.err_msg = "--hostname requires a non-empty name"
+				return opts, false
+			}
+			opts.hostname = val
+		case "-u", "--user":
+			val := inline_val
+			if !has_eq {
+				if i + 1 >= len(args) {
+					destroy_run_cli_options(&opts, allocator)
+					opts.err_msg = "--user requires uid or uid:gid"
+					return opts, false
+				}
+				i += 1
+				val = args[i]
+			}
+			uid, has_uid, gid, has_gid, uok := parse_user_spec(val)
+			if !uok {
+				destroy_run_cli_options(&opts, allocator)
+				opts.err_msg = "invalid --user value (expected numeric uid or uid:gid)"
+				return opts, false
+			}
+			opts.uid = uid
+			opts.has_uid = has_uid
+			opts.gid = gid
+			opts.has_gid = has_gid
+		case "--platform":
+			val := inline_val
+			if !has_eq {
+				if i + 1 >= len(args) {
+					destroy_run_cli_options(&opts, allocator)
+					opts.err_msg = "--platform requires a platform (e.g. linux/arm64)"
+					return opts, false
+				}
+				i += 1
+				val = args[i]
+			}
+			if !is_supported_platform(val) {
+				destroy_run_cli_options(&opts, allocator)
+				opts.err_msg = "unsupported platform (dokar only supports linux/arm64)"
+				return opts, false
+			}
+		case "--pull":
+			val := inline_val
+			if !has_eq {
+				if i + 1 >= len(args) {
+					destroy_run_cli_options(&opts, allocator)
+					opts.err_msg = "--pull requires a policy (missing, always, or never)"
+					return opts, false
+				}
+				i += 1
+				val = args[i]
+			}
+			pp, pp_ok := parse_pull_policy(val)
+			if !pp_ok {
+				destroy_run_cli_options(&opts, allocator)
+				opts.err_msg = "invalid --pull policy (expected missing, always, or never)"
+				return opts, false
+			}
+			opts.pull_policy = pp
+		case "--progress":
+			val := inline_val
+			if !has_eq {
+				if i + 1 >= len(args) {
+					destroy_run_cli_options(&opts, allocator)
+					opts.err_msg = "--progress requires a mode (auto, plain, json, or quiet)"
+					return opts, false
+				}
+				i += 1
+				val = args[i]
+			}
+			pm, pm_ok := parse_progress_mode(val)
+			if !pm_ok {
+				destroy_run_cli_options(&opts, allocator)
+				opts.err_msg = "invalid --progress mode (expected auto, plain, json, or quiet)"
+				return opts, false
+			}
+			opts.progress_mode = pm
+			opts.has_progress_mode = true
+		case "--name":
+			val := inline_val
+			if !has_eq {
+				if i + 1 >= len(args) {
+					destroy_run_cli_options(&opts, allocator)
+					opts.err_msg = "--name requires a container name"
+					opts.err_exit_code = 125
+					return opts, false
+				}
+				i += 1
+				val = args[i]
+			}
+			if !is_valid_container_name(val) {
+				destroy_run_cli_options(&opts, allocator)
+				opts.err_msg = "invalid container name (expected [a-zA-Z0-9][a-zA-Z0-9_.-]*)"
+				opts.err_exit_code = 125
+				return opts, false
+			}
+			opts.name = val
+		case "-p", "--publish":
+			val := inline_val
+			if !has_eq {
+				if i + 1 >= len(args) {
+					destroy_run_cli_options(&opts, allocator)
+					opts.err_msg = "--publish (-p) requires [127.0.0.1:]<host_port>:<guest_port>"
+					return opts, false
+				}
+				i += 1
+				val = args[i]
+			}
+			pf, pf_ok := parse_port_forward(val)
+			if !pf_ok {
+				destroy_run_cli_options(&opts, allocator)
+				opts.err_msg = "invalid --publish (-p) port spec (expected [127.0.0.1:]<host_port>:<guest_port>[/tcp] with ports 1..65535)"
+				return opts, false
+			}
+			append(&opts.port_forwards, pf)
+		case "--network", "--net":
+			val := inline_val
+			if !has_eq {
+				if i + 1 >= len(args) {
+					destroy_run_cli_options(&opts, allocator)
+					opts.err_msg = "--network requires a mode (user, bridge, default, or none)"
+					return opts, false
+				}
+				i += 1
+				val = args[i]
+			}
+			en, nok := parse_network_mode(val)
+			if !nok {
+				destroy_run_cli_options(&opts, allocator)
+				opts.err_msg = "unsupported --network mode (supported: user, bridge, default, none)"
+				return opts, false
+			}
+			opts.enable_net = en
+		case "--ro", "--read-only":
+			if has_eq {
+				destroy_run_cli_options(&opts, allocator)
+				opts.err_msg = arg
+				return opts, false
+			}
+			opts.read_only = true
+		case "--persist":
+			if has_eq {
+				destroy_run_cli_options(&opts, allocator)
+				opts.err_msg = arg
+				return opts, false
+			}
+			opts.persist = true
+		case "--no-tty":
+			if has_eq {
+				destroy_run_cli_options(&opts, allocator)
+				opts.err_msg = arg
+				return opts, false
+			}
+			opts.no_tty = true
+		case "--verbose-boot":
+			if has_eq {
+				destroy_run_cli_options(&opts, allocator)
+				opts.err_msg = arg
+				return opts, false
+			}
+			opts.verbose_boot = true
+		case "--rm":
+			if has_eq {
+				destroy_run_cli_options(&opts, allocator)
+				opts.err_msg = arg
+				return opts, false
+			}
+			opts.auto_rm = true
+		case "-d", "--detach":
+			if has_eq {
+				destroy_run_cli_options(&opts, allocator)
+				opts.err_msg = arg
+				return opts, false
+			}
+			opts.detach = true
+		case "--interactive", "--tty", "--init":
+			if has_eq {
+				destroy_run_cli_options(&opts, allocator)
+				opts.err_msg = arg
+				return opts, false
+			}
+		case "-h", "--help":
+			destroy_run_cli_options(&opts, allocator)
+			opts.show_help = true
+			return opts, true
+		case:
+			// Accept combined Docker short boolean flags made of {i, t, d} (e.g. -i, -t, -it, -di, -dit, -td).
+			if !has_eq && len(flag) >= 2 && flag[0] == '-' && flag[1] != '-' {
+				all_short := true
+				has_d := false
+				for k := 1; k < len(flag); k += 1 {
+					switch flag[k] {
+					case 'i', 't':
+					case 'd':
+						has_d = true
+					case:
+						all_short = false
+					}
+				}
+				if all_short {
+					if has_d {
+						opts.detach = true
+					}
+					break
+				}
+			}
+			destroy_run_cli_options(&opts, allocator)
+			opts.err_msg = arg
+			return opts, false
+		}
+		i += 1
+	}
+
+	if !finalize_run_opts(&opts, env_files[:], lookup_env, allocator) {
+		return opts, false
+	}
+	return opts, true
+}
+
+parse_run_args_with_context :: proc(
+	args: []string,
+	lookup_env: Env_Lookup_Fn,
+	cwd: string,
+	allocator := context.allocator,
+) -> (opts: Run_CLI_Options, ok: bool) {
+	return parse_run_args_with_context_impl(args, lookup_env, cwd, allocator)
+}
+
+parse_run_args :: proc(args: []string, allocator := context.allocator) -> (opts: Run_CLI_Options, ok: bool) {
+	return parse_run_args_with_env(args, os.lookup_env, allocator)
+}
+
+@(private)
+Detached_Run_Ctx :: struct {
+	active:     bool,
+	id:         string,
+	name:       string,
+	log_path:   string,
+	ready_path: string,
+	auto_rm:    bool,
+}
+
+@(private)
+launch_detached_container :: proc(
+	orig_args: []string,
+	env: Env_Paths,
+	id: string,
+	name: string,
+	auto_rm: bool,
+) -> int {
+	logs_dir := resolve_logs_dir(env, context.allocator)
+	defer delete(logs_dir)
+	if mk_err := os.make_directory_all(logs_dir); mk_err != nil && !os.is_dir(logs_dir) {
+		fmt.eprintf("error: failed to create logs directory '%s': %v\n", logs_dir, mk_err)
+		return 1
+	}
+
+	log_path := container_log_path(logs_dir, id, context.allocator)
+	defer delete(log_path)
+
+	log_file, lerr := os.open(log_path, {.Write, .Create, .Trunc})
+	if lerr != nil {
+		fmt.eprintf("error: failed to create container log '%s': %v\n", log_path, lerr)
+		return 1
+	}
+
+	run_dir := resolve_ephemeral_run_dir(env, context.allocator)
+	defer delete(run_dir)
+	_ = os.make_directory_all(run_dir)
+	ready_name := fmt.aprintf(".ready-%s", id)
+	ready_path := join_dir_file(run_dir, ready_name)
+	delete(ready_name)
+	defer delete(ready_path)
+	_ = os.remove(ready_path)
+
+	exe_path, exe_err := os.get_executable_path(context.allocator)
+	owns_exe := exe_err == nil && len(exe_path) > 0
+	if !owns_exe {
+		exe_path = os.args[0]
+	}
+	defer if owns_exe {
+		delete(exe_path)
+	}
+
+	child_cmd := make([dynamic]string, 0, len(orig_args) + 8)
+	defer delete(child_cmd)
+	append(&child_cmd, exe_path, "_run-detached", id, name, log_path, ready_path, "1" if auto_rm else "0", "--")
+	for a in orig_args {
+		append(&child_cmd, a)
+	}
+
+	proc_h, serr := os.process_start(os.Process_Desc{
+		command = child_cmd[:],
+		stdout  = log_file,
+		stderr  = log_file,
+		stdin   = nil,
+	})
+	_ = os.close(log_file)
+	if serr != nil {
+		_ = os.remove(log_path)
+		fmt.eprintf("error: failed to spawn detached container process: %v\n", serr)
+		return 1
+	}
+
+	// Wait for child to register container state (writing ready_path) or fail early.
+	start := time.tick_now()
+	for {
+		if os.is_file(ready_path) {
+			_ = os.remove(ready_path)
+			fmt.println(id)
+			return 0
+		}
+		wstatus: c.int = 0
+		wpid := posix.waitpid(posix.pid_t(proc_h.pid), &wstatus, {.NOHANG})
+		if wpid == posix.pid_t(proc_h.pid) {
+			if os.is_file(ready_path) {
+				_ = os.remove(ready_path)
+				fmt.println(id)
+				return 0
+			}
+			// Child exited before registering container state — propagate its error output.
+			if err_bytes, rerr := os.read_entire_file(log_path, context.allocator); rerr == nil {
+				if len(err_bytes) > 0 {
+					_, _ = os.write(os.stderr, err_bytes)
+				}
+				delete(err_bytes)
+			}
+			_ = os.remove(log_path)
+			if posix.WIFEXITED(wstatus) {
+				ec := int(posix.WEXITSTATUS(wstatus))
+				return ec if ec != 0 else 1
+			}
+			return 1
+		}
+		if time.duration_milliseconds(time.tick_since(start)) >= 10_000 {
+			_ = os.remove(ready_path)
+			fmt.eprintln("error: timed out waiting for detached container to start")
+			return 1
+		}
+		time.sleep(5 * time.Millisecond)
+	}
+}
+
+cmd_run_detached :: proc(args: []string) -> int {
+	// Expected: <id> <name> <log_path> <ready_path> <auto_rm:0|1> -- <orig_run_args...>
+	if len(args) < 6 || args[5] != "--" {
+		fmt.eprintln("error: invalid internal detached invocation")
+		return 2
+	}
+	_ = posix.setsid()
+	ctx := Detached_Run_Ctx{
+		active     = true,
+		id         = args[0],
+		name       = args[1],
+		log_path   = args[2],
+		ready_path = args[3],
+		auto_rm    = args[4] == "1",
+	}
+	return cmd_run_internal(args[6:], ctx)
+}
+
+cmd_run :: proc(args: []string) -> int {
+	return cmd_run_internal(args, Detached_Run_Ctx{})
+}
+
+@(private)
+cmd_run_internal :: proc(args: []string, detached_ctx: Detached_Run_Ctx) -> int {
+	defer if detached_ctx.active && len(detached_ctx.ready_path) > 0 {
+		_ = os.remove(detached_ctx.ready_path)
+	}
+
+	opts, ok := parse_run_args(args)
+	defer destroy_run_cli_options(&opts)
+	if !ok {
+		if strings.has_prefix(opts.err_msg, "-") && !strings.contains(opts.err_msg, " ") {
+			fmt.eprintf("error: unknown run option '%s'\n", opts.err_msg)
+		} else {
+			fmt.eprintf("error: %s\n", opts.err_msg)
+		}
+		fmt.eprintln("Run 'dokar --help' for usage.")
+		return opts.err_exit_code if opts.err_exit_code != 0 else 2
+	}
+	if opts.show_help {
+		print_usage()
+		return 0
+	}
+	if detached_ctx.active {
+		opts.detach = false
+		opts.no_tty = true
+		if opts.pull_policy == .Always {
+			// Parent already pulled the latest manifest before spawning detached child.
+			opts.pull_policy = .Missing
+		}
+	}
+
+	env := read_env_paths(context.allocator)
+	defer destroy_env_paths(env, context.allocator)
+
+	resolved_kernel := resolve_asset_path_with(
+		opts.explicit_kernel,
+		opts.has_explicit_kernel,
+		DEFAULT_KERNEL_NAME,
+		env,
+		os.is_file,
+		LOCAL_CACHE_DIR,
+		context.allocator,
+	)
+	defer delete(resolved_kernel)
+
+	resolved_initrd := resolve_asset_path_with(
+		opts.explicit_initrd,
+		opts.has_explicit_initrd,
+		DEFAULT_INITRD_NAME,
+		env,
+		os.is_file,
+		LOCAL_CACHE_DIR,
+		context.allocator,
+	)
+	defer delete(resolved_initrd)
+
+	oci_target: OCI_Run_Target
+	has_oci_target := false
+	defer if has_oci_target {
+		destroy_oci_run_target(&oci_target, context.allocator)
+	}
+
+	resolved_rootfs := ""
+	owns_resolved_rootfs := false
+	defer if owns_resolved_rootfs {
+		delete(resolved_rootfs)
+	}
+
+	cfg_workdir := opts.workdir
+	cfg_hostname := opts.hostname
+	cfg_entrypoint := opts.entrypoint
+	cfg_has_entrypoint := opts.has_entrypoint
+	cfg_uid := opts.uid
+	cfg_has_uid := opts.has_uid
+	cfg_gid := opts.gid
+	cfg_has_gid := opts.has_gid
+	cfg_envs := opts.envs[:]
+	cfg_command := opts.command
+
+	if opts.has_image_ref {
+		eff_progress := resolve_progress_mode(opts.progress_mode, opts.has_progress_mode)
+		run_reporter := progress_reporter_init_stderr(detached_ctx.active, eff_progress)
+		run_pull_opts := progress_pull_options(&run_reporter)
+		t, tok := resolve_oci_run_target(opts, env, run_pull_opts)
+		progress_reporter_finish(&run_reporter)
+		oci_target = t
+		has_oci_target = true
+		if !tok {
+			fmt.eprintf("error: %s\n", oci_target.err_msg)
+			if len(oci_target.err_hint) > 0 {
+				fmt.eprintf("  hint: %s\n", oci_target.err_hint)
+			}
+			return oci_target.exit_code if oci_target.exit_code != 0 else 1
+		}
+		resolved_rootfs = oci_target.rootfs_path
+		if !oci_target.used_local_fast {
+			// oci.resolve_container_exec already combined Entrypoint + Cmd into argv;
+			// leave cfg_has_entrypoint=false so VMM never double-prepends entrypoint.
+			cfg_workdir = oci_target.resolved_exec.workdir
+			cfg_hostname = oci_target.resolved_exec.hostname
+			cfg_entrypoint = ""
+			cfg_has_entrypoint = false
+			cfg_uid = oci_target.uid
+			cfg_has_uid = oci_target.has_uid
+			cfg_gid = oci_target.gid
+			cfg_has_gid = oci_target.has_gid
+			cfg_envs = oci_target.resolved_exec.env
+			cfg_command = oci_target.resolved_exec.argv
+		}
+	} else {
+		resolved_rootfs = resolve_asset_path_with(
+			opts.explicit_rootfs,
+			opts.has_explicit_rootfs,
+			DEFAULT_ROOTFS_NAME,
+			env,
+			os.is_file,
+			LOCAL_CACHE_DIR,
+			context.allocator,
+		)
+		owns_resolved_rootfs = true
+	}
+
+	if len(resolved_kernel) == 0 || !os.is_file(resolved_kernel) {
+		fmt.eprintf("error: kernel image not found at '%s'\n", resolved_kernel)
+		fmt.eprintln("  hint: run 'scripts/install.sh' to install guest assets, or pass '--kernel <path>'")
+		return 1
+	}
+	if len(resolved_initrd) == 0 || !os.is_file(resolved_initrd) {
+		fmt.eprintf("error: initramfs archive not found at '%s'\n", resolved_initrd)
+		fmt.eprintln("  hint: run 'scripts/install.sh' to install guest assets, or pass '--initrd <path>'")
+		return 1
+	}
+	if len(resolved_rootfs) == 0 || !os.is_file(resolved_rootfs) {
+		if !opts.has_explicit_rootfs {
+			fmt.eprintln("error: no image or --rootfs specified (and no local alpine.img found)")
+			fmt.eprintln("  hint: specify an OCI image such as 'dokar run --rm alpine /bin/sh', or pass '--rootfs <path>'")
+		} else {
+			fmt.eprintf("error: rootfs image not found at '%s'\n", resolved_rootfs)
+			fmt.eprintln("  hint: check the '--rootfs <path>' argument or build one with 'dokar mkrootfs --tar <rootfs.tar.gz> --out <img.ext2>'")
+		}
+		return 1
+	}
+
+	canonical_mounts, mount_err, mount_ok := validate_and_canonicalize_bind_mounts(opts.mounts[:], context.allocator)
+	defer {
+		destroy_bind_mounts(canonical_mounts, context.allocator)
+		delete(canonical_mounts, context.allocator)
+		delete(mount_err, context.allocator)
+	}
+	if !mount_ok {
+		fmt.eprintf("error: %s\n", mount_err)
+		return 125
+	}
+
+	containers_dir := resolve_containers_dir(env, context.allocator)
+	defer delete(containers_dir)
+
+	// Detached parent path: validate name uniqueness & allocate ID before spawning fresh child process
+	// (safe on macOS ARM64 — Hypervisor.framework is never initialized before spawn/exec).
+	if opts.detach && !detached_ctx.active {
+		pre_id, pre_name, id_err, id_msg := allocate_container_identity(containers_dir, opts.name, context.allocator)
+		defer delete(pre_id)
+		defer delete(pre_name)
+		defer delete(id_msg)
+		if id_err != .None {
+			fmt.eprintf("error: %s\n", id_msg)
+			return 125 if (id_err == .Invalid_Name || id_err == .Duplicate_Name) else 1
+		}
+		return launch_detached_container(args, env, pre_id, pre_name, opts.auto_rm)
+	}
+
+	effective_rootfs := resolved_rootfs
+	use_overlay := false
+	ephem: vmm.Ephemeral_Rootfs
+	defer vmm.ephemeral_cleanup(&ephem)
+
+	if !opts.read_only && !opts.persist {
+		run_dir := resolve_ephemeral_run_dir(env, context.allocator)
+		defer delete(run_dir)
+
+		force_overlay_val, has_force_overlay := os.lookup_env("DOKAR_NO_CLONEFILE", context.allocator)
+		force_overlay := has_force_overlay && force_overlay_val == "1"
+		if has_force_overlay {
+			delete(force_overlay_val)
+		}
+
+		e, eok := vmm.ephemeral_prepare(resolved_rootfs, run_dir, force_overlay, context.allocator)
+		if !eok {
+			fmt.eprintf("error: failed to prepare ephemeral rootfs from '%s'\n", resolved_rootfs)
+			return 1
+		}
+		ephem = e
+		effective_rootfs = ephem.path
+		use_overlay = ephem.use_overlay
+	}
+
+	// Register daemonless running-container state record (cleaned on normal exit, error, or SIGINT/SIGTERM/SIGHUP).
+	display_image := opts.image_ref if opts.has_image_ref else resolved_rootfs
+	cmd_display := format_command_for_state(cfg_has_entrypoint, cfg_entrypoint, cfg_command, context.allocator)
+	defer delete(cmd_display)
+	port_strs := format_port_forwards_for_state(opts.port_forwards[:], context.allocator)
+	defer {
+		for ps in port_strs do delete(ps)
+		delete(port_strs)
+	}
+	net_mode := "user" if opts.enable_net else "none"
+
+	exec_dir := resolve_exec_dir(env, context.allocator)
+	defer delete(exec_dir)
+
+	pre_id := detached_ctx.id
+	pre_name := detached_ctx.name
+	owns_pre_ident := false
+	defer if owns_pre_ident {
+		delete(pre_id)
+		delete(pre_name)
+	}
+	if len(pre_id) == 0 {
+		aid, aname, aerr, amsg := allocate_container_identity(containers_dir, opts.name, context.allocator)
+		defer delete(amsg)
+		if aerr != .None {
+			fmt.eprintf("error: %s\n", amsg)
+			return 125 if (aerr == .Invalid_Name || aerr == .Duplicate_Name) else 1
+		}
+		pre_id = aid
+		pre_name = aname
+		owns_pre_ident = true
+	}
+	exec_sock_path := container_exec_sock_path(exec_dir, pre_id, context.allocator)
+	defer delete(exec_sock_path)
+
+	final_exit_code := 1
+	container_handle, reg_err, reg_msg := register_container_state(
+		containers_dir,
+		opts.name,
+		i32(posix.getpid()),
+		display_image,
+		cmd_display,
+		opts.mem_mib,
+		port_strs,
+		net_mode,
+		opts.read_only,
+		!opts.read_only && !opts.persist,
+		true,
+		context.allocator,
+		canonical_mounts,
+		opts.cpus,
+		detached_ctx.active,
+		detached_ctx.auto_rm,
+		detached_ctx.log_path,
+		pre_id,
+		pre_name,
+		exec_sock_path,
+	)
+	defer delete(reg_msg)
+	if reg_err != .None {
+		fmt.eprintf("error: %s\n", reg_msg)
+		return 125 if (reg_err == .Invalid_Name || reg_err == .Duplicate_Name) else 1
+	}
+	defer finish_container_state(&container_handle, final_exit_code, context.allocator)
+
+	// Signal detached parent that state JSON is live on disk and VM boot is starting.
+	if detached_ctx.active && len(detached_ctx.ready_path) > 0 {
+		_ = os.write_entire_file(detached_ctx.ready_path, transmute([]u8)string("ok\n"))
+	}
+
+	cfg := vmm.Boot_Config{
+		kernel_path    = resolved_kernel,
+		initrd_path    = resolved_initrd,
+		rootfs_path    = effective_rootfs,
+		cmdline        = RUN_CMDLINE_VERBOSE if opts.verbose_boot else RUN_CMDLINE_QUIET,
+		mem_mib        = opts.mem_mib,
+		vcpu_count     = opts.cpus,
+		run_mode       = true,
+		read_only      = opts.read_only,
+		use_overlay    = use_overlay,
+		enable_net     = opts.enable_net,
+		port_forwards  = opts.port_forwards[:],
+		mounts         = canonical_mounts,
+		no_tty         = opts.no_tty,
+		verbose_boot   = opts.verbose_boot,
+		workdir        = cfg_workdir,
+		hostname       = cfg_hostname,
+		entrypoint     = cfg_entrypoint,
+		has_entrypoint = cfg_has_entrypoint,
+		uid            = cfg_uid,
+		has_uid        = cfg_has_uid,
+		gid            = cfg_gid,
+		has_gid        = cfg_has_gid,
+		envs           = cfg_envs,
+		command        = cfg_command,
+		exec_sock_path = exec_sock_path,
+	}
+
+	res := vmm.boot(cfg)
+
+	if opts.verbose_boot {
+		total_exits := res.stats.mmio_reads +
+			res.stats.mmio_writes +
+			res.stats.hvc_calls +
+			res.stats.smc_calls +
+			res.stats.sysreg_traps +
+			res.stats.wfi_traps +
+			res.stats.vtimer_exits
+		fmt.eprintf(
+			"dokar run stats: stop=%v exit=%d(has=%v) wall=%.3fms exits[total=%d mmio_r=%d mmio_w=%d hvc=%d sysreg=%d wfi=%d vtimer=%d] blk[kicks=%d irqs=%d r=%d(%dB) w=%d(%dB) flush=%d err=%d] net[tx=%d(%dB) rx=%d(%dB) irqs=%d]\n",
+			res.stop_reason, res.exit_code, res.has_exit_code,
+			duration_ms(res.timings.total_wall),
+			total_exits,
+			res.stats.mmio_reads, res.stats.mmio_writes,
+			res.stats.hvc_calls, res.stats.sysreg_traps,
+			res.stats.wfi_traps, res.stats.vtimer_exits,
+			res.blk_stats.kicks, res.blk_stats.irqs,
+			res.blk_stats.reads, res.blk_stats.bytes_read,
+			res.blk_stats.writes, res.blk_stats.bytes_written,
+			res.blk_stats.flushes, res.blk_stats.io_errors,
+			res.net_stats.tx_packets, res.net_stats.tx_bytes,
+			res.net_stats.rx_packets, res.net_stats.rx_bytes,
+			res.net_stats.irqs,
+		)
+		if len(canonical_mounts) > 0 {
+			fmt.eprintf(
+				"dokar fs stats: mounts=%d kicks=%d req=%d hiprio=%d r=%dB w=%dB err=%d irqs=%d\n",
+				len(canonical_mounts),
+				res.fs_stats.kicks, res.fs_stats.requests, res.fs_stats.hiprio_ops,
+				res.fs_stats.bytes_read, res.fs_stats.bytes_writ,
+				res.fs_stats.errors, res.fs_stats.irqs,
+			)
+		}
+		if opts.cpus > 1 {
+			fmt.eprintf("dokar smp: vcpus=%d\n", opts.cpus)
+		}
+	}
+
+	if res.stop_reason == .Error {
+		fmt.eprintf("dokar error: %s\n", res.err_msg)
+		final_exit_code = 1
+		return 1
+	}
+	if res.has_exit_code {
+		final_exit_code = res.exit_code
+		return res.exit_code
+	}
+	if res.stop_reason == .System_Off || res.stop_reason == .System_Reset || res.stop_reason == .CPU_Off {
+		final_exit_code = 0
+		return 0
+	}
+	final_exit_code = 1
+	return 1
+}
+
+cmd_boot :: proc(args: []string, exe_path: string) -> int {
+	opts, ok := parse_boot_args(args)
+	if !ok {
+		if strings.has_prefix(opts.err_msg, "-") && !strings.contains(opts.err_msg, " ") {
+			fmt.eprintf("error: unknown boot option '%s'\n", opts.err_msg)
+		} else {
+			fmt.eprintf("error: %s\n", opts.err_msg)
+		}
+		fmt.eprintln("Run 'dokar --help' for usage.")
+		return 2
+	}
+	if opts.show_help {
+		print_usage()
+		return 0
+	}
+
+	cfg := vmm.Boot_Config{
+		cmdline      = opts.cmdline,
+		mem_mib      = opts.mem_mib,
+		vcpu_count   = opts.vcpu_count,
+		init_marker  = opts.init_marker,
+		quiet_serial = opts.quiet_serial,
+	}
+	explicit_kernel := opts.explicit_kernel
+	has_explicit_kernel := opts.has_explicit_kernel
+	explicit_initrd := opts.explicit_initrd
+	has_explicit_initrd := opts.has_explicit_initrd
+
+	env := read_env_paths(context.allocator)
+	defer destroy_env_paths(env, context.allocator)
+
+	resolved_kernel := resolve_asset_path_with(
+		explicit_kernel,
+		has_explicit_kernel,
+		DEFAULT_KERNEL_NAME,
+		env,
+		os.is_file,
+		LOCAL_CACHE_DIR,
+		context.allocator,
+	)
+	defer delete(resolved_kernel)
+
+	resolved_initrd := resolve_asset_path_with(
+		explicit_initrd,
+		has_explicit_initrd,
+		DEFAULT_INITRD_NAME,
+		env,
+		os.is_file,
+		LOCAL_CACHE_DIR,
+		context.allocator,
+	)
+	defer delete(resolved_initrd)
+
+	cfg.kernel_path = resolved_kernel
+	cfg.initrd_path = resolved_initrd
+
+	if len(cfg.kernel_path) == 0 || !os.is_file(cfg.kernel_path) {
+		fmt.eprintf("error: kernel image not found at '%s'\n", cfg.kernel_path)
+		if !has_explicit_kernel {
+			fmt.eprintf("  checked default data dir and local fallback '%s'\n", LOCAL_CACHE_KERNEL)
+			fmt.eprintln("  hint: run 'scripts/install.sh' to install guest assets, or pass '--kernel <path>'")
+		} else {
+			fmt.eprintln("  hint: check the '--kernel <path>' argument, or run 'scripts/install.sh' to install default assets")
+		}
+		return 1
+	}
+
+	if len(cfg.initrd_path) > 0 && !os.is_file(cfg.initrd_path) {
+		fmt.eprintf("error: initramfs archive not found at '%s'\n", cfg.initrd_path)
+		if !has_explicit_initrd {
+			fmt.eprintf("  checked default data dir and local fallback '%s'\n", LOCAL_CACHE_INITRD)
+			fmt.eprintln("  hint: run 'scripts/install.sh' to install guest assets, or pass '--initrd <path>'")
+		} else {
+			fmt.eprintln("  hint: check the '--initrd <path>' argument, or run 'scripts/install.sh' to install default assets")
+		}
+		return 1
+	}
+
+	res := vmm.boot(cfg)
+
+	// Measure dokar binary size
+	bin_size: i64 = -1
+	if fi, serr := os.stat(exe_path, context.allocator); serr == nil {
+		bin_size = fi.size
+		os.file_info_delete(fi, context.allocator)
+	}
+
+	fmt.eprintln("\n--- dokar boot summary ---")
+	fmt.eprintf("Stop reason:           %v\n", res.stop_reason)
+	if len(res.err_msg) > 0 {
+		fmt.eprintf("Error:                 %s\n", res.err_msg)
+	}
+	if cfg.vcpu_count > 1 {
+		fmt.eprintf("vCPUs:                 %d\n", cfg.vcpu_count)
+	}
+	fmt.eprintf("VM/RAM/GIC/vCPU setup: %.3f ms\n", duration_ms(res.timings.vm_setup))
+	fmt.eprintf("Kernel+initrd+FDT load:%.3f ms (kernel=%d B, initrd=%d B, dtb=%d B)\n",
+		duration_ms(res.timings.image_load), res.kernel_size, res.initrd_size, res.dtb_size)
+	if res.timings.has_first_serial {
+		fmt.eprintf("vCPU -> first serial:  %.3f ms\n", duration_ms(res.timings.vcpu_to_serial))
+	} else {
+		fmt.eprintln("vCPU -> first serial:  n/a")
+	}
+	if res.timings.has_init_marker {
+		fmt.eprintf("vCPU -> /init marker:  %.3f ms\n", duration_ms(res.timings.vcpu_to_init))
+	} else {
+		fmt.eprintln("vCPU -> /init marker:  n/a")
+	}
+	fmt.eprintf("vCPU -> clean exit:    %.3f ms\n", duration_ms(res.timings.vcpu_to_exit))
+	fmt.eprintf("Total boot-to-exit:    %.3f ms\n", duration_ms(res.timings.total_wall))
+	if bin_size >= 0 {
+		fmt.eprintf("dokar binary size:     %d bytes (%.1f KiB)\n", bin_size, f64(bin_size) / 1024.0)
+	}
+	fmt.eprintf("VM exits:              mmio_r=%d mmio_w=%d hvc=%d smc=%d sysreg=%d wfi=%d vtimer=%d serial_bytes=%d\n",
+		res.stats.mmio_reads,
+		res.stats.mmio_writes,
+		res.stats.hvc_calls,
+		res.stats.smc_calls,
+		res.stats.sysreg_traps,
+		res.stats.wfi_traps,
+		res.stats.vtimer_exits,
+		res.stats.serial_bytes,
+	)
+
+	if res.stop_reason == .System_Off || res.stop_reason == .System_Reset || res.stop_reason == .CPU_Off {
+		return 0
+	}
+	return 1
+}
+
+main :: proc() {
+	args := os.args
+	if len(args) < 2 {
+		print_usage()
+		os.exit(0)
+	}
+
+	subcmd := args[1]
+	code := 0
+	switch subcmd {
+	case "run":
+		code = cmd_run(args[2:])
+	case "_run-detached":
+		code = cmd_run_detached(args[2:])
+	case "pull":
+		code = cmd_pull(args[2:])
+	case "images":
+		code = cmd_images(args[2:])
+	case "image":
+		code = cmd_image(args[2:])
+	case "rmi":
+		code = cmd_rmi(args[2:])
+	case "ps":
+		code = cmd_ps(args[2:])
+	case "exec":
+		code = cmd_exec(args[2:])
+	case "logs":
+		code = cmd_logs(args[2:])
+	case "wait":
+		code = cmd_wait(args[2:])
+	case "rm":
+		code = cmd_rm(args[2:])
+	case "stop":
+		code = cmd_stop(args[2:])
+	case "kill":
+		code = cmd_kill(args[2:])
+	case "inspect":
+		code = cmd_inspect(args[2:], .Auto)
+	case "container":
+		code = cmd_container(args[2:])
+	case "version", "--version", "-v":
+		code = cmd_version(args[2:])
+	case "info":
+		code = cmd_info(args[2:])
+	case "boot":
+		code = cmd_boot(args[2:], args[0])
+	case "mkrootfs":
+		code = cmd_mkrootfs(args[2:])
+	case "pack-initrd":
+		code = cmd_pack_initrd(args[2:])
+	case "help", "-h", "--help":
+		print_usage()
+		code = 0
+	case:
+		fmt.eprintf("error: unknown command '%s'\n\n", subcmd)
+		print_usage()
+		code = 2
+	}
+	os.exit(code)
+}
+
+@(private)
+parse_tcp_port :: proc(s: string) -> (u16, bool) {
+	if len(s) == 0 {
+		return 0, false
+	}
+	v, ok := strconv.parse_u64(s)
+	if !ok || v == 0 || v > 65535 {
+		return 0, false
+	}
+	return u16(v), true
+}
+
+parse_port_forward :: proc(spec: string) -> (pf: vmm.Port_Forward, ok: bool) {
+	if len(spec) == 0 {
+		return {}, false
+	}
+	base := spec
+	if slash := strings.index_byte(base, '/'); slash >= 0 {
+		if base[slash + 1:] != "tcp" {
+			return {}, false
+		}
+		base = base[:slash]
+	}
+
+	c1 := strings.index_byte(base, ':')
+	if c1 < 0 {
+		return {}, false
+	}
+	rest := base[c1 + 1:]
+	c2 := strings.index_byte(rest, ':')
+
+	host_str: string
+	guest_str: string
+	if c2 < 0 {
+		host_str = base[:c1]
+		guest_str = rest
+	} else {
+		bind_ip := base[:c1]
+		if bind_ip != "127.0.0.1" && bind_ip != "localhost" {
+			return {}, false
+		}
+		host_str = rest[:c2]
+		guest_str = rest[c2 + 1:]
+		if strings.index_byte(guest_str, ':') >= 0 {
+			return {}, false
+		}
+	}
+
+	hp, hok := parse_tcp_port(host_str)
+	gp, gok := parse_tcp_port(guest_str)
+	if !hok || !gok {
+		return {}, false
+	}
+	return vmm.Port_Forward{host_port = hp, guest_port = gp}, true
+}
+
+parse_network_mode :: proc(mode: string) -> (enable_net: bool, ok: bool) {
+	switch mode {
+	case "user", "bridge", "default":
+		return true, true
+	case "none":
+		return false, true
+	}
+	return false, false
+}

@@ -1,0 +1,507 @@
+package vmm
+
+import "core:c"
+import "core:fmt"
+import "core:mem"
+import "core:os"
+import "core:strings"
+import "core:sys/posix"
+import "core:testing"
+import "core:time"
+
+import "../device"
+import "../fdt"
+
+@(private)
+split_nul_records :: proc(payload: []u8, allocator := context.allocator) -> [dynamic]string {
+	recs := make([dynamic]string, 0, 16, allocator)
+	start := 0
+	for i := 0; i < len(payload); i += 1 {
+		if payload[i] == 0 {
+			append(&recs, string(payload[start:i]))
+			start = i + 1
+		}
+	}
+	return recs
+}
+
+@(private)
+fail_clone_exdev :: proc "c" (src: cstring, dst: cstring, flags: u32) -> c.int {
+	return -1
+}
+
+@(test)
+test_build_run_cfg_payload_encodes_docker_runtime_fields :: proc(t: ^testing.T) {
+	envs := [?]string{"FOO=bar", "INHERITED=ok"}
+	cmd := [?]string{"hello-ep"}
+	cfg := Boot_Config{
+		read_only      = false,
+		use_overlay    = true,
+		enable_net     = true,
+		workdir        = "/tmp",
+		hostname       = "mybox",
+		entrypoint     = "/bin/echo",
+		has_entrypoint = true,
+		uid            = 1000,
+		has_uid        = true,
+		gid            = 1000,
+		has_gid        = true,
+		envs           = envs[:],
+		command        = cmd[:],
+	}
+
+	payload := build_run_cfg_payload(cfg, false, 24, 80)
+	defer delete(payload)
+
+	recs := split_nul_records(payload)
+	defer delete(recs)
+
+	expected := [?]string{
+		"MODE=run",
+		"ROOT=/dev/vda",
+		"RO=0",
+		"OVERLAY=1",
+		"NET=1",
+		"TTY=0",
+		"ROWS=24",
+		"COLS=80",
+		"WORKDIR=/tmp",
+		"HOSTNAME=mybox",
+		"UID=1000",
+		"GID=1000",
+		"ENV=FOO=bar",
+		"ENV=INHERITED=ok",
+		"ARG=/bin/echo",
+		"ARG=hello-ep",
+	}
+	testing.expect_value(t, len(recs), len(expected))
+	if len(recs) == len(expected) {
+		for exp, i in expected {
+			testing.expect_value(t, recs[i], exp)
+		}
+	}
+
+	// Empty --entrypoint "" clears entrypoint; strict read_only disables overlay; enable_net=false emits NET=0.
+	cmd2 := [?]string{"echo", "hi"}
+	cfg2 := Boot_Config{
+		read_only      = true,
+		use_overlay    = true,
+		enable_net     = false,
+		entrypoint     = "",
+		has_entrypoint = true,
+		command        = cmd2[:],
+	}
+	payload2 := build_run_cfg_payload(cfg2, true, 40, 120)
+	defer delete(payload2)
+
+	recs2 := split_nul_records(payload2)
+	defer delete(recs2)
+
+	expected2 := [?]string{
+		"MODE=run",
+		"ROOT=/dev/vda",
+		"RO=1",
+		"OVERLAY=0",
+		"NET=0",
+		"TTY=1",
+		"ROWS=40",
+		"COLS=120",
+		"ARG=echo",
+		"ARG=hi",
+	}
+	testing.expect_value(t, len(recs2), len(expected2))
+	if len(recs2) == len(expected2) {
+		for exp, i in expected2 {
+			testing.expect_value(t, recs2[i], exp)
+		}
+	}
+}
+
+@(test)
+test_ephemeral_clone_isolates_writes_and_cleans_up :: proc(t: ^testing.T) {
+	tag := fmt.aprintf("dokar-test-%d-%d", posix.getpid(), time.tick_now()._nsec)
+	defer delete(tag)
+	base_dir := fmt.aprintf("/tmp/%s", tag)
+	defer delete(base_dir)
+	run_dir := fmt.aprintf("%s/run", base_dir)
+	defer delete(run_dir)
+	src_path := fmt.aprintf("%s/base.img", base_dir)
+	defer delete(src_path)
+
+	_ = os.make_directory(base_dir)
+	defer {
+		_ = os.remove(src_path)
+		_ = os.remove(run_dir)
+		_ = os.remove(base_dir)
+	}
+
+	orig := "BASE_ROOTFS_BYTES_0123456789"
+	w_err := os.write_entire_file(src_path, transmute([]u8)orig)
+	testing.expect(t, w_err == nil, "write temp base image")
+
+	ephem, ok := ephemeral_prepare_with(src_path, run_dir, clonefile, false)
+	testing.expect(t, ok, "ephemeral_prepare_with succeeds")
+	testing.expect_value(t, ephem.is_clone, true)
+	testing.expect_value(t, ephem.use_overlay, false)
+	testing.expect(t, ephem.path != src_path, "clone path must differ from base path")
+	testing.expect(t, os.is_file(ephem.path), "clone file must exist")
+
+	clone_path_copy := strings.clone(ephem.path)
+	defer delete(clone_path_copy)
+
+	// Verify clone initially contains exact base bytes.
+	clone_before, rb_err := os.read_entire_file(ephem.path, context.allocator)
+	testing.expect(t, rb_err == nil, "read initial clone bytes")
+	defer delete(clone_before)
+	testing.expect_value(t, string(clone_before), orig)
+
+	// Mutating clone must not modify the base image.
+	mutated := "MUTATED_EPHEMERAL_BYTES_XXXX"
+	mw_err := os.write_entire_file(ephem.path, transmute([]u8)mutated)
+	testing.expect(t, mw_err == nil, "mutate ephemeral clone")
+
+	src_after, r_err := os.read_entire_file(src_path, context.allocator)
+	testing.expect(t, r_err == nil, "read base image after clone mutation")
+	defer delete(src_after)
+	testing.expect_value(t, string(src_after), orig)
+
+	// Cleanup must delete the ephemeral clone while leaving base untouched.
+	ephemeral_cleanup(&ephem)
+	testing.expect(t, !os.is_file(clone_path_copy), "cleanup must delete ephemeral clone")
+	testing.expect(t, os.is_file(src_path), "cleanup must not delete base image")
+}
+
+@(test)
+test_ephemeral_fallback_to_overlay_when_clone_fails :: proc(t: ^testing.T) {
+	tag := fmt.aprintf("dokar-fallback-%d-%d", posix.getpid(), time.tick_now()._nsec)
+	defer delete(tag)
+	src_path := fmt.aprintf("/tmp/%s.img", tag)
+	defer delete(src_path)
+
+	orig := "IMMUTABLE_BASE"
+	w_err := os.write_entire_file(src_path, transmute([]u8)orig)
+	testing.expect(t, w_err == nil, "write temp base image")
+	defer _ = os.remove(src_path)
+
+	ephem, ok := ephemeral_prepare_with(src_path, "/tmp", fail_clone_exdev, false)
+	testing.expect(t, ok, "fallback must succeed")
+	testing.expect_value(t, ephem.is_clone, false)
+	testing.expect_value(t, ephem.use_overlay, true)
+	testing.expect_value(t, ephem.path, src_path)
+
+	ephemeral_cleanup(&ephem)
+	testing.expect(t, os.is_file(src_path), "cleanup of overlay fallback must never delete base image")
+}
+
+@(test)
+test_mmio_bus_and_fdt_virtio_net_slot_layout :: proc(t: ^testing.T) {
+	// Case 1: networking enabled -> both virtio-blk (slot 0) and virtio-net (slot 1) registered & emitted in FDT.
+	bus_with_net: device.MMIO_Bus
+	setup_mmio_bus(&bus_with_net, true, true, true)
+
+	k0, s0, off0, ok0 := device.mmio_bus_lookup(&bus_with_net, VIRTIO_MMIO_BASE + 0x10)
+	testing.expect(t, ok0 && k0 == .Virtio_MMIO && s0 == VIRTIO_BLK_SLOT && off0 == 0x10, "slot 0 maps to virtio-blk")
+
+	k1, s1, off1, ok1 := device.mmio_bus_lookup(&bus_with_net, VIRTIO_NET_MMIO_BASE + 0x100)
+	testing.expect(t, ok1 && k1 == .Virtio_MMIO && s1 == VIRTIO_NET_SLOT && off1 == 0x100, "slot 1 maps to virtio-net")
+
+	vdevs: [device.MAX_MMIO_REGIONS]fdt.Virtio_FDT_Device
+	cnt := collect_virtio_fdt_devices(&bus_with_net, vdevs[:])
+	testing.expect_value(t, cnt, 2)
+	if cnt == 2 {
+		testing.expect_value(t, vdevs[0].base, VIRTIO_MMIO_BASE)
+		testing.expect_value(t, vdevs[0].spi_irq, VIRTIO_SPI_BASE)
+		testing.expect_value(t, vdevs[1].base, VIRTIO_NET_MMIO_BASE)
+		testing.expect_value(t, vdevs[1].spi_irq, VIRTIO_NET_SPI_IRQ)
+	}
+
+	arena_buf: [64 * 1024]u8
+	arena: mem.Arena
+	mem.arena_init(&arena, arena_buf[:])
+	fdt_alloc := mem.arena_allocator(&arena)
+
+	dtb, dtb_ok := fdt.build_virt_dtb(fdt.Virt_Config{
+		ram_base       = RAM_BASE,
+		ram_size       = 128 * 1024 * 1024,
+		num_cpus       = 1,
+		gic_dist_base  = GIC_DIST_BASE,
+		gic_dist_size  = 0x10000,
+		gic_rdist_base = GIC_RDIST_BASE,
+		gic_rdist_size = 0x20000,
+		uart_base      = UART0_BASE,
+		uart_size      = UART0_SIZE,
+		uart_spi_irq   = UART0_SPI_IRQ,
+		vtimer_ppi     = 11,
+		ptimer_ppi     = 14,
+		virtio_devices = vdevs[:cnt],
+	}, fdt_alloc)
+	testing.expect(t, dtb_ok, "build DTB with virtio-blk + virtio-net")
+	testing.expect(t, strings.contains(string(dtb), "virtio_mmio@9100000"), "DTB contains virtio-blk node")
+	testing.expect(t, strings.contains(string(dtb), "virtio_mmio@9101000"), "DTB contains virtio-net node")
+
+	// Case 2: --network=none -> only slot 0 (virtio-blk) registered, slot 1 absent from bus & FDT.
+	bus_no_net: device.MMIO_Bus
+	setup_mmio_bus(&bus_no_net, true, true, false)
+
+	_, _, _, ok_net_absent := device.mmio_bus_lookup(&bus_no_net, VIRTIO_NET_MMIO_BASE)
+	testing.expect(t, !ok_net_absent, "slot 1 must be absent when networking is disabled")
+
+	cnt2 := collect_virtio_fdt_devices(&bus_no_net, vdevs[:])
+	testing.expect_value(t, cnt2, 1)
+
+	mem.arena_free_all(&arena)
+	dtb2, dtb2_ok := fdt.build_virt_dtb(fdt.Virt_Config{
+		ram_base       = RAM_BASE,
+		ram_size       = 128 * 1024 * 1024,
+		num_cpus       = 1,
+		gic_dist_base  = GIC_DIST_BASE,
+		gic_dist_size  = 0x10000,
+		gic_rdist_base = GIC_RDIST_BASE,
+		gic_rdist_size = 0x20000,
+		uart_base      = UART0_BASE,
+		uart_size      = UART0_SIZE,
+		uart_spi_irq   = UART0_SPI_IRQ,
+		vtimer_ppi     = 11,
+		ptimer_ppi     = 14,
+		virtio_devices = vdevs[:cnt2],
+	}, fdt_alloc)
+	testing.expect(t, dtb2_ok, "build DTB without virtio-net")
+	testing.expect(t, strings.contains(string(dtb2), "virtio_mmio@9100000"), "DTB still contains virtio-blk node")
+	testing.expect(t, !strings.contains(string(dtb2), "virtio_mmio@9101000"), "DTB must omit virtio-net node when disabled")
+}
+
+@(test)
+test_build_run_cfg_payload_encodes_bind_mounts :: proc(t: ^testing.T) {
+	mounts := [?]Bind_Mount{
+		{host_path = "/tmp/src", guest_path = "/workspace", read_only = true},
+		{host_path = "/tmp/out", guest_path = "/data/dir:with:colon and space", read_only = false},
+	}
+	cmd := [?]string{"ls", "/workspace"}
+	cfg := Boot_Config{
+		enable_net = true,
+		mounts     = mounts[:],
+		command    = cmd[:],
+	}
+
+	payload := build_run_cfg_payload(cfg, false, 24, 80)
+	defer delete(payload)
+
+	recs := split_nul_records(payload)
+	defer delete(recs)
+
+	found0 := false
+	found1 := false
+	for r in recs {
+		if r == "MOUNT=dokar0:ro:/workspace" {
+			found0 = true
+		}
+		if r == "MOUNT=dokar1:rw:/data/dir:with:colon and space" {
+			found1 = true
+		}
+	}
+	testing.expect(t, found0, "payload must contain MOUNT=dokar0:ro:/workspace")
+	testing.expect(t, found1, "payload must contain MOUNT=dokar1:rw:/data/dir:with:colon and space")
+}
+
+@(test)
+test_mmio_bus_and_fdt_virtio_fs_multi_mount_layout :: proc(t: ^testing.T) {
+	bus: device.MMIO_Bus
+	setup_mmio_bus(&bus, true, true, true, MAX_BIND_MOUNTS)
+
+	// Verify blk (slot 0), net (slot 1), and all MAX_BIND_MOUNTS virtio-fs slots (2..9)
+	k0, s0, _, ok0 := device.mmio_bus_lookup(&bus, VIRTIO_MMIO_BASE)
+	testing.expect(t, ok0 && k0 == .Virtio_MMIO && s0 == VIRTIO_BLK_SLOT, "slot 0 is virtio-blk")
+
+	k1, s1, _, ok1 := device.mmio_bus_lookup(&bus, VIRTIO_NET_MMIO_BASE)
+	testing.expect(t, ok1 && k1 == .Virtio_MMIO && s1 == VIRTIO_NET_SLOT, "slot 1 is virtio-net")
+
+	for i in 0 ..< MAX_BIND_MOUNTS {
+		base := virtio_fs_mmio_base(i)
+		expected_base := VIRTIO_MMIO_BASE + u64(2 + i) * VIRTIO_MMIO_SIZE
+		testing.expect_value(t, base, expected_base)
+		testing.expect_value(t, virtio_fs_spi_irq(i), VIRTIO_SPI_BASE + u32(2 + i))
+
+		tag_buf: [16]u8
+		expected_tag := fmt.tprintf("dokar%d", i)
+		testing.expect_value(t, virtio_fs_tag(tag_buf[:], i), expected_tag)
+
+		kf, sf, offf, okf := device.mmio_bus_lookup(&bus, base + 0x100)
+		testing.expect(t, okf, "virtio-fs slot must be registered on MMIO bus")
+		testing.expect_value(t, kf, device.MMIO_Kind.Virtio_MMIO)
+		testing.expect_value(t, sf, VIRTIO_FS_SLOT_BASE + u8(i))
+		testing.expect_value(t, offf, u64(0x100))
+	}
+
+	vdevs: [device.MAX_MMIO_REGIONS]fdt.Virtio_FDT_Device
+	cnt := collect_virtio_fdt_devices(&bus, vdevs[:])
+	testing.expect_value(t, cnt, MAX_BIND_MOUNTS + 2)
+
+	// Verify strictly unique bases and SPI IRQs across all virtio devices
+	for i in 0 ..< cnt {
+		for j in i + 1 ..< cnt {
+			testing.expect(t, vdevs[i].base != vdevs[j].base, "virtio MMIO bases must not collide")
+			testing.expect(t, vdevs[i].spi_irq != vdevs[j].spi_irq, "virtio SPI IRQs must not collide")
+		}
+	}
+
+	arena_buf: [64 * 1024]u8
+	arena: mem.Arena
+	mem.arena_init(&arena, arena_buf[:])
+	fdt_alloc := mem.arena_allocator(&arena)
+
+	dtb, dtb_ok := fdt.build_virt_dtb(fdt.Virt_Config{
+		ram_base       = RAM_BASE,
+		ram_size       = 128 * 1024 * 1024,
+		num_cpus       = 1,
+		gic_dist_base  = GIC_DIST_BASE,
+		gic_dist_size  = 0x10000,
+		gic_rdist_base = GIC_RDIST_BASE,
+		gic_rdist_size = 0x20000,
+		uart_base      = UART0_BASE,
+		uart_size      = UART0_SIZE,
+		uart_spi_irq   = UART0_SPI_IRQ,
+		uart1_base     = UART1_BASE,
+		uart1_size     = UART1_SIZE,
+		uart1_spi_irq  = UART1_SPI_IRQ,
+		stdout_uart    = 1,
+		vtimer_ppi     = 11,
+		ptimer_ppi     = 14,
+		virtio_devices = vdevs[:cnt],
+	}, fdt_alloc)
+	testing.expect(t, dtb_ok, "build DTB with blk + net + 8 virtio-fs devices")
+	testing.expect(t, strings.contains(string(dtb), "virtio_mmio@9100000"), "DTB has blk node")
+	testing.expect(t, strings.contains(string(dtb), "virtio_mmio@9101000"), "DTB has net node")
+	for i in 0 ..< MAX_BIND_MOUNTS {
+		node_buf: [32]u8
+		node := fmt.bprintf(node_buf[:], "virtio_mmio@%x", virtio_fs_mmio_base(i))
+		testing.expect(t, strings.contains(string(dtb), node), "DTB must contain every virtio-fs node")
+	}
+
+	// With 0 mounts, only blk + net appear
+	bus0: device.MMIO_Bus
+	setup_mmio_bus(&bus0, true, true, true, 0)
+	testing.expect_value(t, collect_virtio_fdt_devices(&bus0, vdevs[:]), 2)
+}
+
+@(test)
+test_vcpu_state_cache_line_alignment :: proc(t: ^testing.T) {
+	testing.expect_value(t, align_of(VCPU_State), 64)
+	testing.expect_value(t, size_of(VCPU_State) % 64, 0)
+
+	smp := new(SMP_State)
+	defer free(smp)
+	p0 := uintptr(&smp.vcpus[0])
+	p1 := uintptr(&smp.vcpus[1])
+	testing.expect_value(t, p0 % 64, uintptr(0))
+	testing.expect_value(t, p1 % 64, uintptr(0))
+	testing.expect(t, p1 - p0 >= 64, "adjacent VCPU_State slots must not share a cache line")
+}
+
+@(test)
+test_psci_smp_state_machine :: proc(t: ^testing.T) {
+	smp := new(SMP_State)
+	defer free(smp)
+	smp_init(smp, 4)
+
+	// Advertised PSCI_FEATURES
+	supported_fns := [?]u32{
+		PSCI_CPU_ON_64,
+		PSCI_CPU_ON_32,
+		PSCI_CPU_OFF,
+		PSCI_AFFINITY_INFO64,
+		PSCI_AFFINITY_INFO32,
+		PSCI_CPU_SUSPEND_64,
+		PSCI_CPU_SUSPEND_32,
+		PSCI_SYSTEM_OFF,
+		PSCI_SYSTEM_RESET,
+	}
+	for fn in supported_fns {
+		ret, stop := handle_psci_smp(smp, 0, PSCI_FEATURES, u64(fn), 0, 0)
+		testing.expect_value(t, ret, PSCI_SUCCESS)
+		testing.expect_value(t, stop, Stop_Reason.None)
+	}
+	ret_unk, _ := handle_psci_smp(smp, 0, PSCI_FEATURES, 0x8400_9999, 0, 0)
+	testing.expect_value(t, ret_unk, PSCI_NOT_SUPPORTED)
+
+	// Initial affinity states: CPU 0 ON (0), CPUs 1..3 OFF (1), invalid -> INVALID_PARAMETERS
+	r0, _ := handle_psci_smp(smp, 0, PSCI_AFFINITY_INFO64, 0, 0, 0)
+	testing.expect_value(t, r0, u64(0))
+	for i in u64(1) ..< 4 {
+		ri, _ := handle_psci_smp(smp, 0, PSCI_AFFINITY_INFO64, i, 0, 0)
+		testing.expect_value(t, ri, u64(1))
+	}
+	r_bad, _ := handle_psci_smp(smp, 0, PSCI_AFFINITY_INFO64, 0x99, 0, 0)
+	testing.expect_value(t, r_bad, PSCI_INVALID_PARAMETERS)
+
+	// CPU_ON error paths
+	r_inv, _ := handle_psci_smp(smp, 0, PSCI_CPU_ON_64, 0x99, 0x4020_0000, 0)
+	testing.expect_value(t, r_inv, PSCI_INVALID_PARAMETERS)
+	r_alr, _ := handle_psci_smp(smp, 0, PSCI_CPU_ON_64, 0, 0x4020_0000, 0)
+	testing.expect_value(t, r_alr, PSCI_ALREADY_ON)
+
+	// CPU_ON valid secondary vCPU 2
+	r_on, stop_on := handle_psci_smp(smp, 0, PSCI_CPU_ON_64, 2, 0x4020_1000, 0xCAFE_BABE)
+	testing.expect_value(t, r_on, PSCI_SUCCESS)
+	testing.expect_value(t, stop_on, Stop_Reason.None)
+	testing.expect_value(t, smp.vcpus[2].state, VCPU_Run_State.Starting)
+	testing.expect_value(t, smp.vcpus[2].entry_pc, u64(0x4020_1000))
+	testing.expect_value(t, smp.vcpus[2].context_id, u64(0xCAFE_BABE))
+
+	// Duplicate CPU_ON while Starting -> ALREADY_ON
+	r_dup, _ := handle_psci_smp(smp, 0, PSCI_CPU_ON_64, 2, 0x4020_1000, 0)
+	testing.expect_value(t, r_dup, PSCI_ALREADY_ON)
+
+	// CPU_OFF from vCPU 2 -> transitions back to Off, AFFINITY_INFO reports 1 (OFF)
+	smp.vcpus[2].state = .On
+	r_aff_on, _ := handle_psci_smp(smp, 0, PSCI_AFFINITY_INFO64, 2, 0, 0)
+	testing.expect_value(t, r_aff_on, u64(0))
+
+	r_off, stop_off := handle_psci_smp(smp, 2, PSCI_CPU_OFF, 0, 0, 0)
+	testing.expect_value(t, r_off, PSCI_SUCCESS)
+	testing.expect_value(t, stop_off, Stop_Reason.CPU_Off)
+	testing.expect_value(t, smp.vcpus[2].state, VCPU_Run_State.Off)
+
+	r_aff_off, _ := handle_psci_smp(smp, 0, PSCI_AFFINITY_INFO32, 2, 0, 0)
+	testing.expect_value(t, r_aff_off, u64(1))
+
+	// Re-on CPU 2 via PSCI_CPU_ON_32
+	r_reon, _ := handle_psci_smp(smp, 0, PSCI_CPU_ON_32, 2, 0x4030_0000, 0x1234)
+	testing.expect_value(t, r_reon, PSCI_SUCCESS)
+	testing.expect_value(t, smp.vcpus[2].entry_pc, u64(0x4030_0000))
+	testing.expect_value(t, smp.vcpus[2].context_id, u64(0x1234))
+
+	// SYSTEM_OFF and SYSTEM_RESET
+	r_soff, stop_soff := handle_psci_smp(smp, 1, PSCI_SYSTEM_OFF, 0, 0, 0)
+	testing.expect_value(t, r_soff, PSCI_SUCCESS)
+	testing.expect_value(t, stop_soff, Stop_Reason.System_Off)
+
+	r_srst, stop_srst := handle_psci_smp(smp, 1, PSCI_SYSTEM_RESET, 0, 0, 0)
+	testing.expect_value(t, r_srst, PSCI_SUCCESS)
+	testing.expect_value(t, stop_srst, Stop_Reason.System_Reset)
+
+	// Non-contiguous cluster MPIDRs (Aff1=1 -> 0x100, 0x101)
+	smp_init(smp, 4)
+	smp.vcpus[2].mpidr_aff = 0x100
+	smp.vcpus[3].mpidr_aff = 0x101
+	r_miss, _ := handle_psci_smp(smp, 0, PSCI_CPU_ON_64, 2, 0x4040_0000, 0)
+	testing.expect_value(t, r_miss, PSCI_INVALID_PARAMETERS)
+	r_hit, _ := handle_psci_smp(smp, 0, PSCI_CPU_ON_64, 0x100, 0x4040_0000, 0x99)
+	testing.expect_value(t, r_hit, PSCI_SUCCESS)
+	testing.expect_value(t, smp.vcpus[2].state, VCPU_Run_State.Starting)
+	testing.expect_value(t, smp.vcpus[2].entry_pc, u64(0x4040_0000))
+	testing.expect_value(t, smp.vcpus[2].context_id, u64(0x99))
+
+	// Per-vCPU Exit_Stats aggregation across all vCPUs
+	smp.vcpus[0].stats = Exit_Stats{mmio_reads = 10, mmio_writes = 20, hvc_calls = 3, vtimer_exits = 1}
+	smp.vcpus[1].stats = Exit_Stats{mmio_reads = 5, mmio_writes = 7, hvc_calls = 1, wfi_traps = 2}
+	smp.vcpus[2].stats = Exit_Stats{mmio_reads = 8, mmio_writes = 4, smc_calls = 2, sysreg_traps = 3}
+	smp.vcpus[3].stats = Exit_Stats{mmio_reads = 1, mmio_writes = 2, vtimer_exits = 4}
+	agg := smp_aggregate_stats(smp)
+	testing.expect_value(t, agg.mmio_reads, u64(24))
+	testing.expect_value(t, agg.mmio_writes, u64(33))
+	testing.expect_value(t, agg.hvc_calls, u64(4))
+	testing.expect_value(t, agg.smc_calls, u64(2))
+	testing.expect_value(t, agg.sysreg_traps, u64(3))
+	testing.expect_value(t, agg.wfi_traps, u64(2))
+	testing.expect_value(t, agg.vtimer_exits, u64(5))
+}

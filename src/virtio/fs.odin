@@ -1,0 +1,1999 @@
+package virtio
+
+import "core:c"
+import "core:encoding/endian"
+import "core:sys/posix"
+
+foreign import libsystem_fs "system:System"
+
+@(default_calling_convention = "c")
+foreign libsystem_fs {
+	@(link_name = "renameatx_np")
+	fs_renameatx_np :: proc(fromfd: posix.FD, from: cstring, tofd: posix.FD, to: cstring, flags: c.uint) -> c.int ---
+}
+
+VIRTIO_ID_FS :: u32(26)
+
+FS_QUEUE_HIPRIO  :: 0
+FS_QUEUE_REQUEST :: 1
+FS_QUEUE_SIZE    :: u16(128)
+FS_TAG_MAX_LEN   :: 36
+
+MAX_FS_INODES    :: 1024
+MAX_FS_HANDLES   :: 256
+FS_MAX_WRITE     :: u32(64 * 1024)
+FS_MAX_PAGES     :: u16(16)
+FS_REQ_BUF_SIZE  :: 16 * 1024
+FS_RESP_BUF_SIZE :: 64 * 1024 + 256
+
+FUSE_KERNEL_VERSION       :: u32(7)
+FUSE_KERNEL_MINOR_VERSION :: u32(31)
+FUSE_ROOT_ID              :: u64(1)
+
+FUSE_IN_HEADER_SIZE  :: 40
+FUSE_OUT_HEADER_SIZE :: 16
+FUSE_ATTR_SIZE       :: 88
+FUSE_ENTRY_OUT_SIZE  :: 128
+FUSE_ATTR_OUT_SIZE   :: 104
+FUSE_OPEN_OUT_SIZE   :: 16
+FUSE_INIT_OUT_SIZE   :: 64
+FUSE_STATFS_OUT_SIZE :: 80
+FUSE_DIRENT_HDR_SIZE :: 24
+FUSE_DIRENTPLUS_HDR  :: 152
+
+// Darwin-specific open flags for symlink-safe descriptor anchoring
+@(private)
+DARWIN_O_RDONLY    :: c.int(0x00000000)
+@(private)
+DARWIN_O_NOFOLLOW  :: c.int(0x00000100)
+@(private)
+DARWIN_O_EVTONLY   :: c.int(0x00008000)
+@(private)
+DARWIN_O_DIRECTORY :: c.int(0x00100000)
+@(private)
+DARWIN_O_SYMLINK   :: c.int(0x00200000)
+@(private)
+DARWIN_O_CLOEXEC   :: c.int(0x01000000)
+
+@(private)
+DARWIN_RENAME_SWAP :: c.uint(0x00000002)
+@(private)
+DARWIN_RENAME_EXCL :: c.uint(0x00000004)
+
+// FUSE opcodes
+FUSE_LOOKUP       :: u32(1)
+FUSE_FORGET       :: u32(2)
+FUSE_GETATTR      :: u32(3)
+FUSE_SETATTR      :: u32(4)
+FUSE_READLINK     :: u32(5)
+FUSE_SYMLINK      :: u32(6)
+FUSE_MKNOD        :: u32(8)
+FUSE_MKDIR        :: u32(9)
+FUSE_UNLINK       :: u32(10)
+FUSE_RMDIR        :: u32(11)
+FUSE_RENAME       :: u32(12)
+FUSE_LINK         :: u32(13)
+FUSE_OPEN         :: u32(14)
+FUSE_READ         :: u32(15)
+FUSE_WRITE        :: u32(16)
+FUSE_STATFS       :: u32(17)
+FUSE_RELEASE      :: u32(18)
+FUSE_FSYNC        :: u32(20)
+FUSE_SETXATTR     :: u32(21)
+FUSE_GETXATTR     :: u32(22)
+FUSE_LISTXATTR    :: u32(23)
+FUSE_REMOVEXATTR  :: u32(24)
+FUSE_FLUSH        :: u32(25)
+FUSE_INIT         :: u32(26)
+FUSE_OPENDIR      :: u32(27)
+FUSE_READDIR      :: u32(28)
+FUSE_RELEASEDIR   :: u32(29)
+FUSE_FSYNCDIR     :: u32(30)
+FUSE_ACCESS       :: u32(34)
+FUSE_CREATE       :: u32(35)
+FUSE_INTERRUPT    :: u32(36)
+FUSE_DESTROY      :: u32(38)
+FUSE_BATCH_FORGET :: u32(42)
+FUSE_FALLOCATE    :: u32(43)
+FUSE_READDIRPLUS  :: u32(44)
+FUSE_RENAME2      :: u32(45)
+FUSE_LSEEK        :: u32(46)
+
+// FUSE INIT flags
+FUSE_ASYNC_READ       :: u32(1 << 0)
+FUSE_ATOMIC_O_TRUNC   :: u32(1 << 3)
+FUSE_BIG_WRITES       :: u32(1 << 5)
+FUSE_DO_READDIRPLUS   :: u32(1 << 13)
+FUSE_READDIRPLUS_AUTO :: u32(1 << 14)
+FUSE_PARALLEL_DIROPS  :: u32(1 << 18)
+FUSE_MAX_PAGES        :: u32(1 << 22)
+
+// FUSE SETATTR valid bits
+FATTR_MODE         :: u32(1 << 0)
+FATTR_UID          :: u32(1 << 1)
+FATTR_GID          :: u32(1 << 2)
+FATTR_SIZE         :: u32(1 << 3)
+FATTR_ATIME        :: u32(1 << 4)
+FATTR_MTIME        :: u32(1 << 5)
+FATTR_FH           :: u32(1 << 6)
+FATTR_ATIME_NOW    :: u32(1 << 7)
+FATTR_MTIME_NOW    :: u32(1 << 8)
+FATTR_CTIME        :: u32(1 << 10)
+FATTR_KILL_SUIDGID :: u32(1 << 11)
+
+FUSE_GETATTR_FH :: u32(1 << 0)
+
+// Linux rename2 flags
+LINUX_RENAME_NOREPLACE :: u32(1 << 0)
+LINUX_RENAME_EXCHANGE  :: u32(1 << 1)
+
+// Linux aarch64 open flags (arch/arm64/include/uapi/asm/fcntl.h + asm-generic/fcntl.h)
+LINUX_O_ACCMODE   :: u32(0o000003)
+LINUX_O_RDONLY    :: u32(0o000000)
+LINUX_O_WRONLY    :: u32(0o000001)
+LINUX_O_RDWR      :: u32(0o000002)
+LINUX_O_CREAT     :: u32(0o000100)
+LINUX_O_EXCL      :: u32(0o000200)
+LINUX_O_TRUNC     :: u32(0o001000)
+LINUX_O_APPEND    :: u32(0o002000)
+LINUX_O_NONBLOCK  :: u32(0o004000)
+LINUX_O_DIRECTORY :: u32(0o040000)
+LINUX_O_NOFOLLOW  :: u32(0o100000)
+
+// Linux ARM64 errno constants
+LINUX_EPERM        :: i32(1)
+LINUX_ENOENT       :: i32(2)
+LINUX_EIO          :: i32(5)
+LINUX_EBADF        :: i32(9)
+LINUX_EAGAIN       :: i32(11)
+LINUX_ENOMEM       :: i32(12)
+LINUX_EACCES       :: i32(13)
+LINUX_EFAULT       :: i32(14)
+LINUX_EBUSY        :: i32(16)
+LINUX_EEXIST       :: i32(17)
+LINUX_EXDEV        :: i32(18)
+LINUX_ENODEV       :: i32(19)
+LINUX_ENOTDIR      :: i32(20)
+LINUX_EISDIR       :: i32(21)
+LINUX_EINVAL       :: i32(22)
+LINUX_ENFILE       :: i32(23)
+LINUX_EMFILE       :: i32(24)
+LINUX_ETXTBSY      :: i32(26)
+LINUX_EFBIG        :: i32(27)
+LINUX_ENOSPC       :: i32(28)
+LINUX_ESPIPE       :: i32(29)
+LINUX_EROFS        :: i32(30)
+LINUX_EMLINK       :: i32(31)
+LINUX_EPIPE        :: i32(32)
+LINUX_ENAMETOOLONG :: i32(36)
+LINUX_ENOLCK       :: i32(37)
+LINUX_ENOSYS       :: i32(38)
+LINUX_ENOTEMPTY    :: i32(39)
+LINUX_ELOOP        :: i32(40)
+LINUX_ENODATA      :: i32(61)
+LINUX_EOVERFLOW    :: i32(75)
+LINUX_EOPNOTSUPP   :: i32(95)
+LINUX_ESTALE       :: i32(116)
+
+FS_Inode :: struct {
+	node_id:    u64,
+	parent_id:  u64,
+	refcount:   u64,
+	dev:        posix.dev_t,
+	ino:        posix.ino_t,
+	host_fd:    posix.FD,
+	is_dir:     bool,
+	is_symlink: bool,
+	used:       bool,
+	name_len:   u16,
+	name:       [256]u8,
+}
+
+FS_Handle :: struct {
+	fh:         u64,
+	node_id:    u64,
+	host_fd:    posix.FD,
+	dir_stream: posix.DIR,
+	dir_pos:    u64,
+	is_dir:     bool,
+	used:       bool,
+}
+
+FS_Stats :: struct {
+	kicks:      u64,
+	requests:   u64,
+	hiprio_ops: u64,
+	bytes_read: u64,
+	bytes_writ: u64,
+	errors:     u64,
+	irqs:       u64,
+}
+
+FS_Device :: struct {
+	transport:    MMIO_Transport,
+	read_only:    bool,
+	initialized:  bool,
+	next_node_id: u64,
+	next_fh:      u64,
+	inodes:       #soa[MAX_FS_INODES]FS_Inode,
+	handles:      #soa[MAX_FS_HANDLES]FS_Handle,
+	req_buf:      [FS_REQ_BUF_SIZE]u8,
+	resp_buf:     [FS_RESP_BUF_SIZE]u8,
+	stats:        FS_Stats,
+}
+
+// Explicit macOS/Darwin errno -> Linux ARM64 errno mapping.
+darwin_errno_to_linux :: proc(err: posix.Errno) -> i32 {
+	#partial switch err {
+	case .NONE:         return 0
+	case .EPERM:        return LINUX_EPERM
+	case .ENOENT:       return LINUX_ENOENT
+	case .EIO:          return LINUX_EIO
+	case .EBADF:        return LINUX_EBADF
+	case .EAGAIN:       return LINUX_EAGAIN
+	case .ENOMEM:       return LINUX_ENOMEM
+	case .EACCES:       return LINUX_EACCES
+	case .EFAULT:       return LINUX_EFAULT
+	case .EBUSY:        return LINUX_EBUSY
+	case .EEXIST:       return LINUX_EEXIST
+	case .EXDEV:        return LINUX_EXDEV
+	case .ENODEV:       return LINUX_ENODEV
+	case .ENOTDIR:      return LINUX_ENOTDIR
+	case .EISDIR:       return LINUX_EISDIR
+	case .EINVAL:       return LINUX_EINVAL
+	case .ENFILE:       return LINUX_ENFILE
+	case .EMFILE:       return LINUX_EMFILE
+	case .ETXTBSY:      return LINUX_ETXTBSY
+	case .EFBIG:        return LINUX_EFBIG
+	case .ENOSPC:       return LINUX_ENOSPC
+	case .ESPIPE:       return LINUX_ESPIPE
+	case .EROFS:        return LINUX_EROFS
+	case .EMLINK:       return LINUX_EMLINK
+	case .EPIPE:        return LINUX_EPIPE
+	case .ENAMETOOLONG: return LINUX_ENAMETOOLONG
+	case .ENOLCK:       return LINUX_ENOLCK
+	case .ENOSYS:       return LINUX_ENOSYS
+	case .ENOTEMPTY:    return LINUX_ENOTEMPTY
+	case .ELOOP:        return LINUX_ELOOP
+	case .ENODATA:      return LINUX_ENODATA
+	case .EOVERFLOW:    return LINUX_EOVERFLOW
+	case .EOPNOTSUPP:   return LINUX_EOPNOTSUPP
+	case .ESTALE:       return LINUX_ESTALE
+	}
+	return LINUX_EIO
+}
+
+// Explicit Linux aarch64 O_* open flags -> macOS/Darwin posix.O_Flags mapping.
+linux_open_flags_to_darwin :: proc(linux_flags: u32) -> posix.O_Flags {
+	out: posix.O_Flags
+	switch linux_flags & LINUX_O_ACCMODE {
+	case LINUX_O_WRONLY:
+		out += {.WRONLY}
+	case LINUX_O_RDWR:
+		out += {.RDWR}
+	}
+	if (linux_flags & LINUX_O_CREAT) != 0 {
+		out += {.CREAT}
+	}
+	if (linux_flags & LINUX_O_EXCL) != 0 {
+		out += {.EXCL}
+	}
+	if (linux_flags & LINUX_O_TRUNC) != 0 {
+		out += {.TRUNC}
+	}
+	if (linux_flags & LINUX_O_APPEND) != 0 {
+		out += {.APPEND}
+	}
+	if (linux_flags & LINUX_O_NONBLOCK) != 0 {
+		out += {.NONBLOCK}
+	}
+	if (linux_flags & LINUX_O_DIRECTORY) != 0 {
+		out += {.DIRECTORY}
+	}
+	if (linux_flags & LINUX_O_NOFOLLOW) != 0 {
+		out += {.NOFOLLOW}
+	}
+	return out
+}
+
+// Strictly validates a single path component name to prevent traversal/escape.
+fs_validate_name :: proc(name: []u8) -> bool {
+	if len(name) == 0 || len(name) > 255 {
+		return false
+	}
+	if len(name) == 1 && name[0] == '.' {
+		return false
+	}
+	if len(name) == 2 && name[0] == '.' && name[1] == '.' {
+		return false
+	}
+	for b in name {
+		if b == '/' || b == 0 {
+			return false
+		}
+	}
+	return true
+}
+
+@(private)
+fs_parse_nul_str :: proc(buf: []u8) -> (str_bytes: []u8, rest: []u8, ok: bool) {
+	for i in 0 ..< len(buf) {
+		if buf[i] == 0 {
+			return buf[:i], buf[i + 1:], true
+		}
+	}
+	return nil, nil, false
+}
+
+@(private)
+fs_name_to_cstr :: proc(buf: ^[256]u8, name: []u8) -> cstring {
+	n := min(len(name), 255)
+	copy(buf[:n], name[:n])
+	buf[n] = 0
+	return cstring(&buf[0])
+}
+
+// Initializes a VirtIO 1.2 virtio-fs device anchored at host_dir (node_id = 1).
+fs_init :: proc(
+	d: ^FS_Device,
+	host_dir: string,
+	tag: string = "dokar0",
+	read_only: bool = false,
+	on_irq: proc(ctx: rawptr, level: bool) = nil,
+	irq_ctx: rawptr = nil,
+) -> bool {
+	d^ = {}
+	if len(host_dir) == 0 || len(host_dir) >= 4096 || len(tag) == 0 || len(tag) > FS_TAG_MAX_LEN {
+		return false
+	}
+
+	path_buf: [4096]u8
+	copy(path_buf[:len(host_dir)], transmute([]u8)host_dir)
+	path_buf[len(host_dir)] = 0
+
+	root_fd := posix.open(cstring(&path_buf[0]), {.DIRECTORY, .CLOEXEC})
+	if root_fd < 0 {
+		return false
+	}
+	st: posix.stat_t
+	if posix.fstat(root_fd, &st) != .OK || !posix.S_ISDIR(st.st_mode) {
+		posix.close(root_fd)
+		return false
+	}
+
+	d.read_only = read_only
+	d.next_node_id = 2
+	d.next_fh = 1
+
+	for i in 0 ..< MAX_FS_INODES {
+		d.inodes.host_fd[i] = -1
+	}
+	for i in 0 ..< MAX_FS_HANDLES {
+		d.handles.host_fd[i] = -1
+	}
+
+	// Slot 0 is permanently anchored to FUSE_ROOT_ID (1).
+	d.inodes.node_id[0] = FUSE_ROOT_ID
+	d.inodes.parent_id[0] = FUSE_ROOT_ID
+	d.inodes.refcount[0] = 1
+	d.inodes.dev[0] = st.st_dev
+	d.inodes.ino[0] = st.st_ino
+	d.inodes.host_fd[0] = root_fd
+	d.inodes.is_dir[0] = true
+	d.inodes.is_symlink[0] = false
+	d.inodes.used[0] = true
+	d.inodes.name_len[0] = 0
+
+	features := VIRTIO_F_VERSION_1 | VIRTIO_RING_F_INDIRECT_DESC | VIRTIO_RING_F_EVENT_IDX
+	q_sizes := [2]u16{FS_QUEUE_SIZE, FS_QUEUE_SIZE}
+	mmio_init(&d.transport, VIRTIO_ID_FS, features, q_sizes[:], on_irq, irq_ctx)
+
+	// VirtIO 1.2 §5.11.4 config space (>= 0x100):
+	//   [0..36]  tag[36] (UTF-8, NUL-padded)
+	//   [36..40] num_request_queues (u32le) = 1
+	copy(d.transport.config[0:len(tag)], transmute([]u8)tag)
+	endian.put_u32(d.transport.config[36:40], .Little, 1)
+	d.transport.config_len = 40
+	return true
+}
+
+@(private)
+fs_close_non_root_state :: proc(d: ^FS_Device) {
+	for i in 0 ..< MAX_FS_HANDLES {
+		if d.handles.used[i] {
+			if d.handles.is_dir[i] && d.handles.dir_stream[i] != nil {
+				_ = posix.closedir(d.handles.dir_stream[i])
+				d.handles.dir_stream[i] = nil
+				d.handles.host_fd[i] = -1
+			} else if d.handles.host_fd[i] >= 0 {
+				_ = posix.close(d.handles.host_fd[i])
+				d.handles.host_fd[i] = -1
+			}
+			d.handles.used[i] = false
+			d.handles.fh[i] = 0
+		}
+	}
+	for i in 1 ..< MAX_FS_INODES {
+		if d.inodes.used[i] {
+			if d.inodes.host_fd[i] >= 0 {
+				_ = posix.close(d.inodes.host_fd[i])
+				d.inodes.host_fd[i] = -1
+			}
+			d.inodes.used[i] = false
+			d.inodes.node_id[i] = 0
+			d.inodes.refcount[i] = 0
+		}
+	}
+}
+
+fs_destroy :: proc(d: ^FS_Device) {
+	fs_close_non_root_state(d)
+	if d.inodes.used[0] && d.inodes.host_fd[0] >= 0 {
+		_ = posix.close(d.inodes.host_fd[0])
+		d.inodes.host_fd[0] = -1
+		d.inodes.used[0] = false
+	}
+	d.initialized = false
+}
+
+fs_active_inodes :: proc(d: ^FS_Device) -> int {
+	cnt := 0
+	for i in 0 ..< MAX_FS_INODES {
+		if d.inodes.used[i] {
+			cnt += 1
+		}
+	}
+	return cnt
+}
+
+// =============================================================================
+// Inode & Handle Table Operations (Flat #soa, Zero Heap Allocations)
+// =============================================================================
+
+@(private)
+fs_find_inode :: proc(d: ^FS_Device, node_id: u64) -> int {
+	if node_id == FUSE_ROOT_ID {
+		return 0 if d.inodes.used[0] else -1
+	}
+	for i in 1 ..< MAX_FS_INODES {
+		if d.inodes.used[i] && d.inodes.node_id[i] == node_id {
+			return i
+		}
+	}
+	return -1
+}
+
+@(private)
+fs_find_inode_by_dev_ino :: proc(d: ^FS_Device, dev: posix.dev_t, ino: posix.ino_t) -> int {
+	for i in 0 ..< MAX_FS_INODES {
+		if d.inodes.used[i] && d.inodes.dev[i] == dev && d.inodes.ino[i] == ino {
+			return i
+		}
+	}
+	return -1
+}
+
+@(private)
+fs_find_inode_by_parent_name :: proc(d: ^FS_Device, parent_id: u64, name: []u8) -> int {
+	nlen := u16(len(name))
+	for i in 1 ..< MAX_FS_INODES {
+		if d.inodes.used[i] && d.inodes.parent_id[i] == parent_id && d.inodes.name_len[i] == nlen {
+			match := true
+			for k in 0 ..< int(nlen) {
+				if d.inodes.name[i][k] != name[k] {
+					match = false
+					break
+				}
+			}
+			if match {
+				return i
+			}
+		}
+	}
+	return -1
+}
+
+@(private)
+fs_open_inode_anchor_fd :: proc(parent_fd: posix.FD, cname: cstring, st: ^posix.stat_t) -> (posix.FD, i32) {
+	if posix.S_ISDIR(st.st_mode) {
+		fd := posix.openat(parent_fd, cname, {.DIRECTORY, .NOFOLLOW, .CLOEXEC})
+		if fd < 0 {
+			return -1, darwin_errno_to_linux(posix.errno())
+		}
+		return fd, 0
+	}
+	// Regular files, symlinks, FIFOs: O_EVTONLY | O_SYMLINK never follows symlinks
+	// and works even on mode 0000 files, while supporting fstat/fchmod/futimens.
+	raw_flags := transmute(posix.O_Flags)(DARWIN_O_EVTONLY | DARWIN_O_SYMLINK | DARWIN_O_CLOEXEC)
+	fd := posix.openat(parent_fd, cname, raw_flags)
+	if fd < 0 {
+		return -1, darwin_errno_to_linux(posix.errno())
+	}
+	return fd, 0
+}
+
+// Registers or increments an inode for validated child `name` under `parent_slot`.
+@(private)
+fs_lookup_child :: proc(
+	d: ^FS_Device,
+	parent_slot: int,
+	name: []u8,
+	bump_ref: bool = true,
+) -> (slot: int, st: posix.stat_t, err: i32) {
+	if !fs_validate_name(name) {
+		return -1, {}, LINUX_EINVAL
+	}
+	parent_fd := d.inodes.host_fd[parent_slot]
+	parent_id := d.inodes.node_id[parent_slot]
+
+	cbuf: [256]u8
+	cname := fs_name_to_cstr(&cbuf, name)
+	if posix.fstatat(parent_fd, cname, &st, {.SYMLINK_NOFOLLOW}) != .OK {
+		return -1, {}, darwin_errno_to_linux(posix.errno())
+	}
+
+	existing := fs_find_inode_by_dev_ino(d, st.st_dev, st.st_ino)
+	if existing >= 0 {
+		if bump_ref {
+			d.inodes.refcount[existing] += 1
+		}
+		if existing != 0 {
+			d.inodes.parent_id[existing] = parent_id
+			d.inodes.name_len[existing] = u16(len(name))
+			copy(d.inodes.name[existing][:len(name)], name)
+			d.inodes.name[existing][len(name)] = 0
+		}
+		return existing, st, 0
+	}
+
+	free_slot := -1
+	for i in 1 ..< MAX_FS_INODES {
+		if !d.inodes.used[i] {
+			free_slot = i
+			break
+		}
+	}
+	if free_slot < 0 {
+		return -1, {}, LINUX_ENOMEM
+	}
+
+	fd, ferr := fs_open_inode_anchor_fd(parent_fd, cname, &st)
+	if ferr != 0 {
+		return -1, {}, ferr
+	}
+
+	nid := d.next_node_id
+	d.next_node_id += 1
+	d.inodes.node_id[free_slot] = nid
+	d.inodes.parent_id[free_slot] = parent_id
+	d.inodes.refcount[free_slot] = 1 if bump_ref else 0
+	d.inodes.dev[free_slot] = st.st_dev
+	d.inodes.ino[free_slot] = st.st_ino
+	d.inodes.host_fd[free_slot] = fd
+	d.inodes.is_dir[free_slot] = posix.S_ISDIR(st.st_mode)
+	d.inodes.is_symlink[free_slot] = posix.S_ISLNK(st.st_mode)
+	d.inodes.used[free_slot] = true
+	d.inodes.name_len[free_slot] = u16(len(name))
+	copy(d.inodes.name[free_slot][:len(name)], name)
+	d.inodes.name[free_slot][len(name)] = 0
+	return free_slot, st, 0
+}
+
+@(private)
+fs_forget_inode :: proc(d: ^FS_Device, node_id: u64, nlookup: u64) {
+	if node_id <= FUSE_ROOT_ID {
+		return
+	}
+	slot := fs_find_inode(d, node_id)
+	if slot <= 0 {
+		return
+	}
+	if nlookup >= d.inodes.refcount[slot] {
+		d.inodes.refcount[slot] = 0
+	} else {
+		d.inodes.refcount[slot] -= nlookup
+	}
+	if d.inodes.refcount[slot] == 0 {
+		if d.inodes.host_fd[slot] >= 0 {
+			_ = posix.close(d.inodes.host_fd[slot])
+			d.inodes.host_fd[slot] = -1
+		}
+		d.inodes.used[slot] = false
+		d.inodes.node_id[slot] = 0
+	}
+}
+
+@(private)
+fs_alloc_handle :: proc(d: ^FS_Device, node_id: u64, fd: posix.FD, dir_stream: posix.DIR, is_dir: bool) -> (fh: u64, ok: bool) {
+	for i in 0 ..< MAX_FS_HANDLES {
+		if !d.handles.used[i] {
+			fh = d.next_fh
+			d.next_fh += 1
+			d.handles.fh[i] = fh
+			d.handles.node_id[i] = node_id
+			d.handles.host_fd[i] = fd
+			d.handles.dir_stream[i] = dir_stream
+			d.handles.dir_pos[i] = 0
+			d.handles.is_dir[i] = is_dir
+			d.handles.used[i] = true
+			return fh, true
+		}
+	}
+	return 0, false
+}
+
+@(private)
+fs_find_handle :: proc(d: ^FS_Device, fh: u64) -> int {
+	if fh == 0 {
+		return -1
+	}
+	for i in 0 ..< MAX_FS_HANDLES {
+		if d.handles.used[i] && d.handles.fh[i] == fh {
+			return i
+		}
+	}
+	return -1
+}
+
+@(private)
+fs_release_handle :: proc(d: ^FS_Device, fh: u64) {
+	slot := fs_find_handle(d, fh)
+	if slot < 0 {
+		return
+	}
+	if d.handles.is_dir[slot] && d.handles.dir_stream[slot] != nil {
+		_ = posix.closedir(d.handles.dir_stream[slot])
+		d.handles.dir_stream[slot] = nil
+		d.handles.host_fd[slot] = -1
+	} else if d.handles.host_fd[slot] >= 0 {
+		_ = posix.close(d.handles.host_fd[slot])
+		d.handles.host_fd[slot] = -1
+	}
+	d.handles.used[slot] = false
+	d.handles.fh[slot] = 0
+}
+
+// =============================================================================
+// FUSE Wire Encoding Helpers
+// =============================================================================
+
+@(private)
+fs_encode_attr :: proc(dst: []u8, node_id: u64, st: ^posix.stat_t) {
+	for i in 0 ..< FUSE_ATTR_SIZE {
+		dst[i] = 0
+	}
+	endian.put_u64(dst[0:8], .Little, u64(st.st_ino) if st.st_ino != 0 else node_id)
+	endian.put_u64(dst[8:16], .Little, u64(max(st.st_size, 0)))
+	endian.put_u64(dst[16:24], .Little, u64(max(st.st_blocks, 0)))
+	endian.put_u64(dst[24:32], .Little, u64(max(st.st_atim.tv_sec, 0)))
+	endian.put_u64(dst[32:40], .Little, u64(max(st.st_mtim.tv_sec, 0)))
+	endian.put_u64(dst[40:48], .Little, u64(max(st.st_ctim.tv_sec, 0)))
+	endian.put_u32(dst[48:52], .Little, u32(max(st.st_atim.tv_nsec, 0)))
+	endian.put_u32(dst[52:56], .Little, u32(max(st.st_mtim.tv_nsec, 0)))
+	endian.put_u32(dst[56:60], .Little, u32(max(st.st_ctim.tv_nsec, 0)))
+	endian.put_u32(dst[60:64], .Little, u32(transmute(u16)st.st_mode))
+	endian.put_u32(dst[64:68], .Little, u32(st.st_nlink))
+	endian.put_u32(dst[68:72], .Little, u32(st.st_uid))
+	endian.put_u32(dst[72:76], .Little, u32(st.st_gid))
+	endian.put_u32(dst[76:80], .Little, u32(st.st_rdev))
+	blksize := u32(st.st_blksize) if st.st_blksize > 0 else u32(4096)
+	endian.put_u32(dst[80:84], .Little, blksize)
+	endian.put_u32(dst[84:88], .Little, 0)
+}
+
+@(private)
+fs_encode_entry_out :: proc(dst: []u8, node_id: u64, st: ^posix.stat_t) {
+	for i in 0 ..< 40 {
+		dst[i] = 0
+	}
+	endian.put_u64(dst[0:8], .Little, node_id)
+	endian.put_u64(dst[8:16], .Little, 0)   // generation
+	endian.put_u64(dst[16:24], .Little, 1)  // entry_valid = 1s
+	endian.put_u64(dst[24:32], .Little, 1)  // attr_valid = 1s
+	fs_encode_attr(dst[40:128], node_id, st)
+}
+
+@(private)
+fs_encode_attr_out :: proc(dst: []u8, node_id: u64, st: ^posix.stat_t) {
+	for i in 0 ..< 16 {
+		dst[i] = 0
+	}
+	endian.put_u64(dst[0:8], .Little, 1) // attr_valid = 1s
+	fs_encode_attr(dst[16:104], node_id, st)
+}
+
+@(private)
+fs_encode_open_out :: proc(dst: []u8, fh: u64, open_flags: u32 = 0) {
+	endian.put_u64(dst[0:8], .Little, fh)
+	endian.put_u32(dst[8:12], .Little, open_flags)
+	endian.put_u32(dst[12:16], .Little, 0)
+}
+
+// =============================================================================
+// Descriptor Chain Scatter-Gather Helpers (Strict Overflow-Safe GPA Bounds)
+// =============================================================================
+
+@(private)
+fs_chain_read_bytes :: proc(q: ^Queue, gmem: Guest_Mem, skip: int, dst: []u8) -> (copied: int, ok: bool) {
+	pos := 0
+	rem_skip := skip
+	for i in u16(0) ..< q.chain.count {
+		if (q.chain.flags[i] & VRING_DESC_F_WRITE) != 0 {
+			continue
+		}
+		seg_len := int(q.chain.lens[i])
+		if seg_len == 0 {
+			continue
+		}
+		if rem_skip >= seg_len {
+			rem_skip -= seg_len
+			continue
+		}
+		seg, sok := gpa_to_slice(gmem, q.chain.addrs[i], u64(seg_len))
+		if !sok {
+			return 0, false
+		}
+		avail := seg[rem_skip:]
+		rem_skip = 0
+		n := min(len(avail), len(dst) - pos)
+		if n > 0 {
+			copy(dst[pos : pos + n], avail[:n])
+			pos += n
+		}
+		if pos >= len(dst) {
+			break
+		}
+	}
+	return pos, true
+}
+
+@(private)
+fs_chain_total_readable :: proc(q: ^Queue) -> int {
+	total := 0
+	for i in u16(0) ..< q.chain.count {
+		if (q.chain.flags[i] & VRING_DESC_F_WRITE) == 0 {
+			total += int(q.chain.lens[i])
+		}
+	}
+	return total
+}
+
+@(private)
+fs_chain_total_writable :: proc(q: ^Queue) -> int {
+	total := 0
+	for i in u16(0) ..< q.chain.count {
+		if (q.chain.flags[i] & VRING_DESC_F_WRITE) != 0 {
+			total += int(q.chain.lens[i])
+		}
+	}
+	return total
+}
+
+@(private)
+fs_chain_write_bytes :: proc(q: ^Queue, gmem: Guest_Mem, skip: int, src: []u8) -> (written: int, ok: bool) {
+	pos := 0
+	rem_skip := skip
+	for i in u16(0) ..< q.chain.count {
+		if (q.chain.flags[i] & VRING_DESC_F_WRITE) == 0 {
+			continue
+		}
+		seg_len := int(q.chain.lens[i])
+		if seg_len == 0 {
+			continue
+		}
+		if rem_skip >= seg_len {
+			rem_skip -= seg_len
+			continue
+		}
+		seg, sok := gpa_to_slice(gmem, q.chain.addrs[i], u64(seg_len))
+		if !sok {
+			return 0, false
+		}
+		avail := seg[rem_skip:]
+		rem_skip = 0
+		n := min(len(avail), len(src) - pos)
+		if n > 0 {
+			copy(avail[:n], src[pos : pos + n])
+			pos += n
+		}
+		if pos >= len(src) {
+			break
+		}
+	}
+	return pos, pos == len(src)
+}
+
+@(private)
+fs_write_reply :: proc(q: ^Queue, gmem: Guest_Mem, unique: u64, err_linux: i32, body: []u8) -> (used_len: u32, ok: bool) {
+	total := u32(FUSE_OUT_HEADER_SIZE + len(body))
+	hdr: [FUSE_OUT_HEADER_SIZE]u8
+	endian.put_u32(hdr[0:4], .Little, total)
+	endian.put_i32(hdr[4:8], .Little, err_linux)
+	endian.put_u64(hdr[8:16], .Little, unique)
+
+	_, hok := fs_chain_write_bytes(q, gmem, 0, hdr[:])
+	if !hok {
+		return 0, false
+	}
+	if len(body) > 0 {
+		_, bok := fs_chain_write_bytes(q, gmem, FUSE_OUT_HEADER_SIZE, body)
+		if !bok {
+			return 0, false
+		}
+	}
+	return total, true
+}
+
+// =============================================================================
+// FUSE Request Handlers
+// =============================================================================
+
+@(private)
+fs_handle_init :: proc(d: ^FS_Device, body: []u8) -> (resp_len: int, err: i32) {
+	if len(body) < 16 {
+		return 0, -LINUX_EINVAL
+	}
+	major, _ := endian.get_u32(body[0:4], .Little)
+	minor, _ := endian.get_u32(body[4:8], .Little)
+	max_readahead, _ := endian.get_u32(body[8:12], .Little)
+	in_flags, _ := endian.get_u32(body[12:16], .Little)
+
+	if major != FUSE_KERNEL_VERSION {
+		// Reply with our supported major so kernel can renegotiate.
+		out := d.resp_buf[:FUSE_INIT_OUT_SIZE]
+		for i in 0 ..< len(out) { out[i] = 0 }
+		endian.put_u32(out[0:4], .Little, FUSE_KERNEL_VERSION)
+		endian.put_u32(out[4:8], .Little, FUSE_KERNEL_MINOR_VERSION)
+		return FUSE_INIT_OUT_SIZE, 0
+	}
+
+	supported_flags := FUSE_ASYNC_READ |
+		FUSE_ATOMIC_O_TRUNC |
+		FUSE_BIG_WRITES |
+		FUSE_DO_READDIRPLUS |
+		FUSE_READDIRPLUS_AUTO |
+		FUSE_PARALLEL_DIROPS |
+		FUSE_MAX_PAGES
+	out_flags := in_flags & supported_flags
+	neg_minor := min(minor, FUSE_KERNEL_MINOR_VERSION)
+	ra := min(max_readahead, u32(131072))
+
+	out := d.resp_buf[:FUSE_INIT_OUT_SIZE]
+	for i in 0 ..< len(out) {
+		out[i] = 0
+	}
+	endian.put_u32(out[0:4], .Little, FUSE_KERNEL_VERSION)
+	endian.put_u32(out[4:8], .Little, neg_minor)
+	endian.put_u32(out[8:12], .Little, ra)
+	endian.put_u32(out[12:16], .Little, out_flags)
+	endian.put_u16(out[16:18], .Little, 16)          // max_background
+	endian.put_u16(out[18:20], .Little, 12)          // congestion_threshold
+	endian.put_u32(out[20:24], .Little, FS_MAX_WRITE) // max_write
+	endian.put_u32(out[24:28], .Little, 1)           // time_gran (1ns)
+	endian.put_u16(out[28:30], .Little, FS_MAX_PAGES) // max_pages
+	endian.put_u16(out[30:32], .Little, 0)           // map_alignment
+	d.initialized = true
+	return FUSE_INIT_OUT_SIZE, 0
+}
+
+@(private)
+fs_handle_lookup :: proc(d: ^FS_Device, parent_id: u64, body: []u8) -> (resp_len: int, err: i32) {
+	parent_slot := fs_find_inode(d, parent_id)
+	if parent_slot < 0 || !d.inodes.is_dir[parent_slot] {
+		return 0, -LINUX_ENOENT
+	}
+	name, _, ok := fs_parse_nul_str(body)
+	if !ok || !fs_validate_name(name) {
+		return 0, -LINUX_EINVAL
+	}
+	slot, st, lerr := fs_lookup_child(d, parent_slot, name, true)
+	if lerr != 0 {
+		return 0, -lerr
+	}
+	fs_encode_entry_out(d.resp_buf[:FUSE_ENTRY_OUT_SIZE], d.inodes.node_id[slot], &st)
+	return FUSE_ENTRY_OUT_SIZE, 0
+}
+
+@(private)
+fs_handle_getattr :: proc(d: ^FS_Device, node_id: u64, body: []u8) -> (resp_len: int, err: i32) {
+	fd := posix.FD(-1)
+	if len(body) >= 16 {
+		gflags, _ := endian.get_u32(body[0:4], .Little)
+		fh, _ := endian.get_u64(body[8:16], .Little)
+		if (gflags & FUSE_GETATTR_FH) != 0 && fh != 0 {
+			hslot := fs_find_handle(d, fh)
+			if hslot >= 0 && d.handles.host_fd[hslot] >= 0 {
+				fd = d.handles.host_fd[hslot]
+			}
+		}
+	}
+	if fd < 0 {
+		slot := fs_find_inode(d, node_id)
+		if slot < 0 {
+			return 0, -LINUX_ENOENT
+		}
+		fd = d.inodes.host_fd[slot]
+	}
+	st: posix.stat_t
+	if posix.fstat(fd, &st) != .OK {
+		return 0, -darwin_errno_to_linux(posix.errno())
+	}
+	fs_encode_attr_out(d.resp_buf[:FUSE_ATTR_OUT_SIZE], node_id, &st)
+	return FUSE_ATTR_OUT_SIZE, 0
+}
+
+@(private)
+fs_handle_setattr :: proc(d: ^FS_Device, node_id: u64, body: []u8) -> (resp_len: int, err: i32) {
+	if len(body) < 88 {
+		return 0, -LINUX_EINVAL
+	}
+	valid, _ := endian.get_u32(body[0:4], .Little)
+	mut_mask := FATTR_MODE | FATTR_UID | FATTR_GID | FATTR_SIZE | FATTR_ATIME | FATTR_MTIME | FATTR_ATIME_NOW | FATTR_MTIME_NOW | FATTR_CTIME | FATTR_KILL_SUIDGID
+	if d.read_only && (valid & mut_mask) != 0 {
+		return 0, -LINUX_EROFS
+	}
+
+	slot := fs_find_inode(d, node_id)
+	if slot < 0 {
+		return 0, -LINUX_ENOENT
+	}
+	fh, _ := endian.get_u64(body[8:16], .Little)
+	new_size, _ := endian.get_u64(body[16:24], .Little)
+	atime, _ := endian.get_u64(body[32:40], .Little)
+	mtime, _ := endian.get_u64(body[40:48], .Little)
+	atimensec, _ := endian.get_u32(body[56:60], .Little)
+	mtimensec, _ := endian.get_u32(body[60:64], .Little)
+	new_mode, _ := endian.get_u32(body[68:72], .Little)
+	new_uid, _ := endian.get_u32(body[76:80], .Little)
+	new_gid, _ := endian.get_u32(body[80:84], .Little)
+
+	target_fd := d.inodes.host_fd[slot]
+	if (valid & FATTR_FH) != 0 && fh != 0 {
+		hslot := fs_find_handle(d, fh)
+		if hslot >= 0 && d.handles.host_fd[hslot] >= 0 {
+			target_fd = d.handles.host_fd[hslot]
+		}
+	}
+
+	if (valid & FATTR_SIZE) != 0 {
+		trunc_fd := posix.FD(-1)
+		need_close := false
+		if (valid & FATTR_FH) != 0 && fh != 0 {
+			hslot := fs_find_handle(d, fh)
+			if hslot >= 0 && !d.handles.is_dir[hslot] && d.handles.host_fd[hslot] >= 0 {
+				trunc_fd = d.handles.host_fd[hslot]
+			}
+		}
+		if trunc_fd < 0 && slot > 0 {
+			pslot := fs_find_inode(d, d.inodes.parent_id[slot])
+			if pslot >= 0 && d.inodes.name_len[slot] > 0 {
+				cname := cstring(&d.inodes.name[slot][0])
+				trunc_fd = posix.openat(d.inodes.host_fd[pslot], cname, {.WRONLY, .NOFOLLOW, .CLOEXEC})
+				if trunc_fd < 0 {
+					return 0, -darwin_errno_to_linux(posix.errno())
+				}
+				need_close = true
+			}
+		}
+		if trunc_fd < 0 {
+			// Fallback to any open handle for this inode
+			for hi in 0 ..< MAX_FS_HANDLES {
+				if d.handles.used[hi] && d.handles.node_id[hi] == node_id && !d.handles.is_dir[hi] {
+					trunc_fd = d.handles.host_fd[hi]
+					break
+				}
+			}
+		}
+		if trunc_fd < 0 {
+			return 0, -LINUX_EBADF
+		}
+		tr_res := posix.ftruncate(trunc_fd, posix.off_t(new_size))
+		tr_err := posix.errno()
+		if need_close {
+			_ = posix.close(trunc_fd)
+		}
+		if tr_res != .OK {
+			return 0, -darwin_errno_to_linux(tr_err)
+		}
+	}
+
+	if (valid & FATTR_MODE) != 0 {
+		m := transmute(posix.mode_t)u16(new_mode & 0o7777)
+		if posix.fchmod(target_fd, m) != .OK {
+			return 0, -darwin_errno_to_linux(posix.errno())
+		}
+	}
+
+	if (valid & (FATTR_UID | FATTR_GID)) != 0 {
+		uid := posix.uid_t(new_uid) if (valid & FATTR_UID) != 0 else posix.uid_t(max(u32))
+		gid := posix.gid_t(new_gid) if (valid & FATTR_GID) != 0 else posix.gid_t(max(u32))
+		// Best-effort chown (unprivileged macOS returns EPERM for arbitrary uid/gid).
+		if posix.fchown(target_fd, uid, gid) != .OK {
+			ce := posix.errno()
+			if ce != .EPERM && ce != .EACCES {
+				return 0, -darwin_errno_to_linux(ce)
+			}
+		}
+	}
+
+	if (valid & (FATTR_ATIME | FATTR_MTIME | FATTR_ATIME_NOW | FATTR_MTIME_NOW)) != 0 {
+		times: [2]posix.timespec
+		if (valid & FATTR_ATIME_NOW) != 0 {
+			times[0] = posix.timespec{tv_sec = 0, tv_nsec = posix.UTIME_NOW}
+		} else if (valid & FATTR_ATIME) != 0 {
+			times[0] = posix.timespec{tv_sec = posix.time_t(atime), tv_nsec = c.long(atimensec)}
+		} else {
+			times[0] = posix.timespec{tv_sec = 0, tv_nsec = posix.UTIME_OMIT}
+		}
+
+		if (valid & FATTR_MTIME_NOW) != 0 {
+			times[1] = posix.timespec{tv_sec = 0, tv_nsec = posix.UTIME_NOW}
+		} else if (valid & FATTR_MTIME) != 0 {
+			times[1] = posix.timespec{tv_sec = posix.time_t(mtime), tv_nsec = c.long(mtimensec)}
+		} else {
+			times[1] = posix.timespec{tv_sec = 0, tv_nsec = posix.UTIME_OMIT}
+		}
+		if posix.futimens(target_fd, &times) != .OK {
+			return 0, -darwin_errno_to_linux(posix.errno())
+		}
+	}
+
+	st: posix.stat_t
+	if posix.fstat(target_fd, &st) != .OK {
+		return 0, -darwin_errno_to_linux(posix.errno())
+	}
+	fs_encode_attr_out(d.resp_buf[:FUSE_ATTR_OUT_SIZE], node_id, &st)
+	return FUSE_ATTR_OUT_SIZE, 0
+}
+
+@(private)
+fs_handle_readlink :: proc(d: ^FS_Device, node_id: u64) -> (resp_len: int, err: i32) {
+	slot := fs_find_inode(d, node_id)
+	if slot <= 0 || !d.inodes.is_symlink[slot] {
+		return 0, -LINUX_EINVAL
+	}
+	pslot := fs_find_inode(d, d.inodes.parent_id[slot])
+	if pslot < 0 || d.inodes.name_len[slot] == 0 {
+		return 0, -LINUX_ENOENT
+	}
+	cname := cstring(&d.inodes.name[slot][0])
+	n := posix.readlinkat(d.inodes.host_fd[pslot], cname, &d.resp_buf[0], 4096)
+	if n < 0 {
+		return 0, -darwin_errno_to_linux(posix.errno())
+	}
+	return int(n), 0
+}
+
+@(private)
+fs_handle_open :: proc(d: ^FS_Device, node_id: u64, body: []u8) -> (resp_len: int, err: i32) {
+	if len(body) < 8 {
+		return 0, -LINUX_EINVAL
+	}
+	linux_flags, _ := endian.get_u32(body[0:4], .Little)
+	acc := linux_flags & LINUX_O_ACCMODE
+	if d.read_only {
+		if acc != LINUX_O_RDONLY || (linux_flags & (LINUX_O_CREAT | LINUX_O_TRUNC | LINUX_O_APPEND)) != 0 {
+			return 0, -LINUX_EROFS
+		}
+	}
+
+	slot := fs_find_inode(d, node_id)
+	if slot < 0 {
+		return 0, -LINUX_ENOENT
+	}
+	if d.inodes.is_symlink[slot] {
+		return 0, -LINUX_ELOOP
+	}
+	if d.inodes.is_dir[slot] {
+		return 0, -LINUX_EISDIR
+	}
+	pslot := fs_find_inode(d, d.inodes.parent_id[slot])
+	if pslot < 0 || d.inodes.name_len[slot] == 0 {
+		return 0, -LINUX_ENOENT
+	}
+
+	// Never pass O_CREAT on FUSE_OPEN (only FUSE_CREATE creates); always enforce O_NOFOLLOW + O_CLOEXEC.
+	dflags := linux_open_flags_to_darwin(linux_flags & ~LINUX_O_CREAT) + {.NOFOLLOW, .CLOEXEC}
+	cname := cstring(&d.inodes.name[slot][0])
+	fd := posix.openat(d.inodes.host_fd[pslot], cname, dflags)
+	if fd < 0 {
+		return 0, -darwin_errno_to_linux(posix.errno())
+	}
+
+	fh, ok := fs_alloc_handle(d, node_id, fd, nil, false)
+	if !ok {
+		_ = posix.close(fd)
+		return 0, -LINUX_EMFILE
+	}
+	fs_encode_open_out(d.resp_buf[:FUSE_OPEN_OUT_SIZE], fh, 0)
+	return FUSE_OPEN_OUT_SIZE, 0
+}
+
+@(private)
+fs_handle_create :: proc(d: ^FS_Device, parent_id: u64, body: []u8) -> (resp_len: int, err: i32) {
+	if d.read_only {
+		return 0, -LINUX_EROFS
+	}
+	if len(body) < 17 {
+		return 0, -LINUX_EINVAL
+	}
+	linux_flags, _ := endian.get_u32(body[0:4], .Little)
+	mode, _ := endian.get_u32(body[4:8], .Little)
+	name, _, ok := fs_parse_nul_str(body[16:])
+	if !ok || !fs_validate_name(name) {
+		return 0, -LINUX_EINVAL
+	}
+	parent_slot := fs_find_inode(d, parent_id)
+	if parent_slot < 0 || !d.inodes.is_dir[parent_slot] {
+		return 0, -LINUX_ENOENT
+	}
+
+	dflags := linux_open_flags_to_darwin(linux_flags | LINUX_O_CREAT) + {.NOFOLLOW, .CLOEXEC}
+	cbuf: [256]u8
+	cname := fs_name_to_cstr(&cbuf, name)
+	perm := transmute(posix.mode_t)u16(mode & 0o7777)
+
+	pre_st: posix.stat_t
+	existed := posix.fstatat(d.inodes.host_fd[parent_slot], cname, &pre_st, {.SYMLINK_NOFOLLOW}) == .OK
+
+	fd := posix.openat(d.inodes.host_fd[parent_slot], cname, dflags, perm)
+	if fd < 0 {
+		return 0, -darwin_errno_to_linux(posix.errno())
+	}
+	if !existed {
+		_ = posix.fchmod(fd, perm)
+	}
+
+	slot, st, lerr := fs_lookup_child(d, parent_slot, name, true)
+	if lerr != 0 {
+		_ = posix.close(fd)
+		return 0, -lerr
+	}
+	fh, hok := fs_alloc_handle(d, d.inodes.node_id[slot], fd, nil, false)
+	if !hok {
+		_ = posix.close(fd)
+		fs_forget_inode(d, d.inodes.node_id[slot], 1)
+		return 0, -LINUX_EMFILE
+	}
+
+	fs_encode_entry_out(d.resp_buf[0:FUSE_ENTRY_OUT_SIZE], d.inodes.node_id[slot], &st)
+	fs_encode_open_out(d.resp_buf[FUSE_ENTRY_OUT_SIZE : FUSE_ENTRY_OUT_SIZE + FUSE_OPEN_OUT_SIZE], fh, 0)
+	return FUSE_ENTRY_OUT_SIZE + FUSE_OPEN_OUT_SIZE, 0
+}
+
+// Zero-copy direct pread into guest writable descriptor slices.
+@(private)
+fs_handle_read :: proc(d: ^FS_Device, q: ^Queue, gmem: Guest_Mem, unique: u64, body: []u8) -> (used_len: u32, ok: bool) {
+	if len(body) < 40 {
+		return fs_write_reply(q, gmem, unique, -LINUX_EINVAL, nil)
+	}
+	fh, _ := endian.get_u64(body[0:8], .Little)
+	offset, _ := endian.get_u64(body[8:16], .Little)
+	size, _ := endian.get_u32(body[16:20], .Little)
+
+	hslot := fs_find_handle(d, fh)
+	if hslot < 0 || d.handles.is_dir[hslot] || d.handles.host_fd[hslot] < 0 {
+		return fs_write_reply(q, gmem, unique, -LINUX_EBADF, nil)
+	}
+	fd := d.handles.host_fd[hslot]
+
+	max_out_payload := fs_chain_total_writable(q) - FUSE_OUT_HEADER_SIZE
+	if max_out_payload < 0 {
+		return 0, false
+	}
+	want := min(int(size), max_out_payload)
+	total_read := 0
+	cur_off := posix.off_t(offset)
+	rem_skip := FUSE_OUT_HEADER_SIZE
+
+	for i in u16(0) ..< q.chain.count {
+		if total_read >= want {
+			break
+		}
+		if (q.chain.flags[i] & VRING_DESC_F_WRITE) == 0 {
+			continue
+		}
+		seg_len := int(q.chain.lens[i])
+		if seg_len == 0 {
+			continue
+		}
+		if rem_skip >= seg_len {
+			rem_skip -= seg_len
+			continue
+		}
+		seg, sok := gpa_to_slice(gmem, q.chain.addrs[i], u64(seg_len))
+		if !sok {
+			return 0, false
+		}
+		avail := seg[rem_skip:]
+		rem_skip = 0
+
+		chunk_want := min(len(avail), want - total_read)
+		seg_pos := 0
+		eof := false
+		for seg_pos < chunk_want {
+			rn := posix.pread(fd, raw_data(avail[seg_pos:]), c.size_t(chunk_want - seg_pos), cur_off)
+			if rn < 0 {
+				if posix.errno() == .EINTR {
+					continue
+				}
+				return fs_write_reply(q, gmem, unique, -darwin_errno_to_linux(posix.errno()), nil)
+			}
+			if rn == 0 {
+				eof = true
+				break
+			}
+			seg_pos += int(rn)
+			total_read += int(rn)
+			cur_off += posix.off_t(rn)
+		}
+		if eof {
+			break
+		}
+	}
+
+	d.stats.bytes_read += u64(total_read)
+	total := u32(FUSE_OUT_HEADER_SIZE + total_read)
+	hdr: [FUSE_OUT_HEADER_SIZE]u8
+	endian.put_u32(hdr[0:4], .Little, total)
+	endian.put_i32(hdr[4:8], .Little, 0)
+	endian.put_u64(hdr[8:16], .Little, unique)
+	_, hok := fs_chain_write_bytes(q, gmem, 0, hdr[:])
+	if !hok {
+		return 0, false
+	}
+	return total, true
+}
+
+// Zero-copy direct pwrite from guest readable descriptor slices.
+@(private)
+fs_handle_write :: proc(d: ^FS_Device, q: ^Queue, gmem: Guest_Mem, unique: u64, body: []u8) -> (used_len: u32, ok: bool) {
+	if d.read_only {
+		return fs_write_reply(q, gmem, unique, -LINUX_EROFS, nil)
+	}
+	if len(body) < 40 {
+		return fs_write_reply(q, gmem, unique, -LINUX_EINVAL, nil)
+	}
+	fh, _ := endian.get_u64(body[0:8], .Little)
+	offset, _ := endian.get_u64(body[8:16], .Little)
+	size, _ := endian.get_u32(body[16:20], .Little)
+
+	hslot := fs_find_handle(d, fh)
+	if hslot < 0 || d.handles.is_dir[hslot] || d.handles.host_fd[hslot] < 0 {
+		return fs_write_reply(q, gmem, unique, -LINUX_EBADF, nil)
+	}
+	fd := d.handles.host_fd[hslot]
+
+	data_start := FUSE_IN_HEADER_SIZE + 40
+	avail_data := fs_chain_total_readable(q) - data_start
+	if avail_data < int(size) {
+		return fs_write_reply(q, gmem, unique, -LINUX_EINVAL, nil)
+	}
+
+	want := int(size)
+	total_written := 0
+	cur_off := posix.off_t(offset)
+	rem_skip := data_start
+
+	for i in u16(0) ..< q.chain.count {
+		if total_written >= want {
+			break
+		}
+		if (q.chain.flags[i] & VRING_DESC_F_WRITE) != 0 {
+			continue
+		}
+		seg_len := int(q.chain.lens[i])
+		if seg_len == 0 {
+			continue
+		}
+		if rem_skip >= seg_len {
+			rem_skip -= seg_len
+			continue
+		}
+		seg, sok := gpa_to_slice(gmem, q.chain.addrs[i], u64(seg_len))
+		if !sok {
+			return 0, false
+		}
+		avail := seg[rem_skip:]
+		rem_skip = 0
+
+		chunk_want := min(len(avail), want - total_written)
+		seg_pos := 0
+		for seg_pos < chunk_want {
+			wn := posix.pwrite(fd, raw_data(avail[seg_pos:]), c.size_t(chunk_want - seg_pos), cur_off)
+			if wn < 0 {
+				if posix.errno() == .EINTR {
+					continue
+				}
+				return fs_write_reply(q, gmem, unique, -darwin_errno_to_linux(posix.errno()), nil)
+			}
+			if wn == 0 {
+				break
+			}
+			seg_pos += int(wn)
+			total_written += int(wn)
+			cur_off += posix.off_t(wn)
+		}
+	}
+
+	d.stats.bytes_writ += u64(total_written)
+	out: [8]u8
+	endian.put_u32(out[0:4], .Little, u32(total_written))
+	endian.put_u32(out[4:8], .Little, 0)
+	return fs_write_reply(q, gmem, unique, 0, out[:])
+}
+
+@(private)
+fs_handle_mkdir :: proc(d: ^FS_Device, parent_id: u64, body: []u8) -> (resp_len: int, err: i32) {
+	if d.read_only {
+		return 0, -LINUX_EROFS
+	}
+	if len(body) < 9 {
+		return 0, -LINUX_EINVAL
+	}
+	mode, _ := endian.get_u32(body[0:4], .Little)
+	name, _, ok := fs_parse_nul_str(body[8:])
+	if !ok || !fs_validate_name(name) {
+		return 0, -LINUX_EINVAL
+	}
+	pslot := fs_find_inode(d, parent_id)
+	if pslot < 0 || !d.inodes.is_dir[pslot] {
+		return 0, -LINUX_ENOENT
+	}
+	cbuf: [256]u8
+	cname := fs_name_to_cstr(&cbuf, name)
+	perm := transmute(posix.mode_t)u16(mode & 0o7777)
+	if posix.mkdirat(d.inodes.host_fd[pslot], cname, perm) != .OK {
+		return 0, -darwin_errno_to_linux(posix.errno())
+	}
+	slot, st, lerr := fs_lookup_child(d, pslot, name, true)
+	if lerr != 0 {
+		return 0, -lerr
+	}
+	_ = posix.fchmod(d.inodes.host_fd[slot], perm)
+	_ = posix.fstat(d.inodes.host_fd[slot], &st)
+	fs_encode_entry_out(d.resp_buf[:FUSE_ENTRY_OUT_SIZE], d.inodes.node_id[slot], &st)
+	return FUSE_ENTRY_OUT_SIZE, 0
+}
+
+@(private)
+fs_handle_unlink :: proc(d: ^FS_Device, parent_id: u64, body: []u8, is_rmdir: bool) -> (resp_len: int, err: i32) {
+	if d.read_only {
+		return 0, -LINUX_EROFS
+	}
+	name, _, ok := fs_parse_nul_str(body)
+	if !ok || !fs_validate_name(name) {
+		return 0, -LINUX_EINVAL
+	}
+	pslot := fs_find_inode(d, parent_id)
+	if pslot < 0 || !d.inodes.is_dir[pslot] {
+		return 0, -LINUX_ENOENT
+	}
+	cbuf: [256]u8
+	cname := fs_name_to_cstr(&cbuf, name)
+	flags: posix.AT_Flags = {.REMOVEDIR} if is_rmdir else {}
+	if posix.unlinkat(d.inodes.host_fd[pslot], cname, flags) != .OK {
+		return 0, -darwin_errno_to_linux(posix.errno())
+	}
+	return 0, 0
+}
+
+@(private)
+fs_handle_rename :: proc(d: ^FS_Device, old_dir_id: u64, body: []u8, is_v2: bool) -> (resp_len: int, err: i32) {
+	if d.read_only {
+		return 0, -LINUX_EROFS
+	}
+	hdr_len := 16 if is_v2 else 8
+	if len(body) < hdr_len + 4 {
+		return 0, -LINUX_EINVAL
+	}
+	new_dir_id, _ := endian.get_u64(body[0:8], .Little)
+	rflags: u32 = 0
+	if is_v2 {
+		rflags, _ = endian.get_u32(body[8:12], .Little)
+	}
+	old_name, rest, ok1 := fs_parse_nul_str(body[hdr_len:])
+	if !ok1 || !fs_validate_name(old_name) {
+		return 0, -LINUX_EINVAL
+	}
+	new_name, _, ok2 := fs_parse_nul_str(rest)
+	if !ok2 || !fs_validate_name(new_name) {
+		return 0, -LINUX_EINVAL
+	}
+
+	old_pslot := fs_find_inode(d, old_dir_id)
+	new_pslot := fs_find_inode(d, new_dir_id)
+	if old_pslot < 0 || new_pslot < 0 || !d.inodes.is_dir[old_pslot] || !d.inodes.is_dir[new_pslot] {
+		return 0, -LINUX_ENOENT
+	}
+
+	old_cbuf, new_cbuf: [256]u8
+	old_c := fs_name_to_cstr(&old_cbuf, old_name)
+	new_c := fs_name_to_cstr(&new_cbuf, new_name)
+
+	// Remember tracked inode before rename so we can update its cached parent/name.
+	moved_slot := fs_find_inode_by_parent_name(d, old_dir_id, old_name)
+	swapped_slot := -1
+	if (rflags & LINUX_RENAME_EXCHANGE) != 0 {
+		swapped_slot = fs_find_inode_by_parent_name(d, new_dir_id, new_name)
+	}
+
+	if rflags == 0 {
+		if posix.renameat(d.inodes.host_fd[old_pslot], old_c, d.inodes.host_fd[new_pslot], new_c) != .OK {
+			return 0, -darwin_errno_to_linux(posix.errno())
+		}
+	} else {
+		if (rflags & ~(LINUX_RENAME_NOREPLACE | LINUX_RENAME_EXCHANGE)) != 0 {
+			return 0, -LINUX_EINVAL
+		}
+		d_rflags: c.uint = 0
+		if (rflags & LINUX_RENAME_NOREPLACE) != 0 {
+			d_rflags |= DARWIN_RENAME_EXCL
+		}
+		if (rflags & LINUX_RENAME_EXCHANGE) != 0 {
+			d_rflags |= DARWIN_RENAME_SWAP
+		}
+		if fs_renameatx_np(d.inodes.host_fd[old_pslot], old_c, d.inodes.host_fd[new_pslot], new_c, d_rflags) != 0 {
+			return 0, -darwin_errno_to_linux(posix.errno())
+		}
+	}
+
+	if moved_slot > 0 {
+		d.inodes.parent_id[moved_slot] = new_dir_id
+		d.inodes.name_len[moved_slot] = u16(len(new_name))
+		copy(d.inodes.name[moved_slot][:len(new_name)], new_name)
+		d.inodes.name[moved_slot][len(new_name)] = 0
+	}
+	if swapped_slot > 0 {
+		d.inodes.parent_id[swapped_slot] = old_dir_id
+		d.inodes.name_len[swapped_slot] = u16(len(old_name))
+		copy(d.inodes.name[swapped_slot][:len(old_name)], old_name)
+		d.inodes.name[swapped_slot][len(old_name)] = 0
+	}
+	return 0, 0
+}
+
+@(private)
+fs_handle_symlink :: proc(d: ^FS_Device, parent_id: u64, body: []u8) -> (resp_len: int, err: i32) {
+	if d.read_only {
+		return 0, -LINUX_EROFS
+	}
+	name, rest, ok1 := fs_parse_nul_str(body)
+	if !ok1 || !fs_validate_name(name) {
+		return 0, -LINUX_EINVAL
+	}
+	target, _, ok2 := fs_parse_nul_str(rest)
+	if !ok2 || len(target) == 0 || len(target) >= 4096 {
+		return 0, -LINUX_EINVAL
+	}
+	pslot := fs_find_inode(d, parent_id)
+	if pslot < 0 || !d.inodes.is_dir[pslot] {
+		return 0, -LINUX_ENOENT
+	}
+	nbuf: [256]u8
+	tbuf: [4096]u8
+	cname := fs_name_to_cstr(&nbuf, name)
+	copy(tbuf[:len(target)], target)
+	tbuf[len(target)] = 0
+
+	if posix.symlinkat(cstring(&tbuf[0]), d.inodes.host_fd[pslot], cname) != .OK {
+		return 0, -darwin_errno_to_linux(posix.errno())
+	}
+	slot, st, lerr := fs_lookup_child(d, pslot, name, true)
+	if lerr != 0 {
+		return 0, -lerr
+	}
+	fs_encode_entry_out(d.resp_buf[:FUSE_ENTRY_OUT_SIZE], d.inodes.node_id[slot], &st)
+	return FUSE_ENTRY_OUT_SIZE, 0
+}
+
+@(private)
+fs_handle_link :: proc(d: ^FS_Device, new_dir_id: u64, body: []u8) -> (resp_len: int, err: i32) {
+	if d.read_only {
+		return 0, -LINUX_EROFS
+	}
+	if len(body) < 9 {
+		return 0, -LINUX_EINVAL
+	}
+	old_node_id, _ := endian.get_u64(body[0:8], .Little)
+	new_name, _, ok := fs_parse_nul_str(body[8:])
+	if !ok || !fs_validate_name(new_name) {
+		return 0, -LINUX_EINVAL
+	}
+	old_slot := fs_find_inode(d, old_node_id)
+	new_pslot := fs_find_inode(d, new_dir_id)
+	if old_slot <= 0 || new_pslot < 0 || !d.inodes.is_dir[new_pslot] {
+		return 0, -LINUX_ENOENT
+	}
+	old_pslot := fs_find_inode(d, d.inodes.parent_id[old_slot])
+	if old_pslot < 0 || d.inodes.name_len[old_slot] == 0 {
+		return 0, -LINUX_ENOENT
+	}
+	old_c := cstring(&d.inodes.name[old_slot][0])
+	new_buf: [256]u8
+	new_c := fs_name_to_cstr(&new_buf, new_name)
+	if posix.linkat(d.inodes.host_fd[old_pslot], old_c, d.inodes.host_fd[new_pslot], new_c, {}) != .OK {
+		return 0, -darwin_errno_to_linux(posix.errno())
+	}
+	slot, st, lerr := fs_lookup_child(d, new_pslot, new_name, true)
+	if lerr != 0 {
+		return 0, -lerr
+	}
+	fs_encode_entry_out(d.resp_buf[:FUSE_ENTRY_OUT_SIZE], d.inodes.node_id[slot], &st)
+	return FUSE_ENTRY_OUT_SIZE, 0
+}
+
+@(private)
+fs_handle_opendir :: proc(d: ^FS_Device, node_id: u64) -> (resp_len: int, err: i32) {
+	slot := fs_find_inode(d, node_id)
+	if slot < 0 {
+		return 0, -LINUX_ENOENT
+	}
+	if !d.inodes.is_dir[slot] {
+		return 0, -LINUX_ENOTDIR
+	}
+	// Open an independent directory description with its own seek state.
+	dfd := posix.openat(d.inodes.host_fd[slot], ".", {.DIRECTORY, .CLOEXEC})
+	if dfd < 0 {
+		return 0, -darwin_errno_to_linux(posix.errno())
+	}
+	dirp := posix.fdopendir(dfd)
+	if dirp == nil {
+		e := posix.errno()
+		_ = posix.close(dfd)
+		return 0, -darwin_errno_to_linux(e)
+	}
+	fh, ok := fs_alloc_handle(d, node_id, dfd, dirp, true)
+	if !ok {
+		_ = posix.closedir(dirp)
+		return 0, -LINUX_EMFILE
+	}
+	fs_encode_open_out(d.resp_buf[:FUSE_OPEN_OUT_SIZE], fh, 0)
+	return FUSE_OPEN_OUT_SIZE, 0
+}
+
+@(private)
+fs_handle_readdir :: proc(d: ^FS_Device, dir_node_id: u64, body: []u8, plus: bool, max_out_cap: int) -> (resp_len: int, err: i32) {
+	if len(body) < 40 {
+		return 0, -LINUX_EINVAL
+	}
+	fh, _ := endian.get_u64(body[0:8], .Little)
+	offset, _ := endian.get_u64(body[8:16], .Little)
+	req_size, _ := endian.get_u32(body[16:20], .Little)
+
+	hslot := fs_find_handle(d, fh)
+	if hslot < 0 || !d.handles.is_dir[hslot] || d.handles.dir_stream[hslot] == nil {
+		return 0, -LINUX_EBADF
+	}
+	dir_slot := fs_find_inode(d, dir_node_id)
+	if dir_slot < 0 || !d.inodes.is_dir[dir_slot] {
+		return 0, -LINUX_ENOENT
+	}
+
+	dirp := d.handles.dir_stream[hslot]
+	if offset == 0 || offset != d.handles.dir_pos[hslot] {
+		posix.rewinddir(dirp)
+		d.handles.dir_pos[hslot] = 0
+		for d.handles.dir_pos[hslot] < offset {
+			ent := posix.readdir(dirp)
+			if ent == nil {
+				return 0, 0
+			}
+			d.handles.dir_pos[hslot] += 1
+		}
+	}
+
+	limit := min(int(req_size), min(max_out_cap, FS_RESP_BUF_SIZE))
+	pos := 0
+	hdr_size := FUSE_DIRENTPLUS_HDR if plus else FUSE_DIRENT_HDR_SIZE
+
+	for {
+		posix.set_errno(.NONE)
+		ent := posix.readdir(dirp)
+		if ent == nil {
+			if e := posix.errno(); e != .NONE {
+				return 0, -darwin_errno_to_linux(e)
+			}
+			break
+		}
+
+		nlen := int(ent.d_namelen)
+		if nlen == 0 {
+			for k in 0 ..< len(ent.d_name) {
+				if ent.d_name[k] == 0 {
+					nlen = k
+					break
+				}
+			}
+		}
+		if nlen <= 0 || nlen > 255 {
+			d.handles.dir_pos[hslot] += 1
+			continue
+		}
+
+		rec_size := ((hdr_size + nlen) + 7) & ~int(7)
+		if pos + rec_size > limit {
+			// Advance dir_pos so the next call's offset != dir_pos rewinds to this exact entry.
+			d.handles.dir_pos[hslot] += 1
+			break
+		}
+
+		d.handles.dir_pos[hslot] += 1
+		next_cookie := d.handles.dir_pos[hslot]
+		name_bytes := ([^]u8)(&ent.d_name[0])[:nlen]
+
+		for z in 0 ..< rec_size {
+			d.resp_buf[pos + z] = 0
+		}
+
+		if plus {
+			is_dot := (nlen == 1 && name_bytes[0] == '.') || (nlen == 2 && name_bytes[0] == '.' && name_bytes[1] == '.')
+			if !is_dot {
+				cslot, cst, lerr := fs_lookup_child(d, dir_slot, name_bytes, true)
+				if lerr == 0 {
+					fs_encode_entry_out(d.resp_buf[pos : pos + FUSE_ENTRY_OUT_SIZE], d.inodes.node_id[cslot], &cst)
+				}
+			}
+			doff := pos + FUSE_ENTRY_OUT_SIZE
+			endian.put_u64(d.resp_buf[doff : doff + 8], .Little, u64(ent.d_ino))
+			endian.put_u64(d.resp_buf[doff + 8 : doff + 16], .Little, next_cookie)
+			endian.put_u32(d.resp_buf[doff + 16 : doff + 20], .Little, u32(nlen))
+			endian.put_u32(d.resp_buf[doff + 20 : doff + 24], .Little, u32(ent.d_type))
+			copy(d.resp_buf[doff + 24 : doff + 24 + nlen], name_bytes)
+		} else {
+			endian.put_u64(d.resp_buf[pos : pos + 8], .Little, u64(ent.d_ino))
+			endian.put_u64(d.resp_buf[pos + 8 : pos + 16], .Little, next_cookie)
+			endian.put_u32(d.resp_buf[pos + 16 : pos + 20], .Little, u32(nlen))
+			endian.put_u32(d.resp_buf[pos + 20 : pos + 24], .Little, u32(ent.d_type))
+			copy(d.resp_buf[pos + 24 : pos + 24 + nlen], name_bytes)
+		}
+		pos += rec_size
+	}
+	return pos, 0
+}
+
+@(private)
+fs_handle_statfs :: proc(d: ^FS_Device) -> (resp_len: int, err: i32) {
+	if !d.inodes.used[0] || d.inodes.host_fd[0] < 0 {
+		return 0, -LINUX_EIO
+	}
+	stv: posix.statvfs_t
+	if posix.fstatvfs(d.inodes.host_fd[0], &stv) != .OK {
+		return 0, -darwin_errno_to_linux(posix.errno())
+	}
+	out := d.resp_buf[:FUSE_STATFS_OUT_SIZE]
+	for i in 0 ..< len(out) {
+		out[i] = 0
+	}
+	bsize := u32(stv.f_bsize) if stv.f_bsize > 0 else u32(4096)
+	frsize := u32(stv.f_frsize) if stv.f_frsize > 0 else bsize
+	namelen := u32(stv.f_namemax) if stv.f_namemax > 0 else u32(255)
+	endian.put_u64(out[0:8], .Little, u64(stv.f_blocks))
+	endian.put_u64(out[8:16], .Little, u64(stv.f_bfree))
+	endian.put_u64(out[16:24], .Little, u64(stv.f_bavail))
+	endian.put_u64(out[24:32], .Little, u64(stv.f_files))
+	endian.put_u64(out[32:40], .Little, u64(stv.f_ffree))
+	endian.put_u32(out[40:44], .Little, bsize)
+	endian.put_u32(out[44:48], .Little, namelen)
+	endian.put_u32(out[48:52], .Little, frsize)
+	return FUSE_STATFS_OUT_SIZE, 0
+}
+
+@(private)
+fs_handle_access :: proc(d: ^FS_Device, node_id: u64, body: []u8) -> (resp_len: int, err: i32) {
+	if len(body) < 8 {
+		return 0, -LINUX_EINVAL
+	}
+	mask, _ := endian.get_u32(body[0:4], .Little)
+	if d.read_only && (mask & 2) != 0 {
+		return 0, -LINUX_EROFS
+	}
+	slot := fs_find_inode(d, node_id)
+	if slot < 0 {
+		return 0, -LINUX_ENOENT
+	}
+	amode: posix.Mode_Flags
+	if (mask & 4) != 0 { amode += {.R_OK} }
+	if (mask & 2) != 0 { amode += {.W_OK} }
+	if (mask & 1) != 0 { amode += {.X_OK} }
+	if slot == 0 {
+		if posix.faccessat(d.inodes.host_fd[0], ".", amode, {}) != .OK {
+			return 0, -darwin_errno_to_linux(posix.errno())
+		}
+		return 0, 0
+	}
+	pslot := fs_find_inode(d, d.inodes.parent_id[slot])
+	if pslot < 0 || d.inodes.name_len[slot] == 0 {
+		return 0, -LINUX_ENOENT
+	}
+	if posix.faccessat(d.inodes.host_fd[pslot], cstring(&d.inodes.name[slot][0]), amode, {}) != .OK {
+		return 0, -darwin_errno_to_linux(posix.errno())
+	}
+	return 0, 0
+}
+
+@(private)
+fs_handle_lseek :: proc(d: ^FS_Device, body: []u8) -> (resp_len: int, err: i32) {
+	if len(body) < 24 {
+		return 0, -LINUX_EINVAL
+	}
+	fh, _ := endian.get_u64(body[0:8], .Little)
+	off, _ := endian.get_u64(body[8:16], .Little)
+	linux_whence, _ := endian.get_u32(body[16:20], .Little)
+
+	hslot := fs_find_handle(d, fh)
+	if hslot < 0 || d.handles.is_dir[hslot] || d.handles.host_fd[hslot] < 0 {
+		return 0, -LINUX_EBADF
+	}
+
+	// Linux SEEK_DATA=3, SEEK_HOLE=4 are swapped vs Darwin SEEK_HOLE=3, SEEK_DATA=4!
+	darwin_whence: posix.Whence
+	switch linux_whence {
+	case 0: darwin_whence = .SET
+	case 1: darwin_whence = .CUR
+	case 2: darwin_whence = .END
+	case 3: darwin_whence = posix.Whence(4) // Darwin SEEK_DATA
+	case 4: darwin_whence = posix.Whence(3) // Darwin SEEK_HOLE
+	case:
+		return 0, -LINUX_EINVAL
+	}
+
+	res := posix.lseek(d.handles.host_fd[hslot], posix.off_t(off), darwin_whence)
+	if res < 0 {
+		return 0, -darwin_errno_to_linux(posix.errno())
+	}
+	endian.put_u64(d.resp_buf[0:8], .Little, u64(res))
+	return 8, 0
+}
+
+@(private)
+fs_handle_fallocate :: proc(d: ^FS_Device, body: []u8) -> (resp_len: int, err: i32) {
+	if d.read_only {
+		return 0, -LINUX_EROFS
+	}
+	if len(body) < 32 {
+		return 0, -LINUX_EINVAL
+	}
+	fh, _ := endian.get_u64(body[0:8], .Little)
+	off, _ := endian.get_u64(body[8:16], .Little)
+	length, _ := endian.get_u64(body[16:24], .Little)
+	mode, _ := endian.get_u32(body[24:28], .Little)
+
+	if mode != 0 {
+		return 0, -LINUX_EOPNOTSUPP
+	}
+	hslot := fs_find_handle(d, fh)
+	if hslot < 0 || d.handles.is_dir[hslot] || d.handles.host_fd[hslot] < 0 {
+		return 0, -LINUX_EBADF
+	}
+	if length > max(u64) - off {
+		return 0, -LINUX_EFBIG
+	}
+	target := off + length
+	st: posix.stat_t
+	if posix.fstat(d.handles.host_fd[hslot], &st) != .OK {
+		return 0, -darwin_errno_to_linux(posix.errno())
+	}
+	if i64(target) > i64(st.st_size) {
+		if posix.ftruncate(d.handles.host_fd[hslot], posix.off_t(target)) != .OK {
+			return 0, -darwin_errno_to_linux(posix.errno())
+		}
+	}
+	return 0, 0
+}
+
+// =============================================================================
+// Virtqueue Request Dispatch & Batch Draining
+// =============================================================================
+
+@(private)
+fs_dispatch_request :: proc(d: ^FS_Device, q: ^Queue, gmem: Guest_Mem, is_hiprio: bool) -> (used_len: u32, ok: bool) {
+	in_hdr: [FUSE_IN_HEADER_SIZE]u8
+	got, rok := fs_chain_read_bytes(q, gmem, 0, in_hdr[:])
+	if !rok || got < FUSE_IN_HEADER_SIZE {
+		return 0, false
+	}
+	in_len, _ := endian.get_u32(in_hdr[0:4], .Little)
+	opcode, _ := endian.get_u32(in_hdr[4:8], .Little)
+	unique, _ := endian.get_u64(in_hdr[8:16], .Little)
+	nodeid, _ := endian.get_u64(in_hdr[16:24], .Little)
+
+	if in_len < FUSE_IN_HEADER_SIZE {
+		return 0, false
+	}
+	if is_hiprio {
+		d.stats.hiprio_ops += 1
+	} else {
+		d.stats.requests += 1
+	}
+
+	// Fast paths for READ / WRITE: zero-copy direct pread/pwrite on guest RAM slices.
+	if opcode == FUSE_READ {
+		rd_in: [40]u8
+		rc, ok_r := fs_chain_read_bytes(q, gmem, FUSE_IN_HEADER_SIZE, rd_in[:])
+		if !ok_r {
+			return 0, false
+		}
+		return fs_handle_read(d, q, gmem, unique, rd_in[:rc])
+	}
+	if opcode == FUSE_WRITE {
+		wr_in: [40]u8
+		wc, ok_w := fs_chain_read_bytes(q, gmem, FUSE_IN_HEADER_SIZE, wr_in[:])
+		if !ok_w {
+			return 0, false
+		}
+		return fs_handle_write(d, q, gmem, unique, wr_in[:wc])
+	}
+
+	// All metadata / hiprio opcodes copy into pre-allocated d.req_buf (zero allocs).
+	body_len := int(in_len) - FUSE_IN_HEADER_SIZE
+	if body_len > FS_REQ_BUF_SIZE {
+		return fs_write_reply(q, gmem, unique, -LINUX_EINVAL, nil)
+	}
+	body: []u8 = nil
+	if body_len > 0 {
+		bc, bok := fs_chain_read_bytes(q, gmem, FUSE_IN_HEADER_SIZE, d.req_buf[:body_len])
+		if !bok || bc < body_len {
+			return 0, false
+		}
+		body = d.req_buf[:body_len]
+	}
+
+	// No-reply hiprio opcodes
+	switch opcode {
+	case FUSE_FORGET:
+		if len(body) >= 8 {
+			nlookup, _ := endian.get_u64(body[0:8], .Little)
+			fs_forget_inode(d, nodeid, nlookup)
+		}
+		return 0, true
+	case FUSE_BATCH_FORGET:
+		if len(body) >= 8 {
+			count, _ := endian.get_u32(body[0:4], .Little)
+			off := 8
+			for _ in u32(0) ..< count {
+				if off + 16 > len(body) {
+					break
+				}
+				nid, _ := endian.get_u64(body[off : off + 8], .Little)
+				nlk, _ := endian.get_u64(body[off + 8 : off + 16], .Little)
+				fs_forget_inode(d, nid, nlk)
+				off += 16
+			}
+		}
+		return 0, true
+	case FUSE_INTERRUPT:
+		return 0, true
+	}
+
+	resp_len := 0
+	err: i32 = 0
+
+	switch opcode {
+	case FUSE_INIT:
+		resp_len, err = fs_handle_init(d, body)
+	case FUSE_DESTROY:
+		fs_close_non_root_state(d)
+		d.initialized = false
+	case FUSE_LOOKUP:
+		resp_len, err = fs_handle_lookup(d, nodeid, body)
+	case FUSE_GETATTR:
+		resp_len, err = fs_handle_getattr(d, nodeid, body)
+	case FUSE_SETATTR:
+		resp_len, err = fs_handle_setattr(d, nodeid, body)
+	case FUSE_READLINK:
+		resp_len, err = fs_handle_readlink(d, nodeid)
+	case FUSE_OPEN:
+		resp_len, err = fs_handle_open(d, nodeid, body)
+	case FUSE_CREATE:
+		resp_len, err = fs_handle_create(d, nodeid, body)
+	case FUSE_FLUSH:
+		if len(body) >= 8 {
+			fh, _ := endian.get_u64(body[0:8], .Little)
+			if fs_find_handle(d, fh) < 0 {
+				err = -LINUX_EBADF
+			}
+		}
+	case FUSE_RELEASE:
+		if len(body) >= 8 {
+			fh, _ := endian.get_u64(body[0:8], .Little)
+			fs_release_handle(d, fh)
+		}
+	case FUSE_FSYNC, FUSE_FSYNCDIR:
+		if len(body) >= 8 {
+			fh, _ := endian.get_u64(body[0:8], .Little)
+			hslot := fs_find_handle(d, fh)
+			if hslot < 0 || d.handles.host_fd[hslot] < 0 {
+				err = -LINUX_EBADF
+			} else if posix.fsync(d.handles.host_fd[hslot]) != .OK {
+				err = -darwin_errno_to_linux(posix.errno())
+			}
+		}
+	case FUSE_OPENDIR:
+		resp_len, err = fs_handle_opendir(d, nodeid)
+	case FUSE_READDIR:
+		max_cap := max(fs_chain_total_writable(q) - FUSE_OUT_HEADER_SIZE, 0)
+		resp_len, err = fs_handle_readdir(d, nodeid, body, false, max_cap)
+	case FUSE_READDIRPLUS:
+		max_cap := max(fs_chain_total_writable(q) - FUSE_OUT_HEADER_SIZE, 0)
+		resp_len, err = fs_handle_readdir(d, nodeid, body, true, max_cap)
+	case FUSE_RELEASEDIR:
+		if len(body) >= 8 {
+			fh, _ := endian.get_u64(body[0:8], .Little)
+			fs_release_handle(d, fh)
+		}
+	case FUSE_MKDIR:
+		resp_len, err = fs_handle_mkdir(d, nodeid, body)
+	case FUSE_UNLINK:
+		resp_len, err = fs_handle_unlink(d, nodeid, body, false)
+	case FUSE_RMDIR:
+		resp_len, err = fs_handle_unlink(d, nodeid, body, true)
+	case FUSE_RENAME:
+		resp_len, err = fs_handle_rename(d, nodeid, body, false)
+	case FUSE_RENAME2:
+		resp_len, err = fs_handle_rename(d, nodeid, body, true)
+	case FUSE_SYMLINK:
+		resp_len, err = fs_handle_symlink(d, nodeid, body)
+	case FUSE_LINK:
+		resp_len, err = fs_handle_link(d, nodeid, body)
+	case FUSE_STATFS:
+		resp_len, err = fs_handle_statfs(d)
+	case FUSE_ACCESS:
+		resp_len, err = fs_handle_access(d, nodeid, body)
+	case FUSE_LSEEK:
+		resp_len, err = fs_handle_lseek(d, body)
+	case FUSE_FALLOCATE:
+		resp_len, err = fs_handle_fallocate(d, body)
+	case FUSE_MKNOD, FUSE_SETXATTR, FUSE_REMOVEXATTR:
+		err = -LINUX_EROFS if d.read_only else -LINUX_ENOSYS
+	case:
+		err = -LINUX_ENOSYS
+	}
+
+	resp_slice: []u8 = d.resp_buf[:resp_len] if (err == 0 && resp_len > 0) else nil
+	return fs_write_reply(q, gmem, unique, err, resp_slice)
+}
+
+// Drains the specified virtio-fs virtqueue (0 = hiprio, 1 = request) in one batch
+// and coalesces at most one GICv3 SPI interrupt. Zero heap allocations.
+fs_handle_kick :: proc(d: ^FS_Device, queue_idx: int, gmem: Guest_Mem) -> int {
+	if queue_idx < 0 || queue_idx >= int(d.transport.num_queues) {
+		return 0
+	}
+	q := &d.transport.queues[queue_idx]
+	if !q.ready {
+		return 0
+	}
+	d.stats.kicks += 1
+	event_idx := mmio_has_feature(&d.transport, VIRTIO_RING_F_EVENT_IDX)
+	old_used := q.last_used_idx
+	is_hiprio := queue_idx == FS_QUEUE_HIPRIO
+	processed := 0
+
+	for {
+		has_item, valid := queue_pop(q, gmem, event_idx)
+		if !has_item {
+			break
+		}
+		if !valid || q.chain.count == 0 {
+			d.stats.errors += 1
+			_ = queue_push_used(q, gmem, q.chain.head_idx, 0)
+			continue
+		}
+
+		used_len, ok := fs_dispatch_request(d, q, gmem, is_hiprio)
+		if !ok {
+			d.stats.errors += 1
+			_ = queue_push_used(q, gmem, q.chain.head_idx, 0)
+			continue
+		}
+		_ = queue_push_used(q, gmem, q.chain.head_idx, used_len)
+		processed += 1
+	}
+
+	if queue_needs_irq(q, gmem, old_used, event_idx) {
+		d.stats.irqs += 1
+		mmio_raise_irq(&d.transport, IRQ_USED_BUFFER)
+	}
+	return processed
+}

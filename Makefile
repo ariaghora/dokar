@@ -1,0 +1,83 @@
+ODIN      ?= odin
+LD_LLD    ?= $(shell command -v ld.lld 2>/dev/null || for p in /opt/homebrew/bin/ld.lld /opt/homebrew/opt/lld/bin/ld.lld /opt/homebrew/opt/lld@*/bin/ld.lld /usr/local/bin/ld.lld /usr/local/opt/lld/bin/ld.lld /usr/local/opt/lld@*/bin/ld.lld; do if [ -x "$$p" ]; then echo "$$p"; break; fi; done)
+CODESIGN  ?= codesign
+
+BUILD_DIR ?= build
+CACHE_DIR ?= .cache
+BIN       := $(BUILD_DIR)/dokar
+INIT_OBJ  := $(BUILD_DIR)/init.o
+INIT_BIN  := $(BUILD_DIR)/init
+KERNEL    := $(CACHE_DIR)/Image
+INITRD    := $(CACHE_DIR)/initramfs.cpio
+
+.PHONY: all build test test-desktop kernel init initrd run install install-app install-cli uninstall uninstall-app install-docker-shim uninstall-docker-shim clean clean-all
+
+all: build
+
+build:
+	@mkdir -p $(BUILD_DIR)
+	$(ODIN) build src -out:$(BIN) -o:speed
+	$(CODESIGN) --entitlements packaging/entitlements.plist --force -s - $(BIN)
+	@ls -lh $(BIN)
+
+test:
+	$(ODIN) test src
+	$(ODIN) test src/vmm
+	$(ODIN) test src/hv
+	$(ODIN) test src/fdt
+	$(ODIN) test src/loader
+	$(ODIN) test src/cpio
+	$(ODIN) test src/device
+	$(ODIN) test src/virtio
+	$(ODIN) test src/net
+	$(ODIN) test src/ext2
+	$(ODIN) test src/oci
+	$(ODIN) test src/snapshot
+
+test-desktop:
+	go -C desktop test -count=1 ./...
+
+kernel:
+	sh scripts/fetch-kernel.sh $(CACHE_DIR)
+
+init:
+	@mkdir -p $(BUILD_DIR)
+	@if [ -z "$(LD_LLD)" ]; then echo "error: ld.lld not found in PATH or Homebrew lld paths (install via Homebrew: brew install lld)" >&2; exit 1; fi
+	$(ODIN) build guest -target:linux_arm64 -build-mode:obj -bedrock -no-crt -no-thread-local -default-to-nil-allocator -no-entry-point -no-rtti -o:size -out:$(INIT_OBJ)
+	$(LD_LLD) -static -s --gc-sections -e _start $(INIT_OBJ) -o $(INIT_BIN)
+	@rm -f $(INIT_OBJ)
+	@ls -lh $(INIT_BIN)
+
+initrd: build init
+	@mkdir -p $(CACHE_DIR)
+	$(BIN) pack-initrd --init $(INIT_BIN) --modules-dir $(CACHE_DIR)/modules --out $(INITRD)
+
+run: build kernel initrd
+	$(BIN) boot --kernel $(KERNEL) --initrd $(INITRD)
+
+install:
+	sh scripts/install.sh
+
+install-app:
+	sh scripts/install.sh --app
+
+install-cli:
+	sh scripts/install.sh --cli-only
+
+uninstall:
+	sh scripts/install.sh --uninstall
+
+uninstall-app:
+	sh scripts/install.sh --uninstall-app
+
+install-docker-shim:
+	sh scripts/install.sh --docker-shim
+
+uninstall-docker-shim:
+	sh scripts/install.sh --uninstall-docker-shim
+
+clean:
+	rm -rf $(BUILD_DIR)
+
+clean-all: clean
+	rm -rf $(CACHE_DIR)

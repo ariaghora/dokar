@@ -1,0 +1,875 @@
+package app
+
+import (
+	"fmt"
+	"math"
+	"strings"
+	"time"
+
+	"github.com/egoist/mygo/ui"
+
+	"github.com/dokar/desktop/internal/dokar"
+)
+
+// viewImagesListIsland renders Island 2 (296px Image List) matching 02 — Images and
+// 05 — Images — Pulling in design/dokar-desktop.design.json.
+func (a *App) viewImagesListIsland(c *ui.Context) {
+	q := strings.TrimSpace(strings.ToLower(a.filterQuery))
+	var filteredPulls []*pullJob
+	for _, job := range a.pulls {
+		if q != "" {
+			hay := strings.ToLower(job.progress.RefInput + " " + job.progress.CanonicalRef)
+			if !strings.Contains(hay, q) {
+				continue
+			}
+		}
+		filteredPulls = append(filteredPulls, job)
+	}
+	var used, unused []dokar.ImageRecord
+	for _, img := range a.imageStore.Images {
+		if q != "" {
+			hay := strings.ToLower(img.DisplayRef + " " + img.CanonicalRef + " " + img.ManifestDigest)
+			if !strings.Contains(hay, q) {
+				continue
+			}
+		}
+		if len(img.UsedBy) > 0 {
+			used = append(used, img)
+		} else {
+			unused = append(unused, img)
+		}
+	}
+
+	ui.Column(c).
+		Width(296).
+		Shrink(0).
+		FillHeight().
+		Background(colPaneAlt).
+		Border(1, colPaneLine).
+		Radius(radiusPane).
+		Clip().
+		Children(func() {
+			// 48px Images Header
+			leftPad := float32(16)
+			if a.sidebarCollapsed {
+				leftPad = 12
+			}
+			ui.Row(c).
+				FillWidth().
+				Height(48).
+				Padding(0, 12, 0, leftPad).
+				Gap(8).
+				Justify(ui.SpaceBetween).
+				AlignItems(ui.Center).
+				BorderWidth(0, 0, 1, 0).
+				BorderColor(colHairline).
+				DragWindow().
+				Children(func() {
+					ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+						if a.sidebarCollapsed {
+							ui.Box(c).Width(64).Height(12)
+							if iconButton(c.Key("expand-sidebar-img"), iconPanelLeft, 16, colIconMuted, "Show Sidebar").Clicked() {
+								a.sidebarCollapsed = false
+							}
+						}
+						ui.Column(c).Gap(0).Children(func() {
+							ui.Text(c, "Images").FontSize(13).FontWeight(600).TextColor(colText).SingleLine()
+							if len(a.pulls) > 0 {
+								ui.Textf(c, "%d pulling · %d local", len(a.pulls), len(a.imageStore.Images)).
+									FontSize(11).FontWeight(400).TextColor(colMuted).FontFeatures("tnum").SingleLine()
+							} else {
+								ui.Textf(c, "%d local · %s", len(a.imageStore.Images), dokar.FormatBytes(a.imageStore.TotalDiskBytes)).
+									FontSize(11).FontWeight(400).TextColor(colMuted).FontFeatures("tnum").SingleLine()
+							}
+						})
+					})
+
+					ui.Row(c).Gap(4).AlignItems(ui.Center).Children(func() {
+						searchCol := colMuted
+						if a.filterOpen {
+							searchCol = colText
+						}
+						if iconButton(c.Key("images-search"), iconSearch, 16, searchCol, "Filter Images (⌘F)").Clicked() {
+							a.filterOpen = !a.filterOpen
+							if a.filterOpen {
+								a.filterHandle.Focus()
+							} else {
+								a.filterQuery = ""
+							}
+						}
+						if iconButton(c.Key("images-pull"), iconPlus, 16, colSecondary, "Pull Image (⌘N)").Clicked() {
+							a.openPullSheet("")
+						}
+					})
+				})
+
+			if a.filterOpen {
+				a.viewListFilterBar(c, "Filter images…")
+			}
+
+			if len(filteredPulls) == 0 && len(used) == 0 && len(unused) == 0 {
+				ui.Column(c).Grow(1).Center().Padding(24).Gap(6).Children(func() {
+					if q != "" {
+						ui.Text(c, "No matching images").FontSize(13).TextColor(colMuted)
+					} else {
+						ui.Text(c, "No cached OCI images").FontSize(13).FontWeight(500).TextColor(colMuted)
+						hint := ui.ButtonBase(c).Padding(4, 10).Radius(radiusSm).Cursor(ui.CursorPointer).Label("Pull an image")
+						if hint.Hovered() {
+							hint.Background(colRowHover)
+						}
+						hint.Children(func() {
+							ui.Text(c, "+ Pull image…").FontSize(12).TextColor(colDim)
+						})
+						if hint.Clicked() {
+							a.openPullSheet("")
+						}
+					}
+				})
+			} else {
+				ui.Scroll(c.Key("images-list")).Grow(1).Padding(8, 8, 8, 8).Gap(4).Children(func() {
+					if len(filteredPulls) > 0 {
+						ui.Row(c).FillWidth().Padding(4, 12, 4, 12).AlignItems(ui.Center).Children(func() {
+							ui.Text(c, "Pulling").FontSize(11).FontWeight(500).TextColor(colMuted).SingleLine()
+						})
+						for _, job := range filteredPulls {
+							a.viewPullingRow(c, job)
+						}
+					}
+
+					if len(used) > 0 || len(unused) > 0 {
+						wrap := ui.Column(c).FillWidth().Gap(4)
+						if len(filteredPulls) > 0 {
+							wrap.Padding(8, 0, 0, 0).BorderWidth(1, 0, 0, 0).BorderColor(colHairline)
+						}
+						wrap.Children(func() {
+							if len(filteredPulls) > 0 {
+								ui.Row(c).FillWidth().Padding(4, 12, 4, 12).AlignItems(ui.Center).Children(func() {
+									ui.Text(c, "Local").FontSize(11).FontWeight(500).TextColor(colMuted).SingleLine()
+								})
+							}
+							for _, img := range used {
+								a.viewImageRow(c, img, false)
+							}
+							if len(unused) > 0 {
+								uWrap := ui.Column(c).FillWidth().Gap(4)
+								if len(used) > 0 {
+									uWrap.Padding(8, 0, 0, 0).BorderWidth(1, 0, 0, 0).BorderColor(colHairline)
+								}
+								uWrap.Children(func() {
+									for _, img := range unused {
+										a.viewImageRow(c, img, true)
+									}
+								})
+							}
+						})
+					}
+				})
+			}
+
+			// 40px Storage / Prune Footer matching frames 02 & 05 in design/dokar-desktop.design.json
+			ui.Row(c).
+				FillWidth().
+				Height(40).
+				Padding(0, 16).
+				Gap(8).
+				Justify(ui.SpaceBetween).
+				AlignItems(ui.Center).
+				BorderWidth(1, 0, 0, 0).
+				BorderColor(colHairline).
+				Children(func() {
+					if len(a.pulls) > 0 && a.imageStore.UnusedCount == 0 {
+						ui.Textf(c, "%s on disk", dokar.FormatBytesDecimal(a.imageStore.TotalDiskBytes)).
+							FontSize(11).FontWeight(400).TextColor(colMuted).FontFeatures("tnum").SingleLine()
+						ui.Text(c, "linux/arm64").FontSize(11).FontWeight(400).TextColor(colDim).SingleLine()
+					} else {
+						ui.Textf(c, "%s unused", dokar.FormatBytes(a.imageStore.ReclaimableBytes)).
+							FontSize(11).FontWeight(400).TextColor(colMuted).FontFeatures("tnum").SingleLine()
+						pruneBtn := ui.ButtonBase(c.Key("prune-images")).
+							Padding(4, 8).
+							Radius(6).
+							Cursor(ui.CursorPointer).
+							Disabled(a.imageStore.UnusedCount == 0 || a.busyAction != "").
+							Label("Prune")
+						if pruneBtn.Hovered() && a.imageStore.UnusedCount > 0 {
+							pruneBtn.Background(colRowHover)
+						}
+						pruneBtn.Children(func() {
+							tc := colSecondary
+							if a.imageStore.UnusedCount == 0 {
+								tc = colDim
+							} else if pruneBtn.Hovered() {
+								tc = colText
+							}
+							ui.Text(c, "Prune").FontSize(13).FontWeight(500).TextColor(tc).SingleLine()
+						})
+						if pruneBtn.Clicked() {
+							a.pruneUnusedImages()
+						}
+					}
+				})
+		})
+}
+
+func (a *App) viewPullingRow(c *ui.Context, job *pullJob) {
+	p := job.progress
+	selected := a.selectedPullID == job.id
+	cancelClicked := false
+
+	row := ui.Column(c.Key("pull-row-" + job.id)).
+		FillWidth().
+		Padding(12).
+		Gap(8).
+		Radius(radiusSm).
+		Cursor(ui.CursorPointer)
+	if selected {
+		row.Background(colRowActive)
+	} else if row.Hovered() {
+		row.Background(colRowHover)
+	}
+
+	row.Children(func() {
+		// Top line: image ref + right-aligned tabular % + x cancel button
+		ui.Row(c).FillWidth().Gap(8).Justify(ui.SpaceBetween).AlignItems(ui.Center).Children(func() {
+			refEl := ui.Text(c, p.RefInput).Grow(1).Shrink(1).MinWidth(0).FontSize(13).FontWeight(400).TextColor(colText).SingleLine()
+			if refEl.Truncated() {
+				refEl.Tooltip(p.RefInput)
+			}
+			ui.Row(c).Gap(8).AlignItems(ui.Center).Shrink(0).Children(func() {
+				if p.Phase == dokar.PullPhaseError {
+					ui.Text(c, "Failed").FontSize(11).FontWeight(500).TextColor(colDanger).SingleLine()
+				} else if p.HasDeterminate {
+					pct := int(math.Round(p.OverallPct))
+					ui.Textf(c, "%d%%", pct).FontSize(11).FontWeight(500).TextColor(colSecondary).FontFeatures("tnum").SingleLine()
+				}
+				xCol := colDim
+				if selected {
+					xCol = colMuted
+				}
+				xTip := "Cancel pull"
+				if p.Phase == dokar.PullPhaseError {
+					xTip = "Dismiss failed pull"
+				}
+				xBtn := ui.ButtonBase(c.Key("cancel-pull-" + job.id)).
+					Size(20, 20).
+					Radius(4).
+					AlignItems(ui.Center).
+					Justify(ui.Center).
+					Cursor(ui.CursorPointer).
+					Label(xTip).
+					Tooltip(xTip)
+				if xBtn.Hovered() {
+					xBtn.Background(colChip)
+					xCol = colText
+				}
+				xBtn.Children(func() {
+					ui.Icon(c, iconCloseBold).Size(12, 12).TextColor(xCol)
+				})
+				if xBtn.Clicked() {
+					cancelClicked = true
+				}
+			})
+		})
+
+		// 4px rounded graphical progress bar
+		if p.Phase == dokar.PullPhaseError {
+			progressBar(c, 4, max(p.OverallPct, 8), false, colDanger, 0)
+		} else if !p.HasDeterminate {
+			progressBar(c, 4, 0, true, colLayerCached, a.animTick)
+		} else {
+			progressBar(c, 4, p.OverallPct, false, colAccent, 0)
+		}
+
+		// Single non-clipping status line
+		statusCol := colMuted
+		if p.Phase == dokar.PullPhaseResolve {
+			statusCol = colDim
+		} else if p.Phase == dokar.PullPhaseError {
+			statusCol = colDanger
+		}
+		stText := p.CompactStatusLine()
+		stEl := ui.Text(c, stText).FillWidth().FontSize(11).FontWeight(400).TextColor(statusCol).FontFeatures("tnum").SingleLine()
+		if stEl.Truncated() {
+			stEl.Tooltip(stText)
+		}
+	})
+
+	if cancelClicked {
+		if p.Phase == dokar.PullPhaseError {
+			a.dismissPull(job.id)
+		} else {
+			a.cancelPull(job.id)
+		}
+		return
+	}
+	if row.Pressed() || row.Clicked() {
+		a.selectedPullID = job.id
+	}
+}
+
+func (a *App) viewImageRow(c *ui.Context, img dokar.ImageRecord, unused bool) {
+	selected := a.selectedPullID == "" && img.CanonicalRef == a.selectedImageRef
+	row := ui.Row(c.Key(img.CanonicalRef)).
+		FillWidth().
+		Height(48).
+		Padding(0, 12).
+		Gap(8).
+		Justify(ui.SpaceBetween).
+		AlignItems(ui.Center).
+		Radius(radiusSm).
+		Cursor(ui.CursorPointer)
+	if selected {
+		row.Background(colRowActive)
+	} else if row.Hovered() {
+		row.Background(colRowHover)
+	}
+
+	row.Children(func() {
+		ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Gap(1).Children(func() {
+			repoCol := colText
+			fw := 500
+			if selected {
+				fw = 600
+			} else if unused {
+				repoCol = colMuted
+			}
+			repoEl := ui.Text(c, img.DisplayName).FontSize(13).FontWeight(fw).TextColor(repoCol).SingleLine()
+			if repoEl.Truncated() {
+				repoEl.Tooltip(img.DisplayRef)
+			}
+
+			tagText := img.Tag
+			if tagText == "" {
+				tagText = "latest"
+			}
+			subCol := colMuted
+			if unused && !selected {
+				tagText += " · Unused"
+				subCol = colDim
+			} else if img.RunningCount > 0 {
+				tagText = fmt.Sprintf("%s · %d running", tagText, img.RunningCount)
+			}
+			ui.Text(c, tagText).FontSize(11).FontWeight(400).TextColor(subCol).FontFeatures("tnum").SingleLine()
+		})
+
+		szCol := colMuted
+		if selected {
+			szCol = colSecondary
+		}
+		ui.Text(c, dokar.FormatBytes(img.TotalDiskBytes)).
+			FontSize(11).FontWeight(400).TextColor(szCol).FontFeatures("tnum").SingleLine()
+	})
+
+	if row.Pressed() || row.Clicked() {
+		a.selectedPullID = ""
+		a.selectedImageRef = img.CanonicalRef
+	}
+}
+
+// viewImageInspectorIsland renders Island 3 (Image or Live Pull Inspector) matching frames 02 & 05.
+func (a *App) viewImageInspectorIsland(c *ui.Context) {
+	ui.Column(c).
+		Grow(1).
+		Shrink(1).
+		MinWidth(0).
+		FillHeight().
+		Background(colPane).
+		Border(1, colPaneLine).
+		Radius(radiusPane).
+		Clip().
+		Children(func() {
+			if job := a.selectedPull(); job != nil {
+				a.viewPullInspectorContent(c, job)
+				return
+			}
+
+			img := a.selectedImage()
+			if img == nil {
+				ui.Column(c).Grow(1).Center().Gap(8).Padding(32).Children(func() {
+					ui.Text(c, "No OCI image selected").FontSize(14).FontWeight(500).TextColor(colMuted)
+					ui.Text(c, "Pull an OCI image with + or run a container with ⌘N.").FontSize(12.5).TextColor(colDim)
+					ui.Box(c).Height(6)
+					if primaryCTA(c, "Pull Image…").Clicked() {
+						a.openPullSheet("")
+					}
+				})
+				return
+			}
+
+			// 48px Image Detail Toolbar
+			ui.Row(c).
+				FillWidth().
+				Height(48).
+				Padding(0, 16).
+				Gap(12).
+				Justify(ui.SpaceBetween).
+				AlignItems(ui.Center).
+				BorderWidth(0, 0, 1, 0).
+				BorderColor(colHairline).
+				DragWindow().
+				Children(func() {
+					ui.Text(c, img.DisplayRef).Grow(1).FontSize(13).FontWeight(600).TextColor(colText).SingleLine()
+
+					ui.Row(c).Gap(8).AlignItems(ui.Center).Shrink(0).Children(func() {
+						if a.busyAction != "" {
+							ui.Text(c, a.busyAction).FontSize(11.5).TextColor(colMuted).SingleLine()
+						}
+						if iconChipButton(c.Key("img-run"), iconPlay, "Run").Clicked() {
+							a.openRunSheet(img.DisplayRef)
+						}
+						if iconButton(c.Key("img-delete"), iconTrash, 16, colMuted, "Delete image").Disabled(a.busyAction != "").Clicked() {
+							a.removeImage(img.CanonicalRef)
+						}
+					})
+				})
+
+			if a.errorBanner != "" {
+				a.viewErrorBanner(c)
+			}
+
+			plat := "linux/arm64"
+			if img.Config.OS != "" && img.Config.Architecture != "" {
+				plat = img.Config.OS + "/" + img.Config.Architecture
+			}
+
+			ui.Scroll(c.Key("img-detail-"+img.CanonicalRef)).Grow(1).Padding(20, 24, 24, 24).Gap(16).Children(func() {
+				// 1. Image Overview Group
+				groupCard(c, func() {
+					groupKVRow(c, "Digest", img.ManifestDigest, true, false)
+					groupKVRow(c, "Architecture", plat, false, true)
+					groupKVRow(c, "Size", dokar.FormatBytes(img.TotalDiskBytes), false, true)
+					groupCustomRow(c, "Used by", true, func() {
+						if len(img.UsedBy) == 0 {
+							ui.Text(c, "Unused").FontSize(13).TextColor(colDim)
+							return
+						}
+						ui.Row(c).Wrap().Gap(6).Justify(ui.End).AlignItems(ui.Center).Children(func() {
+							for _, cont := range img.UsedBy {
+								cRec := cont
+								btn := ui.ButtonBase(c.Key("usedby-" + cRec.ID)).
+									Padding(3, 8).
+									Gap(5).
+									Radius(6).
+									AlignItems(ui.Center).
+									Background(colChip).
+									Border(1, colChipLine).
+									Cursor(ui.CursorPointer).
+									Label("Open logs for " + cRec.Name).
+									Tooltip("Jump to " + cRec.Name + " logs")
+								if btn.Hovered() {
+									btn.Background(colChipHover)
+								}
+								btn.Children(func() {
+									tc := colText
+									if !cRec.IsRunning() {
+										tc = colSecondary
+									}
+									ui.Text(c, cRec.Name).FontSize(12).FontWeight(500).TextColor(tc).SingleLine()
+									ui.Icon(c, iconArrowUR).Size(11, 11).TextColor(colMuted)
+								})
+								if btn.Clicked() {
+									a.page = PageContainers
+									a.selectContainer(cRec.ID)
+									a.containerTab = TabLogs
+								}
+							}
+						})
+					})
+				})
+
+				// 2. Dokar Disk Breakdown Group (OCI blobs vs materialized ext2 cache)
+				groupSection(c, "Disk breakdown", func() {
+					total := img.TotalDiskBytes
+					blobsPct := float32(100)
+					rootfsPct := float32(0)
+					if total > 0 {
+						blobsPct = float32(img.BlobsBytes) * 100 / float32(total)
+						rootfsPct = 100 - blobsPct
+					}
+					ui.Box(c).FillWidth().Padding(12, 16).Children(func() {
+						ui.Row(c).FillWidth().Height(6).Radius(3).Clip().Background(colHairline).Gap(1).Children(func() {
+							if blobsPct > 0 {
+								ui.Box(c).WidthPercent(blobsPct).FillHeight().Background(colBarBlobs)
+							}
+							if rootfsPct > 0 {
+								ui.Box(c).WidthPercent(rootfsPct).FillHeight().Background(colBarRootfs)
+							}
+						})
+					})
+					groupCustomRow(c, "OCI Blobs", true, func() {
+						ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+							ui.Box(c).Size(7, 7).Radius(2).Background(colBarBlobs)
+							ui.Text(c, dokar.FormatBytes(img.BlobsBytes)).FontSize(13).TextColor(colText).FontFeatures("tnum")
+						})
+					})
+					rootfsVal := "Not materialized yet"
+					if img.RootfsCached {
+						rootfsVal = dokar.FormatBytes(img.RootfsBytes)
+					}
+					groupCustomRow(c, "ext2 Cache", true, func() {
+						ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+							ui.Box(c).Size(7, 7).Radius(2).Background(colBarRootfs)
+							ui.Text(c, rootfsVal).FontSize(13).TextColor(colText).FontFeatures("tnum")
+						})
+					})
+				})
+
+				// 3. Image Config Group
+				groupCard(c, func() {
+					ep := "—"
+					if len(img.Config.Entrypoint) > 0 {
+						ep = strings.Join(img.Config.Entrypoint, " ")
+					}
+					cmdStr := "—"
+					if len(img.Config.Cmd) > 0 {
+						cmdStr = strings.Join(img.Config.Cmd, " ")
+					}
+					wd := img.Config.WorkingDir
+					if wd == "" {
+						wd = "/"
+					}
+					groupKVRow(c, "Entrypoint", ep, true, false)
+					groupKVRow(c, "Command", cmdStr, true, true)
+					groupKVRow(c, "Workdir", wd, true, true)
+					if img.Config.User != "" {
+						groupKVRow(c, "User", img.Config.User, true, true)
+					}
+					if len(img.Config.Env) > 0 {
+						for i, e := range img.Config.Env {
+							k, v, hasEq := strings.Cut(e, "=")
+							if hasEq {
+								groupKVRow(c.Key(fmt.Sprintf("img-env-%d", i)), k, v, true, true)
+							} else {
+								groupKVRow(c.Key(fmt.Sprintf("img-env-%d", i)), "Env", e, true, true)
+							}
+						}
+					}
+				})
+
+				// 4. Layers Table Section
+				if len(img.Layers) > 0 {
+					groupSection(c, "Layers", func() {
+						ui.Row(c).FillWidth().Height(36).Padding(0, 16).Justify(ui.SpaceBetween).AlignItems(ui.Center).Children(func() {
+							ui.Text(c, "Layer").FontSize(11).FontWeight(500).TextColor(colMuted)
+							ui.Text(c, "Size").FontSize(11).FontWeight(500).TextColor(colMuted)
+						})
+						for i, layer := range img.Layers {
+							ui.Row(c.Key(fmt.Sprintf("layer-%d", i))).
+								FillWidth().
+								Height(40).
+								Padding(0, 16).
+								Gap(12).
+								Justify(ui.SpaceBetween).
+								AlignItems(ui.Center).
+								BorderWidth(1, 0, 0, 0).
+								BorderColor(colHairline).
+								Children(func() {
+									ui.Text(c, layer.Digest).Grow(1).Font(monoFont).FontSize(12).TextColor(colText).SingleLine().Selectable()
+									ui.Text(c, dokar.FormatBytes(layer.SizeBytes)).FontSize(13).TextColor(colMuted).FontFeatures("tnum").SingleLine()
+								})
+						}
+					})
+				}
+			})
+		})
+}
+
+// viewPullInspectorContent renders the right-pane live pull inspector matching 05 — Images — Pulling.
+func (a *App) viewPullInspectorContent(c *ui.Context, job *pullJob) {
+	p := job.progress
+	isErr := p.Phase == dokar.PullPhaseError
+
+	// 48px Pull Detail Toolbar
+	ui.Row(c).
+		FillWidth().
+		Height(48).
+		Padding(0, 16).
+		Gap(12).
+		Justify(ui.SpaceBetween).
+		AlignItems(ui.Center).
+		BorderWidth(0, 0, 1, 0).
+		BorderColor(colHairline).
+		DragWindow().
+		Children(func() {
+			ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Gap(0).Children(func() {
+				ui.Text(c, p.RefInput).FontSize(13).FontWeight(600).TextColor(colText).SingleLine()
+				sub := fmt.Sprintf("Pulling from %s · linux/arm64", p.RegistryLabel)
+				if isErr {
+					sub = fmt.Sprintf("Pull failed from %s · linux/arm64", p.RegistryLabel)
+				}
+				ui.Text(c, sub).FontSize(11).FontWeight(400).TextColor(colMuted).SingleLine()
+			})
+
+			ui.Row(c).Gap(8).AlignItems(ui.Center).Shrink(0).Children(func() {
+				if isErr {
+					if quietButton(c.Key("pull-dismiss"), "Dismiss").Clicked() {
+						a.dismissPull(job.id)
+					}
+					if primaryCTA(c.Key("pull-retry"), "Retry").Height(28).Padding(0, 12).Clicked() {
+						a.retryPull(job.id)
+					}
+				} else {
+					cancelBtn := ui.ButtonBase(c.Key("pull-inspector-cancel")).
+						Height(28).
+						Padding(0, 12).
+						Radius(radiusSm).
+						AlignItems(ui.Center).
+						Justify(ui.Center).
+						Background(colChip).
+						Border(1, colChipLine).
+						Cursor(ui.CursorPointer).
+						Label("Cancel")
+					if cancelBtn.Hovered() {
+						cancelBtn.Background(colChipHover)
+					}
+					cancelBtn.Children(func() {
+						tc := colSecondary
+						if cancelBtn.Hovered() {
+							tc = colText
+						}
+						ui.Text(c, "Cancel").FontSize(13).FontWeight(500).TextColor(tc).SingleLine()
+					})
+					if cancelBtn.Clicked() {
+						a.cancelPull(job.id)
+					}
+				}
+			})
+		})
+
+	// Pull Inspector Body
+	ui.Scroll(c.Key("pull-detail-" + job.id)).Grow(1).Padding(20, 24, 24, 24).Gap(20).Children(func() {
+		// 1. Overall Progress Card (#16161A, radius 12, 1px #25252B)
+		groupCard(c, func() {
+			ui.Column(c).FillWidth().Padding(16).Gap(12).Children(func() {
+				// Top row: Phase Heading + Overall Percent
+				ui.Row(c).FillWidth().Justify(ui.SpaceBetween).AlignItems(ui.Baseline).Children(func() {
+					headingCol := colText
+					if isErr {
+						headingCol = colDanger
+					}
+					ui.Text(c, p.PhaseHeading()).FontSize(13).FontWeight(600).TextColor(headingCol).SingleLine()
+					if isErr {
+						ui.Text(c, "Error").FontSize(13).FontWeight(500).TextColor(colDanger).SingleLine()
+					} else if p.HasDeterminate {
+						ui.Textf(c, "%d%%", int(math.Round(p.OverallPct))).
+							FontSize(15).FontWeight(600).TextColor(colText).FontFeatures("tnum").SingleLine()
+					} else {
+						ui.Text(c, "—").FontSize(15).FontWeight(600).TextColor(colDim).SingleLine()
+					}
+				})
+
+				// 8px Overall Progress Track
+				if isErr {
+					progressBar(c, 8, max(p.OverallPct, 6), false, colDanger, 0)
+				} else if !p.HasDeterminate {
+					progressBar(c, 8, 0, true, colLayerCached, a.animTick)
+				} else {
+					progressBar(c, 8, p.OverallPct, false, colAccent, 0)
+				}
+
+				// 3-Phase Stepper: 1. Resolve > 2. Download > 3. Build rootfs
+				ui.Row(c).FillWidth().Gap(12).AlignItems(ui.Center).Children(func() {
+					resolveState := stepActive
+					downloadState := stepPending
+					rootfsState := stepPending
+					switch p.Phase {
+					case dokar.PullPhaseDownload:
+						resolveState = stepDone
+						downloadState = stepActive
+					case dokar.PullPhaseBuildRootfs:
+						resolveState = stepDone
+						downloadState = stepDone
+						rootfsState = stepActive
+					case dokar.PullPhaseDone:
+						resolveState = stepDone
+						downloadState = stepDone
+						rootfsState = stepDone
+					}
+					viewPullPhaseStep(c, "1. Resolve", iconCheckBold, resolveState)
+					ui.Icon(c, iconChevronR).Size(12, 12).TextColor(colDim)
+					viewPullPhaseStep(c, "2. Download", iconArrowDown, downloadState)
+					ui.Icon(c, iconChevronR).Size(12, 12).TextColor(colDim)
+					viewPullPhaseStep(c, "3. Build rootfs", iconHardDrive, rootfsState)
+				})
+			})
+
+			// 40px Hairline-Separated Telemetry Row
+			ui.Row(c).
+				FillWidth().
+				Height(40).
+				Padding(0, 16).
+				Gap(12).
+				Justify(ui.SpaceBetween).
+				AlignItems(ui.Center).
+				BorderWidth(1, 0, 0, 0).
+				BorderColor(colHairline).
+				Children(func() {
+					ui.Row(c).Gap(20).AlignItems(ui.Center).Children(func() {
+						if p.BytesTotal > 0 {
+							ui.Text(c, dokar.FormatBytesPairOf(p.BytesDone, p.BytesTotal)).
+								FontSize(11).FontWeight(500).TextColor(colSecondary).FontFeatures("tnum").SingleLine()
+						} else {
+							ui.Text(c, p.StatusNote).FontSize(11).FontWeight(400).TextColor(colMuted).SingleLine()
+						}
+						if p.SpeedBPS >= 1000 && p.Phase == dokar.PullPhaseDownload {
+							ui.Text(c, dokar.FormatSpeedDecimal(p.SpeedBPS)).
+								FontSize(11).FontWeight(400).TextColor(colSecondary).FontFeatures("tnum").SingleLine()
+						}
+						if cur, tot := p.ActiveLayerDisplay(); tot > 0 {
+							if p.Phase == dokar.PullPhaseBuildRootfs && p.StatusNote != "" {
+								ui.Text(c, p.StatusNote).FontSize(11).FontWeight(400).TextColor(colMuted).FontFeatures("tnum").SingleLine()
+							} else {
+								ui.Textf(c, "Layer %d of %d", cur, tot).
+									FontSize(11).FontWeight(400).TextColor(colMuted).FontFeatures("tnum").SingleLine()
+							}
+						}
+					})
+					elapsed := time.Since(p.StartedAt)
+					if job.done {
+						elapsed = p.UpdatedAt.Sub(p.StartedAt)
+					}
+					ui.Text(c, dokar.FormatElapsedMMSS(elapsed)).
+						FontSize(11).FontWeight(400).TextColor(colMuted).FontFeatures("tnum").SingleLine()
+				})
+		})
+
+		// Error detail card if failed
+		if isErr && p.Error != "" {
+			groupCard(c, func() {
+				ui.Row(c).FillWidth().Padding(12, 16).Gap(12).AlignItems(ui.Center).Children(func() {
+					ui.Text(c, p.Error).Grow(1).FontSize(12.5).TextColor(colDanger).Selectable()
+				})
+			})
+		}
+
+		// 2. Layers Card (Digest | Progress | Status across all 5 layer states)
+		groupSection(c, "Layers", func() {
+			ui.Row(c).FillWidth().Height(36).Padding(0, 16).Gap(16).AlignItems(ui.Center).Children(func() {
+				ui.Text(c, "Digest").Width(96).Shrink(0).FontSize(11).FontWeight(500).TextColor(colDim).SingleLine()
+				ui.Text(c, "Progress").Grow(1).FontSize(11).FontWeight(500).TextColor(colDim).SingleLine()
+				ui.Row(c).Width(132).Shrink(0).Justify(ui.End).Children(func() {
+					ui.Text(c, "Status").FontSize(11).FontWeight(500).TextColor(colDim).SingleLine()
+				})
+			})
+
+			if len(p.Layers) == 0 {
+				ui.Row(c).FillWidth().Height(40).Padding(0, 16).AlignItems(ui.Center).BorderWidth(1, 0, 0, 0).BorderColor(colHairline).Children(func() {
+					msg := "Waiting for manifest descriptors…"
+					if isErr {
+						msg = "No layers downloaded."
+					}
+					ui.Text(c, msg).FontSize(12).TextColor(colDim).SingleLine()
+				})
+				return
+			}
+
+			for i, l := range p.Layers {
+				layer := l
+				ui.Row(c.Key(fmt.Sprintf("pull-layer-%d-%s", i, layer.ShortDigest))).
+					FillWidth().
+					Height(40).
+					Padding(0, 16).
+					Gap(16).
+					AlignItems(ui.Center).
+					BorderWidth(1, 0, 0, 0).
+					BorderColor(colHairline).
+					Children(func() {
+						dig := layer.ShortDigest
+						if dig == "" {
+							dig = fmt.Sprintf("layer-%d", i+1)
+						}
+						ui.Text(c, dig).Width(96).Shrink(0).Font(monoFont).FontSize(11).FontWeight(400).TextColor(colMuted).SingleLine()
+
+						// Per-layer 4px progress bar
+						ui.Box(c).Grow(1).Shrink(1).MinWidth(0).Children(func() {
+							switch layer.Status {
+							case dokar.LayerCached:
+								progressBar(c, 4, 100, false, colLayerCached, 0)
+							case dokar.LayerDone:
+								progressBar(c, 4, 100, false, colLayerDone, 0)
+							case dokar.LayerVerifying:
+								progressBar(c, 4, 100, false, colLayerVerify, 0)
+							case dokar.LayerDownloading:
+								progressBar(c, 4, layer.Fraction()*100, false, colAccent, 0)
+							default: // LayerQueued
+								progressBar(c, 4, 0, false, colAccent, 0)
+							}
+						})
+
+						// Right-aligned tabular status
+						stText, stCol, stWeight := formatLayerStatus(layer)
+						ui.Row(c).Width(132).Shrink(0).Justify(ui.End).Children(func() {
+							ui.Text(c, stText).FontSize(11).FontWeight(stWeight).TextColor(stCol).FontFeatures("tnum").SingleLine()
+						})
+					})
+			}
+		})
+	})
+}
+
+type pullStepState int
+
+const (
+	stepPending pullStepState = iota
+	stepActive
+	stepDone
+)
+
+func viewPullPhaseStep(c *ui.Context, label string, activeIcon *ui.SVG, st pullStepState) {
+	ui.Row(c).Gap(4).AlignItems(ui.Center).Children(func() {
+		ic := activeIcon
+		icCol := colDim
+		txtCol := colDim
+		fw := 400
+		switch st {
+		case stepDone:
+			ic = iconCheckBold
+			icCol = colSecondary
+			txtCol = colSecondary
+			fw = 500
+		case stepActive:
+			icCol = colAccent
+			txtCol = colText
+			fw = 600
+		}
+		ui.Icon(c, ic).Size(12, 12).TextColor(icCol)
+		ui.Text(c, label).FontSize(11).FontWeight(fw).TextColor(txtCol).SingleLine()
+	})
+}
+
+func formatLayerStatus(l dokar.LayerProgress) (text string, col ui.Color, fw int) {
+	switch l.Status {
+	case dokar.LayerCached:
+		if l.BytesTotal > 0 {
+			return "Cached · " + dokar.FormatBytesDecimal(l.BytesTotal), colDim, 400
+		}
+		return "Cached", colDim, 400
+	case dokar.LayerDone:
+		sz := l.BytesDone
+		if sz == 0 {
+			sz = l.BytesTotal
+		}
+		if sz > 0 {
+			return "Done · " + dokar.FormatBytesDecimal(sz), colMuted, 400
+		}
+		return "Done", colMuted, 400
+	case dokar.LayerVerifying:
+		sz := l.BytesDone
+		if sz == 0 {
+			sz = l.BytesTotal
+		}
+		if sz > 0 {
+			return "Verifying · " + dokar.FormatBytesDecimal(sz), colSecondary, 400
+		}
+		return "Verifying…", colSecondary, 400
+	case dokar.LayerDownloading:
+		if l.BytesTotal > 0 {
+			return dokar.FormatBytesPairCompact(l.BytesDone, l.BytesTotal), colText, 500
+		}
+		return dokar.FormatBytesDecimal(l.BytesDone), colText, 500
+	default: // LayerQueued
+		if l.BytesTotal > 0 {
+			return "Queued · " + dokar.FormatBytesDecimal(l.BytesTotal), colDim, 400
+		}
+		return "Queued", colDim, 400
+	}
+}
