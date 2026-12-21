@@ -830,3 +830,589 @@ test_tcp_multi_segment_mss_and_full_teardown :: proc(t: ^testing.T) {
 	}
 	testing.expect_value(t, active_tcp, 0)
 }
+
+@(private)
+test_build_dns_query :: proc(buf: []u8, id: u16, name: string, qtype: u16, qclass: u16 = DNS_CLASS_IN, add_edns: bool = false) -> int {
+	for i in 0 ..< DNS_HDR_LEN {
+		buf[i] = 0
+	}
+	endian.put_u16(buf[0:2], .Big, id)
+	endian.put_u16(buf[2:4], .Big, 0x0100) // RD=1 standard query
+	endian.put_u16(buf[4:6], .Big, 1) // QDCOUNT=1
+	if add_edns {
+		endian.put_u16(buf[10:12], .Big, 1) // ARCOUNT=1
+	}
+	off := DNS_HDR_LEN
+	s := name
+	if len(s) > 0 && s[len(s) - 1] == '.' {
+		s = s[:len(s) - 1]
+	}
+	start := 0
+	for start <= len(s) {
+		end := start
+		for end < len(s) && s[end] != '.' {
+			end += 1
+		}
+		llen := end - start
+		if llen > 0 {
+			buf[off] = u8(llen)
+			off += 1
+			for k in 0 ..< llen {
+				buf[off] = s[start + k]
+				off += 1
+			}
+		}
+		if end >= len(s) {
+			break
+		}
+		start = end + 1
+	}
+	buf[off] = 0
+	off += 1
+	endian.put_u16(buf[off : off + 2], .Big, qtype)
+	off += 2
+	endian.put_u16(buf[off : off + 2], .Big, qclass)
+	off += 2
+	if add_edns {
+		// Minimal EDNS0 OPT RR (root=0, type=41, udp_size=4096, ext_rcode=0, rdlen=0)
+		buf[off] = 0
+		endian.put_u16(buf[off + 1 : off + 3], .Big, 41)
+		endian.put_u16(buf[off + 3 : off + 5], .Big, 4096)
+		endian.put_u32(buf[off + 5 : off + 9], .Big, 0)
+		endian.put_u16(buf[off + 9 : off + 11], .Big, 0)
+		off += 11
+	}
+	return off
+}
+
+@(test)
+test_local_dns_host_docker_and_dokar_internal :: proc(t: ^testing.T) {
+	dns_fd, dns_port, dok := test_bind_udp_loopback()
+	testing.expect(t, dok, "bind mock upstream DNS server")
+	if !dok {
+		return
+	}
+	defer posix.close(dns_fd)
+
+	s := new(Stack)
+	defer free(s)
+	stack_init(s, Stack_Config{
+		upstream_dns_ip   = {127, 0, 0, 1},
+		upstream_dns_port = dns_port,
+	})
+	defer stack_destroy(s)
+
+	testing.expect(t, is_local_host_dns_name("host.docker.internal"), "lowercase host.docker.internal")
+	testing.expect(t, is_local_host_dns_name("HOST.DOCKER.INTERNAL."), "uppercase + trailing dot")
+	testing.expect(t, is_local_host_dns_name("host.dokar.internal"), "host.dokar.internal")
+	testing.expect(t, is_local_host_dns_name("Host.Dokar.Internal."), "mixed case host.dokar.internal.")
+	testing.expect(t, !is_local_host_dns_name("sub.host.docker.internal"), "subdomain must not match")
+	testing.expect(t, !is_local_host_dns_name("example.com"), "external domain must not match")
+
+	qbuf: [256]u8
+	tx: [FRAME_BUF_SIZE]u8
+	rx: [FRAME_BUF_SIZE]u8
+
+	// 1. A queries for host.docker.internal, HOST.DOKAR.INTERNAL., and with EDNS0 OPT record
+	a_cases := [?]struct {
+		id:   u16,
+		name: string,
+		edns: bool,
+	}{
+		{0x1111, "host.docker.internal", false},
+		{0x2222, "HOST.DOKAR.INTERNAL.", false},
+		{0x3333, "Host.Docker.Internal.", true},
+	}
+	for tc, idx in a_cases {
+		qlen := test_build_dns_query(qbuf[:], tc.id, tc.name, DNS_TYPE_A, DNS_CLASS_IN, tc.edns)
+		n := build_udp_frame(tx[:], DEFAULT_GATEWAY_MAC, DEFAULT_GUEST_MAC, DEFAULT_GUEST_IP, DEFAULT_DNS_IP, u16(54000 + idx), 53, qbuf[:qlen], u16(100 + idx))
+		stack_push_tx_frame(s, tx[:n])
+
+		rx_len, got := stack_pop_rx_frame(s, rx[:])
+		testing.expect(t, got, "expected immediate synthesized DNS A reply")
+		if !got {
+			continue
+		}
+		_, epay, eok := parse_eth(rx[:rx_len])
+		ip, ipay, iok := parse_ipv4(epay)
+		udp, upay, uok := parse_udp(ip.src_ip, ip.dst_ip, ipay)
+		testing.expect(t, eok && iok && uok, "valid DNS UDP response frame")
+		testing.expect_value(t, ip.src_ip, DEFAULT_DNS_IP)
+		testing.expect_value(t, udp.src_port, u16(53))
+		testing.expect_value(t, udp.dst_port, u16(54000 + idx))
+		testing.expect(t, len(upay) >= DNS_HDR_LEN + 16, "A answer RR present")
+		if len(upay) >= DNS_HDR_LEN + 16 {
+			rid, _ := endian.get_u16(upay[0:2], .Big)
+			rflags, _ := endian.get_u16(upay[2:4], .Big)
+			rqd, _ := endian.get_u16(upay[4:6], .Big)
+			ran, _ := endian.get_u16(upay[6:8], .Big)
+			rns, _ := endian.get_u16(upay[8:10], .Big)
+			rar, _ := endian.get_u16(upay[10:12], .Big)
+			testing.expect_value(t, rid, tc.id)
+			testing.expect_value(t, rflags & 0x840F, u16(0x8400)) // QR=1, AA=1, RCODE=0 (NOERROR)
+			testing.expect_value(t, rqd, u16(1))
+			testing.expect_value(t, ran, u16(1))
+			testing.expect_value(t, rns, u16(0))
+			testing.expect_value(t, rar, u16(0))
+			ans := upay[len(upay) - 16:]
+			rtype, _ := endian.get_u16(ans[2:4], .Big)
+			rclass, _ := endian.get_u16(ans[4:6], .Big)
+			rttl, _ := endian.get_u32(ans[6:10], .Big)
+			rdlen, _ := endian.get_u16(ans[10:12], .Big)
+			testing.expect_value(t, rtype, DNS_TYPE_A)
+			testing.expect_value(t, rclass, DNS_CLASS_IN)
+			testing.expect_value(t, rttl, DNS_LOCAL_TTL)
+			testing.expect_value(t, rdlen, u16(4))
+			testing.expect_value(t, [4]u8{ans[12], ans[13], ans[14], ans[15]}, DEFAULT_GATEWAY_IP)
+		}
+	}
+
+	// 2. AAAA queries must return clean NODATA (NOERROR, ANCOUNT=0) with zero upstream traffic
+	aaaa_cases := [?]string{"host.docker.internal", "HOST.DOKAR.INTERNAL"}
+	for name, idx in aaaa_cases {
+		qlen := test_build_dns_query(qbuf[:], u16(0x4400 + idx), name, DNS_TYPE_AAAA)
+		n := build_udp_frame(tx[:], DEFAULT_GATEWAY_MAC, DEFAULT_GUEST_MAC, DEFAULT_GUEST_IP, DEFAULT_DNS_IP, u16(54100 + idx), 53, qbuf[:qlen], u16(110 + idx))
+		stack_push_tx_frame(s, tx[:n])
+
+		rx_len, got := stack_pop_rx_frame(s, rx[:])
+		testing.expect(t, got, "expected immediate NODATA reply for AAAA")
+		if got {
+			_, epay, _ := parse_eth(rx[:rx_len])
+			ip, ipay, _ := parse_ipv4(epay)
+			_, upay, uok := parse_udp(ip.src_ip, ip.dst_ip, ipay)
+			testing.expect(t, uok && len(upay) >= DNS_HDR_LEN, "valid NODATA UDP frame")
+			if len(upay) >= DNS_HDR_LEN {
+				rflags, _ := endian.get_u16(upay[2:4], .Big)
+				ran, _ := endian.get_u16(upay[6:8], .Big)
+				testing.expect_value(t, rflags & 0x840F, u16(0x8400)) // QR=1, AA=1, NOERROR
+				testing.expect_value(t, ran, u16(0))                  // NODATA
+			}
+		}
+	}
+
+	// Confirm none of the local queries leaked to upstream DNS
+	srv_buf: [256]u8
+	peer: posix.sockaddr_in
+	plen := posix.socklen_t(size_of(peer))
+	leaked := posix.recvfrom(dns_fd, &srv_buf[0], len(srv_buf), {}, (^posix.sockaddr)(&peer), &plen)
+	testing.expect(t, leaked < 0, "local host.*.internal queries must never hit upstream DNS")
+	testing.expect_value(t, s.stats.dns_local_replies, u64(5))
+
+	// 3. Non-local domain forwards cleanly to upstream DNS
+	qlen := test_build_dns_query(qbuf[:], 0x5555, "example.com", DNS_TYPE_A)
+	n := build_udp_frame(tx[:], DEFAULT_GATEWAY_MAC, DEFAULT_GUEST_MAC, DEFAULT_GUEST_IP, DEFAULT_DNS_IP, 54200, 53, qbuf[:qlen], 120)
+	stack_push_tx_frame(s, tx[:n])
+	testing.expect_value(t, stack_rx_pending(s), 0)
+
+	pfd := posix.pollfd{fd = dns_fd, events = {.IN}}
+	_ = posix.poll(&pfd, 1, 200)
+	plen = posix.socklen_t(size_of(peer))
+	rn := posix.recvfrom(dns_fd, &srv_buf[0], len(srv_buf), {}, (^posix.sockaddr)(&peer), &plen)
+	testing.expect_value(t, int(rn), qlen)
+
+	// 4. Split-DNS domain suffix selection (longest match wins, boundary respected)
+	s.upstream_dns_ip = {192, 168, 1, 1}
+	dns_cfg := parse_scutil_dns(transmute([]u8)string(
+		"DNS configuration\n" +
+		"resolver #1\n" +
+		"  nameserver[0] : 192.168.1.1\n" +
+		"  reach : 0x00000002 (Reachable)\n" +
+		"resolver #2\n" +
+		"  domain : corp.internal\n" +
+		"  nameserver[0] : 10.50.0.53\n" +
+		"  reach : 0x00000003 (Reachable,Transient Connection)\n" +
+		"resolver #3\n" +
+		"  domain : deep.corp.internal\n" +
+		"  nameserver[0] : 10.50.1.53\n" +
+		"  reach : 0x00000003 (Reachable,Transient Connection)\n",
+	))
+	s.dns_routes = dns_cfg.routes
+	s.dns_route_count = dns_cfg.route_count
+
+	q1 := test_build_dns_query(qbuf[:], 1, "api.corp.internal", DNS_TYPE_A)
+	testing.expect_value(t, dns_select_upstream_ip(s, qbuf[:q1]), [4]u8{10, 50, 0, 53})
+	q2 := test_build_dns_query(qbuf[:], 2, "svc.deep.corp.internal", DNS_TYPE_A)
+	testing.expect_value(t, dns_select_upstream_ip(s, qbuf[:q2]), [4]u8{10, 50, 1, 53})
+	q3 := test_build_dns_query(qbuf[:], 3, "evilcorp.internal", DNS_TYPE_A)
+	testing.expect_value(t, dns_select_upstream_ip(s, qbuf[:q3]), [4]u8{192, 168, 1, 1})
+	q4 := test_build_dns_query(qbuf[:], 4, "example.com", DNS_TYPE_A)
+	testing.expect_value(t, dns_select_upstream_ip(s, qbuf[:q4]), [4]u8{192, 168, 1, 1})
+}
+
+@(test)
+test_gateway_ip_nat_translation_tcp_and_udp :: proc(t: ^testing.T) {
+	udp_fd, udp_port, uok := test_bind_udp_loopback()
+	testing.expect(t, uok, "bind host loopback UDP server")
+	if !uok {
+		return
+	}
+	defer posix.close(udp_fd)
+
+	tcp_fd, tcp_port, tok := test_bind_tcp_loopback()
+	testing.expect(t, tok, "bind host loopback TCP server")
+	if !tok {
+		return
+	}
+	defer posix.close(tcp_fd)
+
+	s := new(Stack)
+	defer free(s)
+	stack_init(s, Stack_Config{upstream_dns_ip = {127, 0, 0, 1}, upstream_dns_port = 53})
+	defer stack_destroy(s)
+
+	tx: [FRAME_BUF_SIZE]u8
+	rx: [FRAME_BUF_SIZE]u8
+
+	// 1. UDP addressed to 10.0.2.2 -> translated to host 127.0.0.1, reply rewrites src_ip back to 10.0.2.2
+	umsg := "hello-gateway-udp-10.0.2.2"
+	n := build_udp_frame(tx[:], DEFAULT_GATEWAY_MAC, DEFAULT_GUEST_MAC, DEFAULT_GUEST_IP, DEFAULT_GATEWAY_IP, 41001, udp_port, transmute([]u8)umsg, 200)
+	stack_push_tx_frame(s, tx[:n])
+
+	srv_buf: [256]u8
+	peer: posix.sockaddr_in
+	plen := posix.socklen_t(size_of(peer))
+	pfd := posix.pollfd{fd = udp_fd, events = {.IN}}
+	_ = posix.poll(&pfd, 1, 200)
+	rn := posix.recvfrom(udp_fd, &srv_buf[0], len(srv_buf), {}, (^posix.sockaddr)(&peer), &plen)
+	testing.expect_value(t, int(rn), len(umsg))
+	if rn > 0 {
+		testing.expect_value(t, string(srv_buf[:rn]), umsg)
+		_ = posix.sendto(udp_fd, &srv_buf[0], c.size_t(rn), {}, (^posix.sockaddr)(&peer), plen)
+	}
+
+	_ = stack_poll(s, 200)
+	rx_len, got := stack_pop_rx_frame(s, rx[:])
+	testing.expect(t, got, "expected UDP reply from 10.0.2.2")
+	if got {
+		_, epay, _ := parse_eth(rx[:rx_len])
+		ip, ipay, _ := parse_ipv4(epay)
+		udp, upay, parse_ok := parse_udp(ip.src_ip, ip.dst_ip, ipay)
+		testing.expect(t, parse_ok, "valid UDP reply checksum")
+		testing.expect_value(t, ip.src_ip, DEFAULT_GATEWAY_IP)
+		testing.expect_value(t, udp.src_port, udp_port)
+		testing.expect_value(t, udp.dst_port, u16(41001))
+		testing.expect_value(t, string(upay), umsg)
+	}
+
+	// 2. TCP addressed to 10.0.2.2 -> translated to host 127.0.0.1, replies arrive from 10.0.2.2
+	guest_port := u16(47001)
+	guest_seq := u32(0x5000_0000)
+	n = build_tcp_frame(tx[:], DEFAULT_GATEWAY_MAC, DEFAULT_GUEST_MAC, DEFAULT_GUEST_IP, DEFAULT_GATEWAY_IP, guest_port, tcp_port, guest_seq, 0, TCP_SYN, 32768, TCP_MSS, nil, 201)
+	stack_push_tx_frame(s, tx[:n])
+	guest_seq += 1
+
+	conn_fd := posix.FD(-1)
+	defer if conn_fd >= 0 { posix.close(conn_fd) }
+	srv_seq: u32 = 0
+	got_synack := false
+	for _ in 0 ..< 20 {
+		if conn_fd < 0 {
+			cpeer: posix.sockaddr_in
+			cplen := posix.socklen_t(size_of(cpeer))
+			cfd := posix.accept(tcp_fd, (^posix.sockaddr)(&cpeer), &cplen)
+			if cfd >= 0 {
+				conn_fd = cfd
+				test_set_nonblock(conn_fd)
+			}
+		}
+		_ = stack_poll(s, 20)
+		for {
+			rl, has := stack_pop_rx_frame(s, rx[:])
+			if !has {
+				break
+			}
+			_, epay, _ := parse_eth(rx[:rl])
+			ip, ipay, _ := parse_ipv4(epay)
+			tcp, _, p_ok := parse_tcp(ip.src_ip, ip.dst_ip, ipay)
+			if p_ok && (tcp.flags & (TCP_SYN | TCP_ACK)) == (TCP_SYN | TCP_ACK) {
+				testing.expect_value(t, ip.src_ip, DEFAULT_GATEWAY_IP)
+				srv_seq = tcp.seq + 1
+				got_synack = true
+			}
+		}
+		if got_synack && conn_fd >= 0 {
+			break
+		}
+	}
+	testing.expect(t, got_synack && conn_fd >= 0, "TCP to 10.0.2.2 must connect to host 127.0.0.1")
+	if !got_synack || conn_fd < 0 {
+		return
+	}
+
+	tmsg := "hello-gateway-tcp-10.0.2.2"
+	n = build_tcp_frame(tx[:], DEFAULT_GATEWAY_MAC, DEFAULT_GUEST_MAC, DEFAULT_GUEST_IP, DEFAULT_GATEWAY_IP, guest_port, tcp_port, guest_seq, srv_seq, TCP_PSH | TCP_ACK, 32768, 0, transmute([]u8)tmsg, 202)
+	stack_push_tx_frame(s, tx[:n])
+	guest_seq += u32(len(tmsg))
+
+	pfd = posix.pollfd{fd = conn_fd, events = {.IN}}
+	_ = posix.poll(&pfd, 1, 200)
+	rn = posix.recv(conn_fd, &srv_buf[0], len(srv_buf), {})
+	testing.expect_value(t, int(rn), len(tmsg))
+	if rn > 0 {
+		testing.expect_value(t, string(srv_buf[:rn]), tmsg)
+		_ = posix.send(conn_fd, &srv_buf[0], c.size_t(rn), {.NOSIGNAL})
+	}
+
+	echoed: [128]u8
+	echoed_len := 0
+	for _ in 0 ..< 20 {
+		_ = stack_poll(s, 20)
+		for {
+			rl, has := stack_pop_rx_frame(s, rx[:])
+			if !has {
+				break
+			}
+			_, epay, _ := parse_eth(rx[:rl])
+			ip, ipay, _ := parse_ipv4(epay)
+			tcp, tpay, p_ok := parse_tcp(ip.src_ip, ip.dst_ip, ipay)
+			if p_ok && len(tpay) > 0 {
+				testing.expect_value(t, ip.src_ip, DEFAULT_GATEWAY_IP)
+				copy(echoed[echoed_len:], tpay)
+				echoed_len += len(tpay)
+				srv_seq += u32(len(tpay))
+			}
+		}
+		if echoed_len >= len(tmsg) {
+			break
+		}
+	}
+	testing.expect_value(t, string(echoed[:echoed_len]), tmsg)
+}
+
+@(test)
+test_scutil_dns_parser_and_fallbacks :: proc(t: ^testing.T) {
+	// 1. Realistic macOS VPN + scoped IPv6/IPv4 + mdns + duplicate entries
+	sample_vpn :=
+		"DNS configuration\n" +
+		"\n" +
+		"resolver #1\n" +
+		"  nameserver[0] : 10.10.240.1\n" +
+		"  if_index : 23 (utun4)\n" +
+		"  flags    : Supplemental, Request A records\n" +
+		"  reach    : 0x00000003 (Reachable,Transient Connection)\n" +
+		"  order    : 101400\n" +
+		"\n" +
+		"resolver #2\n" +
+		"  nameserver[0] : 10.10.240.1\n" +
+		"  nameserver[1] : 10.10.240.2\n" +
+		"  if_index : 23 (utun4)\n" +
+		"  flags    : Request A records\n" +
+		"  reach    : 0x00000003 (Reachable,Transient Connection)\n" +
+		"  order    : 200000\n" +
+		"\n" +
+		"resolver #3\n" +
+		"  domain   : local\n" +
+		"  options  : mdns\n" +
+		"  nameserver[0] : 224.0.0.251\n" +
+		"  reach    : 0x00000002 (Reachable)\n" +
+		"\n" +
+		"resolver #4\n" +
+		"  nameserver[0] : 198.51.100.9\n" +
+		"  reach    : 0x00000000 (Not Reachable)\n" +
+		"\n" +
+		"DNS configuration (for scoped queries)\n" +
+		"\n" +
+		"resolver #1\n" +
+		"  search domain[0] : home.arpa\n" +
+		"  nameserver[0] : 2400:4050:9820:db00:a10:86ff:fe2a:7108\n" +
+		"  nameserver[1] : 192.168.10.1\n" +
+		"  if_index : 14 (en0)\n" +
+		"  flags    : Scoped, Request A records, Request AAAA records\n" +
+		"  reach    : 0x00020002 (Reachable,Directly Reachable Address)\n" +
+		"\n" +
+		"resolver #2\n" +
+		"  nameserver[0] : 10.10.240.1\n" +
+		"  if_index : 23 (utun4)\n" +
+		"  flags    : Scoped, Request A records\n" +
+		"  reach    : 0x00000003 (Reachable,Transient Connection)\n"
+
+	cfg := parse_scutil_dns(transmute([]u8)sample_vpn)
+	testing.expect_value(t, cfg.server_count, 3)
+	testing.expect_value(t, cfg.servers[0], [4]u8{10, 10, 240, 1})
+	testing.expect_value(t, cfg.servers[1], [4]u8{10, 10, 240, 2})
+	testing.expect_value(t, cfg.servers[2], [4]u8{192, 168, 10, 1})
+	testing.expect_value(t, cfg.route_count, 0)
+
+	// 2. Tailscale MagicDNS + corporate split-DNS
+	sample_split :=
+		"DNS configuration\n" +
+		"resolver #1\n" +
+		"  search domain[0] : tail1234.ts.net\n" +
+		"  nameserver[0] : fe80::1%en0\n" +
+		"  nameserver[1] : 192.168.1.1\n" +
+		"  reach : 0x00020002 (Reachable)\n" +
+		"resolver #2\n" +
+		"  domain : Tail1234.TS.NET.\n" +
+		"  nameserver[0] : 100.100.100.100\n" +
+		"  flags : Supplemental, Request A records\n" +
+		"  reach : 0x00000002 (Reachable)\n" +
+		"resolver #3\n" +
+		"  domain : corp.internal\n" +
+		"  nameserver[0] : 10.50.0.53\n" +
+		"  flags : Supplemental, Request A records\n" +
+		"  reach : 0x00000003 (Reachable,Transient Connection)\n"
+
+	cfg_split := parse_scutil_dns(transmute([]u8)sample_split)
+	testing.expect_value(t, cfg_split.server_count, 1)
+	testing.expect_value(t, cfg_split.servers[0], [4]u8{192, 168, 1, 1})
+	testing.expect_value(t, cfg_split.route_count, 2)
+	if cfg_split.route_count == 2 {
+		testing.expect_value(t, string(cfg_split.routes[0].domain[:cfg_split.routes[0].domain_len]), "tail1234.ts.net")
+		testing.expect_value(t, cfg_split.routes[0].dns_ip, [4]u8{100, 100, 100, 100})
+		testing.expect_value(t, string(cfg_split.routes[1].domain[:cfg_split.routes[1].domain_len]), "corp.internal")
+		testing.expect_value(t, cfg_split.routes[1].dns_ip, [4]u8{10, 50, 0, 53})
+	}
+
+	// 3. Global IPv6-only falls through to scoped IPv4 resolver cleanly
+	sample_v6_primary :=
+		"DNS configuration\n" +
+		"resolver #1\n" +
+		"  nameserver[0] : 2001:4860:4860::8888\n" +
+		"  reach : 0x00000002 (Reachable)\n" +
+		"DNS configuration (for scoped queries)\n" +
+		"resolver #1\n" +
+		"  nameserver[0] : 192.168.50.1\n" +
+		"  flags : Scoped\n" +
+		"  reach : 0x00020002 (Reachable)\n"
+	cfg_v6 := parse_scutil_dns(transmute([]u8)sample_v6_primary)
+	testing.expect_value(t, cfg_v6.server_count, 1)
+	testing.expect_value(t, cfg_v6.servers[0], [4]u8{192, 168, 50, 1})
+
+	// 4. Empty & malformed inputs yield 0 servers (caller falls back to /etc/resolv.conf / 1.1.1.1)
+	cfg_empty := parse_scutil_dns(nil)
+	testing.expect_value(t, cfg_empty.server_count, 0)
+	testing.expect_value(t, cfg_empty.route_count, 0)
+
+	cfg_bad := parse_scutil_dns(transmute([]u8)string(
+		"garbage line\n" +
+		"resolver #1\n" +
+		"  nameserver[0] : 999.1.2.3\n" +
+		"  nameserver[1] : 0.0.0.0\n" +
+		"  nameserver[2] : not-an-ip\n" +
+		"  nameserver[3] : ::1\n",
+	))
+	testing.expect_value(t, cfg_bad.server_count, 0)
+
+	// 5. resolv.conf fallback parser handles IPv6, comments, deduplication, and 0.0.0.0
+	rc_cfg: DNS_Upstream_Config
+	rc_text :=
+		"# generated resolv.conf\n" +
+		"nameserver ::1\n" +
+		"nameserver 0.0.0.0\n" +
+		"nameserver 9.9.9.9\n" +
+		"nameserver 9.9.9.9\n" +
+		"  nameserver\t8.8.4.4 # secondary\n"
+	parse_resolv_conf(transmute([]u8)rc_text, &rc_cfg)
+	testing.expect_value(t, rc_cfg.server_count, 2)
+	testing.expect_value(t, rc_cfg.servers[0], [4]u8{9, 9, 9, 9})
+	testing.expect_value(t, rc_cfg.servers[1], [4]u8{8, 8, 4, 4})
+
+	// 6. Live detection on host always yields >= 1 valid non-zero IPv4 resolver with zero leaks
+	live_cfg := detect_upstream_dns_config()
+	testing.expect(t, live_cfg.server_count >= 1, "host DNS detection must yield at least one IPv4 resolver")
+	testing.expect(t, live_cfg.servers[0] != {0, 0, 0, 0}, "primary DNS must be non-zero")
+}
+
+@(test)
+test_udp_inbound_port_forward_round_trip :: proc(t: ^testing.T) {
+	s := new(Stack)
+	defer free(s)
+	stack_init(s, Stack_Config{upstream_dns_ip = {127, 0, 0, 1}, upstream_dns_port = 53})
+	defer stack_destroy(s)
+
+	bound_port, pf_ok := stack_add_port_forward(s, 0, 5353, {127, 0, 0, 1}, .UDP)
+	testing.expect(t, pf_ok && bound_port > 0, "ephemeral UDP port forward must bind and return OS port")
+	if !pf_ok {
+		return
+	}
+
+	// Verify 0.0.0.0 binding succeeds for both TCP and UDP port forwards as well
+	any_tcp, tcp_ok := stack_add_port_forward(s, 0, 8081, {0, 0, 0, 0}, .TCP)
+	testing.expect(t, tcp_ok && any_tcp > 0, "0.0.0.0 ephemeral TCP port forward must bind")
+	any_udp, udp_ok := stack_add_port_forward(s, 0, 5354, {0, 0, 0, 0}, .UDP)
+	testing.expect(t, udp_ok && any_udp > 0, "0.0.0.0 ephemeral UDP port forward must bind")
+
+	// Two distinct host UDP clients send datagrams to 127.0.0.1:bound_port
+	cli1, _, ok1 := test_bind_udp_loopback()
+	cli2, _, ok2 := test_bind_udp_loopback()
+	testing.expect(t, ok1 && ok2, "bind two host UDP clients")
+	if !ok1 || !ok2 {
+		if ok1 { posix.close(cli1) }
+		if ok2 { posix.close(cli2) }
+		return
+	}
+	defer posix.close(cli1)
+	defer posix.close(cli2)
+
+	dst_sa := test_loopback_sockaddr(bound_port)
+	m1 := "udp-pf-client-1"
+	m2 := "udp-pf-client-2"
+	_ = posix.sendto(cli1, raw_data(transmute([]u8)m1), c.size_t(len(m1)), {}, (^posix.sockaddr)(&dst_sa), size_of(dst_sa))
+	_ = posix.sendto(cli2, raw_data(transmute([]u8)m2), c.size_t(len(m2)), {}, (^posix.sockaddr)(&dst_sa), size_of(dst_sa))
+
+	tx: [FRAME_BUF_SIZE]u8
+	rx: [FRAME_BUF_SIZE]u8
+	virt_port_1: u16 = 0
+	virt_port_2: u16 = 0
+	for _ in 0 ..< 20 {
+		_ = stack_poll(s, 20)
+		for {
+			rl, has := stack_pop_rx_frame(s, rx[:])
+			if !has {
+				break
+			}
+			_, epay, eok := parse_eth(rx[:rl])
+			ip, ipay, iok := parse_ipv4(epay)
+			udp, upay, uok := parse_udp(ip.src_ip, ip.dst_ip, ipay)
+			if eok && iok && uok && udp.dst_port == 5353 {
+				testing.expect_value(t, ip.dst_ip, DEFAULT_GUEST_IP)
+				testing.expect_value(t, ip.src_ip, DEFAULT_GATEWAY_IP)
+				if string(upay) == m1 {
+					virt_port_1 = udp.src_port
+				} else if string(upay) == m2 {
+					virt_port_2 = udp.src_port
+				}
+			}
+		}
+		if virt_port_1 != 0 && virt_port_2 != 0 {
+			break
+		}
+	}
+	testing.expect(t, virt_port_1 != 0 && virt_port_2 != 0, "guest must receive both UDP datagrams")
+	testing.expect(t, virt_port_1 != virt_port_2, "distinct host clients must get distinct virtual reply ports")
+	if virt_port_1 == 0 || virt_port_2 == 0 {
+		return
+	}
+
+	// Guest replies to each peer via 10.0.2.2:<virt_port> from port 5353
+	r1 := "reply-for-client-1"
+	r2 := "reply-for-client-2"
+	n := build_udp_frame(tx[:], DEFAULT_GATEWAY_MAC, DEFAULT_GUEST_MAC, DEFAULT_GUEST_IP, DEFAULT_GATEWAY_IP, 5353, virt_port_1, transmute([]u8)r1, 210)
+	stack_push_tx_frame(s, tx[:n])
+	n = build_udp_frame(tx[:], DEFAULT_GATEWAY_MAC, DEFAULT_GUEST_MAC, DEFAULT_GUEST_IP, DEFAULT_GATEWAY_IP, 5353, virt_port_2, transmute([]u8)r2, 211)
+	stack_push_tx_frame(s, tx[:n])
+
+	buf1: [128]u8
+	peer1: posix.sockaddr_in
+	plen1 := posix.socklen_t(size_of(peer1))
+	pfd1 := posix.pollfd{fd = cli1, events = {.IN}}
+	_ = posix.poll(&pfd1, 1, 200)
+	rn1 := posix.recvfrom(cli1, &buf1[0], len(buf1), {}, (^posix.sockaddr)(&peer1), &plen1)
+	testing.expect_value(t, int(rn1), len(r1))
+	if rn1 > 0 {
+		testing.expect_value(t, string(buf1[:rn1]), r1)
+		testing.expect_value(t, u16(peer1.sin_port), bound_port)
+	}
+
+	buf2: [128]u8
+	peer2: posix.sockaddr_in
+	plen2 := posix.socklen_t(size_of(peer2))
+	pfd2 := posix.pollfd{fd = cli2, events = {.IN}}
+	_ = posix.poll(&pfd2, 1, 200)
+	rn2 := posix.recvfrom(cli2, &buf2[0], len(buf2), {}, (^posix.sockaddr)(&peer2), &plen2)
+	testing.expect_value(t, int(rn2), len(r2))
+	if rn2 > 0 {
+		testing.expect_value(t, string(buf2[:rn2]), r2)
+		testing.expect_value(t, u16(peer2.sin_port), bound_port)
+	}
+}

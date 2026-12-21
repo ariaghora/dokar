@@ -811,3 +811,56 @@ test_container_state_mounts_roundtrip_and_inspect_json :: proc(t: ^testing.T) {
 		}
 	}
 }
+
+@(test)
+test_update_container_ports_and_format :: proc(t: ^testing.T) {
+	root := fmt.aprintf("/tmp/dokar_ports_state_test_%d_%d", os.get_pid(), time.tick_now()._nsec)
+	defer {
+		_ = os.remove_all(root)
+		delete(root)
+	}
+	env := Env_Paths{dokar_home = root}
+	cdir := resolve_containers_dir(env)
+	defer delete(cdir)
+
+	initial_pfs := []vmm.Port_Forward{
+		{bind_ip = {127, 0, 0, 1}, has_bind_ip = true, host_port = 0, guest_port = 80, proto = .TCP},
+		{bind_ip = {0, 0, 0, 0}, has_bind_ip = true, host_port = 5353, guest_port = 5353, proto = .UDP},
+	}
+	init_strs := format_port_forwards_for_state(initial_pfs)
+	defer {
+		for s in init_strs do delete(s)
+		delete(init_strs)
+	}
+	testing.expect_value(t, len(init_strs), 2)
+	testing.expect_value(t, init_strs[0], "127.0.0.1:0->80/tcp")
+	testing.expect_value(t, init_strs[1], "0.0.0.0:5353->5353/udp")
+
+	handle, reg_err, reg_msg := register_container_state(
+		cdir, "port-box", i32(posix.getpid()), "alpine:latest", "httpd", 128,
+		init_strs, "user", false, true, false,
+	)
+	defer delete(reg_msg)
+	testing.expect_value(t, reg_err, Container_Register_Error.None)
+	defer unregister_container_state(&handle)
+
+	bound_pfs := []vmm.Port_Forward{
+		{bind_ip = {127, 0, 0, 1}, has_bind_ip = true, host_port = 54321, guest_port = 80, proto = .TCP},
+		{bind_ip = {0, 0, 0, 0}, has_bind_ip = true, host_port = 5353, guest_port = 5353, proto = .UDP},
+	}
+	bound_strs := format_port_forwards_for_state(bound_pfs)
+	defer {
+		for s in bound_strs do delete(s)
+		delete(bound_strs)
+	}
+	testing.expect(t, update_container_ports(cdir, handle.id, bound_strs), "update_container_ports must succeed")
+
+	loaded, lok := load_container_record(handle.state_path)
+	testing.expect(t, lok, "load updated container state")
+	defer destroy_container_record(&loaded)
+	testing.expect_value(t, len(loaded.ports), 2)
+	if len(loaded.ports) == 2 {
+		testing.expect_value(t, loaded.ports[0], "127.0.0.1:54321->80/tcp")
+		testing.expect_value(t, loaded.ports[1], "0.0.0.0:5353->5353/udp")
+	}
+}

@@ -3,6 +3,8 @@ package dokar
 import "core:strings"
 import "core:testing"
 
+import "vmm"
+
 @(private)
 exists_none :: proc(path: string) -> bool {
 	return false
@@ -430,22 +432,39 @@ test_parse_run_args_network_and_publish_flags :: proc(t: ^testing.T) {
 		"--publish", "127.0.0.1:9090:8080",
 		"-p=10080:80/tcp",
 		"--publish=localhost:11080:3000",
+		"-p", "80",
+		"-p", "0:8080",
+		"-p", "0.0.0.0:5353:5353/udp",
+		"-p", "53/udp",
 		"--network", "user",
 		"alpine", "sh",
 	}, mock_lookup_env)
 	defer destroy_run_cli_options(&o_pf)
 	testing.expect(t, ok_pf, "publish and network=user flags must parse")
 	testing.expect_value(t, o_pf.enable_net, true)
-	testing.expect_value(t, len(o_pf.port_forwards), 4)
-	if len(o_pf.port_forwards) == 4 {
+	testing.expect_value(t, len(o_pf.port_forwards), 8)
+	if len(o_pf.port_forwards) == 8 {
 		testing.expect_value(t, o_pf.port_forwards[0].host_port, u16(8080))
 		testing.expect_value(t, o_pf.port_forwards[0].guest_port, u16(80))
+		testing.expect_value(t, o_pf.port_forwards[0].proto, vmm.Port_Proto.TCP)
+		testing.expect_value(t, vmm.port_forward_bind_ip(o_pf.port_forwards[0]), [4]u8{127, 0, 0, 1})
 		testing.expect_value(t, o_pf.port_forwards[1].host_port, u16(9090))
 		testing.expect_value(t, o_pf.port_forwards[1].guest_port, u16(8080))
 		testing.expect_value(t, o_pf.port_forwards[2].host_port, u16(10080))
 		testing.expect_value(t, o_pf.port_forwards[2].guest_port, u16(80))
 		testing.expect_value(t, o_pf.port_forwards[3].host_port, u16(11080))
 		testing.expect_value(t, o_pf.port_forwards[3].guest_port, u16(3000))
+		testing.expect_value(t, o_pf.port_forwards[4].host_port, u16(0))
+		testing.expect_value(t, o_pf.port_forwards[4].guest_port, u16(80))
+		testing.expect_value(t, o_pf.port_forwards[5].host_port, u16(0))
+		testing.expect_value(t, o_pf.port_forwards[5].guest_port, u16(8080))
+		testing.expect_value(t, vmm.port_forward_bind_ip(o_pf.port_forwards[6]), [4]u8{0, 0, 0, 0})
+		testing.expect_value(t, o_pf.port_forwards[6].host_port, u16(5353))
+		testing.expect_value(t, o_pf.port_forwards[6].guest_port, u16(5353))
+		testing.expect_value(t, o_pf.port_forwards[6].proto, vmm.Port_Proto.UDP)
+		testing.expect_value(t, o_pf.port_forwards[7].host_port, u16(0))
+		testing.expect_value(t, o_pf.port_forwards[7].guest_port, u16(53))
+		testing.expect_value(t, o_pf.port_forwards[7].proto, vmm.Port_Proto.UDP)
 	}
 
 	// --network=bridge, --net=default, --network=none, --net none.
@@ -470,18 +489,87 @@ test_parse_run_args_network_and_publish_flags :: proc(t: ^testing.T) {
 		{"--network", "host", "alpine", "true"},
 		{"--network"},
 		{"-p"},
-		{"-p", "8080", "alpine", "true"},
-		{"-p", "0:80", "alpine", "true"},
+		{"-p", "0", "alpine", "true"},
 		{"-p", "8080:0", "alpine", "true"},
 		{"-p", "70000:80", "alpine", "true"},
 		{"-p", "abc:80", "alpine", "true"},
-		{"-p", "8080:80/udp", "alpine", "true"},
-		{"-p", "10.0.0.1:8080:80", "alpine", "true"},
+		{"-p", "8080:80/sctp", "alpine", "true"},
+		{"-p", "999.0.0.1:8080:80", "alpine", "true"},
+		{"-p", "notanip:8080:80", "alpine", "true"},
 		{"-p", "1:2:3:4", "alpine", "true"},
 	}
 	for bad in bad_cases {
 		bo, bok := parse_run_args_with_env(bad, mock_lookup_env)
 		defer destroy_run_cli_options(&bo)
 		testing.expect(t, !bok, "invalid network/publish spec must fail")
+	}
+}
+
+@(test)
+test_parse_port_forward_specs :: proc(t: ^testing.T) {
+	Valid_Case :: struct {
+		spec:       string,
+		bind_ip:    [4]u8,
+		host_port:  u16,
+		guest_port: u16,
+		proto:      vmm.Port_Proto,
+	}
+	valid := [?]Valid_Case{
+		{"80", {127, 0, 0, 1}, 0, 80, .TCP},
+		{"80/tcp", {127, 0, 0, 1}, 0, 80, .TCP},
+		{"80/udp", {127, 0, 0, 1}, 0, 80, .UDP},
+		{"0:80", {127, 0, 0, 1}, 0, 80, .TCP},
+		{":80", {127, 0, 0, 1}, 0, 80, .TCP},
+		{"8080:80", {127, 0, 0, 1}, 8080, 80, .TCP},
+		{"5353:5353/udp", {127, 0, 0, 1}, 5353, 5353, .UDP},
+		{"127.0.0.1:8080:80", {127, 0, 0, 1}, 8080, 80, .TCP},
+		{"localhost:8080:80", {127, 0, 0, 1}, 8080, 80, .TCP},
+		{"0.0.0.0:8080:80", {0, 0, 0, 0}, 8080, 80, .TCP},
+		{"0.0.0.0:0:80", {0, 0, 0, 0}, 0, 80, .TCP},
+		{"0.0.0.0::80/udp", {0, 0, 0, 0}, 0, 80, .UDP},
+		{"127.0.0.1:5353:5353/udp", {127, 0, 0, 1}, 5353, 5353, .UDP},
+		{"192.168.1.25:8443:443/tcp", {192, 168, 1, 25}, 8443, 443, .TCP},
+	}
+	for tc in valid {
+		pf, ok := parse_port_forward(tc.spec)
+		testing.expectf(t, ok, "spec '%s' must parse", tc.spec)
+		if ok {
+			testing.expect_value(t, vmm.port_forward_bind_ip(pf), tc.bind_ip)
+			testing.expect_value(t, pf.host_port, tc.host_port)
+			testing.expect_value(t, pf.guest_port, tc.guest_port)
+			testing.expect_value(t, pf.proto, tc.proto)
+		}
+	}
+
+	invalid := [?]string{
+		"",
+		"0",
+		"0/tcp",
+		"0/udp",
+		"0:0",
+		"8080:0",
+		"8080:",
+		":",
+		":8080:80",
+		"127.0.0.1:8080:0",
+		"127.0.0.1:8080:",
+		"70000:80",
+		"80:70000",
+		"abc:80",
+		"80:abc",
+		"+80:80",
+		"-1:80",
+		"8080:80/",
+		"8080:80/sctp",
+		"8080:80/tcp/udp",
+		"999.0.0.1:8080:80",
+		"1.2.3:8080:80",
+		"1.2.3.4.5:8080:80",
+		"notanip:8080:80",
+		"1:2:3:4",
+	}
+	for spec in invalid {
+		_, ok := parse_port_forward(spec)
+		testing.expectf(t, !ok, "invalid spec '%s' must be rejected", spec)
 	}
 }
