@@ -567,7 +567,7 @@ func (a *App) restartContainer(rec dokar.ContainerRecord) {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
-		newID, err := a.client.Restart(ctx, rec)
+		err := a.client.Restart(ctx, rec.ID)
 		snap := a.readSnapshot()
 		a.dispatch(func() {
 			a.busyAction = ""
@@ -575,22 +575,24 @@ func (a *App) restartContainer(rec dokar.ContainerRecord) {
 				a.errorBanner = err.Error()
 			}
 			a.applySnapshot(snap)
-			if newID != "" {
-				a.selectContainer(newID)
-				a.containerTab = TabLogs
+			if err == nil {
+				a.selectContainer(rec.ID)
+				if a.tailer != nil {
+					_, _ = a.tailer.Poll()
+				}
 			}
 			a.invalidateAll()
 		})
 	}()
 }
 
-func (a *App) rerunContainer(rec dokar.ContainerRecord) {
+func (a *App) startContainer(rec dokar.ContainerRecord) {
 	a.busyAction = "Starting…"
 	a.errorBanner = ""
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
-		newID, err := a.client.Rerun(ctx, rec)
+		err := a.client.Start(ctx, rec.ID)
 		snap := a.readSnapshot()
 		a.dispatch(func() {
 			a.busyAction = ""
@@ -598,9 +600,11 @@ func (a *App) rerunContainer(rec dokar.ContainerRecord) {
 				a.errorBanner = err.Error()
 			}
 			a.applySnapshot(snap)
-			if newID != "" {
-				a.selectContainer(newID)
-				a.containerTab = TabLogs
+			if err == nil {
+				a.selectContainer(rec.ID)
+				if a.tailer != nil {
+					_, _ = a.tailer.Poll()
+				}
 			}
 			a.invalidateAll()
 		})

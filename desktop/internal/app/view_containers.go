@@ -312,8 +312,8 @@ func (a *App) viewContainerInspectorIsland(c *ui.Context) {
 								a.removeContainer(*rec)
 							}
 						} else {
-							if iconChipButton(c.Key("act-rerun"), iconPlay, "Re-run").Disabled(a.busyAction != "").Clicked() {
-								a.rerunContainer(*rec)
+							if iconChipButton(c.Key("act-start"), iconPlay, "Start").Tooltip("Start container in place").Disabled(a.busyAction != "").Clicked() {
+								a.startContainer(*rec)
 							}
 							if iconButton(c.Key("act-remove"), iconTrash, 16, colMuted, "Remove").Disabled(a.busyAction != "").Clicked() {
 								a.removeContainer(*rec)
@@ -546,7 +546,7 @@ func (a *App) viewContainerLogs(c *ui.Context, rec dokar.ContainerRecord) {
 	if !rec.Detached && rec.LogPath == "" {
 		ui.Column(c).Grow(1).Center().Background(colTerminal).Padding(32).Gap(6).Children(func() {
 			ui.Text(c, "No log file for foreground container").FontSize(13.5).FontWeight(500).TextColor(colSecondary)
-			ui.Text(c, "Only detached containers (dokar run -d) record logs to disk.").FontSize(12).TextColor(colMuted)
+			ui.Text(c, "Only detached containers (dokar run -d, dokar start, dokar restart) record logs to disk.").FontSize(12).TextColor(colMuted)
 		})
 		return
 	}
@@ -670,9 +670,9 @@ func (a *App) viewContainerTerminal(c *ui.Context, rec dokar.ContainerRecord) {
 	if !rec.IsRunning() {
 		ui.Column(c).Grow(1).Center().Background(colTerminal).Padding(32).Gap(10).Children(func() {
 			ui.Text(c, "Container is not running").FontSize(13.5).FontWeight(500).TextColor(colSecondary)
-			ui.Text(c, "Re-run the container to attach an interactive shell.").FontSize(12).TextColor(colMuted)
-			if iconChipButton(c, iconPlay, "Re-run").Clicked() {
-				a.rerunContainer(rec)
+			ui.Text(c, "Start the container to attach an interactive shell.").FontSize(12).TextColor(colMuted)
+			if iconChipButton(c, iconPlay, "Start").Tooltip("Start container in place").Disabled(a.busyAction != "").Clicked() {
+				a.startContainer(rec)
 			}
 		})
 		return

@@ -1,0 +1,583 @@
+package dokar
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestResolveDataDirPrecedence(t *testing.T) {
+	if got := ResolveDataDir(EnvPaths{DokarHome: "/custom/dokar/", XDGDataHome: "/xdg", Home: "/Users/a"}); got != "/custom/dokar" {
+		t.Fatalf("DOKAR_HOME precedence failed: got %q", got)
+	}
+	if got := ResolveDataDir(EnvPaths{XDGDataHome: "/xdg/", Home: "/Users/a"}); got != "/xdg/dokar" {
+		t.Fatalf("XDG_DATA_HOME precedence failed: got %q", got)
+	}
+	if got := ResolveDataDir(EnvPaths{Home: "/Users/a/"}); got != "/Users/a/.local/share/dokar" {
+		t.Fatalf("HOME fallback failed: got %q", got)
+	}
+}
+
+func TestListContainersParsingSortingAndLiveness(t *testing.T) {
+	dir := t.TempDir()
+
+	writeJSON := func(name, content string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	writeJSON("aaa111222333.json", `{
+  "id": "aaa111222333",
+  "name": "web",
+  "pid": 1001,
+  "image": "alpine:3.21",
+  "command": "httpd -f -p 80",
+  "created_unix": 1700000100,
+  "finished_unix": 0,
+  "mem_mib": 256,
+  "vcpus": 2,
+  "ports": ["127.0.0.1:8080->80/tcp"],
+  "mounts": [{"source": "/Users/dev/site", "destination": "/var/www", "read_only": true}],
+  "network_mode": "user",
+  "read_only": false,
+  "ephemeral": true,
+  "detached": true,
+  "auto_rm": false,
+  "status": "running",
+  "exit_code": 0,
+  "log_path": "/tmp/aaa.log",
+  "exec_sock_path": "/tmp/aaa.sock"
+}`)
+
+	writeJSON("bbb111222333.json", `{
+  "id": "bbb111222333",
+  "name": "api",
+  "pid": 1002,
+  "image": "nginx:alpine",
+  "command": "",
+  "created_unix": 1700000200,
+  "finished_unix": 0,
+  "mem_mib": 128,
+  "vcpus": 1,
+  "ports": [],
+  "mounts": [],
+  "network_mode": "user",
+  "read_only": true,
+  "ephemeral": false,
+  "detached": true,
+  "auto_rm": false,
+  "status": "running",
+  "exit_code": 0,
+  "log_path": "/tmp/bbb.log",
+  "exec_sock_path": "/tmp/bbb.sock"
+}`)
+
+	writeJSON("ccc111222333.json", `{
+  "id": "ccc111222333",
+  "name": "crashed",
+  "pid": 9999,
+  "image": "alpine",
+  "status": "running",
+  "created_unix": 1700000300
+}`)
+
+	writeJSON("ddd111222333.json", `{
+  "id": "ddd111222333",
+  "name": "job",
+  "pid": 0,
+  "image": "busybox:1.37",
+  "command": "false",
+  "created_unix": 1700000500,
+  "finished_unix": 1700000502,
+  "mem_mib": 128,
+  "vcpus": 1,
+  "status": "exited",
+  "exit_code": 1,
+  "detached": true
+}`)
+
+	writeJSON(".tmp-eee.json", `{"id":"eee"}`)
+
+	alive := func(pid int) bool { return pid == 1001 || pid == 1002 }
+	recs, err := ListContainersWith(dir, alive)
+	if err != nil {
+		t.Fatalf("ListContainersWith: %v", err)
+	}
+	if len(recs) != 3 {
+		t.Fatalf("expected 3 containers, got %d: %+v", len(recs), recs)
+	}
+	if recs[0].Name != "api" || recs[1].Name != "web" || recs[2].Name != "job" {
+		t.Fatalf("unexpected order: %q, %q, %q", recs[0].Name, recs[1].Name, recs[2].Name)
+	}
+	if recs[0].RootfsModeLabel() != "Read-only" {
+		t.Fatalf("expected Read-only, got %q", recs[0].RootfsModeLabel())
+	}
+	if recs[1].RootfsModeLabel() != "Ephemeral" {
+		t.Fatalf("expected Ephemeral, got %q", recs[1].RootfsModeLabel())
+	}
+	ports := recs[1].ParsedPorts()
+	if len(ports) != 1 || ports[0].HostPort != 8080 || ports[0].GuestPort != 80 || ports[0].ShortLabel() != ":8080" || ports[0].URL() != "http://localhost:8080" {
+		t.Fatalf("unexpected parsed ports: %+v", ports)
+	}
+	if recs[2].IsRunning() || recs[2].ExitCode != 1 {
+		t.Fatalf("unexpected exited record: %+v", recs[2])
+	}
+	if !strings.Contains(recs[2].StatusSummary(time.Unix(1700000562, 0)), "Exited (1)") {
+		t.Fatalf("unexpected status summary: %q", recs[2].StatusSummary(time.Unix(1700000562, 0)))
+	}
+}
+
+func buildTestOCIIndex(t *testing.T, layers []string, entries []rawIndexEntry) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	buf.WriteString(ociIndexMagic)
+	writeU32 := func(v uint32) {
+		var b [4]byte
+		binary.LittleEndian.PutUint32(b[:], v)
+		buf.Write(b[:])
+	}
+	writeU64 := func(v uint64) {
+		var b [8]byte
+		binary.LittleEndian.PutUint64(b[:], v)
+		buf.Write(b[:])
+	}
+	writeStr := func(s string) {
+		writeU32(uint32(len(s)))
+		buf.WriteString(s)
+	}
+
+	writeU32(ociIndexVersion)
+	writeU32(uint32(len(entries)))
+	writeU32(uint32(len(layers)))
+	for _, l := range layers {
+		writeStr(l)
+	}
+	for _, e := range entries {
+		writeStr(e.canonicalRef)
+		writeStr(e.registry)
+		writeStr(e.repository)
+		writeStr(e.tag)
+		writeStr(e.manifestDigest)
+		writeStr(e.configDigest)
+		writeU64(e.totalSize)
+		writeU64(uint64(e.pulledAt))
+		writeU32(e.layerStart)
+		writeU32(e.layerCount)
+	}
+	return buf.Bytes()
+}
+
+func TestLoadImageStoreDiskAccountingAndUsage(t *testing.T) {
+	dataDir := t.TempDir()
+	blobsDir := BlobsDir(dataDir)
+	rootfsDir := RootfsDir(dataDir)
+	if err := os.MkdirAll(blobsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(rootfsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	sharedLayerHex := strings.Repeat("1", 64)
+	extraLayerHex := strings.Repeat("2", 64)
+	man1Hex := strings.Repeat("a", 64)
+	cfg1Hex := strings.Repeat("b", 64)
+	man2Hex := strings.Repeat("c", 64)
+	cfg2Hex := strings.Repeat("d", 64)
+
+	writeFile := func(path string, data []byte) {
+		t.Helper()
+		if err := os.WriteFile(path, data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	cfg1JSON := `{"architecture":"arm64","os":"linux","config":{"Entrypoint":["/bin/sh"],"Cmd":["-l"],"WorkingDir":"/app","Env":["PATH=/usr/bin"]}}`
+	cfg2JSON := `{"architecture":"arm64","os":"linux","config":{"Cmd":["nginx","-g","daemon off;"]}}`
+
+	writeFile(filepath.Join(blobsDir, sharedLayerHex), make([]byte, 4000))
+	writeFile(filepath.Join(blobsDir, extraLayerHex), make([]byte, 3000))
+	writeFile(filepath.Join(blobsDir, man1Hex), make([]byte, 500))
+	writeFile(filepath.Join(blobsDir, cfg1Hex), []byte(cfg1JSON))
+	writeFile(filepath.Join(blobsDir, man2Hex), make([]byte, 600))
+	writeFile(filepath.Join(blobsDir, cfg2Hex), []byte(cfg2JSON))
+
+	writeFile(filepath.Join(rootfsDir, man1Hex+".img"), make([]byte, 32*1024))
+	writeFile(filepath.Join(rootfsDir, man2Hex+".img"), make([]byte, 64*1024))
+
+	layers := []string{
+		"sha256:" + sharedLayerHex,
+		"sha256:" + sharedLayerHex,
+		"sha256:" + extraLayerHex,
+	}
+	entries := []rawIndexEntry{
+		{
+			canonicalRef:   "registry-1.docker.io/library/alpine:3.21",
+			registry:       "registry-1.docker.io",
+			repository:     "library/alpine",
+			tag:            "3.21",
+			manifestDigest: "sha256:" + man1Hex,
+			configDigest:   "sha256:" + cfg1Hex,
+			totalSize:      4500,
+			pulledAt:       1700000100,
+			layerStart:     0,
+			layerCount:     1,
+		},
+		{
+			canonicalRef:   "registry-1.docker.io/library/nginx:alpine",
+			registry:       "registry-1.docker.io",
+			repository:     "library/nginx",
+			tag:            "alpine",
+			manifestDigest: "sha256:" + man2Hex,
+			configDigest:   "sha256:" + cfg2Hex,
+			totalSize:      7600,
+			pulledAt:       1700000200,
+			layerStart:     1,
+			layerCount:     2,
+		},
+	}
+
+	idxBytes := buildTestOCIIndex(t, layers, entries)
+	writeFile(IndexPath(dataDir), idxBytes)
+
+	containers := []ContainerRecord{
+		{ID: "c1", Name: "app", Image: "alpine:3.21", Status: "running", PID: 42},
+	}
+
+	summary, err := LoadImageStore(dataDir, containers)
+	if err != nil {
+		t.Fatalf("LoadImageStore: %v", err)
+	}
+	if len(summary.Images) != 2 {
+		t.Fatalf("expected 2 images, got %d", len(summary.Images))
+	}
+	nginxImg := summary.Images[0]
+	alpineImg := summary.Images[1]
+	if nginxImg.DisplayRef != "nginx:alpine" || alpineImg.DisplayRef != "alpine:3.21" {
+		t.Fatalf("unexpected display refs: %q, %q", nginxImg.DisplayRef, alpineImg.DisplayRef)
+	}
+	if alpineImg.RunningCount != 1 || len(alpineImg.UsedBy) != 1 {
+		t.Fatalf("expected alpine used by 1 running container, got %d / %d", alpineImg.RunningCount, len(alpineImg.UsedBy))
+	}
+	if len(nginxImg.UsedBy) != 0 {
+		t.Fatalf("expected nginx unused, got %d", len(nginxImg.UsedBy))
+	}
+	if alpineImg.Config.WorkingDir != "/app" || !reflect.DeepEqual(alpineImg.Config.Entrypoint, []string{"/bin/sh"}) {
+		t.Fatalf("unexpected alpine config: %+v", alpineImg.Config)
+	}
+	if summary.UnusedCount != 1 {
+		t.Fatalf("expected UnusedCount=1, got %d", summary.UnusedCount)
+	}
+	wantReclaimable := uint64(3000+600+len(cfg2JSON)) + 64*1024
+	if summary.ReclaimableBytes != wantReclaimable {
+		t.Fatalf("ReclaimableBytes = %d, want %d", summary.ReclaimableBytes, wantReclaimable)
+	}
+	wantTotalBlobs := uint64(4000 + 3000 + 500 + len(cfg1JSON) + 600 + len(cfg2JSON))
+	if summary.BlobsDiskBytes != wantTotalBlobs {
+		t.Fatalf("BlobsDiskBytes = %d, want %d", summary.BlobsDiskBytes, wantTotalBlobs)
+	}
+	if summary.RootfsDiskBytes != (32+64)*1024 {
+		t.Fatalf("RootfsDiskBytes = %d, want %d", summary.RootfsDiskBytes, (32+64)*1024)
+	}
+}
+
+func TestBuildRunArgsAndFormatPreview(t *testing.T) {
+	spec := RunSpec{
+		Image:      "alpine:3.21",
+		Command:    `sh -c 'echo "hello world"; sleep 60'`,
+		Ports:      "8080:80, 9090:90",
+		Mounts:     "/Users/dev/my app:/workspace:ro",
+		RootfsMode: RootfsReadOnly,
+		Name:       "web-1",
+		VCPUs:      2,
+		MemoryMiB:  256,
+		Env:        "FOO=bar\n# comment\nBAR=baz qux",
+		Detached:   true,
+	}
+
+	got := BuildRunArgs(spec)
+	want := []string{
+		"run", "-d",
+		"--name", "web-1",
+		"--cpus", "2",
+		"--mem", "256",
+		"--read-only",
+		"-p", "8080:80",
+		"-p", "9090:90",
+		"-v", "/Users/dev/my app:/workspace:ro",
+		"-e", "FOO=bar",
+		"-e", "BAR=baz qux",
+		"alpine:3.21",
+		"sh", "-c", `echo "hello world"; sleep 60`,
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("BuildRunArgs mismatch:\ngot:  %#v\nwant: %#v", got, want)
+	}
+
+	preview := FormatRunCommand(spec)
+	if !strings.HasPrefix(preview, "dokar run -d --name web-1 --cpus 2 --mem 256 --read-only ") {
+		t.Fatalf("unexpected preview prefix: %q", preview)
+	}
+	if !strings.Contains(preview, `'/Users/dev/my app:/workspace:ro'`) {
+		t.Fatalf("expected quoted mount path in preview: %q", preview)
+	}
+}
+
+func TestRunSpecFromContainerRoundTrip(t *testing.T) {
+	rec := ContainerRecord{
+		ID:        "a1b2c3d4e5f6",
+		Name:      "dokar-a1b2c3",
+		Image:     "alpine:3.21",
+		Command:   "httpd -f -p 80",
+		MemMiB:    512,
+		VCPUs:     4,
+		Ports:     []string{"127.0.0.1:8080->80/tcp"},
+		Mounts:    []BindMount{{Source: "/tmp/www", Destination: "/var/www", ReadOnly: true}},
+		Ephemeral: false,
+		ReadOnly:  false,
+	}
+	spec := RunSpecFromContainer(rec, true)
+	if spec.Name != "" {
+		t.Fatalf("auto-generated name should be cleared on re-run, got %q", spec.Name)
+	}
+	if spec.RootfsMode != RootfsPersistent {
+		t.Fatalf("expected RootfsPersistent, got %v", spec.RootfsMode)
+	}
+	if spec.Ports != "8080:80" || spec.Mounts != "/tmp/www:/var/www:ro" {
+		t.Fatalf("unexpected ports/mounts: %q / %q", spec.Ports, spec.Mounts)
+	}
+}
+
+func TestDockerShimSafetyGuardrails(t *testing.T) {
+	binDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(binDir, "dokar"), []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	if st := CheckDockerShim(binDir); st.State != ShimNotInstalled {
+		t.Fatalf("expected ShimNotInstalled, got %+v", st)
+	}
+
+	if err := InstallDockerShim(binDir, "", false); err != nil {
+		t.Fatalf("InstallDockerShim: %v", err)
+	}
+	if st := CheckDockerShim(binDir); st.State != ShimInstalledByDokar || st.LinkTarget != "dokar" {
+		t.Fatalf("expected ShimInstalledByDokar -> dokar, got %+v", st)
+	}
+
+	if err := UninstallDockerShim(binDir); err != nil {
+		t.Fatalf("UninstallDockerShim: %v", err)
+	}
+	if st := CheckDockerShim(binDir); st.State != ShimNotInstalled {
+		t.Fatalf("expected ShimNotInstalled after uninstall, got %+v", st)
+	}
+
+	dockerPath := filepath.Join(binDir, "docker")
+	if err := os.WriteFile(dockerPath, []byte("real docker desktop binary"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if st := CheckDockerShim(binDir); st.State != ShimConflictNonDokar {
+		t.Fatalf("expected ShimConflictNonDokar, got %+v", st)
+	}
+	if err := InstallDockerShim(binDir, "", false); err == nil {
+		t.Fatalf("expected error installing shim over non-dokar docker without force")
+	}
+	if err := UninstallDockerShim(binDir); err == nil {
+		t.Fatalf("expected error uninstalling non-dokar docker binary")
+	}
+	raw, err := os.ReadFile(dockerPath)
+	if err != nil || string(raw) != "real docker desktop binary" {
+		t.Fatalf("non-dokar docker binary was clobbered!")
+	}
+
+	if err := InstallDockerShim(binDir, "", true); err != nil {
+		t.Fatalf("InstallDockerShim(force=true): %v", err)
+	}
+	if st := CheckDockerShim(binDir); st.State != ShimInstalledByDokar {
+		t.Fatalf("expected ShimInstalledByDokar after force install, got %+v", st)
+	}
+}
+
+func TestBundledGuestAssetsAndSafeCLILink(t *testing.T) {
+	root := t.TempDir()
+	emptyDataDir := filepath.Join(root, "clean-data")
+	binDir := filepath.Join(root, "bin")
+	bundleGuest := filepath.Join(root, "Dokar.app", "Contents", "Resources", "guest")
+	bundleHelpers := filepath.Join(root, "Dokar.app", "Contents", "Helpers")
+	bundledBin := filepath.Join(bundleHelpers, "dokar")
+
+	if err := os.MkdirAll(bundleGuest, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(bundleHelpers, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, asset := range []string{"Image", "initramfs.cpio"} {
+		if err := os.WriteFile(filepath.Join(bundleGuest, asset), []byte("stub"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(bundledBin, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	env := EnvPaths{DokarHome: emptyDataDir, DokarBinDir: binDir, PathEnv: binDir}
+	st := CheckEnvironmentWith(env, bundledBin, bundleGuest)
+	if !st.HasKernel || !st.HasInitrd || !st.GuestRuntimeReady() {
+		t.Fatalf("expected bundled guest runtime assets (Image + initramfs.cpio) to report ready without alpine.img: %+v", st)
+	}
+	if st.CLILink != CLILinkNotInstalled {
+		t.Fatalf("expected CLILinkNotInstalled initially, got %v", st.CLILink)
+	}
+
+	// Link CLI cleanly when absent
+	if err := LinkBundledCLI(binDir, bundledBin, false); err != nil {
+		t.Fatalf("LinkBundledCLI: %v", err)
+	}
+	st = CheckEnvironmentWith(env, bundledBin, bundleGuest)
+	if st.CLILink != CLILinkedToBundle {
+		t.Fatalf("expected CLILinkedToBundle after link, got %v", st.CLILink)
+	}
+
+	// Install docker shim when ${binDir}/dokar is a symlink into Dokar.app
+	if err := InstallDockerShim(binDir, bundledBin, false); err != nil {
+		t.Fatalf("InstallDockerShim with symlinked dokar: %v", err)
+	}
+	shim := CheckDockerShim(binDir)
+	if shim.State != ShimInstalledByDokar || shim.LinkTarget != "dokar" {
+		t.Fatalf("expected docker -> dokar shim, got %+v", shim)
+	}
+	if err := UninstallDockerShim(binDir); err != nil {
+		t.Fatalf("UninstallDockerShim: %v", err)
+	}
+
+	// Non-clobber guardrail: replace symlink with standalone binary
+	cliPath := filepath.Join(binDir, "dokar")
+	if err := os.Remove(cliPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cliPath, []byte("standalone dokar"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if got := CheckCLILink(binDir, bundledBin); got != CLILinkConflict {
+		t.Fatalf("expected CLILinkConflict for standalone binary, got %v", got)
+	}
+	if err := LinkBundledCLI(binDir, bundledBin, false); err == nil {
+		t.Fatalf("expected error linking over standalone binary without force")
+	}
+	raw, err := os.ReadFile(cliPath)
+	if err != nil || string(raw) != "standalone dokar" {
+		t.Fatalf("standalone dokar binary was clobbered!")
+	}
+
+	// Explicit force replaces it safely
+	if err := LinkBundledCLI(binDir, bundledBin, true); err != nil {
+		t.Fatalf("LinkBundledCLI(force=true): %v", err)
+	}
+	if got := CheckCLILink(binDir, bundledBin); got != CLILinkedToBundle {
+		t.Fatalf("expected CLILinkedToBundle after force link, got %v", got)
+	}
+
+	// Verify direct docker -> Dokar.app/Contents/Helpers/dokar shim is also recognized
+	_ = os.Remove(cliPath)
+	if err := InstallDockerShim(binDir, bundledBin, false); err != nil {
+		t.Fatalf("InstallDockerShim direct bundle target: %v", err)
+	}
+	if shim := CheckDockerShim(binDir); shim.State != ShimInstalledByDokar || shim.LinkTarget != bundledBin {
+		t.Fatalf("expected direct bundle docker shim, got %+v", shim)
+	}
+}
+
+func TestLogTailerIncrementalAndClear(t *testing.T) {
+	dir := t.TempDir()
+	logFile := filepath.Join(dir, "c1.log")
+	if err := os.WriteFile(logFile, []byte("boot ok\r\nready on :80\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	tailer := NewLogTailer(logFile)
+	changed, err := tailer.Poll()
+	if err != nil || !changed {
+		t.Fatalf("first Poll: changed=%v err=%v", changed, err)
+	}
+	if got := tailer.VisibleLines(""); !reflect.DeepEqual(got, []string{"boot ok", "ready on :80"}) {
+		t.Fatalf("unexpected lines: %#v", got)
+	}
+	if got := tailer.VisibleLines("READY"); !reflect.DeepEqual(got, []string{"ready on :80"}) {
+		t.Fatalf("unexpected filtered lines: %#v", got)
+	}
+
+	tailer.Clear()
+	if got := tailer.VisibleLines(""); len(got) != 0 {
+		t.Fatalf("expected empty after Clear, got %#v", got)
+	}
+
+	f, err := os.OpenFile(logFile, os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = f.WriteString("GET /health 200\n")
+	_ = f.Close()
+
+	changed, err = tailer.Poll()
+	if err != nil || !changed {
+		t.Fatalf("second Poll: changed=%v err=%v", changed, err)
+	}
+	if got := tailer.VisibleLines(""); !reflect.DeepEqual(got, []string{"GET /health 200"}) {
+		t.Fatalf("expected only post-clear line, got %#v", got)
+	}
+}
+
+func TestClientStartAndRestartInPlace(t *testing.T) {
+	dir := t.TempDir()
+	logFile := filepath.Join(dir, "invocations.log")
+	fakeBin := filepath.Join(dir, "dokar")
+	script := `#!/bin/sh
+printf '%s|%s\n' "$DOKAR_HOME" "$*" >> ` + ShellQuote(logFile) + `
+if [ "$1" = "restart" ] && [ "$2" = "autorm-id" ]; then
+    echo "error: cannot restart container 'autorm-id' started with --rm" >&2
+    exit 1
+fi
+echo "$2"
+`
+	if err := os.WriteFile(fakeBin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	client := &Client{Binary: fakeBin, DataDir: dir}
+
+	if err := client.Start(context.Background(), "c123456789ab"); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	if err := client.Restart(context.Background(), "c123456789ab"); err != nil {
+		t.Fatalf("Restart failed: %v", err)
+	}
+
+	// Verify --rm restart error propagates cleanly from CLI stderr
+	err := client.Restart(context.Background(), "autorm-id")
+	if err == nil || !strings.Contains(err.Error(), "started with --rm") {
+		t.Fatalf("expected --rm restart error, got %v", err)
+	}
+
+	raw, err := os.ReadFile(logFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotLines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	wantLines := []string{
+		dir + "|start c123456789ab",
+		dir + "|restart c123456789ab",
+		dir + "|restart autorm-id",
+	}
+	if !reflect.DeepEqual(gotLines, wantLines) {
+		t.Fatalf("CLI invocations mismatch:\ngot:  %#v\nwant: %#v", gotLines, wantLines)
+	}
+}

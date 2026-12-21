@@ -88,6 +88,22 @@ func TestViewsInteractiveAndNoPanic(t *testing.T) {
 		t.Fatalf("expected live logs on Logs tab; got texts: %v", tt.Texts())
 	}
 
+	// 2b. Selecting stopped container shows in-place Start action (never Re-run) on Info & Terminal tabs
+	a.selectContainer("f6e5d4c3b2a1")
+	tt.Frame()
+	if !tt.HasText("Start") || tt.HasText("Re-run") {
+		t.Fatalf("expected Start button (not Re-run) for stopped container; got texts: %v", tt.Texts())
+	}
+	if err := tt.Click("Terminal"); err != nil {
+		t.Fatalf("click Terminal on stopped container: %v", err)
+	}
+	tt.Frame()
+	if !tt.HasText("Start the container to attach an interactive shell.") || !tt.HasText("Start") || tt.HasText("Re-run") {
+		t.Fatalf("expected stopped Terminal tab to prompt in-place Start; got texts: %v", tt.Texts())
+	}
+	a.selectContainer("a1b2c3d4e5f6")
+	tt.Frame()
+
 	// 3. Switch to Settings via left sidebar rail
 	if err := tt.Click("Settings"); err != nil {
 		t.Fatalf("click Settings: %v", err)

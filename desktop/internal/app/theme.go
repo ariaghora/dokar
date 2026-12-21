@@ -109,7 +109,7 @@ func quietButton(c *ui.Context, label string) ui.Element {
 	return b
 }
 
-// iconChipButton renders a neutral chip button with leading monochrome icon (e.g. Run, Re-run).
+// iconChipButton renders a neutral chip button with leading monochrome icon (e.g. Run, Start).
 func iconChipButton(c *ui.Context, svg *ui.SVG, label string) ui.Element {
 	b := ui.ButtonBase(c).
 		Height(28).

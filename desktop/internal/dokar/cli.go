@@ -1,0 +1,386 @@
+package dokar
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"strings"
+	"syscall"
+	"time"
+)
+
+// Client invokes the real dokar CLI binary for container and image lifecycle mutations.
+type Client struct {
+	Binary  string
+	DataDir string
+}
+
+// NewClient creates a CLI client using resolved environment defaults.
+func NewClient(env EnvPaths) *Client {
+	return &Client{
+		Binary:  ResolveBinary(env),
+		DataDir: ResolveDataDir(env),
+	}
+}
+
+func (c *Client) ensureBinary() error {
+	if c.Binary == "" {
+		c.Binary = ResolveBinary(CurrentEnv())
+	}
+	if c.Binary == "" {
+		return errors.New("dokar binary not found (install via scripts/install.sh or check Settings)")
+	}
+	return nil
+}
+
+func (c *Client) command(ctx context.Context, args ...string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, c.Binary, args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process == nil {
+			return nil
+		}
+		// Terminate the entire process group cleanly on cancellation.
+		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	}
+	cmd.WaitDelay = 2 * time.Second
+	env := os.Environ()
+	if c.DataDir != "" {
+		env = append(env, "DOKAR_HOME="+c.DataDir)
+	}
+	cmd.Env = env
+	return cmd
+}
+
+func (c *Client) runSimple(ctx context.Context, args ...string) (string, error) {
+	if err := c.ensureBinary(); err != nil {
+		return "", err
+	}
+	var stdout, stderr bytes.Buffer
+	cmd := c.command(ctx, args...)
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		msg := strings.TrimSpace(stderr.String())
+		if msg == "" {
+			msg = strings.TrimSpace(stdout.String())
+		}
+		if msg == "" {
+			msg = err.Error()
+		}
+		return "", errors.New(msg)
+	}
+	return strings.TrimSpace(stdout.String()), nil
+}
+
+// RunDetached starts a detached container and returns its container ID.
+func (c *Client) RunDetached(ctx context.Context, spec RunSpec) (string, error) {
+	spec.Detached = true
+	args := BuildRunArgs(spec)
+	out, err := c.runSimple(ctx, args...)
+	if err != nil {
+		return "", err
+	}
+	lines := strings.Split(strings.TrimSpace(out), "\n")
+	if len(lines) == 0 {
+		return "", nil
+	}
+	return strings.TrimSpace(lines[len(lines)-1]), nil
+}
+
+// RunDetachedWithProgress starts a detached container with structured NDJSON
+// progress streaming on stderr while keeping stdout strictly clean for the
+// returned container ID.
+func (c *Client) RunDetachedWithProgress(ctx context.Context, spec RunSpec, onEvent func(PullEvent)) (string, error) {
+	if err := c.ensureBinary(); err != nil {
+		return "", err
+	}
+	spec.Detached = true
+	baseArgs := BuildRunArgs(spec)
+	// Insert --progress=json immediately after "run" so flags precede image/command.
+	args := make([]string, 0, len(baseArgs)+1)
+	if len(baseArgs) > 0 {
+		args = append(args, baseArgs[0], "--progress=json")
+		args = append(args, baseArgs[1:]...)
+	} else {
+		args = append(args, "run", "--progress=json", "-d")
+	}
+
+	cmd := c.command(ctx, args...)
+	cmd.Env = append(cmd.Env, "DOKAR_PROGRESS=json")
+	var stdout bytes.Buffer
+	cmd.Stdout = &stdout
+	stderrPipe, err := cmd.StderrPipe()
+	if err != nil {
+		return "", err
+	}
+	if err := cmd.Start(); err != nil {
+		return "", err
+	}
+
+	var errLines []string
+	sc := bufio.NewScanner(stderrPipe)
+	sc.Buffer(make([]byte, 0, 64*1024), 512*1024)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" {
+			continue
+		}
+		if ev, ok := ParsePullEventLine(line); ok {
+			if onEvent != nil {
+				onEvent(ev)
+			}
+			continue
+		}
+		errLines = append(errLines, line)
+		if len(errLines) > 8 {
+			errLines = errLines[len(errLines)-8:]
+		}
+	}
+
+	waitErr := cmd.Wait()
+	if waitErr != nil {
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		if len(errLines) > 0 {
+			return "", errors.New(strings.Join(errLines, " "))
+		}
+		return "", waitErr
+	}
+
+	lines := strings.Split(strings.TrimSpace(stdout.String()), "\n")
+	if len(lines) == 0 {
+		return "", nil
+	}
+	return strings.TrimSpace(lines[len(lines)-1]), nil
+}
+
+// Stop gracefully stops a running container (`dokar stop <id>`).
+func (c *Client) Stop(ctx context.Context, target string) error {
+	_, err := c.runSimple(ctx, "stop", target)
+	return err
+}
+
+// Kill forcefully kills a running container (`dokar kill <id>`).
+func (c *Client) Kill(ctx context.Context, target string) error {
+	_, err := c.runSimple(ctx, "kill", target)
+	return err
+}
+
+// Remove deletes a container (`dokar rm [-f] <id>`).
+func (c *Client) Remove(ctx context.Context, target string, force bool) error {
+	if force {
+		_, err := c.runSimple(ctx, "rm", "-f", target)
+		return err
+	}
+	_, err := c.runSimple(ctx, "rm", target)
+	return err
+}
+
+// Start starts a stopped container in place (`dokar start <id>`), preserving its
+// container ID, name, APFS CoW rootfs, mounts, and appended logs.
+func (c *Client) Start(ctx context.Context, target string) error {
+	_, err := c.runSimple(ctx, "start", target)
+	return err
+}
+
+// Restart restarts a container in place (`dokar restart <id>`), preserving its
+// container ID, name, APFS CoW rootfs, mounts, and appended logs.
+func (c *Client) Restart(ctx context.Context, target string) error {
+	_, err := c.runSimple(ctx, "restart", target)
+	return err
+}
+
+// RemoveImage deletes a cached OCI image (`dokar rmi <ref>`).
+func (c *Client) RemoveImage(ctx context.Context, ref string) error {
+	_, err := c.runSimple(ctx, "rmi", ref)
+	return err
+}
+
+// PruneUnusedImages removes all cached OCI images not referenced by any container.
+func (c *Client) PruneUnusedImages(ctx context.Context, summary ImageStoreSummary) (removed int, err error) {
+	for _, img := range summary.Images {
+		if len(img.UsedBy) > 0 {
+			continue
+		}
+		if rerr := c.RemoveImage(ctx, img.CanonicalRef); rerr != nil {
+			return removed, rerr
+		}
+		removed++
+	}
+	return removed, nil
+}
+
+// Pull streams `dokar pull <ref>` progress lines to onLine.
+func (c *Client) Pull(ctx context.Context, ref string, onLine func(string)) error {
+	if err := c.ensureBinary(); err != nil {
+		return err
+	}
+	ref = strings.TrimSpace(ref)
+	if ref == "" {
+		return errors.New("image reference is required")
+	}
+	cmd := c.command(ctx, "pull", ref)
+	pr, pw := io.Pipe()
+	cmd.Stdout = pw
+	cmd.Stderr = pw
+	if err := cmd.Start(); err != nil {
+		_ = pr.Close()
+		_ = pw.Close()
+		return err
+	}
+	var lastLines []string
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		sc := bufio.NewScanner(pr)
+		sc.Buffer(make([]byte, 0, 64*1024), 512*1024)
+		for sc.Scan() {
+			line := strings.TrimSpace(sc.Text())
+			if line == "" {
+				continue
+			}
+			lastLines = append(lastLines, line)
+			if len(lastLines) > 8 {
+				lastLines = lastLines[len(lastLines)-8:]
+			}
+			if onLine != nil {
+				onLine(line)
+			}
+		}
+	}()
+	waitErr := cmd.Wait()
+	_ = pw.Close()
+	<-done
+	_ = pr.Close()
+	if waitErr != nil {
+		if len(lastLines) > 0 {
+			return errors.New(lastLines[len(lastLines)-1])
+		}
+		return waitErr
+	}
+	return nil
+}
+
+// PullJSON invokes `dokar pull --progress=json <ref>` and streams structured
+// NDJSON progress events from stdout to onEvent while capturing stderr errors.
+func (c *Client) PullJSON(ctx context.Context, ref string, onEvent func(PullEvent)) error {
+	if err := c.ensureBinary(); err != nil {
+		return err
+	}
+	ref = strings.TrimSpace(ref)
+	if ref == "" {
+		return errors.New("image reference is required")
+	}
+	cmd := c.command(ctx, "pull", "--progress=json", ref)
+	cmd.Env = append(cmd.Env, "DOKAR_PROGRESS=json")
+
+	stdoutPipe, err := cmd.StdoutPipe()
+	if err != nil {
+		return err
+	}
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+
+	var nonJSONLines []string
+	sc := bufio.NewScanner(stdoutPipe)
+	sc.Buffer(make([]byte, 0, 64*1024), 512*1024)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" {
+			continue
+		}
+		if ev, ok := ParsePullEventLine(line); ok {
+			if onEvent != nil {
+				onEvent(ev)
+			}
+			continue
+		}
+		nonJSONLines = append(nonJSONLines, line)
+		if len(nonJSONLines) > 6 {
+			nonJSONLines = nonJSONLines[len(nonJSONLines)-6:]
+		}
+	}
+
+	waitErr := cmd.Wait()
+	if waitErr != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		msg := strings.TrimSpace(stderr.String())
+		if msg == "" && len(nonJSONLines) > 0 {
+			msg = nonJSONLines[len(nonJSONLines)-1]
+		}
+		if msg == "" {
+			msg = waitErr.Error()
+		}
+		return errors.New(msg)
+	}
+	return nil
+}
+
+// ExecShellCommand returns the human-readable shell command to attach to a container.
+func ExecShellCommand(containerRef string) string {
+	return "dokar exec -it " + ShellQuote(containerRef) + " /bin/sh"
+}
+
+// OpenExternalTerminal launches the user's preferred macOS terminal app
+// running `dokar exec -it <containerRef> /bin/sh`.
+func OpenExternalTerminal(terminalApp, binPath, containerRef, dataDir string) error {
+	if binPath == "" {
+		return errors.New("dokar binary not found")
+	}
+	shellLine := ""
+	if dataDir != "" {
+		shellLine = "DOKAR_HOME=" + ShellQuote(dataDir) + " "
+	}
+	shellLine += ShellQuote(binPath) + " exec -it " + ShellQuote(containerRef) + " /bin/sh"
+
+	switch terminalApp {
+	case "Ghostty":
+		if gpath, err := exec.LookPath("ghostty"); err == nil {
+			cmd := exec.Command(gpath, "-e", "/bin/sh", "-c", shellLine)
+			return cmd.Start()
+		}
+		return exec.Command("open", "-na", "Ghostty", "--args", "-e", "/bin/sh", "-c", shellLine).Start()
+
+	case "WezTerm":
+		if wpath, err := exec.LookPath("wezterm"); err == nil {
+			cmd := exec.Command(wpath, "start", "--", "/bin/sh", "-c", shellLine)
+			return cmd.Start()
+		}
+		return exec.Command("open", "-na", "WezTerm", "--args", "start", "--", "/bin/sh", "-c", shellLine).Start()
+
+	case "iTerm2":
+		script := fmt.Sprintf(`tell application "iTerm"
+	activate
+	create window with default profile command %q
+end tell`, "/bin/sh -c "+ShellQuote(shellLine))
+		return exec.Command("osascript", "-e", script).Start()
+
+	default:
+		escaped := strings.ReplaceAll(shellLine, `\`, `\\`)
+		escaped = strings.ReplaceAll(escaped, `"`, `\"`)
+		script := fmt.Sprintf(`tell application "Terminal"
+	activate
+	do script "%s"
+end tell`, escaped)
+		return exec.Command("osascript", "-e", script).Start()
+	}
+}
+
+// EnsureCLIInBinDir safely links ${binDir}/dokar -> bundled dokar binary without
+// clobbering an existing standalone dokar binary.
+func EnsureCLIInBinDir(binDir string) error {
+	return LinkBundledCLI(binDir, BundledBinaryPath(), false)
+}
