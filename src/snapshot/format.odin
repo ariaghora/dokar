@@ -4,7 +4,7 @@ import "core:crypto/sha2"
 import "core:encoding/endian"
 
 SNAPSHOT_MAGIC      :: [8]u8{'D', 'O', 'K', 'A', 'R', 'S', 'N', 'P'}
-SNAPSHOT_VERSION    :: u32(1)
+SNAPSHOT_VERSION    :: u32(2)
 MAX_SNAPSHOT_VCPUS  :: 16
 NUM_GP_REGS         :: 35
 NUM_SIMD_REGS       :: 32
@@ -12,9 +12,25 @@ MAX_SYS_REGS        :: 64
 MAX_ICC_REGS        :: 16
 MAX_GIC_STATE_SIZE  :: 2 * 1024 * 1024
 
+PL011_SNAP_RX_CAP      :: 256
+MAX_SNAP_VIRTIO_QUEUES :: 2
+
+SNAP_FLAG_RUN_MODE    :: u64(1 << 0)
+SNAP_FLAG_IMAGE_IDLE  :: u64(1 << 1)
+SNAP_FLAG_HAS_BLK     :: u64(1 << 2)
+SNAP_FLAG_BLK_RO      :: u64(1 << 3)
+SNAP_FLAG_BLK_OVERLAY :: u64(1 << 4)
+SNAP_FLAG_HAS_NET     :: u64(1 << 5)
+SNAP_FLAG_HAS_EXEC    :: u64(1 << 6)
+
+PL011_SNAP_WIRE_SIZE         :: 48 + PL011_SNAP_RX_CAP
+VIRTIO_QUEUE_SNAP_WIRE_SIZE  :: 40
+VIRTIO_MMIO_SNAP_WIRE_SIZE   :: 56 + MAX_SNAP_VIRTIO_QUEUES * VIRTIO_QUEUE_SNAP_WIRE_SIZE
+DEVICE_META_HEADER_WIRE_SIZE :: 128
+
 SNAPSHOT_HEADER_WIRE_SIZE :: 120
 VCPU_SNAPSHOT_WIRE_SIZE   :: 16 + NUM_GP_REGS * 8 + NUM_SIMD_REGS * 16 + 8 + MAX_SYS_REGS * 16 + MAX_ICC_REGS * 16
-DEVICE_META_WIRE_SIZE     :: 128
+DEVICE_META_WIRE_SIZE     :: DEVICE_META_HEADER_WIRE_SIZE + 3 * PL011_SNAP_WIRE_SIZE + 2 * VIRTIO_MMIO_SNAP_WIRE_SIZE
 
 Snapshot_Error :: enum {
 	None,
@@ -51,26 +67,72 @@ VCPU_Snapshot :: struct {
 	icc_regs:      [MAX_ICC_REGS]Sys_Reg_Entry,
 }
 
+PL011_Snapshot :: struct {
+	present:   u8,
+	irq_level: u8,
+	rx_len:    u16,
+	rsr:       u32,
+	ilpr:      u32,
+	ibrd:      u32,
+	fbrd:      u32,
+	lcr_h:     u32,
+	cr:        u32,
+	ifls:      u32,
+	imsc:      u32,
+	ris:       u32,
+	dmacr:     u32,
+	rx_buf:    [PL011_SNAP_RX_CAP]u8,
+}
+
+Virtio_Queue_Snapshot :: struct {
+	max_size:       u16,
+	size:           u16,
+	ready:          u8,
+	desc_gpa:       u64,
+	avail_gpa:      u64,
+	used_gpa:       u64,
+	last_avail_idx: u16,
+	last_used_idx:  u16,
+}
+
+Virtio_MMIO_Snapshot :: struct {
+	present:             u8,
+	irq_level:           u8,
+	read_only:           u8,
+	device_id:           u32,
+	device_features:     u64,
+	driver_features:     u64,
+	device_features_sel: u32,
+	driver_features_sel: u32,
+	queue_sel:           u32,
+	num_queues:          u32,
+	status:              u32,
+	interrupt_status:    u32,
+	config_generation:   u32,
+	queues:              [MAX_SNAP_VIRTIO_QUEUES]Virtio_Queue_Snapshot,
+}
+
 Device_Snapshot_Meta :: struct {
-	ram_base:                u64,
-	dtb_gpa:                 u64,
-	guest_ctrl_base:         u64,
-	uart0_base:              u64,
-	uart1_base:              u64,
-	virtio_blk_base:         u64,
-	virtio_blk_queue_desc:   u64,
-	virtio_blk_queue_driver: u64,
-	virtio_blk_queue_device: u64,
-	virtio_blk_last_avail:   u16,
-	virtio_blk_queue_num:    u16,
-	virtio_blk_status:       u32,
-	virtio_blk_features:     u64,
-	uart0_imsc:              u32,
-	uart0_cr:                u32,
-	uart1_imsc:              u32,
-	uart1_cr:                u32,
-	snapshot_trigger_gpa:    u64,
-	flags:                   u64,
+	ram_base:         u64,
+	dtb_gpa:          u64,
+	gic_dist_base:    u64,
+	gic_rdist_base:   u64,
+	guest_ctrl_base:  u64,
+	uart0_base:       u64,
+	uart1_base:       u64,
+	uart2_base:       u64,
+	virtio_blk_base:  u64,
+	virtio_net_base:  u64,
+	host_cnt_capture: u64,
+	blk_image_size:   u64,
+	flags:            u64,
+	guest_ctrl_exit:  u32,
+	guest_ctrl_has:   u8,
+	net_mac:          [6]u8,
+	net_mtu:          u16,
+	uarts:            [3]PL011_Snapshot,
+	virtio_blk:       Virtio_MMIO_Snapshot,
+	virtio_net:       Virtio_MMIO_Snapshot,
 }
 
 Snapshot_Header :: struct {
@@ -227,50 +289,73 @@ read_vcpu_wire :: proc(src: []u8, v: ^VCPU_Snapshot) -> Snapshot_Error {
 
 @(private)
 write_device_meta_wire :: proc(dst: []u8, d: ^Device_Snapshot_Meta) {
+	for i in 0 ..< DEVICE_META_HEADER_WIRE_SIZE {
+		dst[i] = 0
+	}
 	endian.put_u64(dst[0:8], .Little, d.ram_base)
 	endian.put_u64(dst[8:16], .Little, d.dtb_gpa)
-	endian.put_u64(dst[16:24], .Little, d.guest_ctrl_base)
-	endian.put_u64(dst[24:32], .Little, d.uart0_base)
-	endian.put_u64(dst[32:40], .Little, d.uart1_base)
-	endian.put_u64(dst[40:48], .Little, d.virtio_blk_base)
-	endian.put_u64(dst[48:56], .Little, d.virtio_blk_queue_desc)
-	endian.put_u64(dst[56:64], .Little, d.virtio_blk_queue_driver)
-	endian.put_u64(dst[64:72], .Little, d.virtio_blk_queue_device)
-	endian.put_u16(dst[72:74], .Little, d.virtio_blk_last_avail)
-	endian.put_u16(dst[74:76], .Little, d.virtio_blk_queue_num)
-	endian.put_u32(dst[76:80], .Little, d.virtio_blk_status)
-	endian.put_u64(dst[80:88], .Little, d.virtio_blk_features)
-	endian.put_u32(dst[88:92], .Little, d.uart0_imsc)
-	endian.put_u32(dst[92:96], .Little, d.uart0_cr)
-	endian.put_u32(dst[96:100], .Little, d.uart1_imsc)
-	endian.put_u32(dst[100:104], .Little, d.uart1_cr)
-	endian.put_u64(dst[104:112], .Little, d.snapshot_trigger_gpa)
-	endian.put_u64(dst[112:120], .Little, d.flags)
-	endian.put_u64(dst[120:128], .Little, 0)
+	endian.put_u64(dst[16:24], .Little, d.gic_dist_base)
+	endian.put_u64(dst[24:32], .Little, d.gic_rdist_base)
+	endian.put_u64(dst[32:40], .Little, d.guest_ctrl_base)
+	endian.put_u64(dst[40:48], .Little, d.uart0_base)
+	endian.put_u64(dst[48:56], .Little, d.uart1_base)
+	endian.put_u64(dst[56:64], .Little, d.uart2_base)
+	endian.put_u64(dst[64:72], .Little, d.virtio_blk_base)
+	endian.put_u64(dst[72:80], .Little, d.virtio_net_base)
+	endian.put_u64(dst[80:88], .Little, d.host_cnt_capture)
+	endian.put_u64(dst[88:96], .Little, d.blk_image_size)
+	endian.put_u64(dst[96:104], .Little, d.flags)
+	endian.put_u32(dst[104:108], .Little, d.guest_ctrl_exit)
+	dst[108] = d.guest_ctrl_has
+	copy(dst[109:115], d.net_mac[:])
+	endian.put_u16(dst[116:118], .Little, d.net_mtu)
+
+	pos := DEVICE_META_HEADER_WIRE_SIZE
+	for i in 0 ..< 3 {
+		write_pl011_wire(dst[pos : pos + PL011_SNAP_WIRE_SIZE], &d.uarts[i])
+		pos += PL011_SNAP_WIRE_SIZE
+	}
+	write_virtio_mmio_wire(dst[pos : pos + VIRTIO_MMIO_SNAP_WIRE_SIZE], &d.virtio_blk)
+	pos += VIRTIO_MMIO_SNAP_WIRE_SIZE
+	write_virtio_mmio_wire(dst[pos : pos + VIRTIO_MMIO_SNAP_WIRE_SIZE], &d.virtio_net)
 }
 
 @(private)
-read_device_meta_wire :: proc(src: []u8, d: ^Device_Snapshot_Meta) {
+read_device_meta_wire :: proc(src: []u8, d: ^Device_Snapshot_Meta) -> Snapshot_Error {
 	d^ = {}
 	d.ram_base, _ = endian.get_u64(src[0:8], .Little)
 	d.dtb_gpa, _ = endian.get_u64(src[8:16], .Little)
-	d.guest_ctrl_base, _ = endian.get_u64(src[16:24], .Little)
-	d.uart0_base, _ = endian.get_u64(src[24:32], .Little)
-	d.uart1_base, _ = endian.get_u64(src[32:40], .Little)
-	d.virtio_blk_base, _ = endian.get_u64(src[40:48], .Little)
-	d.virtio_blk_queue_desc, _ = endian.get_u64(src[48:56], .Little)
-	d.virtio_blk_queue_driver, _ = endian.get_u64(src[56:64], .Little)
-	d.virtio_blk_queue_device, _ = endian.get_u64(src[64:72], .Little)
-	d.virtio_blk_last_avail, _ = endian.get_u16(src[72:74], .Little)
-	d.virtio_blk_queue_num, _ = endian.get_u16(src[74:76], .Little)
-	d.virtio_blk_status, _ = endian.get_u32(src[76:80], .Little)
-	d.virtio_blk_features, _ = endian.get_u64(src[80:88], .Little)
-	d.uart0_imsc, _ = endian.get_u32(src[88:92], .Little)
-	d.uart0_cr, _ = endian.get_u32(src[92:96], .Little)
-	d.uart1_imsc, _ = endian.get_u32(src[96:100], .Little)
-	d.uart1_cr, _ = endian.get_u32(src[100:104], .Little)
-	d.snapshot_trigger_gpa, _ = endian.get_u64(src[104:112], .Little)
-	d.flags, _ = endian.get_u64(src[112:120], .Little)
+	d.gic_dist_base, _ = endian.get_u64(src[16:24], .Little)
+	d.gic_rdist_base, _ = endian.get_u64(src[24:32], .Little)
+	d.guest_ctrl_base, _ = endian.get_u64(src[32:40], .Little)
+	d.uart0_base, _ = endian.get_u64(src[40:48], .Little)
+	d.uart1_base, _ = endian.get_u64(src[48:56], .Little)
+	d.uart2_base, _ = endian.get_u64(src[56:64], .Little)
+	d.virtio_blk_base, _ = endian.get_u64(src[64:72], .Little)
+	d.virtio_net_base, _ = endian.get_u64(src[72:80], .Little)
+	d.host_cnt_capture, _ = endian.get_u64(src[80:88], .Little)
+	d.blk_image_size, _ = endian.get_u64(src[88:96], .Little)
+	d.flags, _ = endian.get_u64(src[96:104], .Little)
+	d.guest_ctrl_exit, _ = endian.get_u32(src[104:108], .Little)
+	d.guest_ctrl_has = src[108]
+	copy(d.net_mac[:], src[109:115])
+	d.net_mtu, _ = endian.get_u16(src[116:118], .Little)
+
+	pos := DEVICE_META_HEADER_WIRE_SIZE
+	for i in 0 ..< 3 {
+		if err := read_pl011_wire(src[pos : pos + PL011_SNAP_WIRE_SIZE], &d.uarts[i]); err != .None {
+			return err
+		}
+		pos += PL011_SNAP_WIRE_SIZE
+	}
+	if err := read_virtio_mmio_wire(src[pos : pos + VIRTIO_MMIO_SNAP_WIRE_SIZE], &d.virtio_blk); err != .None {
+		return err
+	}
+	pos += VIRTIO_MMIO_SNAP_WIRE_SIZE
+	if err := read_virtio_mmio_wire(src[pos : pos + VIRTIO_MMIO_SNAP_WIRE_SIZE], &d.virtio_net); err != .None {
+		return err
+	}
+	return .None
 }
 
 // Serializes Snapshot_Meta into a self-verifying little-endian binary blob.
@@ -412,7 +497,10 @@ decode_snapshot_meta :: proc(data: []u8, out: ^Snapshot_Meta, allocator := conte
 		}
 		pos += VCPU_SNAPSHOT_WIRE_SIZE
 	}
-	read_device_meta_wire(payload[pos : pos + DEVICE_META_WIRE_SIZE], &out.device_meta)
+	if err := read_device_meta_wire(payload[pos : pos + DEVICE_META_WIRE_SIZE], &out.device_meta); err != .None {
+		out^ = {}
+		return err
+	}
 	pos += DEVICE_META_WIRE_SIZE
 
 	if hdr.gic_state_size > 0 {
@@ -425,4 +513,123 @@ decode_snapshot_meta :: proc(data: []u8, out: ^Snapshot_Meta, allocator := conte
 snapshot_meta_destroy :: proc(meta: ^Snapshot_Meta, allocator := context.allocator) {
 	delete(meta.gic_state, allocator)
 	meta.gic_state = nil
+}
+
+@(private)
+write_pl011_wire :: proc(dst: []u8, u: ^PL011_Snapshot) {
+	for i in 0 ..< PL011_SNAP_WIRE_SIZE {
+		dst[i] = 0
+	}
+	rx_len := min(int(u.rx_len), PL011_SNAP_RX_CAP)
+	dst[0] = u.present
+	dst[1] = u.irq_level
+	endian.put_u16(dst[2:4], .Little, u16(rx_len))
+	endian.put_u32(dst[4:8], .Little, u.rsr)
+	endian.put_u32(dst[8:12], .Little, u.ilpr)
+	endian.put_u32(dst[12:16], .Little, u.ibrd)
+	endian.put_u32(dst[16:20], .Little, u.fbrd)
+	endian.put_u32(dst[20:24], .Little, u.lcr_h)
+	endian.put_u32(dst[24:28], .Little, u.cr)
+	endian.put_u32(dst[28:32], .Little, u.ifls)
+	endian.put_u32(dst[32:36], .Little, u.imsc)
+	endian.put_u32(dst[36:40], .Little, u.ris)
+	endian.put_u32(dst[40:44], .Little, u.dmacr)
+	if rx_len > 0 {
+		copy(dst[48 : 48 + rx_len], u.rx_buf[:rx_len])
+	}
+}
+
+@(private)
+read_pl011_wire :: proc(src: []u8, u: ^PL011_Snapshot) -> Snapshot_Error {
+	u^ = {}
+	u.present = src[0]
+	u.irq_level = src[1]
+	u.rx_len, _ = endian.get_u16(src[2:4], .Little)
+	if int(u.rx_len) > PL011_SNAP_RX_CAP {
+		return .Corrupt_Header
+	}
+	u.rsr, _ = endian.get_u32(src[4:8], .Little)
+	u.ilpr, _ = endian.get_u32(src[8:12], .Little)
+	u.ibrd, _ = endian.get_u32(src[12:16], .Little)
+	u.fbrd, _ = endian.get_u32(src[16:20], .Little)
+	u.lcr_h, _ = endian.get_u32(src[20:24], .Little)
+	u.cr, _ = endian.get_u32(src[24:28], .Little)
+	u.ifls, _ = endian.get_u32(src[28:32], .Little)
+	u.imsc, _ = endian.get_u32(src[32:36], .Little)
+	u.ris, _ = endian.get_u32(src[36:40], .Little)
+	u.dmacr, _ = endian.get_u32(src[40:44], .Little)
+	if u.rx_len > 0 {
+		copy(u.rx_buf[:u.rx_len], src[48 : 48 + int(u.rx_len)])
+	}
+	return .None
+}
+
+@(private)
+write_virtio_mmio_wire :: proc(dst: []u8, v: ^Virtio_MMIO_Snapshot) {
+	for i in 0 ..< VIRTIO_MMIO_SNAP_WIRE_SIZE {
+		dst[i] = 0
+	}
+	dst[0] = v.present
+	dst[1] = v.irq_level
+	dst[2] = v.read_only
+	endian.put_u32(dst[4:8], .Little, v.device_id)
+	endian.put_u64(dst[8:16], .Little, v.device_features)
+	endian.put_u64(dst[16:24], .Little, v.driver_features)
+	endian.put_u32(dst[24:28], .Little, v.device_features_sel)
+	endian.put_u32(dst[28:32], .Little, v.driver_features_sel)
+	endian.put_u32(dst[32:36], .Little, v.queue_sel)
+	endian.put_u32(dst[36:40], .Little, v.num_queues)
+	endian.put_u32(dst[40:44], .Little, v.status)
+	endian.put_u32(dst[44:48], .Little, v.interrupt_status)
+	endian.put_u32(dst[48:52], .Little, v.config_generation)
+
+	off := 56
+	for i in 0 ..< MAX_SNAP_VIRTIO_QUEUES {
+		q := &v.queues[i]
+		endian.put_u16(dst[off : off + 2], .Little, q.max_size)
+		endian.put_u16(dst[off + 2 : off + 4], .Little, q.size)
+		dst[off + 4] = q.ready
+		endian.put_u64(dst[off + 8 : off + 16], .Little, q.desc_gpa)
+		endian.put_u64(dst[off + 16 : off + 24], .Little, q.avail_gpa)
+		endian.put_u64(dst[off + 24 : off + 32], .Little, q.used_gpa)
+		endian.put_u16(dst[off + 32 : off + 34], .Little, q.last_avail_idx)
+		endian.put_u16(dst[off + 34 : off + 36], .Little, q.last_used_idx)
+		off += VIRTIO_QUEUE_SNAP_WIRE_SIZE
+	}
+}
+
+@(private)
+read_virtio_mmio_wire :: proc(src: []u8, v: ^Virtio_MMIO_Snapshot) -> Snapshot_Error {
+	v^ = {}
+	v.present = src[0]
+	v.irq_level = src[1]
+	v.read_only = src[2]
+	v.device_id, _ = endian.get_u32(src[4:8], .Little)
+	v.device_features, _ = endian.get_u64(src[8:16], .Little)
+	v.driver_features, _ = endian.get_u64(src[16:24], .Little)
+	v.device_features_sel, _ = endian.get_u32(src[24:28], .Little)
+	v.driver_features_sel, _ = endian.get_u32(src[28:32], .Little)
+	v.queue_sel, _ = endian.get_u32(src[32:36], .Little)
+	v.num_queues, _ = endian.get_u32(src[36:40], .Little)
+	if v.num_queues > MAX_SNAP_VIRTIO_QUEUES {
+		return .Corrupt_Header
+	}
+	v.status, _ = endian.get_u32(src[40:44], .Little)
+	v.interrupt_status, _ = endian.get_u32(src[44:48], .Little)
+	v.config_generation, _ = endian.get_u32(src[48:52], .Little)
+
+	off := 56
+	for i in 0 ..< MAX_SNAP_VIRTIO_QUEUES {
+		q := &v.queues[i]
+		q.max_size, _ = endian.get_u16(src[off : off + 2], .Little)
+		q.size, _ = endian.get_u16(src[off + 2 : off + 4], .Little)
+		q.ready = src[off + 4]
+		q.desc_gpa, _ = endian.get_u64(src[off + 8 : off + 16], .Little)
+		q.avail_gpa, _ = endian.get_u64(src[off + 16 : off + 24], .Little)
+		q.used_gpa, _ = endian.get_u64(src[off + 24 : off + 32], .Little)
+		q.last_avail_idx, _ = endian.get_u16(src[off + 32 : off + 34], .Little)
+		q.last_used_idx, _ = endian.get_u16(src[off + 34 : off + 36], .Little)
+		off += VIRTIO_QUEUE_SNAP_WIRE_SIZE
+	}
+	return .None
 }

@@ -216,22 +216,65 @@ test_meta_roundtrip_cache_key_atomic_store_and_corruption_rejection :: proc(t: ^
 		v.icc_regs[1] = Sys_Reg_Entry{id = 0xc667, value = 1}
 	}
 	meta.device_meta = Device_Snapshot_Meta{
-		ram_base                = 0x4000_0000,
-		dtb_gpa                 = 0x47E0_0000,
-		guest_ctrl_base         = 0x0901_0000,
-		uart0_base              = 0x0900_0000,
-		uart1_base              = 0x0900_1000,
-		virtio_blk_base         = 0x0910_0000,
-		virtio_blk_queue_desc   = 0x4100_0000,
-		virtio_blk_queue_driver = 0x4100_1000,
-		virtio_blk_queue_device = 0x4100_2000,
-		virtio_blk_last_avail   = 42,
-		virtio_blk_queue_num    = 128,
-		virtio_blk_status       = 0xF,
-		virtio_blk_features     = 0x1_0000_0001,
-		uart0_imsc              = 0x10,
-		uart0_cr                = 0x301,
-		snapshot_trigger_gpa    = 0x0901_0008,
+		ram_base         = 0x4000_0000,
+		dtb_gpa          = 0x47E0_0000,
+		gic_dist_base    = 0x0800_0000,
+		gic_rdist_base   = 0x0A00_0000,
+		guest_ctrl_base  = 0x0902_0000,
+		uart0_base       = 0x0900_0000,
+		uart1_base       = 0x0901_0000,
+		uart2_base       = 0x0903_0000,
+		virtio_blk_base  = 0x0910_0000,
+		virtio_net_base  = 0x0910_1000,
+		host_cnt_capture = 0x0001_2345_6789_ABCD,
+		blk_image_size   = 64 * 1024 * 1024,
+		flags            = SNAP_FLAG_RUN_MODE | SNAP_FLAG_HAS_BLK | SNAP_FLAG_HAS_NET | SNAP_FLAG_HAS_EXEC,
+		guest_ctrl_exit  = 7,
+		guest_ctrl_has   = 1,
+		net_mac          = {0x52, 0x54, 0x00, 0x12, 0x34, 0x56},
+		net_mtu          = 1500,
+		uarts = {
+			{present = 1, irq_level = 0, rx_len = 3, lcr_h = 0x70, cr = 0x301, ifls = 0x12, imsc = 0x50, ris = 0x20, rx_buf = {0 = 'a', 1 = 'b', 2 = 'c'}},
+			{present = 1, irq_level = 1, rx_len = 0, lcr_h = 0x70, cr = 0x301, ifls = 0x12, imsc = 0x50, ris = 0x50},
+			{present = 1, irq_level = 0, rx_len = 2, lcr_h = 0x70, cr = 0x301, ifls = 0x12, imsc = 0x50, ris = 0x00, rx_buf = {0 = 'D', 1 = 'E'}},
+		},
+		virtio_blk = Virtio_MMIO_Snapshot{
+			present         = 1,
+			irq_level       = 0,
+			read_only       = 0,
+			device_id       = 2,
+			device_features = 0x1_3000_0266,
+			driver_features = 0x1_3000_0266,
+			num_queues      = 1,
+			status          = 0xF,
+			queues = {
+				{
+					max_size       = 256,
+					size           = 128,
+					ready          = 1,
+					desc_gpa       = 0x4100_0000,
+					avail_gpa      = 0x4100_1000,
+					used_gpa       = 0x4100_2000,
+					last_avail_idx = 42,
+					last_used_idx  = 42,
+				},
+				{},
+			},
+		},
+		virtio_net = Virtio_MMIO_Snapshot{
+			present          = 1,
+			irq_level        = 1,
+			device_id        = 1,
+			device_features  = 0x1_3001_0028,
+			driver_features  = 0x1_3001_0028,
+			num_queues       = 2,
+			status           = 0xF,
+			interrupt_status = 1,
+			queues = {
+				{max_size = 256, size = 256, ready = 1, desc_gpa = 0x4200_0000, avail_gpa = 0x4200_1000, used_gpa = 0x4200_2000, last_avail_idx = 16, last_used_idx = 4},
+				{max_size = 256, size = 256, ready = 1, desc_gpa = 0x4210_0000, avail_gpa = 0x4210_1000, used_gpa = 0x4210_2000, last_avail_idx = 9, last_used_idx = 9},
+			},
+		},
 	}
 	meta.gic_state = make([]u8, 1024)
 	for i in 0 ..< len(meta.gic_state) {
@@ -356,4 +399,98 @@ test_neon_scan_bandwidth_128mib :: proc(t: ^testing.T) {
 	gibs, nz := benchmark_zero_scan_gibs(ram, 4)
 	testing.expect_value(t, nz, u64(16))
 	testing.expect(t, gibs > 1.0, "NEON scan throughput on 128 MiB must exceed 1 GiB/s even in unoptimized debug test build")
+}
+
+@(test)
+test_snapshot_name_validation_and_bundle_store :: proc(t: ^testing.T) {
+	testing.expect(t, is_valid_snapshot_key("alpine-warm"), "alphanumeric + dash allowed")
+	testing.expect(t, is_valid_snapshot_key("snap_v1.2"), "underscore and dot allowed")
+	testing.expect(t, !is_valid_snapshot_key(""), "empty rejected")
+	testing.expect(t, !is_valid_snapshot_key(".hidden"), "leading dot rejected")
+	testing.expect(t, !is_valid_snapshot_key("-dash"), "leading dash rejected")
+	testing.expect(t, !is_valid_snapshot_key("../escape"), "traversal rejected")
+	testing.expect(t, !is_valid_snapshot_key("a..b"), "double dot rejected")
+	testing.expect(t, !is_valid_snapshot_key("a/b"), "slash rejected")
+
+	store_dir := make_tmp_snap_dir("bundle")
+	defer {
+		_ = os.remove_all(store_dir)
+		delete(store_dir)
+	}
+
+	// Create a fake rootfs image to verify CoW cloning into snapshot bundle.
+	src_rootfs := fmt.aprintf("%s/src.img", store_dir)
+	defer delete(src_rootfs)
+	rootfs_data := make([]u8, 64 * 1024)
+	defer delete(rootfs_data)
+	rootfs_data[0] = 0x55
+	rootfs_data[4096] = 0xAA
+	testing.expect(t, os.write_entire_file(src_rootfs, rootfs_data) == nil, "write src rootfs")
+
+	ram := make([]u8, 2 * 1024 * 1024)
+	defer delete(ram)
+	ram[PAGE_SIZE * 2] = 0x42
+
+	meta := new(Snapshot_Meta)
+	defer {
+		snapshot_meta_destroy(meta)
+		free(meta)
+	}
+	meta.header.vcpu_count = 1
+	meta.vcpus[0].online = 1
+	meta.device_meta.flags = SNAP_FLAG_RUN_MODE | SNAP_FLAG_IMAGE_IDLE | SNAP_FLAG_HAS_BLK | SNAP_FLAG_HAS_NET
+	meta.device_meta.blk_image_size = u64(len(rootfs_data))
+
+	cmd := [?]string{"/bin/sh"}
+	envs := [?]string{"PATH=/bin"}
+	info := Snapshot_Info{
+		name         = "warm-alpine.1",
+		source       = "alpine:3.21",
+		source_kind  = "image",
+		image        = "alpine:3.21",
+		created_unix = 1700000100,
+		has_net      = true,
+		image_idle   = true,
+		default_cmd  = cmd[:],
+		default_env  = envs[:],
+		workdir      = "/",
+		hostname     = "warmbox",
+	}
+
+	err := save_snapshot_bundle(store_dir, "warm-alpine.1", meta, ram, src_rootfs, &info)
+	testing.expect_value(t, err, Snapshot_Error.None)
+
+	loaded_info: Snapshot_Info
+	defer destroy_snapshot_info(&loaded_info)
+	testing.expect(t, load_snapshot_info(store_dir, "warm-alpine.1", &loaded_info), "load_snapshot_info must succeed")
+	testing.expect_value(t, loaded_info.name, "warm-alpine.1")
+	testing.expect_value(t, loaded_info.source, "alpine:3.21")
+	testing.expect_value(t, loaded_info.source_kind, "image")
+	testing.expect_value(t, loaded_info.mem_mib, u64(2))
+	testing.expect_value(t, loaded_info.vcpus, u32(1))
+	testing.expect_value(t, loaded_info.nonzero_pages, u64(1))
+	testing.expect_value(t, loaded_info.has_rootfs, true)
+	testing.expect_value(t, loaded_info.image_idle, true)
+	testing.expect_value(t, loaded_info.hostname, "warmbox")
+	testing.expect_value(t, len(loaded_info.default_cmd), 1)
+
+	snap_rootfs := snapshot_rootfs_path(store_dir, "warm-alpine.1")
+	defer delete(snap_rootfs)
+	copied, cerr := os.read_entire_file(snap_rootfs, context.allocator)
+	testing.expect(t, cerr == nil, "rootfs.img must exist in snapshot bundle")
+	defer delete(copied)
+	if len(copied) == len(rootfs_data) {
+		testing.expect_value(t, copied[0], u8(0x55))
+		testing.expect_value(t, copied[4096], u8(0xAA))
+	}
+
+	entries := list_snapshots(store_dir)
+	defer destroy_snapshot_list(entries)
+	testing.expect_value(t, len(entries), 1)
+	if len(entries) == 1 {
+		testing.expect_value(t, entries[0].info.name, "warm-alpine.1")
+		testing.expect(t, entries[0].disk_bytes > 0, "disk_bytes must be non-zero")
+	}
+
+	testing.expect(t, delete_snapshot(store_dir, "warm-alpine.1"), "delete_snapshot must remove bundle")
 }

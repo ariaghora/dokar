@@ -4,6 +4,23 @@ import "core:c"
 import "core:simd"
 import "../hv"
 
+when ODIN_OS == .Darwin {
+	foreign import libsystem_snap_time "system:System.framework"
+
+	@(default_calling_convention = "c")
+	foreign libsystem_snap_time {
+		mach_absolute_time :: proc() -> u64 ---
+	}
+}
+
+host_timer_counter :: proc() -> u64 {
+	when ODIN_OS == .Darwin {
+		return mach_absolute_time()
+	} else {
+		return 0
+	}
+}
+
 // Core EL1/EL0 architectural registers required to freeze and resume an ARM64 Linux guest.
 SNAPSHOT_CORE_SYS_REGS := [?]hv.Sys_Reg{
 	.SCTLR_EL1,
@@ -155,7 +172,7 @@ capture_vcpu_state :: proc(vcpu: hv.VCPU, out: ^VCPU_Snapshot, vcpu_idx: u32 = 0
 
 // Restores complete architectural state of one vCPU (must be called on owning thread).
 // Zero heap allocations.
-restore_vcpu_state :: proc(vcpu: hv.VCPU, snap: ^VCPU_Snapshot) -> Snapshot_Error {
+restore_vcpu_state :: proc(vcpu: hv.VCPU, snap: ^VCPU_Snapshot, vtimer_delta: u64 = 0) -> Snapshot_Error {
 	if snap == nil || snap.sys_reg_count > MAX_SYS_REGS || snap.icc_reg_count > MAX_ICC_REGS {
 		return .Invalid_Argument
 	}
@@ -203,7 +220,7 @@ restore_vcpu_state :: proc(vcpu: hv.VCPU, snap: ^VCPU_Snapshot) -> Snapshot_Erro
 		}
 	}
 
-	if hv.hv_vcpu_set_vtimer_offset(vcpu, snap.vtimer_offset) != .Success {
+	if hv.hv_vcpu_set_vtimer_offset(vcpu, snap.vtimer_offset + vtimer_delta) != .Success {
 		return .HV_Error
 	}
 	if hv.hv_vcpu_set_vtimer_mask(vcpu, snap.vtimer_masked != 0) != .Success {
