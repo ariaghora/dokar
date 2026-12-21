@@ -542,11 +542,11 @@ func (a *App) viewContainerInfo(c *ui.Context, rec dokar.ContainerRecord) {
 }
 
 func (a *App) viewContainerLogs(c *ui.Context, rec dokar.ContainerRecord) {
-	// Foreground containers do not record a log file (per docs/GAPS.md).
-	if !rec.Detached && rec.LogPath == "" {
+	// Fallback for legacy container records created without a recorded log file.
+	if rec.LogPath == "" {
 		ui.Column(c).Grow(1).Center().Background(colTerminal).Padding(32).Gap(6).Children(func() {
-			ui.Text(c, "No log file for foreground container").FontSize(13.5).FontWeight(500).TextColor(colSecondary)
-			ui.Text(c, "Only detached containers (dokar run -d, dokar start, dokar restart) record logs to disk.").FontSize(12).TextColor(colMuted)
+			ui.Text(c, "No log file recorded for this container").FontSize(13.5).FontWeight(500).TextColor(colSecondary)
+			ui.Text(c, "Start or recreate this container to record logs to disk.").FontSize(12).TextColor(colMuted)
 		})
 		return
 	}

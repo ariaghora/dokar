@@ -88,6 +88,9 @@ Run options:
   -u, --user <u[:g]>  Run as user/uid or user:group/uid:gid (resolves /etc/passwd & /etc/group)
   -p, --publish <spec> Publish container port: [[ip:][host]:]<guest>[/tcp|/udp] (default 127.0.0.1)
   --network, --net <m> Network mode: user, bridge, default (default), or none (disable eth0)
+  --restart <policy>  Restart policy: no (default), always, on-failure[:max-retries], unless-stopped
+  --add-host <h:ip>   Add custom host-to-IP mapping (repeatable; supports 'host-gateway')
+  --tmpfs <path[:o]>  Mount a Linux tmpfs filesystem in guest (repeatable; rw,ro,noexec,nosuid,nodev,size=,mode=)
   --ro, --read-only   Attach rootfs block device strictly read-only (no writable overlay)
   --persist           Attach rootfs image read-write in place (default is ephemeral CoW)
   --no-tty            Force non-interactive mode (no host raw TTY)
@@ -513,6 +516,9 @@ Run_CLI_Options :: struct {
 	enable_net:          bool,
 	port_forwards:       [dynamic]vmm.Port_Forward,
 	mounts:              [dynamic]vmm.Bind_Mount,
+	extra_hosts:         [dynamic]vmm.Extra_Host,
+	tmpfs_mounts:        [dynamic]vmm.Tmpfs_Mount,
+	restart_policy:      Restart_Policy,
 	show_help:           bool,
 	workdir:             string,
 	hostname:            string,
@@ -541,6 +547,12 @@ destroy_run_cli_options :: proc(opts: ^Run_CLI_Options, allocator := context.all
 	destroy_bind_mounts(opts.mounts[:], allocator)
 	delete(opts.mounts)
 	opts.mounts = nil
+	destroy_extra_hosts(opts.extra_hosts[:], allocator)
+	delete(opts.extra_hosts)
+	opts.extra_hosts = nil
+	destroy_tmpfs_mounts(opts.tmpfs_mounts[:], allocator)
+	delete(opts.tmpfs_mounts)
+	opts.tmpfs_mounts = nil
 	if opts.err_msg_owned {
 		delete(opts.err_msg, allocator)
 		opts.err_msg = ""
@@ -918,6 +930,12 @@ finalize_run_opts :: proc(
 		opts.err_msg = "--persist cannot be combined with --read-only"
 		return false
 	}
+	if opts.auto_rm && opts.restart_policy.kind != .No {
+		destroy_run_cli_options(opts, allocator)
+		opts.err_msg = "conflicting options: --restart and --rm cannot be combined"
+		opts.err_exit_code = 125
+		return false
+	}
 	if !opts.enable_net && len(opts.port_forwards) > 0 {
 		destroy_run_cli_options(opts, allocator)
 		opts.err_msg = "--publish (-p) cannot be combined with --network=none"
@@ -931,12 +949,52 @@ finalize_run_opts :: proc(
 		opts.err_exit_code = 125
 		return false
 	}
+	if len(opts.extra_hosts) > vmm.MAX_EXTRA_HOSTS {
+		cnt := len(opts.extra_hosts)
+		destroy_run_cli_options(opts, allocator)
+		opts.err_msg = fmt.aprintf("too many --add-host entries (%d specified, maximum is %d)", cnt, vmm.MAX_EXTRA_HOSTS, allocator = allocator)
+		opts.err_msg_owned = true
+		opts.err_exit_code = 125
+		return false
+	}
+	if len(opts.tmpfs_mounts) > vmm.MAX_TMPFS_MOUNTS {
+		cnt := len(opts.tmpfs_mounts)
+		destroy_run_cli_options(opts, allocator)
+		opts.err_msg = fmt.aprintf("too many --tmpfs mounts (%d specified, maximum is %d)", cnt, vmm.MAX_TMPFS_MOUNTS, allocator = allocator)
+		opts.err_msg_owned = true
+		opts.err_exit_code = 125
+		return false
+	}
 	for i := 0; i < len(opts.mounts); i += 1 {
 		for j := i + 1; j < len(opts.mounts); j += 1 {
 			if opts.mounts[i].guest_path == opts.mounts[j].guest_path {
 				dup := strings.clone(opts.mounts[i].guest_path, allocator)
 				destroy_run_cli_options(opts, allocator)
 				opts.err_msg = fmt.aprintf("duplicate mount destination '%s'", dup, allocator = allocator)
+				delete(dup, allocator)
+				opts.err_msg_owned = true
+				opts.err_exit_code = 125
+				return false
+			}
+		}
+	}
+	for i := 0; i < len(opts.tmpfs_mounts); i += 1 {
+		for j := i + 1; j < len(opts.tmpfs_mounts); j += 1 {
+			if opts.tmpfs_mounts[i].guest_path == opts.tmpfs_mounts[j].guest_path {
+				dup := strings.clone(opts.tmpfs_mounts[i].guest_path, allocator)
+				destroy_run_cli_options(opts, allocator)
+				opts.err_msg = fmt.aprintf("duplicate --tmpfs destination '%s'", dup, allocator = allocator)
+				delete(dup, allocator)
+				opts.err_msg_owned = true
+				opts.err_exit_code = 125
+				return false
+			}
+		}
+		for m in opts.mounts {
+			if m.guest_path == opts.tmpfs_mounts[i].guest_path {
+				dup := strings.clone(m.guest_path, allocator)
+				destroy_run_cli_options(opts, allocator)
+				opts.err_msg = fmt.aprintf("duplicate mount destination '%s' (specified by both --tmpfs and volume/bind mount)", dup, allocator = allocator)
 				delete(dup, allocator)
 				opts.err_msg_owned = true
 				opts.err_exit_code = 125
@@ -1375,6 +1433,68 @@ parse_run_args_with_context_impl :: proc(
 				return opts, false
 			}
 			opts.enable_net = en
+		case "--restart":
+			val := inline_val
+			if !has_eq {
+				if i + 1 >= len(args) {
+					destroy_run_cli_options(&opts, allocator)
+					opts.err_msg = "--restart requires a policy (no, always, on-failure[:max-retries], or unless-stopped)"
+					opts.err_exit_code = 125
+					return opts, false
+				}
+				i += 1
+				val = args[i]
+			}
+			rp, rp_err, rp_ok := parse_restart_policy(val)
+			if !rp_ok {
+				destroy_run_cli_options(&opts, allocator)
+				opts.err_msg = rp_err
+				opts.err_exit_code = 125
+				return opts, false
+			}
+			opts.restart_policy = rp
+		case "--add-host":
+			val := inline_val
+			if !has_eq {
+				if i + 1 >= len(args) {
+					destroy_run_cli_options(&opts, allocator)
+					opts.err_msg = "--add-host requires <hostname>:<ip|host-gateway>"
+					opts.err_exit_code = 125
+					return opts, false
+				}
+				i += 1
+				val = args[i]
+			}
+			eh, eh_err, eh_ok := parse_add_host_spec(val, allocator)
+			if !eh_ok {
+				destroy_run_cli_options(&opts, allocator)
+				opts.err_msg = eh_err
+				opts.err_msg_owned = true
+				opts.err_exit_code = 125
+				return opts, false
+			}
+			append(&opts.extra_hosts, eh)
+		case "--tmpfs":
+			val := inline_val
+			if !has_eq {
+				if i + 1 >= len(args) {
+					destroy_run_cli_options(&opts, allocator)
+					opts.err_msg = "--tmpfs requires <container_path>[:options]"
+					opts.err_exit_code = 125
+					return opts, false
+				}
+				i += 1
+				val = args[i]
+			}
+			tm, tm_err, tm_ok := parse_tmpfs_spec(val, allocator)
+			if !tm_ok {
+				destroy_run_cli_options(&opts, allocator)
+				opts.err_msg = tm_err
+				opts.err_msg_owned = true
+				opts.err_exit_code = 125
+				return opts, false
+			}
+			append(&opts.tmpfs_mounts, tm)
 		case "--ro", "--read-only":
 			if has_eq {
 				destroy_run_cli_options(&opts, allocator)
@@ -1922,12 +2042,44 @@ cmd_run_internal :: proc(args: []string, detached_ctx: Detached_Run_Ctx) -> int 
 		for ps in port_spec_strs do delete(ps)
 		delete(port_spec_strs)
 	}
+	extra_host_strs := format_extra_hosts_for_state(opts.extra_hosts[:], context.allocator)
+	defer {
+		for eh in extra_host_strs do delete(eh)
+		delete(extra_host_strs)
+	}
+	tmpfs_spec_strs := format_tmpfs_specs_for_state(opts.tmpfs_mounts[:], context.allocator)
+	defer {
+		for ts in tmpfs_spec_strs do delete(ts)
+		delete(tmpfs_spec_strs)
+	}
 	net_mode := "user" if opts.enable_net else "none"
 
 	exec_dir := resolve_exec_dir(env, context.allocator)
 	defer delete(exec_dir)
 	exec_sock_path := container_exec_sock_path(exec_dir, pre_id, context.allocator)
 	defer delete(exec_sock_path)
+
+	// Foreground containers capture console output to $DOKAR_HOME/containers/<id>/console.log
+	// alongside live terminal output; detached containers already redirect stdout/stderr to detached_ctx.log_path.
+	fg_log_path := ""
+	defer delete(fg_log_path)
+	state_log_path := detached_ctx.log_path
+	vmm_console_log_path := ""
+	if !detached_ctx.active {
+		storage_root := resolve_container_storage_root(env, context.allocator)
+		fg_log_path = container_console_log_path(storage_root, pre_id, context.allocator)
+		delete(storage_root)
+		if slash := strings.last_index_byte(fg_log_path, '/'); slash > 0 {
+			_ = os.make_directory_all(fg_log_path[:slash])
+		}
+		if lf, lerr := os.open(fg_log_path, {.Write, .Create, .Trunc}); lerr == nil {
+			_ = os.close(lf)
+			state_log_path = fg_log_path
+			vmm_console_log_path = fg_log_path
+		} else {
+			state_log_path = ""
+		}
+	}
 
 	replay_cfg := Container_Replay_Config{
 		rootfs_path      = effective_rootfs,
@@ -1948,6 +2100,9 @@ cmd_run_internal :: proc(args: []string, detached_ctx: Detached_Run_Ctx) -> int 
 		tty              = opts.tty,
 		interactive      = opts.interactive,
 		port_specs       = port_spec_strs,
+		restart_policy   = opts.restart_policy,
+		extra_hosts      = extra_host_strs,
+		tmpfs_specs      = tmpfs_spec_strs,
 	}
 
 	final_exit_code := 1
@@ -1968,7 +2123,7 @@ cmd_run_internal :: proc(args: []string, detached_ctx: Detached_Run_Ctx) -> int 
 		opts.cpus,
 		detached_ctx.active,
 		auto_rm_effective,
-		detached_ctx.log_path,
+		state_log_path,
 		pre_id,
 		pre_name,
 		exec_sock_path,
@@ -1982,6 +2137,15 @@ cmd_run_internal :: proc(args: []string, detached_ctx: Detached_Run_Ctx) -> int 
 			_ = os.remove_all(sdir)
 			delete(sdir)
 			delete(storage_root)
+		}
+		if len(fg_log_path) > 0 {
+			_ = os.remove(fg_log_path)
+			if strings.has_suffix(fg_log_path, "/console.log") {
+				parent := fg_log_path[:len(fg_log_path) - len("/console.log")]
+				if strings.has_suffix(parent, pre_id) {
+					_ = os.remove(parent)
+				}
+			}
 		}
 		fmt.eprintf("error: %s\n", reg_msg)
 		return 125 if (reg_err == .Invalid_Name || reg_err == .Duplicate_Name) else 1
@@ -1998,20 +2162,23 @@ cmd_run_internal :: proc(args: []string, detached_ctx: Detached_Run_Ctx) -> int 
 	}
 
 	cfg := vmm.Boot_Config{
-		kernel_path    = resolved_kernel,
-		initrd_path    = resolved_initrd,
-		rootfs_path    = effective_rootfs,
-		cmdline        = RUN_CMDLINE_VERBOSE if opts.verbose_boot else RUN_CMDLINE_QUIET,
-		mem_mib        = opts.mem_mib,
-		vcpu_count     = opts.cpus,
-		run_mode       = true,
-		read_only      = opts.read_only,
-		use_overlay    = use_overlay,
-		enable_net     = opts.enable_net,
-		port_forwards  = opts.port_forwards[:],
-		mounts         = canonical_mounts,
-		no_tty         = opts.no_tty,
-		verbose_boot   = opts.verbose_boot,
+		kernel_path      = resolved_kernel,
+		initrd_path      = resolved_initrd,
+		rootfs_path      = effective_rootfs,
+		cmdline          = RUN_CMDLINE_VERBOSE if opts.verbose_boot else RUN_CMDLINE_QUIET,
+		mem_mib          = opts.mem_mib,
+		vcpu_count       = opts.cpus,
+		run_mode         = true,
+		read_only        = opts.read_only,
+		use_overlay      = use_overlay,
+		enable_net       = opts.enable_net,
+		port_forwards    = opts.port_forwards[:],
+		mounts           = canonical_mounts,
+		extra_hosts      = opts.extra_hosts[:],
+		tmpfs_mounts     = opts.tmpfs_mounts[:],
+		console_log_path = vmm_console_log_path,
+		no_tty           = opts.no_tty,
+		verbose_boot     = opts.verbose_boot,
 		workdir        = cfg_workdir,
 		hostname       = cfg_hostname,
 		entrypoint     = cfg_entrypoint,
@@ -2028,7 +2195,8 @@ cmd_run_internal :: proc(args: []string, detached_ctx: Detached_Run_Ctx) -> int 
 		on_ports_bound_data = &ports_ctx,
 	}
 
-	res := vmm.boot(cfg)
+	sup := run_supervised_boot(cfg, opts.restart_policy, containers_dir, container_handle.id, opts.port_forwards[:], &ports_ctx)
+	res := sup.last_boot_result
 
 	if opts.verbose_boot {
 		total_exits := res.stats.mmio_reads +
@@ -2073,16 +2241,8 @@ cmd_run_internal :: proc(args: []string, detached_ctx: Detached_Run_Ctx) -> int 
 		final_exit_code = 1
 		return 1
 	}
-	if res.has_exit_code {
-		final_exit_code = res.exit_code
-		return res.exit_code
-	}
-	if res.stop_reason == .System_Off || res.stop_reason == .System_Reset || res.stop_reason == .CPU_Off {
-		final_exit_code = 0
-		return 0
-	}
-	final_exit_code = 1
-	return 1
+	final_exit_code = sup.exit_code
+	return sup.exit_code
 }
 
 cmd_boot :: proc(args: []string, exe_path: string) -> int {

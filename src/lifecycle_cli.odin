@@ -300,12 +300,41 @@ run_saved_container :: proc(
 	exec_sock_path := strings.clone(rec.exec_sock_path) if len(rec.exec_sock_path) > 0 else container_exec_sock_path(exec_dir, rec.id)
 	defer delete(exec_sock_path)
 
+	eff_log_path := strings.clone(log_path) if len(log_path) > 0 else ""
+	defer delete(eff_log_path)
+	if attached && len(eff_log_path) == 0 {
+		storage_root := resolve_container_storage_root(env, context.allocator)
+		eff_log_path = container_console_log_path(storage_root, rec.id, context.allocator)
+		delete(storage_root)
+	}
+	vmm_console_log := ""
+	if attached && len(eff_log_path) > 0 {
+		if slash := strings.last_index_byte(eff_log_path, '/'); slash > 0 {
+			_ = os.make_directory_all(eff_log_path[:slash])
+		}
+		if lf, lerr := os.open(eff_log_path, {.Write, .Create, .Append}); lerr == nil {
+			_ = os.close(lf)
+		}
+		vmm_console_log = eff_log_path
+	}
+
+	extra_hosts := parse_extra_hosts_from_state(rec.extra_hosts, context.allocator)
+	defer {
+		destroy_extra_hosts(extra_hosts, context.allocator)
+		delete(extra_hosts, context.allocator)
+	}
+	tmpfs_mounts := parse_tmpfs_from_state(rec.tmpfs_specs, context.allocator)
+	defer {
+		destroy_tmpfs_mounts(tmpfs_mounts, context.allocator)
+		delete(tmpfs_mounts, context.allocator)
+	}
+
 	if !update_container_running_state(
 		containers_dir,
 		rec.id,
 		i32(posix.getpid()),
 		port_strs,
-		log_path,
+		eff_log_path,
 		exec_sock_path,
 		!attached,
 		context.allocator,
@@ -358,20 +387,23 @@ run_saved_container :: proc(
 	no_tty := !attached || (!rec.tty && !interactive)
 
 	cfg := vmm.Boot_Config{
-		kernel_path         = resolved_kernel,
-		initrd_path         = resolved_initrd,
-		rootfs_path         = effective_rootfs,
-		cmdline             = RUN_CMDLINE_QUIET,
-		mem_mib             = eff_mem,
-		vcpu_count          = eff_vcpus,
-		run_mode            = true,
-		read_only           = rec.read_only,
-		use_overlay         = rec.use_overlay && !rec.read_only,
-		enable_net          = enable_net,
-		port_forwards       = pfs[:],
-		mounts              = canonical_mounts,
-		no_tty              = no_tty,
-		workdir             = rec.workdir,
+		kernel_path      = resolved_kernel,
+		initrd_path      = resolved_initrd,
+		rootfs_path      = effective_rootfs,
+		cmdline          = RUN_CMDLINE_QUIET,
+		mem_mib          = eff_mem,
+		vcpu_count       = eff_vcpus,
+		run_mode         = true,
+		read_only        = rec.read_only,
+		use_overlay      = rec.use_overlay && !rec.read_only,
+		enable_net       = enable_net,
+		port_forwards    = pfs[:],
+		mounts           = canonical_mounts,
+		extra_hosts      = extra_hosts,
+		tmpfs_mounts     = tmpfs_mounts,
+		console_log_path = vmm_console_log,
+		no_tty           = no_tty,
+		workdir          = rec.workdir,
 		hostname            = rec.hostname,
 		entrypoint          = rec.entrypoint,
 		has_entrypoint      = rec.has_entrypoint,
@@ -387,22 +419,15 @@ run_saved_container :: proc(
 		on_ports_bound_data = &ports_ctx,
 	}
 
-	res := vmm.boot(cfg)
+	sup := run_supervised_boot(cfg, rec.restart_policy, containers_dir, rec.id, pfs[:], &ports_ctx)
+	res := sup.last_boot_result
 	if res.stop_reason == .Error {
 		fmt.eprintf("dokar error: %s\n", res.err_msg)
 		final_exit_code = 1
 		return 1
 	}
-	if res.has_exit_code {
-		final_exit_code = res.exit_code
-		return res.exit_code
-	}
-	if res.stop_reason == .System_Off || res.stop_reason == .System_Reset || res.stop_reason == .CPU_Off {
-		final_exit_code = 0
-		return 0
-	}
-	final_exit_code = 1
-	return 1
+	final_exit_code = sup.exit_code
+	return sup.exit_code
 }
 
 @(private)

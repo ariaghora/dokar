@@ -64,6 +64,9 @@ Container_Replay_Config :: struct {
 	tty:              bool,
 	interactive:      bool,
 	port_specs:       []string,
+	restart_policy:   Restart_Policy,
+	extra_hosts:      []string,
+	tmpfs_specs:      []string,
 }
 
 Container_Record :: struct {
@@ -106,6 +109,11 @@ Container_Record :: struct {
 	tty:              bool,
 	interactive:      bool,
 	port_specs:       []string,
+	restart_policy:   Restart_Policy,
+	restart_count:    int,
+	manually_stopped: bool,
+	extra_hosts:      []string,
+	tmpfs_specs:      []string,
 }
 
 Container_State_Handle :: struct {
@@ -162,6 +170,10 @@ destroy_container_record :: proc(rec: ^Container_Record, allocator := context.al
 	delete(rec.user, allocator)
 	for ps in rec.port_specs do delete(ps, allocator)
 	delete(rec.port_specs, allocator)
+	for eh in rec.extra_hosts do delete(eh, allocator)
+	delete(rec.extra_hosts, allocator)
+	for ts in rec.tmpfs_specs do delete(ts, allocator)
+	delete(rec.tmpfs_specs, allocator)
 	rec^ = {}
 }
 
@@ -196,6 +208,12 @@ container_rootfs_path :: proc(storage_root: string, id: string, allocator := con
 	cdir := container_storage_dir(storage_root, id, allocator)
 	defer delete(cdir, allocator)
 	return join_dir_file(cdir, "rootfs.img", allocator)
+}
+
+container_console_log_path :: proc(storage_root: string, id: string, allocator := context.allocator) -> string {
+	cdir := container_storage_dir(storage_root, id, allocator)
+	defer delete(cdir, allocator)
+	return join_dir_file(cdir, "console.log", allocator)
 }
 
 // Derives <data_dir>/containers/<id> from <data_dir>/run/containers when structured as standard layout.
@@ -577,6 +595,35 @@ marshal_container_record_json :: proc(rec: Container_Record, allocator := contex
 		}
 		strings.write_byte(&sb, ']')
 	}
+	if rec.restart_policy.kind != .No {
+		strings.write_string(&sb, ",\n  \"restart_policy\": ")
+		write_json_escaped_string(&sb, restart_policy_name(rec.restart_policy.kind))
+		if rec.restart_policy.max_retry_count > 0 {
+			fmt.sbprintf(&sb, ",\n  \"restart_max_retries\": %d", rec.restart_policy.max_retry_count)
+		}
+	}
+	if rec.restart_count > 0 {
+		fmt.sbprintf(&sb, ",\n  \"restart_count\": %d", rec.restart_count)
+	}
+	if rec.manually_stopped {
+		strings.write_string(&sb, ",\n  \"manually_stopped\": true")
+	}
+	if len(rec.extra_hosts) > 0 {
+		strings.write_string(&sb, ",\n  \"extra_hosts\": [")
+		for eh, i in rec.extra_hosts {
+			if i > 0 do strings.write_string(&sb, ", ")
+			write_json_escaped_string(&sb, eh)
+		}
+		strings.write_byte(&sb, ']')
+	}
+	if len(rec.tmpfs_specs) > 0 {
+		strings.write_string(&sb, ",\n  \"tmpfs_specs\": [")
+		for ts, i in rec.tmpfs_specs {
+			if i > 0 do strings.write_string(&sb, ", ")
+			write_json_escaped_string(&sb, ts)
+		}
+		strings.write_byte(&sb, ']')
+	}
 	strings.write_string(&sb, "\n}\n")
 	return strings.to_string(sb)
 }
@@ -708,6 +755,19 @@ load_container_record :: proc(path: string, allocator := context.allocator) -> (
 	rec.use_init = json_obj_bool(obj, "use_init")
 	rec.tty = json_obj_bool(obj, "tty")
 	rec.interactive = json_obj_bool(obj, "interactive")
+	rec.restart_count = int(max(json_obj_i64(obj, "restart_count"), 0))
+	rec.manually_stopped = json_obj_bool(obj, "manually_stopped")
+	rp_name := json_obj_string(obj, "restart_policy", allocator)
+	if len(rp_name) > 0 {
+		if rp, _, rpok := parse_restart_policy(rp_name); rpok {
+			rec.restart_policy = rp
+			if rp.kind == .On_Failure {
+				mr := int(max(json_obj_i64(obj, "restart_max_retries"), 0))
+				if mr > 0 do rec.restart_policy.max_retry_count = mr
+			}
+		}
+	}
+	delete(rp_name, allocator)
 
 	st := json_obj_string(obj, "status", allocator)
 	if len(st) == 0 {
@@ -761,6 +821,30 @@ load_container_record :: proc(path: string, allocator := context.allocator) -> (
 				}
 			}
 			rec.port_specs = plist[:]
+		}
+	}
+
+	if eh_val, has_eh := obj["extra_hosts"]; has_eh {
+		if earr, is_arr := eh_val.(json.Array); is_arr && len(earr) > 0 {
+			elist := make([dynamic]string, 0, len(earr), allocator)
+			for elem in earr {
+				if s, is_s := elem.(json.String); is_s {
+					append(&elist, strings.clone(s, allocator))
+				}
+			}
+			rec.extra_hosts = elist[:]
+		}
+	}
+
+	if tf_val, has_tf := obj["tmpfs_specs"]; has_tf {
+		if tarr, is_arr := tf_val.(json.Array); is_arr && len(tarr) > 0 {
+			tlist := make([dynamic]string, 0, len(tarr), allocator)
+			for elem in tarr {
+				if s, is_s := elem.(json.String); is_s {
+					append(&tlist, strings.clone(s, allocator))
+				}
+			}
+			rec.tmpfs_specs = tlist[:]
 		}
 	}
 
@@ -933,6 +1017,85 @@ mark_container_exited :: proc(
 	return true
 }
 
+container_state_file_exists :: proc(
+	containers_dir: string,
+	id: string,
+	allocator := context.allocator,
+) -> bool {
+	if len(containers_dir) == 0 || len(id) == 0 {
+		return false
+	}
+	fname := fmt.aprintf("%s.json", id, allocator = allocator)
+	defer delete(fname, allocator)
+	fpath := join_dir_file(containers_dir, fname, allocator)
+	defer delete(fpath, allocator)
+	return os.is_file(fpath)
+}
+
+is_container_manually_stopped :: proc(
+	containers_dir: string,
+	id: string,
+	allocator := context.allocator,
+) -> bool {
+	if len(containers_dir) == 0 || len(id) == 0 {
+		return false
+	}
+	fname := fmt.aprintf("%s.json", id, allocator = allocator)
+	defer delete(fname, allocator)
+	fpath := join_dir_file(containers_dir, fname, allocator)
+	defer delete(fpath, allocator)
+	rec, ok := load_container_record(fpath, allocator)
+	if !ok {
+		return false
+	}
+	defer destroy_container_record(&rec, allocator)
+	return rec.manually_stopped
+}
+
+mark_container_manually_stopped :: proc(
+	containers_dir: string,
+	id: string,
+	stopped: bool,
+	allocator := context.allocator,
+) -> bool {
+	fname := fmt.aprintf("%s.json", id, allocator = allocator)
+	defer delete(fname, allocator)
+	fpath := join_dir_file(containers_dir, fname, allocator)
+	defer delete(fpath, allocator)
+	rec, ok := load_container_record(fpath, allocator)
+	if !ok {
+		return false
+	}
+	defer destroy_container_record(&rec, allocator)
+	rec.manually_stopped = stopped
+	saved_path, sok := save_container_record(containers_dir, rec, allocator)
+	if !sok do return false
+	delete(saved_path, allocator)
+	return true
+}
+
+update_container_restart_count :: proc(
+	containers_dir: string,
+	id: string,
+	restart_count: int,
+	allocator := context.allocator,
+) -> bool {
+	fname := fmt.aprintf("%s.json", id, allocator = allocator)
+	defer delete(fname, allocator)
+	fpath := join_dir_file(containers_dir, fname, allocator)
+	defer delete(fpath, allocator)
+	rec, ok := load_container_record(fpath, allocator)
+	if !ok {
+		return false
+	}
+	defer destroy_container_record(&rec, allocator)
+	rec.restart_count = restart_count
+	saved_path, sok := save_container_record(containers_dir, rec, allocator)
+	if !sok do return false
+	delete(saved_path, allocator)
+	return true
+}
+
 update_container_ports :: proc(
 	containers_dir: string,
 	id: string,
@@ -997,6 +1160,8 @@ update_container_running_state :: proc(
 	rec.finished_unix = 0
 	rec.exit_code = 0
 	rec.detached = detached
+	rec.manually_stopped = false
+	rec.restart_count = 0
 	if len(log_path) > 0 {
 		delete(rec.log_path, allocator)
 		rec.log_path = strings.clone(log_path, allocator)
@@ -1159,6 +1324,9 @@ register_container_state :: proc(
 		tty              = replay.tty,
 		interactive      = replay.interactive,
 		port_specs       = replay.port_specs,
+		restart_policy   = replay.restart_policy,
+		extra_hosts      = replay.extra_hosts,
+		tmpfs_specs      = replay.tmpfs_specs,
 	}
 
 	state_path, sok := save_container_record(containers_dir, rec, allocator)
@@ -1169,7 +1337,7 @@ register_container_state :: proc(
 	}
 
 	keep_on_exit := !auto_rm
-	remove_log_on_exit := detached && auto_rm
+	remove_log_on_exit := auto_rm && len(log_path) > 0
 	armed := arm_signal && !keep_on_exit
 	if armed {
 		vmm.register_extra_signal_cleanup(state_path)
@@ -1208,6 +1376,12 @@ finish_container_state :: proc(handle: ^Container_State_Handle, exit_code: int, 
 		}
 		if handle.remove_log_on_exit && len(handle.log_path) > 0 {
 			_ = os.remove(handle.log_path)
+			if strings.has_suffix(handle.log_path, "/console.log") {
+				parent := handle.log_path[:len(handle.log_path) - len("/console.log")]
+				if len(handle.id) > 0 && strings.has_suffix(parent, handle.id) {
+					_ = os.remove(parent)
+				}
+			}
 		}
 	}
 	if len(handle.exec_sock_path) > 0 {

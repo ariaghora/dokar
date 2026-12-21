@@ -269,7 +269,7 @@ read_container_logs_in_dir :: proc(
 
 	rec := recs[idx]
 	if len(rec.log_path) == 0 || !os.is_file(rec.log_path) {
-		return nil, fmt.aprintf("no log file recorded for container '%s' (start detached with 'dokar run -d')", target, allocator = allocator), false
+		return nil, fmt.aprintf("no log file recorded for container '%s'", target, allocator = allocator), false
 	}
 
 	raw, rerr := os.read_entire_file(rec.log_path, allocator)
@@ -808,8 +808,14 @@ stop_containers_in_dir :: proc(
 
 		rec := recs[idx]
 		if rec.status == "exited" {
+			if !rec.auto_rm && !rec.manually_stopped {
+				_ = mark_container_manually_stopped(containers_dir, rec.id, true, allocator)
+			}
 			out[i] = Signal_Target_Outcome{target = target, ok = true}
 			continue
+		}
+		if !rec.auto_rm {
+			_ = mark_container_manually_stopped(containers_dir, rec.id, true, allocator)
 		}
 
 		escalated_kill := false
@@ -892,6 +898,9 @@ kill_containers_in_dir :: proc(
 		}
 
 		rec := recs[idx]
+		if !rec.auto_rm {
+			_ = mark_container_manually_stopped(containers_dir, rec.id, true, allocator)
+		}
 		rc := posix.kill(posix.pid_t(rec.pid), sig)
 		if rc != .OK {
 			err := posix.errno()
@@ -998,6 +1007,7 @@ append_container_inspect_json :: proc(sb: ^strings.Builder, rec: Container_Recor
 	write_json_escaped_string(sb, name_with_slash)
 	strings.write_string(sb, ",\n    \"Created\": ")
 	write_json_escaped_string(sb, created_iso)
+	fmt.sbprintf(sb, ",\n    \"RestartCount\": %d", rec.restart_count)
 	strings.write_string(sb, ",\n    \"State\": {\n")
 	fmt.sbprintf(sb, "      \"Status\": \"%s\",\n", "running" if is_running else "exited")
 	fmt.sbprintf(sb, "      \"Running\": %s,\n", "true" if is_running else "false")
@@ -1031,7 +1041,33 @@ append_container_inspect_json :: proc(sb: ^strings.Builder, rec: Container_Recor
 	write_json_escaped_string(sb, rec.network_mode)
 	strings.write_string(sb, ",\n      \"PortBindings\": ")
 	write_json_string_array(sb, rec.ports)
-	strings.write_string(sb, "\n    },\n")
+	strings.write_string(sb, ",\n      \"RestartPolicy\": {\n")
+	strings.write_string(sb, "        \"Name\": ")
+	write_json_escaped_string(sb, restart_policy_name(rec.restart_policy.kind))
+	fmt.sbprintf(sb, ",\n        \"MaximumRetryCount\": %d\n", rec.restart_policy.max_retry_count)
+	strings.write_string(sb, "      },\n      \"ExtraHosts\": ")
+	write_json_string_array(sb, rec.extra_hosts)
+	if len(rec.tmpfs_specs) == 0 {
+		strings.write_string(sb, ",\n      \"Tmpfs\": {}\n    },\n")
+	} else {
+		strings.write_string(sb, ",\n      \"Tmpfs\": {\n")
+		for ts, ti in rec.tmpfs_specs {
+			if ti > 0 {
+				strings.write_string(sb, ",\n")
+			}
+			tpath := ts
+			topts := ""
+			if cidx := strings.index_byte(ts, ':'); cidx >= 0 {
+				tpath = ts[:cidx]
+				topts = ts[cidx + 1:]
+			}
+			strings.write_string(sb, "        ")
+			write_json_escaped_string(sb, tpath)
+			strings.write_string(sb, ": ")
+			write_json_escaped_string(sb, topts)
+		}
+		strings.write_string(sb, "\n      }\n    },\n")
+	}
 	if len(rec.mounts) == 0 {
 		strings.write_string(sb, "    \"Mounts\": []\n")
 	} else {
@@ -1547,7 +1583,7 @@ cmd_logs :: proc(args: []string) -> int {
 
 	rec := recs[idx]
 	if len(rec.log_path) == 0 || !os.is_file(rec.log_path) {
-		fmt.eprintf("error: no log file recorded for container '%s' (start detached with 'dokar run -d')\n", opts.target)
+		fmt.eprintf("error: no log file recorded for container '%s'\n", opts.target)
 		return 1
 	}
 
