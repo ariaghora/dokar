@@ -10,6 +10,7 @@ import "core:time"
 
 import "cpio"
 import "ext2"
+import "snapshot"
 import "vmm"
 
 DEFAULT_KERNEL_NAME :: "Image"
@@ -51,6 +52,7 @@ Usage:
   dokar volume <create|ls|inspect|rm|prune> [options]
   dokar network <create|ls|inspect|rm|prune> [options]
   dokar compose [options] <up|down|ps|logs|exec|stop|start|restart|rm|build|config|ls> [args...]
+  dokar snapshot <create|ls|rm> [options]
   dokar system <prune|info> [options]
   dokar version | -v | --version
   dokar info
@@ -63,6 +65,7 @@ Examples:
   dokar run --rm alpine echo hi
   dokar run --rm -it alpine
   dokar run --rm alpine:3.21 cat /etc/os-release
+  dokar snapshot create alpine warm-alpine && dokar run --rm --from-snapshot warm-alpine echo hi
   dokar build -t myapp:latest .
   dokar tag myapp:latest myapp:v1
   dokar pull busybox:1.37 && dokar run --rm busybox:1.37 uname -a
@@ -82,6 +85,7 @@ Run options:
   --pull <policy>     Pull policy for OCI images: missing (default), always, or never
   --rootfs <path>     Path to custom ext2/ext4 rootfs image
                       (optional; omit to run an OCI image such as 'alpine')
+  --from-snapshot <n> Restore a microVM from a saved snapshot into an isolated CoW container
   --cpus <N>          Number of guest vCPUs, 1..16 (accepts fractional Docker values, default: 1)
   --mem, --memory, -m <size> Guest RAM in MiB, or with m/g suffix (default: 128)
   -e, --env <K[=V]>   Set container env var (repeatable; -e KEY inherits from host if set)
@@ -505,6 +509,8 @@ Run_CLI_Options :: struct {
 	has_explicit_rootfs: bool,
 	image_ref:           string,
 	has_image_ref:       bool,
+	from_snapshot:       string,
+	has_from_snapshot:   bool,
 	pull_policy:         Pull_Policy,
 	progress_mode:       Progress_Mode,
 	has_progress_mode:   bool,
@@ -941,6 +947,32 @@ finalize_run_opts :: proc(
 		opts.err_msg = "--persist cannot be combined with --read-only"
 		return false
 	}
+	if opts.has_from_snapshot {
+		if opts.has_explicit_rootfs {
+			destroy_run_cli_options(opts, allocator)
+			opts.err_msg = "--from-snapshot cannot be combined with --rootfs"
+			opts.err_exit_code = 125
+			return false
+		}
+		if opts.persist {
+			destroy_run_cli_options(opts, allocator)
+			opts.err_msg = "--from-snapshot always creates an isolated CoW rootfs and cannot be combined with --persist"
+			opts.err_exit_code = 125
+			return false
+		}
+		if len(opts.mounts) > 0 {
+			destroy_run_cli_options(opts, allocator)
+			opts.err_msg = "--from-snapshot cannot be combined with host bind/volume mounts (VirtIO-FS cannot be attached after kernel boot)"
+			opts.err_exit_code = 125
+			return false
+		}
+		if len(opts.tmpfs_mounts) > 0 {
+			destroy_run_cli_options(opts, allocator)
+			opts.err_msg = "--from-snapshot cannot be combined with --tmpfs"
+			opts.err_exit_code = 125
+			return false
+		}
+	}
 	if opts.auto_rm && opts.restart_policy.kind != .No {
 		destroy_run_cli_options(opts, allocator)
 		opts.err_msg = "conflicting options: --restart and --rm cannot be combined"
@@ -1092,6 +1124,13 @@ parse_run_args_with_context_impl :: proc(
 			return opts, true
 		}
 		if !strings.has_prefix(arg, "-") {
+			if opts.has_from_snapshot {
+				opts.command = args[i:]
+				if !finalize_run_opts(&opts, env_files[:], lookup_env, allocator) {
+					return opts, false
+				}
+				return opts, true
+			}
 			if !opts.has_explicit_rootfs {
 				if is_rootfs_image_path(arg) {
 					opts.explicit_rootfs = arg
@@ -1147,6 +1186,26 @@ parse_run_args_with_context_impl :: proc(
 			}
 			opts.explicit_rootfs = val
 			opts.has_explicit_rootfs = true
+		case "--from-snapshot":
+			val := inline_val
+			if !has_eq {
+				if i + 1 >= len(args) {
+					destroy_run_cli_options(&opts, allocator)
+					opts.err_msg = "--from-snapshot requires a snapshot name"
+					opts.err_exit_code = 125
+					return opts, false
+				}
+				i += 1
+				val = args[i]
+			}
+			if !snapshot.is_valid_snapshot_key(val) {
+				destroy_run_cli_options(&opts, allocator)
+				opts.err_msg = "invalid --from-snapshot name (expected [a-zA-Z0-9][a-zA-Z0-9._-]*)"
+				opts.err_exit_code = 125
+				return opts, false
+			}
+			opts.from_snapshot = val
+			opts.has_from_snapshot = true
 		case "--kernel":
 			val := inline_val
 			if !has_eq {
@@ -1855,6 +1914,10 @@ cmd_run_internal :: proc(args: []string, detached_ctx: Detached_Run_Ctx) -> int 
 	env := read_env_paths(context.allocator)
 	defer destroy_env_paths(env, context.allocator)
 
+	if opts.has_from_snapshot {
+		return run_from_snapshot_internal(opts, args, env, detached_ctx)
+	}
+
 	resolved_kernel := resolve_asset_path_with(
 		opts.explicit_kernel,
 		opts.has_explicit_kernel,
@@ -2533,6 +2596,8 @@ main :: proc() {
 		code = cmd_network(args[2:])
 	case "compose":
 		code = cmd_compose(args[2:])
+	case "snapshot":
+		code = cmd_snapshot(args[2:])
 	case "system":
 		code = cmd_system(args[2:])
 	case "version", "--version", "-v":
