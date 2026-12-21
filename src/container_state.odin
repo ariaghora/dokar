@@ -236,7 +236,14 @@ format_port_forwards_for_state :: proc(pfs: []vmm.Port_Forward, allocator := con
 	}
 	out := make([]string, len(pfs), allocator)
 	for pf, i in pfs {
-		out[i] = fmt.aprintf("127.0.0.1:%d->%d/tcp", pf.host_port, pf.guest_port, allocator = allocator)
+		ip := vmm.port_forward_bind_ip(pf)
+		proto := "udp" if pf.proto == .UDP else "tcp"
+		out[i] = fmt.aprintf(
+			"%d.%d.%d.%d:%d->%d/%s",
+			ip[0], ip[1], ip[2], ip[3],
+			pf.host_port, pf.guest_port, proto,
+			allocator = allocator,
+		)
 	}
 	return out
 }
@@ -632,6 +639,43 @@ mark_container_exited :: proc(
 	rec.pid = 0
 	rec.exit_code = exit_code
 	rec.finished_unix = finished_unix
+
+	saved_path, sok := save_container_record(containers_dir, rec, allocator)
+	if !sok {
+		return false
+	}
+	delete(saved_path, allocator)
+	return true
+}
+
+update_container_ports :: proc(
+	containers_dir: string,
+	id: string,
+	ports: []string,
+	allocator := context.allocator,
+) -> bool {
+	fname := fmt.aprintf("%s.json", id, allocator = allocator)
+	defer delete(fname, allocator)
+	fpath := join_dir_file(containers_dir, fname, allocator)
+	defer delete(fpath, allocator)
+
+	rec, ok := load_container_record(fpath, allocator)
+	if !ok {
+		return false
+	}
+	defer destroy_container_record(&rec, allocator)
+
+	for p in rec.ports do delete(p, allocator)
+	delete(rec.ports, allocator)
+	if len(ports) > 0 {
+		new_ports := make([]string, len(ports), allocator)
+		for p, i in ports {
+			new_ports[i] = strings.clone(p, allocator)
+		}
+		rec.ports = new_ports
+	} else {
+		rec.ports = nil
+	}
 
 	saved_path, sok := save_container_record(containers_dir, rec, allocator)
 	if !sok {

@@ -78,9 +78,23 @@ PSCI_NOT_SUPPORTED      :: u64(0xFFFF_FFFF_FFFF_FFFF) // -1
 PSCI_INVALID_PARAMETERS :: u64(0xFFFF_FFFF_FFFF_FFFE) // -2
 PSCI_ALREADY_ON         :: u64(0xFFFF_FFFF_FFFF_FFFC) // -4
 
+Port_Proto :: net.Port_Proto
+
 Port_Forward :: struct {
-	host_port:  u16,
-	guest_port: u16,
+	bind_ip:     [4]u8,      // Used when has_bind_ip is true; otherwise defaults to 127.0.0.1
+	has_bind_ip: bool,
+	host_port:   u16,        // 0 = ephemeral OS-assigned host port
+	guest_port:  u16,
+	proto:       Port_Proto, // .TCP (default) or .UDP
+}
+
+Ports_Bound_Fn :: #type proc(user_data: rawptr, bound_ports: []Port_Forward)
+
+port_forward_bind_ip :: proc(pf: Port_Forward) -> [4]u8 {
+	if pf.has_bind_ip {
+		return pf.bind_ip
+	}
+	return {127, 0, 0, 1}
 }
 
 Bind_Mount :: struct {
@@ -117,6 +131,8 @@ Boot_Config :: struct {
 	envs:           []string,
 	command:        []string,
 	exec_sock_path: string,
+	on_ports_bound:      Ports_Bound_Fn,
+	on_ports_bound_data: rawptr,
 }
 
 Stop_Reason :: enum {
@@ -874,12 +890,21 @@ boot :: proc(cfg: Boot_Config) -> (res: Boot_Result) {
 	if has_net {
 		net_stack = new(net.Stack)
 		net.stack_init(net_stack)
-		for pf in cfg.port_forwards {
-			if _, pf_ok := net.stack_add_port_forward(net_stack, pf.host_port, pf.guest_port); !pf_ok {
+		for pf, i in cfg.port_forwards {
+			bind_ip := port_forward_bind_ip(pf)
+			actual_port, pf_ok := net.stack_add_port_forward(net_stack, pf.host_port, pf.guest_port, bind_ip, pf.proto)
+			if !pf_ok {
+				proto_s := "udp" if pf.proto == .UDP else "tcp"
 				res.stop_reason = .Error
-				res.err_msg = fmt.tprintf("failed to bind host port %d -> guest %d (address in use or permission denied)", pf.host_port, pf.guest_port)
+				res.err_msg = fmt.tprintf(
+					"failed to bind host %d.%d.%d.%d:%d/%s -> guest %d (address in use or permission denied)",
+					bind_ip[0], bind_ip[1], bind_ip[2], bind_ip[3], pf.host_port, proto_s, pf.guest_port,
+				)
 				return
 			}
+			cfg.port_forwards[i].bind_ip = bind_ip
+			cfg.port_forwards[i].has_bind_ip = true
+			cfg.port_forwards[i].host_port = actual_port
 		}
 		virtio.net_init(&net_dev, net_stack, net.DEFAULT_GUEST_MAC, virtio.NET_DEFAULT_MTU, uart_on_irq, &net_irq_ctx)
 	}
@@ -1116,6 +1141,10 @@ boot :: proc(cfg: Boot_Config) -> (res: Boot_Result) {
 		_ = exec_bridge_start(&exec_bridge, cfg.exec_sock_path, &uarts[2], &uart_mu, vcpu, &wake_requested, &guest_ready)
 	}
 	defer exec_bridge_stop(&exec_bridge)
+
+	if cfg.on_ports_bound != nil {
+		cfg.on_ports_bound(cfg.on_ports_bound_data, cfg.port_forwards)
+	}
 
 	rt.mmio_bus = &mmio_bus
 	rt.guest_mem = guest_mem

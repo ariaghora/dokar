@@ -82,7 +82,7 @@ Run options:
   --entrypoint <prog> Override container entrypoint ("" clears entrypoint)
   --hostname <name>   Set container hostname (also sets default HOSTNAME env)
   -u, --user <u[:g]>  Run as numeric uid or uid:gid
-  -p, --publish <spec> Forward host loopback port to guest: [127.0.0.1:]<host>:<guest>[/tcp]
+  -p, --publish <spec> Publish container port: [[ip:][host]:]<guest>[/tcp|/udp] (default 127.0.0.1)
   --network, --net <m> Network mode: user, bridge, default (default), or none (disable eth0)
   --ro, --read-only   Attach rootfs block device strictly read-only (no writable overlay)
   --persist           Attach rootfs image read-write in place (default is ephemeral CoW)
@@ -1244,7 +1244,7 @@ parse_run_args_with_context_impl :: proc(
 			if !has_eq {
 				if i + 1 >= len(args) {
 					destroy_run_cli_options(&opts, allocator)
-					opts.err_msg = "--publish (-p) requires [127.0.0.1:]<host_port>:<guest_port>"
+					opts.err_msg = "--publish (-p) requires [[ip:][host_port]:]<guest_port>[/tcp|/udp]"
 					return opts, false
 				}
 				i += 1
@@ -1253,7 +1253,7 @@ parse_run_args_with_context_impl :: proc(
 			pf, pf_ok := parse_port_forward(val)
 			if !pf_ok {
 				destroy_run_cli_options(&opts, allocator)
-				opts.err_msg = "invalid --publish (-p) port spec (expected [127.0.0.1:]<host_port>:<guest_port>[/tcp] with ports 1..65535)"
+				opts.err_msg = "invalid --publish (-p) port spec (expected [[ip:][host_port]:]<guest_port>[/tcp|/udp] with guest port 1..65535)"
 				return opts, false
 			}
 			append(&opts.port_forwards, pf)
@@ -1382,6 +1382,35 @@ Detached_Run_Ctx :: struct {
 	log_path:   string,
 	ready_path: string,
 	auto_rm:    bool,
+}
+
+@(private)
+Run_Ports_Bound_Ctx :: struct {
+	containers_dir: string,
+	container_id:   string,
+	ready_path:     string,
+	detached:       bool,
+	ready_signaled: bool,
+}
+
+@(private)
+on_run_ports_bound :: proc(user_data: rawptr, bound_ports: []vmm.Port_Forward) {
+	ctx := (^Run_Ports_Bound_Ctx)(user_data)
+	if ctx == nil {
+		return
+	}
+	if len(bound_ports) > 0 {
+		updated := format_port_forwards_for_state(bound_ports, context.allocator)
+		defer {
+			for s in updated do delete(s)
+			delete(updated)
+		}
+		_ = update_container_ports(ctx.containers_dir, ctx.container_id, updated, context.allocator)
+	}
+	if ctx.detached && len(ctx.ready_path) > 0 && !ctx.ready_signaled {
+		_ = os.write_entire_file(ctx.ready_path, transmute([]u8)string("ok\n"))
+		ctx.ready_signaled = true
+	}
 }
 
 @(private)
@@ -1767,9 +1796,13 @@ cmd_run_internal :: proc(args: []string, detached_ctx: Detached_Run_Ctx) -> int 
 	}
 	defer finish_container_state(&container_handle, final_exit_code, context.allocator)
 
-	// Signal detached parent that state JSON is live on disk and VM boot is starting.
-	if detached_ctx.active && len(detached_ctx.ready_path) > 0 {
-		_ = os.write_entire_file(detached_ctx.ready_path, transmute([]u8)string("ok\n"))
+	// Persist actual OS-assigned ephemeral ports to container state and signal detached readiness
+	// once VMM devices and host port listeners have bound cleanly.
+	ports_ctx := Run_Ports_Bound_Ctx{
+		containers_dir = containers_dir,
+		container_id   = container_handle.id,
+		ready_path     = detached_ctx.ready_path,
+		detached       = detached_ctx.active,
 	}
 
 	cfg := vmm.Boot_Config{
@@ -1798,6 +1831,8 @@ cmd_run_internal :: proc(args: []string, detached_ctx: Detached_Run_Ctx) -> int 
 		envs           = cfg_envs,
 		command        = cfg_command,
 		exec_sock_path = exec_sock_path,
+		on_ports_bound      = on_run_ports_bound,
+		on_ports_bound_data = &ports_ctx,
 	}
 
 	res := vmm.boot(cfg)
@@ -2049,15 +2084,63 @@ main :: proc() {
 }
 
 @(private)
-parse_tcp_port :: proc(s: string) -> (u16, bool) {
+parse_port_u16 :: proc(s: string, allow_zero: bool) -> (u16, bool) {
 	if len(s) == 0 {
 		return 0, false
 	}
-	v, ok := strconv.parse_u64(s)
-	if !ok || v == 0 || v > 65535 {
+	v: u32 = 0
+	for i in 0 ..< len(s) {
+		ch := s[i]
+		if ch < '0' || ch > '9' {
+			return 0, false
+		}
+		v = v * 10 + u32(ch - '0')
+		if v > 65535 {
+			return 0, false
+		}
+	}
+	if !allow_zero && v == 0 {
 		return 0, false
 	}
 	return u16(v), true
+}
+
+@(private)
+parse_bind_ipv4 :: proc(s: string) -> (ip: [4]u8, ok: bool) {
+	if len(s) == 0 {
+		return {}, false
+	}
+	if s == "localhost" {
+		return {127, 0, 0, 1}, true
+	}
+	octet_idx := 0
+	val: u32 = 0
+	digits := 0
+	for i in 0 ..< len(s) {
+		ch := s[i]
+		if ch >= '0' && ch <= '9' {
+			val = val * 10 + u32(ch - '0')
+			if val > 255 {
+				return {}, false
+			}
+			digits += 1
+		} else if ch == '.' {
+			if digits == 0 || octet_idx >= 3 {
+				return {}, false
+			}
+			ip[octet_idx] = u8(val)
+			octet_idx += 1
+			val = 0
+			digits = 0
+		} else {
+			return {}, false
+		}
+	}
+	if digits == 0 || octet_idx != 3 {
+		return {}, false
+	}
+	ip[3] = u8(val)
+	return ip, true
 }
 
 parse_port_forward :: proc(spec: string) -> (pf: vmm.Port_Forward, ok: bool) {
@@ -2065,43 +2148,71 @@ parse_port_forward :: proc(spec: string) -> (pf: vmm.Port_Forward, ok: bool) {
 		return {}, false
 	}
 	base := spec
+	proto := vmm.Port_Proto.TCP
 	if slash := strings.index_byte(base, '/'); slash >= 0 {
-		if base[slash + 1:] != "tcp" {
+		switch base[slash + 1:] {
+		case "tcp":
+			proto = .TCP
+		case "udp":
+			proto = .UDP
+		case:
 			return {}, false
 		}
 		base = base[:slash]
 	}
+	if len(base) == 0 {
+		return {}, false
+	}
+
+	bind_ip := [4]u8{127, 0, 0, 1}
+	host_port: u16 = 0
+	guest_str: string
 
 	c1 := strings.index_byte(base, ':')
 	if c1 < 0 {
-		return {}, false
-	}
-	rest := base[c1 + 1:]
-	c2 := strings.index_byte(rest, ':')
-
-	host_str: string
-	guest_str: string
-	if c2 < 0 {
-		host_str = base[:c1]
-		guest_str = rest
+		// Ephemeral host port: `<guest>` (e.g. 80, 80/tcp, 80/udp)
+		guest_str = base
 	} else {
-		bind_ip := base[:c1]
-		if bind_ip != "127.0.0.1" && bind_ip != "localhost" {
-			return {}, false
+		rest := base[c1 + 1:]
+		c2 := strings.index_byte(rest, ':')
+		host_str: string
+		if c2 < 0 {
+			// `[host]:<guest>` (e.g. 8080:80, 0:80, :80)
+			host_str = base[:c1]
+			guest_str = rest
+		} else {
+			// `<ip>:[host]:<guest>` (e.g. 127.0.0.1:8080:80, 0.0.0.0:5353:5353/udp, 0.0.0.0:0:80)
+			ip_ok: bool
+			bind_ip, ip_ok = parse_bind_ipv4(base[:c1])
+			if !ip_ok {
+				return {}, false
+			}
+			host_str = rest[:c2]
+			guest_str = rest[c2 + 1:]
+			if strings.index_byte(guest_str, ':') >= 0 {
+				return {}, false
+			}
 		}
-		host_str = rest[:c2]
-		guest_str = rest[c2 + 1:]
-		if strings.index_byte(guest_str, ':') >= 0 {
-			return {}, false
+		if len(host_str) > 0 {
+			hok: bool
+			host_port, hok = parse_port_u16(host_str, true)
+			if !hok {
+				return {}, false
+			}
 		}
 	}
 
-	hp, hok := parse_tcp_port(host_str)
-	gp, gok := parse_tcp_port(guest_str)
-	if !hok || !gok {
+	gp, gok := parse_port_u16(guest_str, false)
+	if !gok {
 		return {}, false
 	}
-	return vmm.Port_Forward{host_port = hp, guest_port = gp}, true
+	return vmm.Port_Forward{
+		bind_ip     = bind_ip,
+		has_bind_ip = true,
+		host_port   = host_port,
+		guest_port  = gp,
+		proto       = proto,
+	}, true
 }
 
 parse_network_mode :: proc(mode: string) -> (enable_net: bool, ok: bool) {
