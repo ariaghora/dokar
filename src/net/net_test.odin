@@ -2,8 +2,11 @@ package net
 
 import "core:c"
 import "core:encoding/endian"
+import "core:fmt"
+import "core:os"
 import "core:sys/posix"
 import "core:testing"
+import "core:time"
 
 @(private)
 test_set_nonblock :: proc(fd: posix.FD) {
@@ -1509,4 +1512,252 @@ test_local_dns_extra_hosts_synthesis :: proc(t: ^testing.T) {
 		copy(got_ip[:], upay[len(upay) - 4:])
 		testing.expect_value(t, got_ip, DEFAULT_GATEWAY_IP)
 	}
+}
+
+@(test)
+test_peer_switch_l2_routing_arp_isolation_and_stale_pruning :: proc(t: ^testing.T) {
+	base := fmt.aprintf("/tmp/dokar-sw-test-%d-%d", posix.getpid(), time.tick_now()._nsec)
+	defer {
+		_ = os.remove_all(base)
+		delete(base)
+	}
+	peers_net1 := fmt.aprintf("%s/net1/peers", base)
+	peers_net2 := fmt.aprintf("%s/net2/peers", base)
+	defer delete(peers_net1)
+	defer delete(peers_net2)
+
+	gw_ip := [4]u8{172, 20, 0, 1}
+	gw_mac := [6]u8{0x52, 0x55, 172, 20, 0, 1}
+	ip_a := [4]u8{172, 20, 0, 2}
+	mac_a := [6]u8{0x02, 0x42, 172, 20, 0, 2}
+	ip_b := [4]u8{172, 20, 0, 3}
+	mac_b := [6]u8{0x02, 0x42, 172, 20, 0, 3}
+	ip_c := [4]u8{172, 21, 0, 2}
+	mac_c := [6]u8{0x02, 0x42, 172, 21, 0, 2}
+
+	sa := new(Stack)
+	sb := new(Stack)
+	sc := new(Stack)
+	defer {
+		stack_destroy(sa)
+		stack_destroy(sb)
+		stack_destroy(sc)
+		free(sa)
+		free(sb)
+		free(sc)
+	}
+
+	stack_init(sa, Stack_Config{
+		gateway_ip        = gw_ip,
+		guest_ip          = ip_a,
+		dns_ip            = gw_ip,
+		netmask           = {255, 255, 255, 0},
+		gateway_mac       = gw_mac,
+		guest_mac         = mac_a,
+		upstream_dns_ip   = {127, 0, 0, 1},
+		upstream_dns_port = 53,
+		switch_cfg        = Switch_Config{
+			enabled        = true,
+			peers_dir      = peers_net1,
+			network_id     = "net100000001",
+			container_id   = "aaaa00000001",
+			container_name = "web",
+			aliases        = []string{"api", "shared"},
+		},
+	})
+	stack_init(sb, Stack_Config{
+		gateway_ip        = gw_ip,
+		guest_ip          = ip_b,
+		dns_ip            = gw_ip,
+		netmask           = {255, 255, 255, 0},
+		gateway_mac       = gw_mac,
+		guest_mac         = mac_b,
+		upstream_dns_ip   = {127, 0, 0, 1},
+		upstream_dns_port = 53,
+		switch_cfg        = Switch_Config{
+			enabled        = true,
+			peers_dir      = peers_net1,
+			network_id     = "net100000001",
+			container_id   = "bbbb00000002",
+			container_name = "db",
+			aliases        = []string{"postgres", "shared"},
+		},
+	})
+	stack_init(sc, Stack_Config{
+		gateway_ip        = {172, 21, 0, 1},
+		guest_ip          = ip_c,
+		dns_ip            = {172, 21, 0, 1},
+		netmask           = {255, 255, 255, 0},
+		gateway_mac       = {0x52, 0x55, 172, 21, 0, 1},
+		guest_mac         = mac_c,
+		upstream_dns_ip   = {127, 0, 0, 1},
+		upstream_dns_port = 53,
+		switch_cfg        = Switch_Config{
+			enabled        = true,
+			peers_dir      = peers_net2,
+			network_id     = "net200000002",
+			container_id   = "cccc00000003",
+			container_name = "isolated",
+		},
+	})
+
+	testing.expect(t, sa.peer_switch.enabled, "stack A peer switch enabled")
+	testing.expect(t, sb.peer_switch.enabled, "stack B peer switch enabled")
+	testing.expect(t, sc.peer_switch.enabled, "stack C peer switch enabled")
+
+	// Write a stale dead-PID peer file into net1/peers and verify refresh prunes it cleanly.
+	stale_peer_path := fmt.aprintf("%s/dead00000099.peer", peers_net1)
+	stale_sock_path := fmt.aprintf("%s/dead00000099.sock", peers_net1)
+	defer delete(stale_peer_path)
+	defer delete(stale_sock_path)
+	_ = os.write_entire_file(stale_sock_path, transmute([]u8)string("stale"))
+	stale_meta := fmt.aprintf("id=dead00000099\npid=999999\nip=172.20.0.99\nmac=02:42:ac:14:00:63\nname=ghost\nsock=%s\n", stale_sock_path)
+	defer delete(stale_meta)
+	_ = os.write_entire_file(stale_peer_path, transmute([]u8)stale_meta)
+
+	switch_refresh_peers(&sa.peer_switch)
+	testing.expect(t, !os.is_file(stale_peer_path), "stale dead-PID .peer file must be pruned")
+	testing.expect(t, !os.is_file(stale_sock_path), "stale dead-PID .sock file must be pruned")
+	testing.expect_value(t, sa.peer_switch.peer_count, 2)
+
+	tx: [FRAME_BUF_SIZE]u8
+	rx: [FRAME_BUF_SIZE]u8
+
+	// 1. Gateway ARP still answered locally by gateway MAC (not forwarded to peer B).
+	n := build_arp_frame(tx[:], BROADCAST_MAC, mac_a, ARP_OP_REQUEST, mac_a, ip_a, {}, gw_ip)
+	stack_push_tx_frame(sa, tx[:n])
+	rl, has := stack_pop_rx_frame(sa, rx[:])
+	testing.expect(t, has, "gateway ARP must reply immediately")
+	if has {
+		_, epay, _ := parse_eth(rx[:rl])
+		arp, aok := parse_arp(epay)
+		testing.expect(t, aok && arp.oper == ARP_OP_REPLY && arp.sha == gw_mac && arp.spa == gw_ip, "gateway ARP reply valid")
+	}
+
+	// 2. Peer ARP Request from A for B (172.20.0.3) -> delivered to B via switch, NOT to C.
+	n = build_arp_frame(tx[:], BROADCAST_MAC, mac_a, ARP_OP_REQUEST, mac_a, ip_a, {}, ip_b)
+	stack_push_tx_frame(sa, tx[:n])
+	_ = stack_poll(sb, 50)
+	_ = stack_poll(sc, 10)
+
+	rl_b, has_b := stack_pop_rx_frame(sb, rx[:])
+	testing.expect(t, has_b, "peer B must receive ARP request from peer A")
+	if has_b {
+		eth_b, epay_b, eok := parse_eth(rx[:rl_b])
+		arp_b, aok := parse_arp(epay_b)
+		testing.expect(t, eok && aok && eth_b.src_mac == mac_a && arp_b.tpa == ip_b, "ARP request reached B intact")
+	}
+	_, has_c := stack_pop_rx_frame(sc, rx[:])
+	testing.expect(t, !has_c, "isolated network C must NOT receive net1 ARP")
+
+	// 3. Peer ARP Reply from B -> unicast back to A.
+	n = build_arp_frame(tx[:], mac_a, mac_b, ARP_OP_REPLY, mac_b, ip_b, mac_a, ip_a)
+	stack_push_tx_frame(sb, tx[:n])
+	_ = stack_poll(sa, 50)
+	rl_a, has_a := stack_pop_rx_frame(sa, rx[:])
+	testing.expect(t, has_a, "peer A must receive unicast ARP reply from B")
+	if has_a {
+		eth_a, epay_a, _ := parse_eth(rx[:rl_a])
+		arp_a, aok := parse_arp(epay_a)
+		testing.expect(t, aok && eth_a.dst_mac == mac_a && arp_a.sha == mac_b && arp_a.spa == ip_b, "ARP reply intact")
+	}
+
+	// 4. Unicast UDP frame from A -> B (direct L2 switching, bypasses NAT).
+	msg := "hello-from-web-to-db"
+	n = build_udp_frame(tx[:], mac_b, mac_a, ip_a, ip_b, 41000, 5432, transmute([]u8)msg, 701)
+	stack_push_tx_frame(sa, tx[:n])
+	testing.expect_value(t, sa.stats.udp_tx, u64(0)) // Must NOT enter host NAT!
+	_ = stack_poll(sb, 50)
+	rl_b, has_b = stack_pop_rx_frame(sb, rx[:])
+	testing.expect(t, has_b, "peer B must receive unicast UDP frame from A")
+	if has_b {
+		_, epay_b, _ := parse_eth(rx[:rl_b])
+		ip_h, ip_p, iok := parse_ipv4(epay_b)
+		udp_h, udp_p, uok := parse_udp(ip_h.src_ip, ip_h.dst_ip, ip_p)
+		testing.expect(t, iok && uok && ip_h.src_ip == ip_a && ip_h.dst_ip == ip_b && udp_h.dst_port == 5432, "UDP headers intact")
+		testing.expect_value(t, string(udp_p), msg)
+	}
+
+	// 5. Unicast ICMP echo request from A -> B.
+	n = build_icmp_frame(tx[:], mac_b, mac_a, ip_a, ip_b, ICMP_ECHO_REQUEST, 0, 42, 7, transmute([]u8)string("ping"), 702)
+	stack_push_tx_frame(sa, tx[:n])
+	_ = stack_poll(sb, 50)
+	rl_b, has_b = stack_pop_rx_frame(sb, rx[:])
+	testing.expect(t, has_b, "peer B must receive ICMP echo from A")
+	if has_b {
+		_, epay_b, _ := parse_eth(rx[:rl_b])
+		ip_h, ip_p, iok := parse_ipv4(epay_b)
+		icmp_h, icmp_p, cok := parse_icmp(ip_p)
+		testing.expect(t, iok && cok && icmp_h.type == ICMP_ECHO_REQUEST && icmp_h.id == 42 && string(icmp_p) == "ping", "ICMP frame intact")
+	}
+
+	// 6. Embedded peer DNS: resolve container name ("db"), alias ("postgres"), short ID ("bbbb00000002"),
+	//    shared alias ("shared" -> 2 A records), AAAA -> clean NODATA, host.docker.internal -> gateway,
+	//    and isolated container name ("isolated") must NOT resolve locally.
+	query_dns :: proc(s: ^Stack, gw_mac, guest_mac: [6]u8, guest_ip, dns_ip: [4]u8, qname: string, qtype: u16, sport: u16) -> (ancount: u16, rcode: u16, ips: [4][4]u8, ip_n: int, ok: bool) {
+		qb: [256]u8
+		txb: [FRAME_BUF_SIZE]u8
+		rxb: [FRAME_BUF_SIZE]u8
+		ql := test_build_dns_query(qb[:], sport, qname, qtype)
+		fn := build_udp_frame(txb[:], gw_mac, guest_mac, guest_ip, dns_ip, sport, 53, qb[:ql], sport)
+		stack_push_tx_frame(s, txb[:fn])
+		rl, has := stack_pop_rx_frame(s, rxb[:])
+		if !has {
+			return 0, 0, {}, 0, false
+		}
+		_, ep, _ := parse_eth(rxb[:rl])
+		iph, ipp, iok := parse_ipv4(ep)
+		if !iok {
+			return 0, 0, {}, 0, false
+		}
+		_, up, uok := parse_udp(iph.src_ip, iph.dst_ip, ipp)
+		if !uok || len(up) < DNS_HDR_LEN {
+			return 0, 0, {}, 0, false
+		}
+		flags, _ := endian.get_u16(up[2:4], .Big)
+		ac, _ := endian.get_u16(up[6:8], .Big)
+		off := ql
+		cnt := 0
+		for k in 0 ..< int(ac) {
+			if off + 16 > len(up) {
+				break
+			}
+			if cnt < len(ips) {
+				copy(ips[cnt][:], up[off + 12 : off + 16])
+				cnt += 1
+			}
+			off += 16
+		}
+		return ac, flags & 0x000F, ips, cnt, true
+	}
+
+	ac1, rc1, ips1, n1, ok1 := query_dns(sa, gw_mac, mac_a, ip_a, gw_ip, "db", DNS_TYPE_A, 55001)
+	testing.expect(t, ok1 && rc1 == 0 && ac1 == 1 && n1 == 1 && ips1[0] == ip_b, "DNS must resolve peer name 'db' -> 172.20.0.3")
+
+	ac2, rc2, ips2, n2, ok2 := query_dns(sa, gw_mac, mac_a, ip_a, gw_ip, "POSTGRES.", DNS_TYPE_A, 55002)
+	testing.expect(t, ok2 && rc2 == 0 && ac2 == 1 && n2 == 1 && ips2[0] == ip_b, "DNS must resolve alias 'POSTGRES.' case-insensitively")
+
+	ac3, rc3, ips3, n3, ok3 := query_dns(sa, gw_mac, mac_a, ip_a, gw_ip, "bbbb00000002", DNS_TYPE_A, 55003)
+	testing.expect(t, ok3 && rc3 == 0 && ac3 == 1 && n3 == 1 && ips3[0] == ip_b, "DNS must resolve peer short ID")
+
+	// Shared alias returns both A and B IPs.
+	ac4, rc4, ips4, n4, ok4 := query_dns(sa, gw_mac, mac_a, ip_a, gw_ip, "shared", DNS_TYPE_A, 55004)
+	testing.expect(t, ok4 && rc4 == 0 && ac4 == 2 && n4 == 2, "shared alias must return 2 A records")
+	if n4 == 2 {
+		has_ip_a := (ips4[0] == ip_a || ips4[1] == ip_a)
+		has_ip_b := (ips4[0] == ip_b || ips4[1] == ip_b)
+		testing.expect(t, has_ip_a && has_ip_b, "shared alias answers contain both peer IPs")
+	}
+
+	// AAAA query for peer name returns clean NODATA (NOERROR, ANCOUNT=0).
+	ac5, rc5, _, _, ok5 := query_dns(sa, gw_mac, mac_a, ip_a, gw_ip, "db", DNS_TYPE_AAAA, 55005)
+	testing.expect(t, ok5 && rc5 == 0 && ac5 == 0, "peer AAAA query must return clean NODATA")
+
+	// host.docker.internal still resolves to network gateway (172.20.0.1).
+	ac6, rc6, ips6, n6, ok6 := query_dns(sa, gw_mac, mac_a, ip_a, gw_ip, "host.docker.internal", DNS_TYPE_A, 55006)
+	testing.expect(t, ok6 && rc6 == 0 && ac6 == 1 && n6 == 1 && ips6[0] == gw_ip, "host.docker.internal resolves to custom gateway IP")
+
+	// Container on another network ('isolated') must NOT resolve locally on net1!
+	_, _, _, _, ok7 := query_dns(sa, gw_mac, mac_a, ip_a, gw_ip, "isolated", DNS_TYPE_A, 55007)
+	testing.expect(t, !ok7, "container on different network must NOT resolve locally")
 }

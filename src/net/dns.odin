@@ -250,8 +250,9 @@ dns_parse_qname :: proc(payload: []u8, out: []u8) -> (name_len: int, qname_end: 
 }
 
 // Intercepts local DNS queries for custom --add-host entries as well as
-// host.docker.internal and host.dokar.internal.
-// Returns true if handled locally (A -> mapped IPv4; AAAA / others -> clean NODATA).
+// same-network peer container names/short IDs/--network-alias entries, and
+// host.docker.internal / host.dokar.internal.
+// Returns true if handled locally (A -> mapped IPv4(s); AAAA / others -> clean NODATA).
 // Zero heap allocations and zero syscalls on the hot path.
 @(private)
 handle_local_dns :: proc(s: ^Stack, ip_hdr: IPv4_Header, udp_hdr: UDP_Header, payload: []u8) -> bool {
@@ -274,9 +275,39 @@ handle_local_dns :: proc(s: ^Stack, ip_hdr: IPv4_Header, udp_hdr: UDP_Header, pa
 		return false
 	}
 	qname := string(name_buf[:name_len])
-	target_ip, matched := lookup_local_dns_host(s, qname)
-	if !matched {
-		return false
+
+	ans_ips: [16][4]u8
+	ans_count := 0
+	ans_ttl := DNS_LOCAL_TTL
+	is_peer_reply := false
+
+	// Precedence: 1) --add-host static entries, 2) same-network peers/aliases, 3) host.docker.internal.
+	h := qname
+	if len(h) > 0 && h[len(h) - 1] == '.' {
+		h = h[:len(h) - 1]
+	}
+	for i in 0 ..< s.extra_host_count {
+		nlen := int(s.extra_hosts[i].name_len)
+		if nlen == len(h) && bytes_equal_fold(s.extra_hosts[i].name[:nlen], h) {
+			ans_ips[0] = s.extra_hosts[i].ip
+			ans_count = 1
+			break
+		}
+	}
+	if ans_count == 0 && s.peer_switch.enabled {
+		ans_count = switch_resolve_dns_ipv4(&s.peer_switch, h, ans_ips[:])
+		if ans_count > 0 {
+			ans_ttl = DNS_PEER_TTL
+			is_peer_reply = true
+		}
+	}
+	if ans_count == 0 {
+		if is_local_host_dns_name(h) {
+			ans_ips[0] = s.gateway_ip
+			ans_count = 1
+		} else {
+			return false
+		}
 	}
 
 	qtype, _ := endian.get_u16(payload[qname_end : qname_end + 2], .Big)
@@ -301,16 +332,23 @@ handle_local_dns :: proc(s: ^Stack, ip_hdr: IPv4_Header, udp_hdr: UDP_Header, pa
 
 	resp_len := question_end
 	if qtype == DNS_TYPE_A || qtype == DNS_TYPE_ANY {
-		endian.put_u16(resp[6:8], .Big, 1) // ANCOUNT = 1
-		ans := resp[resp_len : resp_len + 16]
-		ans[0] = 0xC0 // Compression pointer to offset 12 (QNAME)
-		ans[1] = 0x0C
-		endian.put_u16(ans[2:4], .Big, DNS_TYPE_A)
-		endian.put_u16(ans[4:6], .Big, DNS_CLASS_IN)
-		endian.put_u32(ans[6:10], .Big, DNS_LOCAL_TTL)
-		endian.put_u16(ans[10:12], .Big, 4)
-		copy(ans[12:16], target_ip[:])
-		resp_len += 16
+		emitted_ans: u16 = 0
+		for k in 0 ..< ans_count {
+			if resp_len + 16 > len(resp) {
+				break
+			}
+			ans := resp[resp_len : resp_len + 16]
+			ans[0] = 0xC0 // Compression pointer to offset 12 (QNAME)
+			ans[1] = 0x0C
+			endian.put_u16(ans[2:4], .Big, DNS_TYPE_A)
+			endian.put_u16(ans[4:6], .Big, DNS_CLASS_IN)
+			endian.put_u32(ans[6:10], .Big, ans_ttl)
+			endian.put_u16(ans[10:12], .Big, 4)
+			copy(ans[12:16], ans_ips[k][:])
+			resp_len += 16
+			emitted_ans += 1
+		}
+		endian.put_u16(resp[6:8], .Big, emitted_ans)
 	} else {
 		// Clean NODATA (NOERROR, ANCOUNT = 0) for AAAA and other record types.
 		endian.put_u16(resp[6:8], .Big, 0)
@@ -338,6 +376,9 @@ handle_local_dns :: proc(s: ^Stack, ip_hdr: IPv4_Header, udp_hdr: UDP_Header, pa
 		s.stats.rx_frames += 1
 		s.stats.udp_rx += 1
 		s.stats.dns_local_replies += 1
+		if is_peer_reply {
+			s.stats.dns_peer_replies += 1
+		}
 	}
 	return true
 }

@@ -12,7 +12,7 @@ MAX_ICMP_FLOWS    :: 32
 MAX_TCP_FLOWS     :: 128
 MAX_PORT_FORWARDS :: 32
 TCP_TX_BUF_SIZE   :: 4096
-MAX_POLL_FDS      :: MAX_UDP_FLOWS + MAX_ICMP_FLOWS + MAX_TCP_FLOWS + MAX_PORT_FORWARDS
+MAX_POLL_FDS      :: MAX_UDP_FLOWS + MAX_ICMP_FLOWS + MAX_TCP_FLOWS + MAX_PORT_FORWARDS + 1
 
 // Pre-allocated fixed 2 KiB packet buffer ring pool (zero heap allocs on TX/RX).
 RX_Ring :: struct {
@@ -28,6 +28,7 @@ Poll_Kind :: enum u8 {
 	ICMP,
 	TCP,
 	Port_Forward,
+	Switch,
 }
 
 @(private)
@@ -45,6 +46,7 @@ Stack_Config :: struct {
 	guest_mac:         [6]u8,
 	upstream_dns_ip:   [4]u8,
 	upstream_dns_port: u16,
+	switch_cfg:        Switch_Config,
 }
 
 Stack_Stats :: struct {
@@ -62,6 +64,11 @@ Stack_Stats :: struct {
 	tcp_resets:        u64,
 	port_fwd_accepts:  u64,
 	dns_local_replies: u64,
+	dns_peer_replies:  u64,
+	switch_tx:         u64,
+	switch_rx:         u64,
+	switch_bcast:      u64,
+	switch_drops:      u64,
 }
 
 Stack :: struct {
@@ -90,6 +97,7 @@ Stack :: struct {
 	icmp_flows:    #soa[MAX_ICMP_FLOWS]ICMP_Flow,
 	tcp_flows:     #soa[MAX_TCP_FLOWS]TCP_Flow,
 	port_forwards: #soa[MAX_PORT_FORWARDS]Port_Forward,
+	peer_switch:   Peer_Switch,
 
 	// Inline poll arrays -> zero heap allocations in stack_poll()
 	poll_fds:  [MAX_POLL_FDS]posix.pollfd,
@@ -235,9 +243,15 @@ stack_init :: proc(s: ^Stack, cfg: Stack_Config = {}) {
 	for i in 0 ..< MAX_PORT_FORWARDS {
 		s.port_forwards.listen_fd[i] = -1
 	}
+	s.peer_switch.sock_fd = -1
+
+	if cfg.switch_cfg.enabled {
+		_ = switch_init(&s.peer_switch, cfg.switch_cfg, s.guest_ip, s.guest_mac)
+	}
 }
 
 stack_destroy :: proc(s: ^Stack) {
+	switch_destroy(&s.peer_switch)
 	for i in 0 ..< MAX_UDP_FLOWS {
 		udp_close_slot(s, i)
 	}
@@ -377,6 +391,10 @@ stack_push_tx_frame :: proc(s: ^Stack, eth_frame: []u8) {
 		s.guest_mac = eth.src_mac
 	}
 
+	if switch_tx_frame(s, eth, eth_frame) {
+		return
+	}
+
 	switch eth.ethertype {
 	case ETH_TYPE_ARP:
 		handle_arp(s, payload)
@@ -402,6 +420,14 @@ stack_fill_poll_fds :: proc(s: ^Stack, out_fds: []posix.pollfd, fill_meta: bool)
 	nfds := 0
 	cap_fds := len(out_fds)
 	has_rx_room := rx_ring_free(&s.rx_ring) >= 2
+
+	if s.peer_switch.enabled && s.peer_switch.sock_fd >= 0 && has_rx_room && nfds < cap_fds {
+		out_fds[nfds] = posix.pollfd{fd = s.peer_switch.sock_fd, events = {.IN}}
+		if fill_meta {
+			s.poll_meta[nfds] = Poll_Meta{kind = .Switch, slot = 0}
+		}
+		nfds += 1
+	}
 
 	for i in 0 ..< MAX_PORT_FORWARDS {
 		if nfds >= cap_fds {
@@ -516,6 +542,8 @@ stack_poll :: proc(s: ^Stack, timeout_ms: i32) -> int {
 				emitted += icmp_poll_ready(s, int(meta.slot), now_ns)
 			case .TCP:
 				emitted += tcp_poll_event(s, int(meta.slot), rev, now_ns)
+			case .Switch:
+				emitted += switch_poll_rx(s)
 			}
 		}
 	}
@@ -524,6 +552,7 @@ stack_poll :: proc(s: ^Stack, timeout_ms: i32) -> int {
 	udp_pf_expire_idle(s, now_ns)
 	icmp_expire_idle(s, now_ns)
 	tcp_expire_idle(s, now_ns)
+	switch_maybe_refresh(&s.peer_switch, now_ns)
 	return emitted
 }
 
