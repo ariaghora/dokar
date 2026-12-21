@@ -559,3 +559,17 @@ test_psci_smp_state_machine :: proc(t: ^testing.T) {
 	testing.expect_value(t, agg.wfi_traps, u64(2))
 	testing.expect_value(t, agg.vtimer_exits, u64(5))
 }
+
+@(test)
+test_build_run_cfg_payload_emits_named_user_spec :: proc(t: ^testing.T) {
+	cfg := Boot_Config{
+		user_spec = "nobody:nogroup",
+		command   = {"id"},
+	}
+	payload := build_run_cfg_payload(cfg, false, 24, 80)
+	defer delete(payload)
+	s := string(payload)
+	testing.expect(t, strings.contains(s, "USER=nobody:nogroup\x00"), "USER= record emitted for named user spec")
+	testing.expect(t, !strings.contains(s, "UID="), "UID= omitted when USER= is emitted")
+	testing.expect(t, !strings.contains(s, "GID="), "GID= omitted when USER= is emitted")
+}

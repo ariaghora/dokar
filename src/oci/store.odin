@@ -329,6 +329,11 @@ index_save :: proc(store: ^Store) -> OCI_Error {
 	return .None
 }
 
+// Persists the in-memory OCI image index to disk atomically.
+store_save_index :: proc(store: ^Store) -> OCI_Error {
+	return index_save(store)
+}
+
 @(private)
 index_find :: proc(idx: ^Image_Index, canonical_ref: string) -> int {
 	// Linear scan over contiguous SoA canonical_ref array (L1-friendly).

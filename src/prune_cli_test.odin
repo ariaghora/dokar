@@ -234,9 +234,52 @@ test_image_prune_all_protects_container_referenced_images :: proc(t: ^testing.T)
 		total_size      = 256,
 		pulled_at       = 1700000001,
 	})
-	// Persist index via remove_image? Better: add a tiny helper or test via store_open after saving.
-	// Wait: store.index is saved on remove_image, so let's save directly via oci.store_save_index? Let's keep index persisted cleanly!
+	testing.expect_value(t, oci.store_save_index(&store), oci.OCI_Error.None)
 	oci.store_close(&store)
 
-	_ = cdir
+	// Register a running container referencing alpine:3.21.
+	rec := Container_Record{
+		id               = "3333cccc0003",
+		name             = "alpine-live",
+		pid              = 50002,
+		image            = "alpine:3.21",
+		command          = "sleep 60",
+		created_unix     = 1700000002,
+		mem_mib          = 128,
+		vcpus            = 1,
+		network_mode     = "user",
+		status           = "running",
+		base_rootfs_path = used_rootfs,
+	}
+	p_rec, ok_rec := save_container_record(cdir, rec)
+	defer delete(p_rec)
+	testing.expect(t, ok_rec, "save alpine-live container")
+
+	alive_50002 :: proc(pid: i32) -> bool { return pid == 50002 }
+
+	// Without -a: tagged images are preserved.
+	r_dangling, code1 := prune_images_in_dir(sdir, cdir, false, alive_50002)
+	defer destroy_image_prune_result(&r_dangling)
+	testing.expect_value(t, code1, 0)
+	testing.expect_value(t, len(r_dangling.deleted), 0)
+	testing.expect(t, os.is_file(free_rootfs), "tagged unused image preserved without -a")
+	testing.expect(t, os.is_file(used_rootfs), "referenced image preserved without -a")
+
+	// With -a: unused:1.0 is deleted (along with its rootfs & blob), alpine:3.21 is protected!
+	r_all, code2 := prune_images_in_dir(sdir, cdir, true, alive_50002)
+	defer destroy_image_prune_result(&r_all)
+	testing.expect_value(t, code2, 0)
+	testing.expect(t, len(r_all.deleted) >= 1, "unused:1.0 listed in deleted images")
+	testing.expect(t, !os.is_file(free_rootfs), "unused:1.0 rootfs cache removed with -a")
+	testing.expect(t, !os.is_file(free_blob), "unused:1.0 blob removed with -a")
+	testing.expect(t, os.is_file(used_rootfs), "alpine:3.21 rootfs cache protected while referenced by container")
+	testing.expect(t, r_all.bytes_reclaimed > 0, "image prune -a reports reclaimed bytes")
+
+	s2, serr2 := oci.store_open(sdir)
+	testing.expect_value(t, serr2, oci.OCI_Error.None)
+	defer oci.store_close(&s2)
+	testing.expect_value(t, len(s2.index.entries), 1)
+	if len(s2.index.entries) == 1 {
+		testing.expect_value(t, s2.index.entries[0].canonical_ref, "docker.io/library/alpine:3.21")
+	}
 }
