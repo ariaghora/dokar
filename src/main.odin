@@ -47,6 +47,7 @@ Usage:
   dokar inspect [--type <container|image|volume>] <target...>
   dokar container <ls|ps|start|restart|exec|logs|wait|rm|stop|kill|inspect|prune> [options]
   dokar volume <create|ls|inspect|rm|prune> [options]
+  dokar compose [options] <up|down|ps|logs|exec|stop|start|restart|rm|build|config|ls> [args...]
   dokar system <prune|info> [options]
   dokar version | -v | --version
   dokar info
@@ -2423,6 +2424,8 @@ main :: proc() {
 		code = cmd_container(args[2:])
 	case "volume":
 		code = cmd_volume(args[2:])
+	case "compose":
+		code = cmd_compose(args[2:])
 	case "system":
 		code = cmd_system(args[2:])
 	case "version", "--version", "-v":
