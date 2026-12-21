@@ -148,6 +148,7 @@ Boot_Config :: struct {
 	read_only:      bool,
 	use_overlay:    bool,
 	enable_net:     bool,
+	net_config:     net.Stack_Config,
 	port_forwards:  []Port_Forward,
 	mounts:         []Bind_Mount,
 	extra_hosts:    []Extra_Host,
@@ -407,8 +408,26 @@ build_run_cfg_payload :: proc(cfg: Boot_Config, is_tty: bool, rows, cols: int, a
 	append_rec(&buf, cfg.read_only ? "RO=1" : "RO=0")
 	append_rec(&buf, use_overlay ? "OVERLAY=1" : "OVERLAY=0")
 	append_rec(&buf, cfg.enable_net ? "NET=1" : "NET=0")
+	tmp: [48]u8
+	if cfg.enable_net {
+		if cfg.net_config.guest_ip != {} {
+			ip := cfg.net_config.guest_ip
+			append_rec(&buf, fmt.bprintf(tmp[:], "NET_IP=%d.%d.%d.%d", ip[0], ip[1], ip[2], ip[3]))
+		}
+		if cfg.net_config.netmask != {} {
+			nm := cfg.net_config.netmask
+			append_rec(&buf, fmt.bprintf(tmp[:], "NET_MASK=%d.%d.%d.%d", nm[0], nm[1], nm[2], nm[3]))
+		}
+		if cfg.net_config.gateway_ip != {} {
+			gw := cfg.net_config.gateway_ip
+			append_rec(&buf, fmt.bprintf(tmp[:], "NET_GW=%d.%d.%d.%d", gw[0], gw[1], gw[2], gw[3]))
+		}
+		if cfg.net_config.dns_ip != {} {
+			dns := cfg.net_config.dns_ip
+			append_rec(&buf, fmt.bprintf(tmp[:], "NET_DNS=%d.%d.%d.%d", dns[0], dns[1], dns[2], dns[3]))
+		}
+	}
 	append_rec(&buf, is_tty ? "TTY=1" : "TTY=0")
-	tmp: [32]u8
 	append_rec(&buf, fmt.bprintf(tmp[:], "ROWS=%d", rows))
 	append_rec(&buf, fmt.bprintf(tmp[:], "COLS=%d", cols))
 	if len(cfg.workdir) > 0 {
@@ -1012,7 +1031,12 @@ boot :: proc(cfg: Boot_Config) -> (res: Boot_Result) {
 	}
 	if has_net {
 		net_stack = new(net.Stack)
-		net.stack_init(net_stack)
+		net.stack_init(net_stack, cfg.net_config)
+		if cfg.net_config.switch_cfg.enabled && !net_stack.peer_switch.enabled {
+			res.stop_reason = .Error
+			res.err_msg = fmt.tprintf("failed to initialize container peer switch in '%s'", cfg.net_config.switch_cfg.peers_dir)
+			return
+		}
 		for eh in cfg.extra_hosts {
 			if len(eh.hostname) > 0 {
 				_ = net.stack_add_extra_host(net_stack, eh.hostname, eh.ip)
@@ -1034,7 +1058,7 @@ boot :: proc(cfg: Boot_Config) -> (res: Boot_Result) {
 			cfg.port_forwards[i].has_bind_ip = true
 			cfg.port_forwards[i].host_port = actual_port
 		}
-		virtio.net_init(&net_dev, net_stack, net.DEFAULT_GUEST_MAC, virtio.NET_DEFAULT_MTU, uart_on_irq, &net_irq_ctx)
+		virtio.net_init(&net_dev, net_stack, net_stack.guest_mac, virtio.NET_DEFAULT_MTU, uart_on_irq, &net_irq_ctx)
 	}
 
 	fs_devs: [MAX_BIND_MOUNTS]^virtio.FS_Device

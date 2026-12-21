@@ -11,6 +11,7 @@ import "core:time"
 
 import "../device"
 import "../fdt"
+import "../net"
 
 @(private)
 split_nul_records :: proc(payload: []u8, allocator := context.allocator) -> [dynamic]string {
@@ -646,4 +647,47 @@ test_serial_tracker_tees_foreground_output_to_console_log :: proc(t: ^testing.T)
 	testing.expect(t, rerr == nil, "read teed console log")
 	defer delete(data)
 	testing.expect_value(t, string(data), msg)
+}
+
+@(test)
+test_build_run_cfg_payload_encodes_custom_network_ip_and_dns :: proc(t: ^testing.T) {
+	cmd := [?]string{"ip", "addr"}
+	cfg := Boot_Config{
+		enable_net = true,
+		net_config = net.Stack_Config{
+			guest_ip   = {172, 20, 0, 5},
+			netmask    = {255, 255, 255, 0},
+			gateway_ip = {172, 20, 0, 1},
+			dns_ip     = {172, 20, 0, 1},
+		},
+		command = cmd[:],
+	}
+	payload := build_run_cfg_payload(cfg, false, 24, 80)
+	defer delete(payload)
+
+	recs := split_nul_records(payload)
+	defer delete(recs)
+
+	expected := [?]string{
+		"MODE=run",
+		"ROOT=/dev/vda",
+		"RO=0",
+		"OVERLAY=0",
+		"NET=1",
+		"NET_IP=172.20.0.5",
+		"NET_MASK=255.255.255.0",
+		"NET_GW=172.20.0.1",
+		"NET_DNS=172.20.0.1",
+		"TTY=0",
+		"ROWS=24",
+		"COLS=80",
+		"ARG=ip",
+		"ARG=addr",
+	}
+	testing.expect_value(t, len(recs), len(expected))
+	if len(recs) == len(expected) {
+		for exp, i in expected {
+			testing.expect_value(t, recs[i], exp)
+		}
+	}
 }
