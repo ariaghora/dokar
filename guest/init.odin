@@ -739,10 +739,19 @@ run_container :: proc "contextless" () -> ! {
 	sys_signal_ignore(SIGPIPE)
 
 	in_pipe := [2]i32{-1, -1}
+	out_pipe := [2]i32{-1, -1}
 	if !g_cfg.snap_idle && !g_cfg.is_tty {
 		if sys_pipe(&in_pipe) != 0 {
 			if app_fd >= 0 {
 				log_err_fd(app_fd, "pipe failed")
+			}
+			report_exit_and_poweroff(ctrl_fd, 125)
+		}
+		if sys_pipe(&out_pipe, O_CLOEXEC) != 0 {
+			_ = sys_close(in_pipe[0])
+			_ = sys_close(in_pipe[1])
+			if app_fd >= 0 {
+				log_err_fd(app_fd, "output pipe failed")
 			}
 			report_exit_and_poweroff(ctrl_fd, 125)
 		}
@@ -787,15 +796,18 @@ run_container :: proc "contextless" () -> ! {
 		} else {
 			_ = sys_setpgid(0, 0)
 			_ = sys_dup2(in_pipe[0], STDIN_FILENO)
-			if app_fd >= 0 {
-				_ = sys_dup2(app_fd, STDOUT_FILENO)
-				_ = sys_dup2(app_fd, STDERR_FILENO)
-				if app_fd > 2 {
-					_ = sys_close(app_fd)
-				}
+			_ = sys_dup2(out_pipe[1], STDOUT_FILENO)
+			_ = sys_dup2(out_pipe[1], STDERR_FILENO)
+			_ = sys_fcntl(STDIN_FILENO, F_SETFD, 0)
+			_ = sys_fcntl(STDOUT_FILENO, F_SETFD, 0)
+			_ = sys_fcntl(STDERR_FILENO, F_SETFD, 0)
+			if app_fd > 2 {
+				_ = sys_close(app_fd)
 			}
-			_ = sys_close(in_pipe[0])
-			_ = sys_close(in_pipe[1])
+			if in_pipe[0] > 2 do _ = sys_close(in_pipe[0])
+			if in_pipe[1] > 2 do _ = sys_close(in_pipe[1])
+			if out_pipe[0] > 2 do _ = sys_close(out_pipe[0])
+			if out_pipe[1] > 2 do _ = sys_close(out_pipe[1])
 		}
 		exec_container_child(&g_cfg)
 	}
@@ -805,6 +817,9 @@ run_container :: proc "contextless" () -> ! {
 		_ = sys_close(in_pipe[0])
 		in_pipe[0] = -1
 		stdin_open = true
+		_ = sys_close(out_pipe[1])
+		out_pipe[1] = -1
+		_ = sys_fcntl(out_pipe[0], F_SETFL, uintptr(O_NONBLOCK))
 	}
 
 	eof_requested := false
@@ -847,10 +862,11 @@ run_container :: proc "contextless" () -> ! {
 
 		exec_table_maybe_finish(&g_exec_table, exec_fd)
 
-		pfds: [4 + EXEC_MAX_SESSIONS * 3]Pollfd
+		pfds: [5 + EXEC_MAX_SESSIONS * 3]Pollfd
 		nfds := 0
 		sig_idx := -1
 		app_idx := -1
+		out_idx := -1
 		ctrl_idx := -1
 		exec_idx := -1
 		eout_idx: [EXEC_MAX_SESSIONS]int
@@ -864,6 +880,11 @@ run_container :: proc "contextless" () -> ! {
 		if !g_cfg.is_tty && stdin_open && app_fd >= 0 {
 			app_idx = nfds
 			pfds[nfds] = Pollfd{fd = app_fd, events = POLLIN}
+			nfds += 1
+		}
+		if out_pipe[0] >= 0 {
+			out_idx = nfds
+			pfds[nfds] = Pollfd{fd = out_pipe[0], events = POLLIN}
 			nfds += 1
 		}
 		if ctrl_fd >= 0 {
@@ -930,6 +951,23 @@ run_container :: proc "contextless" () -> ! {
 						break
 					}
 					off += wn
+				}
+			}
+		}
+
+		if out_idx >= 0 && (pfds[out_idx].revents & (POLLIN | POLLHUP | POLLERR)) != 0 {
+			for chunk := 0; chunk < 8; chunk += 1 {
+				n := sys_read(out_pipe[0], &io_buf[0], len(io_buf))
+				if n > 0 {
+					if app_fd >= 0 {
+						write_all(app_fd, io_buf[:n])
+					}
+				} else if n < 0 && (-n == EAGAIN || -n == EINTR) {
+					break
+				} else {
+					_ = sys_close(out_pipe[0])
+					out_pipe[0] = -1
+					break
 				}
 			}
 		}
@@ -1033,6 +1071,30 @@ run_container :: proc "contextless" () -> ! {
 	}
 
 	exec_table_kill_all(&g_exec_table)
+	if out_pipe[0] >= 0 {
+		for {
+			n := sys_read(out_pipe[0], &io_buf[0], len(io_buf))
+			if n > 0 {
+				if app_fd >= 0 {
+					write_all(app_fd, io_buf[:n])
+				}
+				continue
+			}
+			if n < 0 && -n == EINTR {
+				continue
+			}
+			if n < 0 && -n == EAGAIN {
+				pfd := Pollfd{fd = out_pipe[0], events = POLLIN}
+				pr := sys_poll(&pfd, 1, 20)
+				if pr > 0 && (pfd.revents & POLLIN) != 0 {
+					continue
+				}
+			}
+			break
+		}
+		_ = sys_close(out_pipe[0])
+		out_pipe[0] = -1
+	}
 	if stdin_open && in_pipe[1] >= 0 {
 		_ = sys_close(in_pipe[1])
 	}
