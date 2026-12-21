@@ -1259,9 +1259,10 @@ cmd_rmi :: proc(args: []string) -> int {
 
 cmd_image :: proc(args: []string) -> int {
 	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" {
-		fmt.println("Usage: dokar image <ls|rm|inspect|prune> [options]")
+		fmt.println("Usage: dokar image <ls|rm|tag|inspect|prune> [options]")
 		fmt.println("  dokar image ls [-q|--quiet] [--no-trunc] [-f|--filter <k=v>] [--format <tpl>] [repository]")
 		fmt.println("  dokar image rm [-f|--force] <image...>")
+		fmt.println("  dokar image tag <source_image> <target_image>")
 		fmt.println("  dokar image inspect [-f|--format <tpl>] <image...>")
 		fmt.println("  dokar image prune [-a|--all] [-f|--force]")
 		return 0
@@ -1271,12 +1272,14 @@ cmd_image :: proc(args: []string) -> int {
 		return cmd_images(args[1:])
 	case "rm", "remove":
 		return cmd_rmi(args[1:])
+	case "tag":
+		return cmd_tag(args[1:])
 	case "inspect":
 		return cmd_inspect(args[1:], .Image_Only)
 	case "prune":
 		return cmd_image_prune(args[1:])
 	case:
-		fmt.eprintf("error: unknown image subcommand '%s' (supported: ls, rm, inspect, prune)\n", args[0])
+		fmt.eprintf("error: unknown image subcommand '%s' (supported: ls, rm, tag, inspect, prune)\n", args[0])
 		return 2
 	}
 }

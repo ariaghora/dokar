@@ -1,0 +1,106 @@
+package dokar
+
+import "core:mem"
+import "core:strings"
+import "core:testing"
+
+@(test)
+test_parse_tag_args :: proc(t: ^testing.T) {
+	o1, ok1 := parse_tag_args([]string{"alpine:3.21", "myrepo/alpine:custom"})
+	testing.expect(t, ok1, "valid tag args should parse")
+	testing.expect_value(t, o1.source_ref, "alpine:3.21")
+	testing.expect_value(t, o1.target_ref, "myrepo/alpine:custom")
+
+	oh, okh := parse_tag_args([]string{"--help"})
+	testing.expect(t, okh && oh.show_help, "--help should succeed")
+
+	_, ok_one := parse_tag_args([]string{"alpine"})
+	testing.expect(t, !ok_one, "1 arg should fail")
+
+	_, ok_three := parse_tag_args([]string{"a", "b", "c"})
+	testing.expect(t, !ok_three, "3 args should fail")
+
+	_, ok_flag := parse_tag_args([]string{"--bogus", "a", "b"})
+	testing.expect(t, !ok_flag, "unknown flag should fail")
+}
+
+@(test)
+test_parse_build_args_standard_and_compose_flags :: proc(t: ^testing.T) {
+	fake_env :: proc(key: string, allocator: mem.Allocator) -> (string, bool) {
+		if key == "HOST_TOKEN" {
+			return strings.clone("secret-42", allocator), true
+		}
+		return "", false
+	}
+
+	args := []string{
+		"-t", "myapp:latest",
+		"--tag=myapp:v1.0",
+		"-f", "Dockerfile.prod",
+		"--build-arg", "VER=2.0",
+		"--build-arg=MODE=release",
+		"--build-arg", "HOST_TOKEN",
+		"--build-arg", "UNSET_HOST_VAR",
+		"--target", "runtime",
+		"--no-cache",
+		"--pull",
+		"--platform=linux/arm64",
+		"--progress=plain",
+		"--cpus", "2",
+		"-m", "512m",
+		".",
+	}
+
+	opts, ok := parse_build_args_with_env(args, fake_env, context.allocator)
+	defer destroy_build_cli_options(&opts)
+	testing.expectf(t, ok, "parse_build_args failed: %s", opts.err_msg)
+	testing.expect_value(t, opts.context_path, ".")
+	testing.expect_value(t, opts.dockerfile_path, "Dockerfile.prod")
+	testing.expect_value(t, len(opts.tags), 2)
+	testing.expect_value(t, opts.tags[0], "myapp:latest")
+	testing.expect_value(t, opts.tags[1], "myapp:v1.0")
+	testing.expect_value(t, len(opts.build_args), 3)
+	testing.expect_value(t, opts.build_args[0].key, "VER")
+	testing.expect_value(t, opts.build_args[0].value, "2.0")
+	testing.expect_value(t, opts.build_args[1].key, "MODE")
+	testing.expect_value(t, opts.build_args[1].value, "release")
+	testing.expect_value(t, opts.build_args[2].key, "HOST_TOKEN")
+	testing.expect_value(t, opts.build_args[2].value, "secret-42")
+	testing.expect_value(t, opts.target, "runtime")
+	testing.expect(t, opts.no_cache, "no_cache should be true")
+	testing.expect(t, opts.pull_always, "pull_always should be true")
+	testing.expect_value(t, opts.platform, "linux/arm64")
+	testing.expect(t, opts.has_progress_mode && opts.progress_mode == .Plain, "progress should be plain")
+	testing.expect_value(t, opts.cpus, u32(2))
+	testing.expect_value(t, opts.mem_mib, u64(512))
+
+	// Stdin Dockerfile and quiet flag.
+	opts2, ok2 := parse_build_args_with_env([]string{"-f", "-", "-q", "/tmp/ctx"}, fake_env, context.allocator)
+	defer destroy_build_cli_options(&opts2)
+	testing.expect(t, ok2, "-f - -q should parse")
+	testing.expect_value(t, opts2.dockerfile_path, "-")
+	testing.expect(t, opts2.quiet, "quiet should be true")
+	testing.expect_value(t, opts2.context_path, "/tmp/ctx")
+
+	// Help flag.
+	optsh, okh := parse_build_args_with_env([]string{"--help"}, fake_env, context.allocator)
+	defer destroy_build_cli_options(&optsh)
+	testing.expect(t, okh && optsh.show_help, "--help should succeed")
+
+	// Error cases.
+	o_noctx, ok_noctx := parse_build_args_with_env([]string{"-t", "foo:1"}, fake_env, context.allocator)
+	defer destroy_build_cli_options(&o_noctx)
+	testing.expect(t, !ok_noctx, "missing context path should fail")
+
+	o_badplat, ok_badplat := parse_build_args_with_env([]string{"--platform", "linux/amd64", "."}, fake_env, context.allocator)
+	defer destroy_build_cli_options(&o_badplat)
+	testing.expect(t, !ok_badplat, "amd64 platform should be rejected")
+
+	o_badprog, ok_badprog := parse_build_args_with_env([]string{"--progress", "rainbow", "."}, fake_env, context.allocator)
+	defer destroy_build_cli_options(&o_badprog)
+	testing.expect(t, !ok_badprog, "invalid progress mode should be rejected")
+
+	o_badtag, ok_badtag := parse_build_args_with_env([]string{"-t", "INVALID_UPPERCASE:1", "."}, fake_env, context.allocator)
+	defer destroy_build_cli_options(&o_badtag)
+	testing.expect(t, !ok_badtag, "invalid OCI tag should be rejected")
+}

@@ -31,9 +31,11 @@ print_usage :: proc() {
 
 Usage:
   dokar run [options] [image] [--] [command args...]
+  dokar build [options] <context_path>
+  dokar tag <source_image> <target_image>
   dokar pull [-q|--quiet] [--platform linux/arm64] <image>
   dokar images [-q|--quiet] [--no-trunc] [-f|--filter <k=v>] [--format <tpl>] [repository]
-  dokar image <ls|rm|inspect|prune> [options]
+  dokar image <ls|rm|tag|inspect|prune> [options]
   dokar rmi [-f|--force] <image...>
   dokar ps [-a|--all] [-q|--quiet] [--no-trunc] [-f|--filter <k=v>] [--format <tpl>]
   dokar start [-a|--attach] [-i|--interactive] <container...>
@@ -61,6 +63,8 @@ Examples:
   dokar run --rm alpine echo hi
   dokar run --rm -it alpine
   dokar run --rm alpine:3.21 cat /etc/os-release
+  dokar build -t myapp:latest .
+  dokar tag myapp:latest myapp:v1
   dokar pull busybox:1.37 && dokar run --rm busybox:1.37 uname -a
   dokar run --rm --name web -p 8080:80 alpine httpd -f -p 80
   dokar run --rm --cpus 4 alpine nproc
@@ -2485,6 +2489,10 @@ main :: proc() {
 	switch subcmd {
 	case "run":
 		code = cmd_run(args[2:])
+	case "build":
+		code = cmd_build(args[2:])
+	case "tag":
+		code = cmd_tag(args[2:])
 	case "_run-detached":
 		code = cmd_run_detached(args[2:])
 	case "_start-detached":
