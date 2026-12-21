@@ -1,7 +1,9 @@
 package dokar
 
+import "core:encoding/json"
 import "core:fmt"
 import "core:io"
+import "core:mem"
 import "core:os"
 import "core:strconv"
 import "core:strings"
@@ -17,6 +19,8 @@ PS_CLI_Options :: struct {
 	all:       bool,
 	quiet:     bool,
 	no_trunc:  bool,
+	format:    string,
+	filters:   [dynamic]Filter_KV,
 	show_help: bool,
 	err_msg:   string,
 }
@@ -44,6 +48,7 @@ Inspect_Mode :: enum {
 
 Inspect_CLI_Options :: struct {
 	mode:      Inspect_Mode,
+	format:    string,
 	targets:   [dynamic]string,
 	show_help: bool,
 	err_msg:   string,
@@ -87,6 +92,11 @@ Wait_Target_Outcome :: struct {
 destroy_stop_cli_options :: proc(opts: ^Stop_CLI_Options) {
 	delete(opts.targets)
 	opts.targets = nil
+}
+
+destroy_ps_cli_options :: proc(opts: ^PS_CLI_Options) {
+	delete(opts.filters)
+	opts.filters = nil
 }
 
 destroy_kill_cli_options :: proc(opts: ^Kill_CLI_Options) {
@@ -412,25 +422,101 @@ rm_containers_in_dir :: proc(
 	return out, 1 if had_error else 0
 }
 
-parse_ps_args :: proc(args: []string) -> (opts: PS_CLI_Options, ok: bool) {
-	for arg in args {
-		switch arg {
-		case "-h", "--help":
+parse_ps_args :: proc(args: []string, allocator := context.allocator) -> (opts: PS_CLI_Options, ok: bool) {
+	opts.filters.allocator = allocator
+	for i := 0; i < len(args); i += 1 {
+		arg := args[i]
+		if arg == "-h" || arg == "--help" {
+			destroy_ps_cli_options(&opts)
 			opts.show_help = true
 			return opts, true
+		}
+		switch arg {
 		case "-a", "--all":
 			opts.all = true
+			continue
 		case "-q", "--quiet":
 			opts.quiet = true
+			continue
 		case "-aq", "-qa":
 			opts.all = true
 			opts.quiet = true
+			continue
 		case "--no-trunc":
 			opts.no_trunc = true
-		case:
-			opts.err_msg = arg
-			return opts, false
+			continue
 		}
+		if strings.has_prefix(arg, "-") {
+			flag, inline_val, has_eq := split_flag_eq(arg)
+			switch flag {
+			case "--format":
+				val := inline_val
+				if !has_eq {
+					if i + 1 >= len(args) {
+						destroy_ps_cli_options(&opts)
+						opts.err_msg = "--format requires a format string"
+						return opts, false
+					}
+					i += 1
+					val = args[i]
+				}
+				opts.format = val
+			case "-f", "--filter":
+				val := inline_val
+				if !has_eq {
+					if i + 1 >= len(args) {
+						destroy_ps_cli_options(&opts)
+						opts.err_msg = "--filter (-f) requires a key=value filter"
+						return opts, false
+					}
+					i += 1
+					val = args[i]
+				}
+				kv, kv_ok := parse_filter_kv(val)
+				if !kv_ok {
+					destroy_ps_cli_options(&opts)
+					opts.err_msg = "invalid --filter value (expected key=value)"
+					return opts, false
+				}
+				switch kv.key {
+				case "id", "ancestor", "volume", "network":
+					// accepted
+				case "name":
+					_, rx_ok := regex_search(kv.val, "", allocator)
+					if !rx_ok {
+						destroy_ps_cli_options(&opts)
+						opts.err_msg = "invalid regex pattern in name filter"
+						return opts, false
+					}
+				case "status":
+					if kv.val != "created" && kv.val != "running" && kv.val != "exited" {
+						destroy_ps_cli_options(&opts)
+						opts.err_msg = "invalid status filter (expected created, running, or exited)"
+						return opts, false
+					}
+				case "exited":
+					_, eok := strconv.parse_int(kv.val)
+					if !eok {
+						destroy_ps_cli_options(&opts)
+						opts.err_msg = "invalid exited filter (expected integer exit code)"
+						return opts, false
+					}
+				case:
+					destroy_ps_cli_options(&opts)
+					opts.err_msg = "unsupported ps filter key (supported: id, name, status, ancestor, exited, volume, network)"
+					return opts, false
+				}
+				append(&opts.filters, kv)
+			case:
+				destroy_ps_cli_options(&opts)
+				opts.err_msg = arg
+				return opts, false
+			}
+			continue
+		}
+		destroy_ps_cli_options(&opts)
+		opts.err_msg = arg
+		return opts, false
 	}
 	return opts, true
 }
@@ -589,6 +675,18 @@ parse_inspect_args :: proc(
 					opts.err_msg = "invalid --type value (expected 'container', 'image', or 'volume')"
 					return opts, false
 				}
+			case "-f", "--format":
+				val := inline_val
+				if !has_eq {
+					if i + 1 >= len(args) {
+						destroy_inspect_cli_options(&opts)
+						opts.err_msg = "--format (-f) requires a format string"
+						return opts, false
+					}
+					i += 1
+					val = args[i]
+				}
+				opts.format = val
 			case:
 				destroy_inspect_cli_options(&opts)
 				opts.err_msg = arg
@@ -647,20 +745,284 @@ format_quoted_command :: proc(cmd: string, no_trunc: bool, allocator := context.
 	return fmt.aprintf(`"%s..."`, cmd[:17], allocator = allocator)
 }
 
-format_ps_output :: proc(
+@(private)
+container_effective_status :: proc(rec: Container_Record) -> string {
+	if rec.status == "exited" {
+		return "exited"
+	}
+	if rec.status == "created" {
+		return "created"
+	}
+	return "running"
+}
+
+ps_should_include_all :: proc(opts: PS_CLI_Options) -> bool {
+	if opts.all {
+		return true
+	}
+	for f in opts.filters {
+		if f.key == "exited" {
+			return true
+		}
+		if f.key == "status" && (f.val == "exited" || f.val == "created") {
+			return true
+		}
+	}
+	return false
+}
+
+@(private)
+split_normalized_image_ref :: proc(raw: string) -> (repo: string, tag: string, has_tag: bool) {
+	s := raw
+	if strings.has_prefix(s, "docker.io/") {
+		s = s[len("docker.io/"):]
+	}
+	if strings.has_prefix(s, "library/") {
+		s = s[len("library/"):]
+	}
+	if at := strings.index_byte(s, '@'); at >= 0 {
+		s = s[:at]
+	}
+	last_slash := strings.last_index_byte(s, '/')
+	last_colon := strings.last_index_byte(s, ':')
+	if last_colon > last_slash {
+		return s[:last_colon], s[last_colon + 1:], true
+	}
+	return s, "", false
+}
+
+@(private)
+container_matches_ancestor :: proc(image: string, filter: string) -> bool {
+	if len(filter) == 0 {
+		return true
+	}
+	if image == filter {
+		return true
+	}
+	if strings.has_prefix(filter, "sha256:") && strings.has_prefix(image, filter) {
+		return true
+	}
+	img_repo, img_tag, img_has_tag := split_normalized_image_ref(image)
+	flt_repo, flt_tag, flt_has_tag := split_normalized_image_ref(filter)
+	if img_repo != flt_repo {
+		return false
+	}
+	if !flt_has_tag {
+		return true
+	}
+	eff_img_tag := img_tag if img_has_tag else "latest"
+	return eff_img_tag == flt_tag
+}
+
+@(private)
+container_matches_filter_kv :: proc(rec: Container_Record, kv: Filter_KV, allocator := context.allocator) -> bool {
+	switch kv.key {
+	case "id":
+		return strings.contains(rec.id, kv.val)
+	case "name":
+		if m, ok := regex_search(kv.val, rec.name, allocator); ok && m {
+			return true
+		}
+		slash_name := fmt.aprintf("/%s", rec.name, allocator = allocator)
+		defer delete(slash_name, allocator)
+		if m, ok := regex_search(kv.val, slash_name, allocator); ok && m {
+			return true
+		}
+		return false
+	case "status":
+		return container_effective_status(rec) == kv.val
+	case "ancestor":
+		return container_matches_ancestor(rec.image, kv.val)
+	case "exited":
+		code, ok := strconv.parse_int(kv.val)
+		return ok && container_effective_status(rec) == "exited" && rec.exit_code == code
+	case "volume":
+		for m in rec.mounts {
+			if m.kind == .Volume && m.volume_name == kv.val {
+				return true
+			}
+			if m.host_path == kv.val || m.guest_path == kv.val {
+				return true
+			}
+		}
+		return false
+	case "network":
+		eff_net := rec.network_mode if len(rec.network_mode) > 0 else "default"
+		return eff_net == kv.val
+	}
+	return false
+}
+
+container_matches_filters :: proc(rec: Container_Record, filters: []Filter_KV, allocator := context.allocator) -> bool {
+	if len(filters) == 0 {
+		return true
+	}
+	keys := [7]string{"id", "name", "status", "ancestor", "exited", "volume", "network"}
+	for k in keys {
+		present := false
+		matched := false
+		for f in filters {
+			if f.key != k {
+				continue
+			}
+			present = true
+			if !matched && container_matches_filter_kv(rec, f, allocator) {
+				matched = true
+			}
+		}
+		if present && !matched {
+			return false
+		}
+	}
+	return true
+}
+
+list_ps_containers :: proc(
+	containers_dir: string,
+	opts: PS_CLI_Options,
+	allocator := context.allocator,
+) -> []Container_Record {
+	raw := list_all_containers(containers_dir, allocator) if ps_should_include_all(opts) else list_live_containers(containers_dir, allocator)
+	if len(opts.filters) == 0 {
+		return raw
+	}
+	kept := make([dynamic]Container_Record, 0, len(raw), allocator)
+	for &r in raw {
+		if container_matches_filters(r, opts.filters[:], allocator) {
+			append(&kept, r)
+		} else {
+			destroy_container_record(&r, allocator)
+		}
+	}
+	delete(raw, allocator)
+	return kept[:]
+}
+
+@(private)
+ps_table_headers :: proc(alloc: mem.Allocator) -> map[string]string {
+	m := make(map[string]string, 16, alloc)
+	m["ID"] = "CONTAINER ID"
+	m["Image"] = "IMAGE"
+	m["Command"] = "COMMAND"
+	m["CreatedAt"] = "CREATED AT"
+	m["RunningFor"] = "CREATED"
+	m["Status"] = "STATUS"
+	m["State"] = "STATE"
+	m["Ports"] = "PORTS"
+	m["Names"] = "NAMES"
+	m["Networks"] = "NETWORKS"
+	m["Mounts"] = "MOUNTS"
+	m["Size"] = "SIZE"
+	m["Labels"] = "LABELS"
+	m["LocalVolumes"] = "LOCAL VOLUMES"
+	return m
+}
+
+@(private)
+build_ps_row_json :: proc(
+	r: Container_Record,
+	no_trunc: bool,
+	now_unix: i64,
+	alloc: mem.Allocator,
+) -> json.Value {
+	eff_state := container_effective_status(r)
+	elapsed := now_unix - r.created_unix
+	span := format_relative_span(elapsed, alloc)
+	running_for := fmt.aprintf("%s ago", span, allocator = alloc)
+	created_at := format_unix_rfc3339(r.created_unix, alloc)
+
+	status_s: string
+	ports_s: string
+	if eff_state == "exited" {
+		fin := r.finished_unix if r.finished_unix > 0 else r.created_unix
+		fin_span := format_relative_span(now_unix - fin, alloc)
+		status_s = fmt.aprintf("Exited (%d) %s ago", r.exit_code, fin_span, allocator = alloc)
+		ports_s = ""
+	} else if eff_state == "created" {
+		status_s = "Created"
+		ports_s = ""
+	} else {
+		status_s = fmt.aprintf("Up %s", span, allocator = alloc)
+		ports_s = strings.join(r.ports, ", ", alloc) if len(r.ports) > 0 else ""
+	}
+
+	cmd_s := format_quoted_command(r.command, no_trunc, alloc)
+	net_s := r.network_mode if len(r.network_mode) > 0 else "default"
+
+	mounts_sb := strings.builder_make(alloc)
+	local_vols := 0
+	for m, mi in r.mounts {
+		if mi > 0 do strings.write_byte(&mounts_sb, ',')
+		if m.kind == .Volume {
+			local_vols += 1
+			strings.write_string(&mounts_sb, m.volume_name if len(m.volume_name) > 0 else m.host_path)
+		} else {
+			strings.write_string(&mounts_sb, m.host_path)
+		}
+	}
+	mounts_s := strings.to_string(mounts_sb)
+	local_vols_s := fmt.aprintf("%d", local_vols, allocator = alloc)
+
+	obj := make(json.Object, 16, alloc)
+	obj["ID"] = json.String(r.id)
+	obj["Image"] = json.String(r.image)
+	obj["Command"] = json.String(cmd_s)
+	obj["CreatedAt"] = json.String(created_at)
+	obj["RunningFor"] = json.String(running_for)
+	obj["Status"] = json.String(status_s)
+	obj["State"] = json.String(eff_state)
+	obj["Ports"] = json.String(ports_s)
+	obj["Names"] = json.String(r.name)
+	obj["Networks"] = json.String(net_s)
+	obj["Mounts"] = json.String(mounts_s)
+	obj["Size"] = json.String("0B")
+	obj["Labels"] = json.String("")
+	obj["LocalVolumes"] = json.String(local_vols_s)
+	return obj
+}
+
+format_ps_output_checked :: proc(
 	recs: []Container_Record,
 	opts: PS_CLI_Options,
 	now_unix: i64,
 	allocator := context.allocator,
-) -> string {
+) -> (out: string, err_msg: string, ok: bool) {
+	filtered := make([dynamic]Container_Record, 0, len(recs), allocator)
+	defer delete(filtered)
+	for r in recs {
+		if container_matches_filters(r, opts.filters[:], allocator) {
+			append(&filtered, r)
+		}
+	}
+
+	if len(opts.format) > 0 {
+		tmpl, perr, pok := template_parse(opts.format, allocator)
+		if !pok {
+			return "", perr, false
+		}
+		defer template_destroy(&tmpl)
+
+		arena: mem.Dynamic_Arena
+		mem.dynamic_arena_init(&arena, allocator)
+		defer mem.dynamic_arena_destroy(&arena)
+		a := mem.dynamic_arena_allocator(&arena)
+
+		headers := ps_table_headers(a)
+		items := make([]json.Value, len(filtered), a)
+		for r, i in filtered {
+			items[i] = build_ps_row_json(r, opts.no_trunc, now_unix, a)
+		}
+		return template_render_items(&tmpl, items, headers, true, allocator)
+	}
+
 	sb := strings.builder_make(allocator)
 
 	if opts.quiet {
-		for r in recs {
+		for r in filtered {
 			strings.write_string(&sb, r.id)
 			strings.write_byte(&sb, '\n')
 		}
-		return strings.to_string(sb)
+		return strings.to_string(sb), "", true
 	}
 
 	Row :: struct {
@@ -673,7 +1035,7 @@ format_ps_output :: proc(
 		name:    string,
 	}
 
-	rows := make([dynamic]Row, 0, len(recs), allocator)
+	rows := make([dynamic]Row, 0, len(filtered), allocator)
 	defer {
 		for r in rows {
 			delete(r.command, allocator)
@@ -691,17 +1053,21 @@ format_ps_output :: proc(
 	w_st := len("STATUS")
 	w_prt := len("PORTS")
 
-	for r in recs {
+	for r in filtered {
 		elapsed := now_unix - r.created_unix
 		span := format_relative_span(elapsed, allocator)
 		created := fmt.aprintf("%s ago", span, allocator = allocator)
 		status: string
 		ports_s: string
-		if r.status == "exited" {
+		eff_st := container_effective_status(r)
+		if eff_st == "exited" {
 			fin := r.finished_unix if r.finished_unix > 0 else r.created_unix
 			fin_span := format_relative_span(now_unix - fin, allocator)
 			status = fmt.aprintf("Exited (%d) %s ago", r.exit_code, fin_span, allocator = allocator)
 			delete(fin_span, allocator)
+			ports_s = strings.clone("", allocator)
+		} else if eff_st == "created" {
+			status = strings.clone("Created", allocator)
 			ports_s = strings.clone("", allocator)
 		} else {
 			status = fmt.aprintf("Up %s", span, allocator = allocator)
@@ -747,7 +1113,21 @@ format_ps_output :: proc(
 		strings.write_byte(&sb, '\n')
 	}
 
-	return strings.to_string(sb)
+	return strings.to_string(sb), "", true
+}
+
+format_ps_output :: proc(
+	recs: []Container_Record,
+	opts: PS_CLI_Options,
+	now_unix: i64,
+	allocator := context.allocator,
+) -> string {
+	out, err_msg, ok := format_ps_output_checked(recs, opts, now_unix, allocator)
+	if !ok {
+		delete(err_msg, allocator)
+		return strings.clone("", allocator)
+	}
+	return out
 }
 
 @(private)
@@ -995,7 +1375,8 @@ append_container_inspect_json :: proc(sb: ^strings.Builder, rec: Container_Recor
 	name_with_slash := fmt.aprintf("/%s", rec.name, allocator = allocator)
 	defer delete(name_with_slash, allocator)
 
-	is_running := rec.status != "exited"
+	eff_status := container_effective_status(rec)
+	is_running := eff_status == "running"
 	eff_vcpus := rec.vcpus if rec.vcpus > 0 else 1
 	finished_iso := format_unix_rfc3339(rec.finished_unix, allocator) if (!is_running && rec.finished_unix > 0) else strings.clone("0001-01-01T00:00:00Z", allocator)
 	defer delete(finished_iso, allocator)
@@ -1009,7 +1390,7 @@ append_container_inspect_json :: proc(sb: ^strings.Builder, rec: Container_Recor
 	write_json_escaped_string(sb, created_iso)
 	fmt.sbprintf(sb, ",\n    \"RestartCount\": %d", rec.restart_count)
 	strings.write_string(sb, ",\n    \"State\": {\n")
-	fmt.sbprintf(sb, "      \"Status\": \"%s\",\n", "running" if is_running else "exited")
+	fmt.sbprintf(sb, "      \"Status\": \"%s\",\n", eff_status)
 	fmt.sbprintf(sb, "      \"Running\": %s,\n", "true" if is_running else "false")
 	fmt.sbprintf(sb, "      \"Pid\": %d,\n", rec.pid if is_running else 0)
 	fmt.sbprintf(sb, "      \"ExitCode\": %d,\n", rec.exit_code)
@@ -1069,7 +1450,7 @@ append_container_inspect_json :: proc(sb: ^strings.Builder, rec: Container_Recor
 		strings.write_string(sb, "\n      }\n    },\n")
 	}
 	if len(rec.mounts) == 0 {
-		strings.write_string(sb, "    \"Mounts\": []\n")
+		strings.write_string(sb, "    \"Mounts\": [],\n")
 	} else {
 		strings.write_string(sb, "    \"Mounts\": [\n")
 		for m, i in rec.mounts {
@@ -1096,8 +1477,27 @@ append_container_inspect_json :: proc(sb: ^strings.Builder, rec: Container_Recor
 			fmt.sbprintf(sb, "        \"RW\": %s\n", "false" if m.read_only else "true")
 			strings.write_string(sb, "      }")
 		}
-		strings.write_string(sb, "\n    ]\n")
+		strings.write_string(sb, "\n    ],\n")
 	}
+	net_name := rec.network_mode if len(rec.network_mode) > 0 else "default"
+	ip_addr := "10.0.2.15" if (is_running && net_name != "none") else ""
+	gateway := "10.0.2.2" if (is_running && net_name != "none") else ""
+	strings.write_string(sb, "    \"NetworkSettings\": {\n")
+	strings.write_string(sb, `      "IPAddress": `)
+	write_json_escaped_string(sb, ip_addr)
+	strings.write_string(sb, ",\n      \"Gateway\": ")
+	write_json_escaped_string(sb, gateway)
+	strings.write_string(sb, ",\n      \"Networks\": {\n")
+	strings.write_string(sb, "        ")
+	write_json_escaped_string(sb, net_name)
+	strings.write_string(sb, ": {\n")
+	strings.write_string(sb, `          "IPAddress": `)
+	write_json_escaped_string(sb, ip_addr)
+	strings.write_string(sb, ",\n          \"Gateway\": ")
+	write_json_escaped_string(sb, gateway)
+	strings.write_string(sb, "\n        }\n")
+	strings.write_string(sb, "      }\n")
+	strings.write_string(sb, "    }\n")
 	strings.write_string(sb, "  }")
 }
 
@@ -1331,6 +1731,150 @@ build_inspect_json :: proc(
 	return strings.to_string(sb), err_list[:], 1 if len(err_list) > 0 else 0
 }
 
+build_inspect_output :: proc(
+	env: Env_Paths,
+	targets: []string,
+	mode := Inspect_Mode.Auto,
+	format_str := "",
+	allocator := context.allocator,
+) -> (out: string, errors: []string, exit_code: int) {
+	if len(format_str) == 0 {
+		return build_inspect_json(env, targets, mode, allocator)
+	}
+
+	tmpl, perr, pok := template_parse(format_str, allocator)
+	if !pok {
+		err_list := make([dynamic]string, 0, 1, allocator)
+		append(&err_list, perr)
+		return strings.clone("", allocator), err_list[:], 1
+	}
+	defer template_destroy(&tmpl)
+
+	if verr, vok := template_validate(&tmpl, nil, false, allocator); !vok {
+		err_list := make([dynamic]string, 0, 1, allocator)
+		append(&err_list, verr)
+		return strings.clone("", allocator), err_list[:], 1
+	}
+
+	cdir := resolve_containers_dir(env, allocator)
+	defer delete(cdir, allocator)
+
+	vdir := resolve_volumes_dir(env, allocator)
+	defer delete(vdir, allocator)
+
+	live: []Container_Record
+	if mode == .Auto || mode == .Container_Only {
+		live = list_all_containers(cdir, allocator)
+	}
+	defer destroy_container_records(live, allocator)
+
+	store: oci.Store
+	store_open_ok := false
+	summaries: []oci.Image_Summary
+	if mode == .Auto || mode == .Image_Only {
+		store_dir := resolve_oci_store_dir(env, allocator)
+		defer delete(store_dir, allocator)
+		idx_path := join_dir_file(store_dir, "index.dat", allocator)
+		has_idx := os.is_file(idx_path)
+		delete(idx_path, allocator)
+		if has_idx {
+			if s, serr := oci.store_open(store_dir, allocator); serr == .None {
+				store = s
+				store_open_ok = true
+				summaries = oci.list_images(&store, allocator)
+			}
+		}
+	}
+	defer {
+		oci.image_summaries_destroy(summaries, allocator)
+		if store_open_ok {
+			oci.store_close(&store)
+		}
+	}
+
+	arena: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&arena, allocator)
+	defer mem.dynamic_arena_destroy(&arena)
+	a := mem.dynamic_arena_allocator(&arena)
+
+	items := make([dynamic]json.Value, 0, len(targets), a)
+	err_list := make([dynamic]string, 0, 0, allocator)
+
+	for target in targets {
+		resolved := false
+		obj_sb := strings.builder_make(a)
+
+		if mode == .Auto || mode == .Container_Only {
+			idx, st := resolve_container_target(live, target)
+			if st == .Found {
+				append_container_inspect_json(&obj_sb, live[idx], a)
+				resolved = true
+			} else if st == .Ambiguous {
+				append(&err_list, fmt.aprintf("multiple containers match prefix '%s'", target, allocator = allocator))
+				resolved = true
+			}
+		}
+
+		if !resolved && (mode == .Auto || mode == .Image_Only) && store_open_ok {
+			img, tags, found, ambig := find_oci_image_for_inspect(&store, summaries, target, allocator)
+			if found {
+				defer oci.pulled_image_destroy(&img, allocator)
+				defer {
+					for tg in tags do delete(tg, allocator)
+					delete(tags, allocator)
+				}
+				append_image_inspect_json(&obj_sb, img, tags)
+				resolved = true
+			} else if ambig {
+				append(&err_list, fmt.aprintf("multiple images match prefix '%s'", target, allocator = allocator))
+				resolved = true
+			}
+		}
+
+		if !resolved && (mode == .Auto || mode == .Volume_Only) {
+			vrec, vok := load_volume_record(vdir, target, allocator)
+			if vok {
+				defer destroy_volume_record(&vrec, allocator)
+				append_volume_inspect_json(&obj_sb, vrec)
+				resolved = true
+			}
+		}
+
+		if !resolved {
+			append(&err_list, fmt.aprintf("No such object: %s", target, allocator = allocator))
+			continue
+		}
+
+		if strings.builder_len(obj_sb) > 0 {
+			parsed, jerr := json.parse(transmute([]u8)strings.to_string(obj_sb), parse_integers = true, allocator = a)
+			if jerr != .None {
+				append(&err_list, fmt.aprintf("internal error: failed to parse inspect JSON for '%s'", target, allocator = allocator))
+				continue
+			}
+			append(&items, parsed)
+		}
+	}
+
+	if len(items) == 0 {
+		if tmpl.mode == .Table && len(err_list) == 0 {
+			rendered, rerr, rok := template_render_items(&tmpl, nil, nil, false, allocator)
+			if !rok {
+				append(&err_list, rerr)
+				return strings.clone("", allocator), err_list[:], 1
+			}
+			return rendered, err_list[:], 0
+		}
+		return strings.clone("", allocator), err_list[:], 1 if len(err_list) > 0 else 0
+	}
+
+	rendered, rerr, rok := template_render_items(&tmpl, items[:], nil, false, allocator)
+	if !rok {
+		append(&err_list, rerr)
+		return strings.clone("", allocator), err_list[:], 1
+	}
+	return rendered, err_list[:], 1 if len(err_list) > 0 else 0
+}
+
 format_version_output :: proc(allocator := context.allocator) -> string {
 	return fmt.aprintf(
 		"dokar version %s\n OS/Arch (Host):  darwin/arm64\n OS/Arch (Guest): linux/arm64\n Backend:         Apple Hypervisor.framework (daemonless)\n",
@@ -1386,14 +1930,19 @@ format_info_output :: proc(env: Env_Paths, allocator := context.allocator) -> st
 // =============================================================================
 
 cmd_ps :: proc(args: []string) -> int {
-	opts, ok := parse_ps_args(args)
+	opts, ok := parse_ps_args(args, context.allocator)
+	defer destroy_ps_cli_options(&opts)
 	if !ok {
-		fmt.eprintf("error: unknown ps option '%s'\n", opts.err_msg)
-		fmt.eprintln("Usage: dokar ps [-a|--all] [-q|--quiet] [--no-trunc]")
+		if strings.has_prefix(opts.err_msg, "-") && !strings.contains(opts.err_msg, " ") {
+			fmt.eprintf("error: unknown ps option '%s'\n", opts.err_msg)
+		} else {
+			fmt.eprintf("error: %s\n", opts.err_msg)
+		}
+		fmt.eprintln("Usage: dokar ps [-a|--all] [-q|--quiet] [--no-trunc] [-f|--filter <key=value>] [--format <template>]")
 		return 2
 	}
 	if opts.show_help {
-		fmt.println("Usage: dokar ps [-a|--all] [-q|--quiet] [--no-trunc]")
+		fmt.println("Usage: dokar ps [-a|--all] [-q|--quiet] [--no-trunc] [-f|--filter <key=value>] [--format <template>]")
 		fmt.println("List running containers (daemonless).")
 		return 0
 	}
@@ -1404,10 +1953,15 @@ cmd_ps :: proc(args: []string) -> int {
 	cdir := resolve_containers_dir(env, context.allocator)
 	defer delete(cdir)
 
-	recs := list_all_containers(cdir, context.allocator) if opts.all else list_live_containers(cdir, context.allocator)
+	recs := list_ps_containers(cdir, opts, context.allocator)
 	defer destroy_container_records(recs, context.allocator)
 
-	out := format_ps_output(recs, opts, time.to_unix_seconds(time.now()), context.allocator)
+	out, err_msg, fok := format_ps_output_checked(recs, opts, time.to_unix_seconds(time.now()), context.allocator)
+	if !fok {
+		defer delete(err_msg)
+		fmt.eprintf("error: %s\n", err_msg)
+		return 1
+	}
 	defer delete(out)
 	fmt.print(out)
 	return 0
@@ -1496,11 +2050,11 @@ cmd_inspect :: proc(args: []string, default_mode := Inspect_Mode.Auto) -> int {
 		} else {
 			fmt.eprintf("error: %s\n", opts.err_msg)
 		}
-		fmt.eprintln("Usage: dokar inspect [--type <container|image|volume>] <target...>")
+		fmt.eprintln("Usage: dokar inspect [--type <container|image|volume>] [-f|--format <template>] <target...>")
 		return 2
 	}
 	if opts.show_help {
-		fmt.println("Usage: dokar inspect [--type <container|image|volume>] <target...>")
+		fmt.println("Usage: dokar inspect [--type <container|image|volume>] [-f|--format <template>] <target...>")
 		fmt.println("Return low-level JSON information on containers, cached OCI images, or volumes.")
 		return 0
 	}
@@ -1508,14 +2062,14 @@ cmd_inspect :: proc(args: []string, default_mode := Inspect_Mode.Auto) -> int {
 	env := read_env_paths(context.allocator)
 	defer destroy_env_paths(env, context.allocator)
 
-	out_json, errs, code := build_inspect_json(env, opts.targets[:], opts.mode, context.allocator)
+	out_str, errs, code := build_inspect_output(env, opts.targets[:], opts.mode, opts.format, context.allocator)
 	defer {
-		delete(out_json)
+		delete(out_str)
 		for e in errs do delete(e)
 		delete(errs)
 	}
 
-	fmt.print(out_json)
+	fmt.print(out_str)
 	for e in errs {
 		fmt.eprintf("Error: %s\n", e)
 	}
@@ -1733,8 +2287,8 @@ cmd_rm :: proc(args: []string) -> int {
 cmd_container :: proc(args: []string) -> int {
 	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" {
 		fmt.println("Usage: dokar container <ls|ps|start|restart|exec|logs|wait|rm|stop|kill|inspect|prune> [options]")
-		fmt.println("  dokar container ls [-a|--all] [-q|--quiet] [--no-trunc]")
-		fmt.println("  dokar container ps [-a|--all] [-q|--quiet] [--no-trunc]")
+		fmt.println("  dokar container ls [-a|--all] [-q|--quiet] [--no-trunc] [-f|--filter <k=v>] [--format <tpl>]")
+		fmt.println("  dokar container ps [-a|--all] [-q|--quiet] [--no-trunc] [-f|--filter <k=v>] [--format <tpl>]")
 		fmt.println("  dokar container start [-a|--attach] [-i|--interactive] <container...>")
 		fmt.println("  dokar container restart [-t|--time <seconds>] <container...>")
 		fmt.println("  dokar container exec [options] <container> <command> [args...]")
@@ -1743,7 +2297,7 @@ cmd_container :: proc(args: []string) -> int {
 		fmt.println("  dokar container rm [-f|--force] <container...>")
 		fmt.println("  dokar container stop [-t|--time <seconds>] <container...>")
 		fmt.println("  dokar container kill [-s|--signal <sig>] <container...>")
-		fmt.println("  dokar container inspect <container...>")
+		fmt.println("  dokar container inspect [-f|--format <tpl>] <container...>")
 		fmt.println("  dokar container prune [-f|--force]")
 		return 0
 	}
