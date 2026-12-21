@@ -841,7 +841,8 @@ marshal_image_manifest_json :: proc(
 	write_json_string(&sb, MEDIA_TYPE_OCI_CONFIG)
 	strings.write_string(&sb, `,"digest":`)
 	write_json_string(&sb, config_digest)
-	fmt.sbprintf(&sb, `,"size":%d},"layers":[`, config_size)
+	fmt.sbprintf(&sb, `,"size":%d`, config_size)
+	strings.write_string(&sb, `},"layers":[`)
 	for l, i in layers {
 		if i > 0 do strings.write_byte(&sb, ',')
 		mt := l.media_type if len(l.media_type) > 0 else MEDIA_TYPE_OCI_LAYER_GZIP
@@ -849,7 +850,8 @@ marshal_image_manifest_json :: proc(
 		write_json_string(&sb, mt)
 		strings.write_string(&sb, `,"digest":`)
 		write_json_string(&sb, l.digest)
-		fmt.sbprintf(&sb, `,"size":%d}`, l.size)
+		fmt.sbprintf(&sb, `,"size":%d`, l.size)
+		strings.write_byte(&sb, '}')
 	}
 	strings.write_string(&sb, `]}`)
 	return transmute([]u8)strings.to_string(sb)
