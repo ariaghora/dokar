@@ -810,7 +810,11 @@ func (a *App) openExternalTerminal(containerRef string) {
 	if bin == "" {
 		bin = dokar.ResolveBinary(a.env)
 	}
-	if err := dokar.OpenExternalTerminal(a.prefs.PreferredTerminal, bin, containerRef, a.dataDir); err != nil {
+	dokarHome := ""
+	if dokar.NeedsDokarHomeEnv(a.env, a.dataDir) {
+		dokarHome = a.dataDir
+	}
+	if err := dokar.OpenExternalTerminal(a.prefs.PreferredTerminal, bin, containerRef, dokarHome); err != nil {
 		a.errorBanner = err.Error()
 	}
 }
@@ -842,7 +846,10 @@ func (a *App) ensureEmbeddedTerminal(rec dokar.ContainerRecord) {
 	}
 
 	cid := rec.ID
-	dataDir := a.dataDir
+	var envVars []string
+	if dokar.NeedsDokarHomeEnv(a.env, a.dataDir) {
+		envVars = append(envVars, "DOKAR_HOME="+a.dataDir)
+	}
 	go func() {
 		termTheme := terminal.DarkTheme()
 		termTheme.Background = colTerminal
@@ -850,10 +857,6 @@ func (a *App) ensureEmbeddedTerminal(rec dokar.ContainerRecord) {
 		termTheme.Cursor = colText
 		termTheme.Selection = ui.RGBA(206, 27, 80, 0.35)
 
-		var envVars []string
-		if dataDir != "" {
-			envVars = append(envVars, "DOKAR_HOME="+dataDir)
-		}
 		t, err := terminal.New(terminal.Options{
 			Command:  []string{bin, "exec", "-it", cid, "/bin/sh"},
 			Env:      envVars,

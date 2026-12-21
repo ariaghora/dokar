@@ -50,7 +50,7 @@ func (c *Client) command(ctx context.Context, args ...string) *exec.Cmd {
 	}
 	cmd.WaitDelay = 2 * time.Second
 	env := os.Environ()
-	if c.DataDir != "" {
+	if NeedsDokarHomeEnv(CurrentEnv(), c.DataDir) {
 		env = append(env, "DOKAR_HOME="+c.DataDir)
 	}
 	cmd.Env = env

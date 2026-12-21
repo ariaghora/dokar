@@ -581,3 +581,23 @@ echo "$2"
 		t.Fatalf("CLI invocations mismatch:\ngot:  %#v\nwant: %#v", gotLines, wantLines)
 	}
 }
+
+func TestNeedsDokarHomeEnv(t *testing.T) {
+	homeEnv := EnvPaths{Home: "/Users/alice"}
+	if NeedsDokarHomeEnv(homeEnv, "/Users/alice/.local/share/dokar") {
+		t.Fatalf("implicit default HOME dataDir must not inject DOKAR_HOME")
+	}
+	if !NeedsDokarHomeEnv(homeEnv, "/tmp/custom-dokar") {
+		t.Fatalf("non-default override dataDir must inject DOKAR_HOME")
+	}
+
+	xdgEnv := EnvPaths{XDGDataHome: "/xdg/data", Home: "/Users/alice"}
+	if NeedsDokarHomeEnv(xdgEnv, "/xdg/data/dokar/") {
+		t.Fatalf("implicit default XDG dataDir must not inject DOKAR_HOME")
+	}
+
+	explicitEnv := EnvPaths{DokarHome: "/Users/alice/.local/share/dokar", Home: "/Users/alice"}
+	if !NeedsDokarHomeEnv(explicitEnv, "/Users/alice/.local/share/dokar") {
+		t.Fatalf("explicit DOKAR_HOME must continue to be forwarded")
+	}
+}
