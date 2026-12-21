@@ -1,10 +1,13 @@
 package dokar
 
 import "core:fmt"
+import "core:c"
 import "core:mem"
 import "core:os"
 import "core:strings"
+import "core:sys/darwin"
 import "core:sys/posix"
+import "core:time"
 
 import "build"
 import "oci"
@@ -476,70 +479,595 @@ parse_build_args :: proc(args: []string, allocator := context.allocator) -> (opt
 }
 
 // =============================================================================
-// Live Build Progress Renderer
+// Live Build Progress Renderer (ANSI/CR Sanitizer + BuildKit Rolling Viewport)
 // =============================================================================
 
-@(private = "file")
+BUILD_VIEWPORT_MAX_LINES :: 8
+BUILD_LINE_CAP           :: 1024
+BUILD_DRAW_INTERVAL_NS   :: i64(60_000_000) // 60 ms
+
+Ansi_Parse_State :: enum u8 {
+	Normal,
+	Esc,
+	Esc_Charset,
+	CSI,
+	OSC,
+	OSC_Esc,
+}
+
+// Flat, zero-heap-allocation build progress renderer supporting:
+// - TTY mode (--progress=auto on a TTY): BuildKit-style live rolling viewport (up to 8
+//   width-clamped sanitized lines + elapsed timer), collapsing cleanly to 1 line on DONE
+//   and keeping recent output lines visible on FAILED.
+// - Plain / piped mode (--progress=plain or non-TTY): clean buffered ANSI/CR-sanitized
+//   `  | <line>` output with full scrollback and zero cursor movement sequences.
 Build_Progress_Renderer :: struct {
-	quiet:        bool,
-	plain:        bool,
-	at_line_head: bool,
+	quiet:                bool,
+	is_tty:               bool,
+	term_cols:            int,
+	max_viewport_lines:   int,
+	draw_interval_ns:     i64,
+
+	// Injectable hooks for deterministic unit testing.
+	write_fn:             Progress_Write_Proc,
+	write_userdata:       rawptr,
+	clock_fn:             Progress_Clock_Proc,
+	clock_userdata:       rawptr,
+
+	// Active step metadata (fixed buffers, zero heap allocations).
+	active_step:          bool,
+	active_stage_buf:     [64]u8,
+	active_stage_len:     int,
+	active_inst_buf:      [256]u8,
+	active_inst_len:      int,
+	active_step_num:      int,
+	active_step_total:    int,
+	step_start_ns:        i64,
+	last_draw_ns:         i64,
+	viewport_drawn_lines: int,
+
+	// Streaming ANSI/CR line sanitizer & rolling viewport ring buffer.
+	ansi_state:           Ansi_Parse_State,
+	cr_pending:           bool,
+	cur_line:             [BUILD_LINE_CAP]u8,
+	cur_len:              int,
+	ring_lines:           [BUILD_VIEWPORT_MAX_LINES][BUILD_LINE_CAP]u8,
+	ring_lens:            [BUILD_VIEWPORT_MAX_LINES]int,
+	ring_head:            int, // index of oldest line
+	ring_count:           int,
 }
 
 @(private = "file")
+get_stderr_terminal_cols :: proc() -> int {
+	ws: vmm.Winsize
+	if darwin.syscall_ioctl(c.int(posix.STDERR_FILENO), darwin.TIOCGWINSZ, &ws) == 0 && ws.ws_col > 0 {
+		return max(int(ws.ws_col), 20)
+	}
+	if darwin.syscall_ioctl(c.int(posix.STDOUT_FILENO), darwin.TIOCGWINSZ, &ws) == 0 && ws.ws_col > 0 {
+		return max(int(ws.ws_col), 20)
+	}
+	return 80
+}
+
+build_progress_renderer_init :: proc(quiet: bool, mode: Progress_Mode) -> Build_Progress_Renderer {
+	eff_quiet := quiet || mode == .Quiet
+	is_tty := false if (eff_quiet || mode == .Plain) else bool(posix.isatty(posix.STDERR_FILENO))
+	cols := get_stderr_terminal_cols() if is_tty else 80
+	return Build_Progress_Renderer{
+		quiet              = eff_quiet,
+		is_tty             = is_tty,
+		term_cols          = cols,
+		max_viewport_lines = BUILD_VIEWPORT_MAX_LINES,
+		draw_interval_ns   = BUILD_DRAW_INTERVAL_NS,
+	}
+}
+
+@(private = "file")
+build_renderer_now_ns :: proc(r: ^Build_Progress_Renderer) -> i64 {
+	if r.clock_fn != nil {
+		return r.clock_fn(r.clock_userdata)
+	}
+	return time.tick_now()._nsec
+}
+
+@(private = "file")
+build_renderer_write :: proc(r: ^Build_Progress_Renderer, data: []u8) {
+	if len(data) == 0 {
+		return
+	}
+	if r.write_fn != nil {
+		r.write_fn(r.write_userdata, data)
+		return
+	}
+	os.write(os.stderr, data)
+}
+
+@(private = "file")
+build_renderer_write_str :: proc(r: ^Build_Progress_Renderer, s: string) {
+	build_renderer_write(r, transmute([]u8)s)
+}
+
+@(private = "file")
+build_format_duration :: proc(buf: []u8, duration_ms: f64) -> string {
+	if duration_ms < 1000.0 {
+		return fmt.bprintf(buf, "%.1fms", max(duration_ms, 0.0))
+	}
+	return fmt.bprintf(buf, "%.1fs", duration_ms / 1000.0)
+}
+
+// Collapses embedded newlines/tabs/control bytes into single spaces so step headers are
+// strictly single-line (critical for exact TTY cursor-up line accounting).
+@(private = "file")
+build_sanitize_single_line :: proc(dst: []u8, src: string) -> int {
+	out := 0
+	prev_space := false
+	for i := 0; i < len(src) && out < len(dst); i += 1 {
+		ch := src[i]
+		if ch == '\r' || ch == '\n' || ch == '\t' || ch == ' ' {
+			if out > 0 && !prev_space {
+				dst[out] = ' '
+				out += 1
+				prev_space = true
+			}
+			continue
+		}
+		if ch < 0x20 || ch == 0x7F {
+			continue
+		}
+		dst[out] = ch
+		out += 1
+		prev_space = false
+	}
+	for out > 0 && dst[out - 1] == ' ' {
+		out -= 1
+	}
+	return out
+}
+
+// Clamps a sanitized single-line UTF-8 string to at most `max_cols` display columns,
+// appending "..." when truncated. Never splits a multi-byte UTF-8 sequence.
+build_clamp_line :: proc(dst: []u8, src: string, max_cols: int) -> string {
+	if max_cols <= 0 || len(dst) == 0 {
+		return ""
+	}
+	limit := min(max_cols, len(dst))
+
+	// Count UTF-8 codepoints (non-continuation bytes) to see if clamping is needed.
+	cols := 0
+	for i := 0; i < len(src); i += 1 {
+		if (src[i] & 0xC0) != 0x80 {
+			cols += 1
+		}
+	}
+	if cols <= max_cols && len(src) <= len(dst) {
+		copy(dst, src)
+		return string(dst[:len(src)])
+	}
+
+	add_dots := max_cols >= 4 && len(dst) >= 4
+	target_cols := max_cols - 3 if add_dots else max_cols
+	target_bytes := len(dst) - 3 if add_dots else len(dst)
+
+	out_bytes := 0
+	used_cols := 0
+	i := 0
+	for i < len(src) {
+		// Determine UTF-8 sequence length.
+		b0 := src[i]
+		seq_len := 1
+		if (b0 & 0xE0) == 0xC0 {
+			seq_len = 2
+		} else if (b0 & 0xF0) == 0xE0 {
+			seq_len = 3
+		} else if (b0 & 0xF8) == 0xF0 {
+			seq_len = 4
+		}
+		if i + seq_len > len(src) {
+			seq_len = len(src) - i
+		}
+		if used_cols + 1 > target_cols || out_bytes + seq_len > target_bytes {
+			break
+		}
+		for k in 0 ..< seq_len {
+			dst[out_bytes + k] = src[i + k]
+		}
+		out_bytes += seq_len
+		used_cols += 1
+		i += seq_len
+	}
+	if add_dots {
+		dst[out_bytes] = '.'
+		dst[out_bytes + 1] = '.'
+		dst[out_bytes + 2] = '.'
+		out_bytes += 3
+	}
+	_ = limit
+	return string(dst[:out_bytes])
+}
+
+@(private = "file")
+build_renderer_reset_step_bufs :: proc(r: ^Build_Progress_Renderer) {
+	r.ansi_state = .Normal
+	r.cr_pending = false
+	r.cur_len = 0
+	r.ring_head = 0
+	r.ring_count = 0
+}
+
+@(private = "file")
+build_renderer_push_ring_line :: proc(r: ^Build_Progress_Renderer, line: []u8) {
+	cap_lines := r.max_viewport_lines
+	if cap_lines <= 0 || cap_lines > BUILD_VIEWPORT_MAX_LINES {
+		cap_lines = BUILD_VIEWPORT_MAX_LINES
+	}
+	slot: int
+	if r.ring_count < cap_lines {
+		slot = (r.ring_head + r.ring_count) % cap_lines
+		r.ring_count += 1
+	} else {
+		slot = r.ring_head
+		r.ring_head = (r.ring_head + 1) % cap_lines
+	}
+	n := min(len(line), BUILD_LINE_CAP)
+	copy(r.ring_lines[slot][:n], line[:n])
+	r.ring_lens[slot] = n
+}
+
+@(private = "file")
+build_renderer_emit_plain_line :: proc(r: ^Build_Progress_Renderer, line: []u8) {
+	out: [BUILD_LINE_CAP + 8]u8
+	copy(out[:4], "  | ")
+	n := min(len(line), BUILD_LINE_CAP)
+	copy(out[4 : 4 + n], line[:n])
+	out[4 + n] = '\n'
+	build_renderer_write(r, out[:5 + n])
+}
+
+// Feeds raw guest bytes through the ANSI CSI/OSC stripper & CR line-overwrite sanitizer.
+// Returns true if any visible content changed.
+@(private = "file")
+build_renderer_feed_bytes :: proc(r: ^Build_Progress_Renderer, data: []u8) -> bool {
+	changed := false
+	for b in data {
+		switch r.ansi_state {
+		case .Normal:
+			if b == 0x1B { // ESC
+				r.ansi_state = .Esc
+				continue
+			}
+			if b == '\r' {
+				r.cr_pending = true
+				continue
+			}
+			if b == '\n' {
+				r.cr_pending = false
+				if r.is_tty {
+					build_renderer_push_ring_line(r, r.cur_line[:r.cur_len])
+				} else {
+					build_renderer_emit_plain_line(r, r.cur_line[:r.cur_len])
+				}
+				r.cur_len = 0
+				changed = true
+				continue
+			}
+			if r.cr_pending {
+				// Bare '\r' followed by non-'\n' overwrites the current line cleanly.
+				r.cur_len = 0
+				r.cr_pending = false
+				changed = true
+			}
+			if b == '\b' {
+				if r.cur_len > 0 {
+					r.cur_len -= 1
+					changed = true
+				}
+				continue
+			}
+			if b == '\t' {
+				for _ in 0 ..< 4 {
+					if r.cur_len < BUILD_LINE_CAP {
+						r.cur_line[r.cur_len] = ' '
+						r.cur_len += 1
+					}
+				}
+				changed = true
+				continue
+			}
+			if b < 0x20 || b == 0x7F {
+				continue
+			}
+			if r.cur_len < BUILD_LINE_CAP {
+				r.cur_line[r.cur_len] = b
+				r.cur_len += 1
+				changed = true
+			}
+
+		case .Esc:
+			if b == '[' {
+				r.ansi_state = .CSI
+			} else if b == ']' {
+				r.ansi_state = .OSC
+			} else if b == '(' || b == ')' || b == '*' || b == '+' {
+				r.ansi_state = .Esc_Charset
+			} else {
+				r.ansi_state = .Normal
+			}
+
+		case .Esc_Charset:
+			r.ansi_state = .Normal
+
+		case .CSI:
+			// CSI terminates on final byte in 0x40..0x7E.
+			if b >= 0x40 && b <= 0x7E {
+				r.ansi_state = .Normal
+			}
+
+		case .OSC:
+			if b == 0x07 { // BEL
+				r.ansi_state = .Normal
+			} else if b == 0x1B {
+				r.ansi_state = .OSC_Esc
+			}
+
+		case .OSC_Esc:
+			if b == '\\' {
+				r.ansi_state = .Normal
+			} else {
+				r.ansi_state = .OSC
+			}
+		}
+	}
+	return changed
+}
+
+@(private = "file")
+build_renderer_draw_tty_viewport :: proc(r: ^Build_Progress_Renderer, now_ns: i64) {
+	if !r.is_tty || !r.active_step {
+		return
+	}
+	cols := r.term_cols if r.term_cols >= 20 else 80
+	cap_lines := r.max_viewport_lines
+	if cap_lines <= 0 || cap_lines > BUILD_VIEWPORT_MAX_LINES {
+		cap_lines = BUILD_VIEWPORT_MAX_LINES
+	}
+
+	frame: [16 * 1024]u8
+	pos := 0
+	append_bytes := proc(dst: []u8, pos: ^int, src: []u8) {
+		n := min(len(src), len(dst) - pos^)
+		if n > 0 {
+			copy(dst[pos^ : pos^ + n], src[:n])
+			pos^ += n
+		}
+	}
+	append_str := proc(dst: []u8, pos: ^int, s: string) {
+		n := min(len(s), len(dst) - pos^)
+		if n > 0 {
+			copy(dst[pos^ : pos^ + n], s[:n])
+			pos^ += n
+		}
+	}
+
+	// Erase previous viewport in-place (cursor sits on line below last drawn line).
+	if r.viewport_drawn_lines > 0 {
+		ebuf: [32]u8
+		es := fmt.bprintf(ebuf[:], "\x1b[%dA\r\x1b[J", r.viewport_drawn_lines)
+		append_str(frame[:], &pos, es)
+	}
+
+	// Header line: "[stage N/M] <inst> (<elapsed>)" clamped strictly to `cols`.
+	elapsed_ms := f64(max(now_ns - r.step_start_ns, 0)) / 1_000_000.0
+	dur_buf: [32]u8
+	dur_s := build_format_duration(dur_buf[:], elapsed_ms)
+	hdr_raw: [512]u8
+	hdr_s := fmt.bprintf(
+		hdr_raw[:],
+		"[%s %d/%d] %s (%s)",
+		string(r.active_stage_buf[:r.active_stage_len]),
+		r.active_step_num,
+		r.active_step_total,
+		string(r.active_inst_buf[:r.active_inst_len]),
+		dur_s,
+	)
+	hdr_clamped_buf: [512]u8
+	hdr_clamped := build_clamp_line(hdr_clamped_buf[:], hdr_s, cols)
+	append_str(frame[:], &pos, hdr_clamped)
+	append_str(frame[:], &pos, "\n")
+	drawn := 1
+
+	// Collect up to `cap_lines` most recent output lines (ring + live partial line if non-empty).
+	has_partial := r.cur_len > 0
+	total_avail := r.ring_count + (1 if has_partial else 0)
+	skip := max(total_avail - cap_lines, 0)
+
+	line_raw: [BUILD_LINE_CAP + 8]u8
+	line_clamped_buf: [BUILD_LINE_CAP + 8]u8
+
+	for i := skip; i < total_avail; i += 1 {
+		copy(line_raw[:4], "  | ")
+		content_len := 0
+		if i < r.ring_count {
+			slot := (r.ring_head + i) % cap_lines
+			content_len = r.ring_lens[slot]
+			copy(line_raw[4 : 4 + content_len], r.ring_lines[slot][:content_len])
+		} else {
+			content_len = r.cur_len
+			copy(line_raw[4 : 4 + content_len], r.cur_line[:content_len])
+		}
+		clamped := build_clamp_line(line_clamped_buf[:], string(line_raw[:4 + content_len]), cols)
+		append_str(frame[:], &pos, clamped)
+		append_str(frame[:], &pos, "\n")
+		drawn += 1
+	}
+
+	_ = append_bytes
+	build_renderer_write(r, frame[:pos])
+	r.viewport_drawn_lines = drawn
+	r.last_draw_ns = now_ns
+}
+
+@(private = "file")
+build_renderer_erase_tty_viewport :: proc(r: ^Build_Progress_Renderer) {
+	if !r.is_tty || r.viewport_drawn_lines <= 0 {
+		return
+	}
+	ebuf: [32]u8
+	es := fmt.bprintf(ebuf[:], "\x1b[%dA\r\x1b[J", r.viewport_drawn_lines)
+	build_renderer_write_str(r, es)
+	r.viewport_drawn_lines = 0
+}
+
+// Ensures any partial buffered line or open viewport is finalized before printing final error/status.
+build_progress_finish :: proc(r: ^Build_Progress_Renderer) {
+	if r == nil || r.quiet {
+		return
+	}
+	if !r.active_step {
+		return
+	}
+	if r.is_tty {
+		// Leave the last rendered lines visible if a step exited unexpectedly.
+		build_renderer_draw_tty_viewport(r, build_renderer_now_ns(r))
+		r.viewport_drawn_lines = 0
+	} else if r.cur_len > 0 {
+		build_renderer_emit_plain_line(r, r.cur_line[:r.cur_len])
+		r.cur_len = 0
+	}
+	r.active_step = false
+}
+
 build_progress_cb :: proc(user_data: rawptr, ev: build.Build_Progress_Event) {
 	r := cast(^Build_Progress_Renderer)user_data
 	if r == nil || r.quiet {
 		return
 	}
 
+	line_buf: [512]u8
+	clamp_buf: [512]u8
+	dur_buf: [32]u8
+
 	switch ev.kind {
 	case .Stage_Start:
-		fmt.eprintf("\n==> [%s] %s\n", ev.stage_name, ev.instruction)
+		if r.active_step {
+			build_progress_finish(r)
+		}
+		inst_clean_buf: [256]u8
+		n_inst := build_sanitize_single_line(inst_clean_buf[:], ev.instruction)
+		s := fmt.bprintf(line_buf[:], "\n==> [%s] %s\n", ev.stage_name, string(inst_clean_buf[:n_inst]))
+		build_renderer_write_str(r, s)
 
 	case .Step_Start:
-		fmt.eprintf("[%s %d/%d] %s\n", ev.stage_name, ev.step_num, ev.step_total, ev.instruction)
-		r.at_line_head = true
+		build_renderer_reset_step_bufs(r)
+		r.active_step = true
+		r.active_stage_len = build_sanitize_single_line(r.active_stage_buf[:], ev.stage_name)
+		r.active_inst_len = build_sanitize_single_line(r.active_inst_buf[:], ev.instruction)
+		r.active_step_num = ev.step_num
+		r.active_step_total = ev.step_total
+		now_ns := build_renderer_now_ns(r)
+		r.step_start_ns = now_ns
+		r.last_draw_ns = 0
+		r.viewport_drawn_lines = 0
+
+		if r.is_tty {
+			build_renderer_draw_tty_viewport(r, now_ns)
+		} else {
+			s := fmt.bprintf(
+				line_buf[:],
+				"[%s %d/%d] %s\n",
+				string(r.active_stage_buf[:r.active_stage_len]),
+				ev.step_num,
+				ev.step_total,
+				string(r.active_inst_buf[:r.active_inst_len]),
+			)
+			build_renderer_write_str(r, s)
+		}
 
 	case .Step_Cached:
-		fmt.eprintf("[%s %d/%d] CACHED %s\n", ev.stage_name, ev.step_num, ev.step_total, ev.instruction)
+		if r.is_tty {
+			build_renderer_erase_tty_viewport(r)
+			cols := r.term_cols if r.term_cols >= 20 else 80
+			inst_s := string(r.active_inst_buf[:r.active_inst_len]) if r.active_step else ev.instruction
+			raw_s := fmt.bprintf(line_buf[:], "[%s %d/%d] CACHED %s", ev.stage_name, ev.step_num, ev.step_total, inst_s)
+			clamped := build_clamp_line(clamp_buf[:], raw_s, cols)
+			build_renderer_write_str(r, clamped)
+			build_renderer_write_str(r, "\n")
+		} else {
+			inst_clean_buf: [256]u8
+			n_inst := build_sanitize_single_line(inst_clean_buf[:], ev.instruction)
+			s := fmt.bprintf(line_buf[:], "[%s %d/%d] CACHED %s\n", ev.stage_name, ev.step_num, ev.step_total, string(inst_clean_buf[:n_inst]))
+			build_renderer_write_str(r, s)
+		}
+		r.active_step = false
+		build_renderer_reset_step_bufs(r)
 
 	case .Step_Output:
 		if len(ev.output) == 0 {
 			return
 		}
-		// Stream RUN output cleanly with an indented prefix so users never wait blindly.
-		for b in ev.output {
-			if b == '\r' {
-				continue
-			}
-			if r.at_line_head {
-				fmt.eprint("  | ")
-				r.at_line_head = false
-			}
-			if b == '\n' {
-				fmt.eprint("\n")
-				r.at_line_head = true
-			} else {
-				ch_buf := [1]u8{b}
-				os.write(os.stderr, ch_buf[:])
+		changed := build_renderer_feed_bytes(r, ev.output)
+		if r.is_tty && r.active_step {
+			now_ns := build_renderer_now_ns(r)
+			interval := r.draw_interval_ns if r.draw_interval_ns > 0 else BUILD_DRAW_INTERVAL_NS
+			if changed && (r.last_draw_ns == 0 || now_ns - r.last_draw_ns >= interval) {
+				build_renderer_draw_tty_viewport(r, now_ns)
 			}
 		}
 
 	case .Step_Done:
-		if !r.at_line_head {
-			fmt.eprint("\n")
-			r.at_line_head = true
+		dur_s := build_format_duration(dur_buf[:], ev.duration_ms)
+		if r.is_tty {
+			build_renderer_erase_tty_viewport(r)
+			if !ev.cached {
+				cols := r.term_cols if r.term_cols >= 20 else 80
+				inst_s := string(r.active_inst_buf[:r.active_inst_len]) if r.active_step else ev.instruction
+				raw_s := fmt.bprintf(line_buf[:], "[%s %d/%d] DONE (%s) %s", ev.stage_name, ev.step_num, ev.step_total, dur_s, inst_s)
+				clamped := build_clamp_line(clamp_buf[:], raw_s, cols)
+				build_renderer_write_str(r, clamped)
+				build_renderer_write_str(r, "\n")
+			}
+		} else {
+			if r.cur_len > 0 {
+				build_renderer_emit_plain_line(r, r.cur_line[:r.cur_len])
+				r.cur_len = 0
+			}
+			if !ev.cached {
+				s := fmt.bprintf(line_buf[:], "[%s %d/%d] DONE (%s)\n", ev.stage_name, ev.step_num, ev.step_total, dur_s)
+				build_renderer_write_str(r, s)
+			}
 		}
-		if !ev.cached {
-			fmt.eprintf("[%s %d/%d] DONE (%.1fms)\n", ev.stage_name, ev.step_num, ev.step_total, ev.duration_ms)
+		r.active_step = false
+		build_renderer_reset_step_bufs(r)
+
+	case .Step_Failed:
+		dur_s := build_format_duration(dur_buf[:], ev.duration_ms)
+		if r.is_tty {
+			// Redraw final rolling viewport and keep recent output lines visible in scrollback.
+			build_renderer_draw_tty_viewport(r, build_renderer_now_ns(r))
+			r.viewport_drawn_lines = 0
+			s := fmt.bprintf(line_buf[:], "[%s %d/%d] FAILED (%s)\n", ev.stage_name, ev.step_num, ev.step_total, dur_s)
+			build_renderer_write_str(r, s)
+		} else {
+			if r.cur_len > 0 {
+				build_renderer_emit_plain_line(r, r.cur_line[:r.cur_len])
+				r.cur_len = 0
+			}
+			s := fmt.bprintf(line_buf[:], "[%s %d/%d] FAILED (%s)\n", ev.stage_name, ev.step_num, ev.step_total, dur_s)
+			build_renderer_write_str(r, s)
 		}
+		r.active_step = false
+		build_renderer_reset_step_bufs(r)
 
 	case .Export_Start:
-		fmt.eprintf("\n==> [exporting] writing %d OCI layer(s) to local store...\n", ev.layer_count)
+		if r.active_step {
+			build_progress_finish(r)
+		}
+		s := fmt.bprintf(line_buf[:], "\n==> [exporting] writing %d OCI layer(s) to local store...\n", ev.layer_count)
+		build_renderer_write_str(r, s)
 
 	case .Export_Done:
-		fmt.eprintf("==> [exporting] DONE %s (%d layers, %.1fms)\n", ev.digest, ev.layer_count, ev.duration_ms)
+		dur_s := build_format_duration(dur_buf[:], ev.duration_ms)
+		s := fmt.bprintf(line_buf[:], "==> [exporting] DONE %s (%d layers, %s)\n", ev.digest, ev.layer_count, dur_s)
+		build_renderer_write_str(r, s)
 	}
 }
 
@@ -876,11 +1404,7 @@ cmd_build :: proc(args: []string) -> int {
 	eff_progress := resolve_progress_mode(opts.progress_mode, opts.has_progress_mode)
 	progress_quiet := opts.quiet || eff_progress == .Quiet
 
-	renderer := Build_Progress_Renderer{
-		quiet        = progress_quiet,
-		plain        = eff_progress == .Plain,
-		at_line_head = true,
-	}
+	renderer := build_progress_renderer_init(opts.quiet, eff_progress)
 	vm_ctx := Build_VM_Ctx{
 		kernel_path  = resolved_kernel,
 		initrd_path  = resolved_initrd,
@@ -915,6 +1439,7 @@ cmd_build :: proc(args: []string) -> int {
 
 	res := build.execute_build(&store, bopts, context.allocator)
 	defer build.build_result_destroy(&res, context.allocator)
+	build_progress_finish(&renderer)
 	if !res.ok {
 		fmt.eprintf("error: build failed: %s\n", res.err_msg)
 		return 1

@@ -4,6 +4,7 @@ import "core:mem"
 import "core:strings"
 import "core:testing"
 
+import "build"
 import "vmm"
 
 @(test)
@@ -160,4 +161,162 @@ test_evaluate_build_boot_result_rejects_missing_exit_code :: proc(t: ^testing.T)
 	})
 	defer delete(r_err.err_msg)
 	testing.expect(t, !r_err.ok && strings.contains(r_err.err_msg, "vCPU fault"), "Error should propagate err_msg")
+}
+
+@(private = "file")
+Test_Build_Render_Sink :: struct {
+	buf:    [dynamic]u8,
+	now_ns: i64,
+}
+
+@(private = "file")
+test_build_render_write :: proc(ud: rawptr, data: []u8) {
+	s := (^Test_Build_Render_Sink)(ud)
+	append(&s.buf, ..data)
+}
+
+@(private = "file")
+test_build_render_clock :: proc(ud: rawptr) -> i64 {
+	s := (^Test_Build_Render_Sink)(ud)
+	return s.now_ns
+}
+
+@(test)
+test_build_progress_plain_ansi_and_cr_sanitization :: proc(t: ^testing.T) {
+	sink := Test_Build_Render_Sink{
+		buf = make([dynamic]u8, 0, 1024),
+	}
+	defer delete(sink.buf)
+
+	r := Build_Progress_Renderer{
+		is_tty         = false,
+		term_cols      = 80,
+		write_fn       = test_build_render_write,
+		write_userdata = &sink,
+		clock_fn       = test_build_render_clock,
+		clock_userdata = &sink,
+	}
+
+	build_progress_cb(&r, build.Build_Progress_Event{
+		kind        = .Step_Start,
+		stage_name  = "base",
+		step_num    = 2,
+		step_total  = 5,
+		instruction = "RUN apt-get update",
+	})
+	// Mix ANSI CSI color/cursor codes, OSC title, \r overwrite ticks, and CRLF.
+	chunk := "\x1b[32mDownloading\x1b[0m 10%\r\x1b[2KDownloading 50%\r\x1b[1ADownloading 100%\r\n\x1b]0;title\x07clean line\npartial"
+	build_progress_cb(&r, build.Build_Progress_Event{
+		kind       = .Step_Output,
+		stage_name = "base",
+		step_num   = 2,
+		step_total = 5,
+		output     = transmute([]u8)chunk,
+	})
+	build_progress_cb(&r, build.Build_Progress_Event{
+		kind        = .Step_Done,
+		stage_name  = "base",
+		step_num    = 2,
+		step_total  = 5,
+		instruction = "RUN apt-get update",
+		duration_ms = 1250.0,
+	})
+
+	out := string(sink.buf[:])
+	testing.expect(t, !strings.contains(out, "\x1b"), "plain mode must strip all ANSI escape sequences")
+	testing.expect(t, !strings.contains(out, "Downloading 10%"), "CR overwrite must replace superseded progress ticks")
+	testing.expect(t, !strings.contains(out, "Downloading 50%"), "CR overwrite must replace superseded progress ticks")
+	testing.expect(t, strings.contains(out, "  | Downloading 100%\n"), "final CR-overwritten line must be emitted")
+	testing.expect(t, strings.contains(out, "  | clean line\n"), "OSC title stripped and clean line preserved")
+	testing.expect(t, strings.contains(out, "  | partial\n"), "trailing partial line flushed on Step_Done")
+	testing.expect(t, strings.contains(out, "[base 2/5] DONE (1.2s)\n") || strings.contains(out, "[base 2/5] DONE (1.3s)\n"), "DONE line formatted cleanly")
+}
+
+@(test)
+test_build_progress_tty_rolling_viewport_clamp_collapse_and_failure :: proc(t: ^testing.T) {
+	sink := Test_Build_Render_Sink{
+		buf    = make([dynamic]u8, 0, 4096),
+		now_ns = 1_000_000_000,
+	}
+	defer delete(sink.buf)
+
+	r := Build_Progress_Renderer{
+		is_tty             = true,
+		term_cols          = 40,
+		max_viewport_lines = 4,
+		draw_interval_ns   = 50_000_000,
+		write_fn           = test_build_render_write,
+		write_userdata     = &sink,
+		clock_fn           = test_build_render_clock,
+		clock_userdata     = &sink,
+	}
+
+	// 1. Active RUN step with 6 output lines (viewport cap = 4 -> rolls to last 4) + width clamping.
+	build_progress_cb(&r, build.Build_Progress_Event{
+		kind        = .Step_Start,
+		stage_name  = "app",
+		step_num    = 3,
+		step_total  = 4,
+		instruction = "RUN echo very long command that exceeds forty terminal columns easily",
+	})
+	testing.expect_value(t, r.viewport_drawn_lines, 1)
+
+	sink.now_ns += 100_000_000
+	build_progress_cb(&r, build.Build_Progress_Event{
+		kind   = .Step_Output,
+		output = transmute([]u8)string("line1\nline2\nline3\nline4\nline5\nline6_very_long_output_exceeding_forty_columns_wide\n"),
+	})
+	// Viewport should hold 1 header + 4 rolling lines = 5 lines total.
+	testing.expect_value(t, r.viewport_drawn_lines, 5)
+	// Check the last drawn frame erased previous 1-line header and clamped long line with "...".
+	out_mid := string(sink.buf[:])
+	testing.expect(t, strings.contains(out_mid, "\x1b[1A\r\x1b[J"), "redraw must move cursor up exact previous viewport line count")
+	testing.expect(t, !strings.contains(out_mid, "  | line1\n"), "rolled-off line1 should not appear in 4-line window")
+	testing.expect(t, strings.contains(out_mid, "  | line3\n"), "line3 should appear in 4-line window")
+	testing.expect(t, strings.contains(out_mid, "...\n"), "overlong lines must clamp with ellipsis to term_cols")
+
+	// 2. Step_Done collapses the 5-line viewport cleanly to 1 DONE summary line.
+	clear(&sink.buf)
+	build_progress_cb(&r, build.Build_Progress_Event{
+		kind        = .Step_Done,
+		stage_name  = "app",
+		step_num    = 3,
+		step_total  = 4,
+		instruction = "RUN echo done",
+		duration_ms = 245.5,
+	})
+	out_done := string(sink.buf[:])
+	testing.expect_value(t, r.viewport_drawn_lines, 0)
+	testing.expect(t, strings.has_prefix(out_done, "\x1b[5A\r\x1b[J"), "Step_Done must erase all 5 viewport lines")
+	testing.expect(t, strings.contains(out_done, "[app 3/4] DONE (245.5ms)"), "Step_Done emits single summary line")
+
+	// 3. Step_Failed keeps recent output lines visible and prints FAILED below them.
+	clear(&sink.buf)
+	sink.now_ns += 100_000_000
+	build_progress_cb(&r, build.Build_Progress_Event{
+		kind        = .Step_Start,
+		stage_name  = "app",
+		step_num    = 4,
+		step_total  = 4,
+		instruction = "RUN failing-cmd",
+	})
+	sink.now_ns += 100_000_000
+	build_progress_cb(&r, build.Build_Progress_Event{
+		kind   = .Step_Output,
+		output = transmute([]u8)string("fatal: package not found\n"),
+	})
+	clear(&sink.buf)
+	sink.now_ns += 100_000_000
+	build_progress_cb(&r, build.Build_Progress_Event{
+		kind        = .Step_Failed,
+		stage_name  = "app",
+		step_num    = 4,
+		step_total  = 4,
+		instruction = "RUN failing-cmd",
+		duration_ms = 320.0,
+	})
+	out_fail := string(sink.buf[:])
+	testing.expect_value(t, r.viewport_drawn_lines, 0)
+	testing.expect(t, strings.contains(out_fail, "  | fatal: package not found\n"), "Step_Failed must retain recent output lines")
+	testing.expect(t, strings.contains(out_fail, "[app 4/4] FAILED (320.0ms)\n"), "Step_Failed must print FAILED line below output")
 }
