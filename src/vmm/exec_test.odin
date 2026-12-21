@@ -4,6 +4,7 @@ import "core:c"
 import "core:fmt"
 import "core:os"
 import "core:slice"
+import "core:strings"
 import "core:sync"
 import "core:sys/posix"
 import "core:testing"
@@ -651,4 +652,80 @@ test_exec_bridge_disconnect_abort_isolated_to_session :: proc(t: ^testing.T) {
 	}
 	testing.expect_value(t, string(out2[:]), "alive-c2")
 	testing.expect_value(t, ec2, i32(0))
+}
+
+@(test)
+test_exec_bridge_surfaces_guest_protocol_mismatch_error :: proc(t: ^testing.T) {
+	sock_path := fmt.aprintf("/tmp/dokar_exec_proto_mismatch_%d_%d.sock", os.get_pid(), time.tick_now()._nsec)
+	defer {
+		_ = os.remove(sock_path)
+		delete(sock_path)
+	}
+
+	uart2: device.PL011
+	uart_mu: sync.Mutex
+	wake_req := false
+	guest_ready := true
+	bridge: Exec_Bridge
+	device.pl011_init(&uart2, exec_uart_on_tx, &bridge)
+	testing.expect(t, exec_bridge_start(&bridge, sock_path, &uart2, &uart_mu, 0, &wake_req, &guest_ready, false))
+	defer exec_bridge_stop(&bridge)
+
+	cfd := connect_test_unix_socket(sock_path)
+	testing.expect(t, cfd >= 0, "connect exec client")
+	defer if cfd >= 0 do posix.close(cfd)
+
+	pl := make([dynamic]u8); defer delete(pl)
+	wire := make([dynamic]u8); defer delete(wire)
+	_ = exec_encode_start_payload(&pl, Exec_Start_Request{argv = {"/bin/sh"}})
+	_ = exec_encode_frame(&wire, .Start, pl[:])
+	_ = posix.write(cfd, raw_data(wire[:]), c.size_t(len(wire)))
+
+	gp: Exec_Frame_Parser
+	exec_parser_init(&gp)
+	defer exec_parser_destroy(&gp)
+	starts := drain_uart_rx_frames(&uart2, &uart_mu, &gp, 1, 2000)
+	defer {
+		for f in starts do delete(f.payload)
+		delete(starts)
+	}
+	testing.expect_value(t, len(starts), 1)
+
+	// Simulate a stale 8-byte guest /init replying with legacy 8-byte EXEC_MSG_ERROR + EXEC_MSG_EXIT(125).
+	legacy_msg := "malformed exec start payload"
+	legacy_tx := make([dynamic]u8); defer delete(legacy_tx)
+	append(&legacy_tx, 'D', 'E', u8(Exec_Msg_Type.Error), 0, u8(len(legacy_msg)), 0, 0, 0)
+	append(&legacy_tx, ..transmute([]u8)legacy_msg)
+	append(&legacy_tx, 'D', 'E', u8(Exec_Msg_Type.Exit), 0, 4, 0, 0, 0, 125, 0, 0, 0)
+
+	sync.mutex_lock(&uart_mu)
+	for b in legacy_tx {
+		device.pl011_write(&uart2, device.PL011_DR, u64(b))
+	}
+	sync.mutex_unlock(&uart_mu)
+
+	cp: Exec_Frame_Parser
+	exec_parser_init(&cp)
+	defer exec_parser_destroy(&cp)
+	err_out := make([dynamic]u8); defer delete(err_out)
+	ec: i32 = -1
+	rbuf: [512]u8
+	for ec < 0 {
+		pfd := posix.pollfd{fd = cfd, events = {.IN}}
+		if posix.poll(&pfd, 1, 2000) <= 0 do break
+		nr := posix.read(cfd, &rbuf[0], len(rbuf))
+		if nr <= 0 do break
+		for pos := 0; pos < int(nr); {
+			cons, f, st := exec_parser_feed(&cp, rbuf[pos:int(nr)])
+			if cons <= 0 || st == .Protocol_Error do break
+			pos += cons
+			if st == .Frame_Ready {
+				if f.msg_type == .Error do append(&err_out, ..f.payload)
+				else if f.msg_type == .Exit do ec, _ = exec_decode_exit(f.payload)
+			}
+		}
+	}
+	testing.expect_value(t, ec, i32(125))
+	testing.expect(t, strings.contains(string(err_out[:]), "protocol mismatch"), "client receives protocol mismatch diagnostic")
+	testing.expect(t, strings.contains(string(err_out[:]), "initramfs.cpio"), "diagnostic mentions initramfs.cpio")
 }

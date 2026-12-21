@@ -546,7 +546,11 @@ run_exec_session :: proc(opts: Exec_CLI_Options, target: Exec_Target_Info) -> in
 				if posix.errno() == .EINTR || posix.errno() == .EAGAIN {
 					continue
 				}
-				fmt.eprintln("error: lost connection to container exec channel")
+				if use_raw_tty {
+					fmt.eprint("error: lost connection to container exec channel\r\n")
+				} else {
+					fmt.eprintln("error: lost connection to container exec channel")
+				}
 				return 137
 			}
 			if nr == 0 {
@@ -556,7 +560,11 @@ run_exec_session :: proc(opts: Exec_CLI_Options, target: Exec_Target_Info) -> in
 			for pos := 0; pos < int(nr); {
 				cons, frame, st := vmm.exec_parser_feed(&parser, sock_buf[pos:int(nr)])
 				if cons <= 0 || st == .Protocol_Error {
-					fmt.eprintln("error: malformed exec frame from container")
+					if use_raw_tty {
+						fmt.eprint("error: malformed exec frame from container\r\n")
+					} else {
+						fmt.eprintln("error: malformed exec frame from container")
+					}
 					return 125
 				}
 				pos += cons
@@ -574,7 +582,11 @@ run_exec_session :: proc(opts: Exec_CLI_Options, target: Exec_Target_Info) -> in
 					}
 				case .Error:
 					if len(frame.payload) > 0 {
-						fmt.eprintf("error: %s\n", string(frame.payload))
+						if use_raw_tty {
+							fmt.eprintf("error: %s\r\n", string(frame.payload))
+						} else {
+							fmt.eprintf("error: %s\n", string(frame.payload))
+						}
 					}
 				case .Exit:
 					ec, eok := vmm.exec_decode_exit(frame.payload)

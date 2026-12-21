@@ -237,6 +237,42 @@ exec_bridge_flush_slot_out :: proc(rt: ^Exec_Bridge_Runtime, idx: int) -> bool {
 }
 
 @(private)
+exec_bridge_fail_guest_protocol_mismatch :: proc(rt: ^Exec_Bridge_Runtime) {
+	err_msg := "guest exec protocol mismatch (container may be running a stale initramfs.cpio; rebuild/reinstall or restart container)"
+	exit_pl: [4]u8
+	endian.put_u32(exit_pl[0:4], .Little, u32(125))
+
+	for i in 0 ..< EXEC_MAX_SESSIONS {
+		if rt.slots[i].state == .Draining {
+			exec_bridge_release_slot(rt, i)
+			continue
+		}
+		if rt.slots[i].state != .Active || !rt.slots[i].started || rt.slots[i].guest_exited {
+			continue
+		}
+		sid := rt.slots[i].session_id
+		rt.slots[i].guest_exited = true
+		_ = exec_ring_push_frame(
+			rt.slot_out_buf[i][:],
+			&rt.slots[i].out_head,
+			&rt.slots[i].out_count,
+			.Error,
+			transmute([]u8)err_msg,
+			sid,
+		)
+		_ = exec_ring_push_frame(
+			rt.slot_out_buf[i][:],
+			&rt.slots[i].out_head,
+			&rt.slots[i].out_count,
+			.Exit,
+			exit_pl[:],
+			sid,
+		)
+		_ = exec_bridge_flush_slot_out(rt, i)
+	}
+}
+
+@(private)
 exec_bridge_proc :: proc(t: ^thread.Thread) {
 	b := (^Exec_Bridge)(t.data)
 
@@ -287,7 +323,10 @@ exec_bridge_proc :: proc(t: ^thread.Thread) {
 				pos += consumed
 				if st == .Protocol_Error {
 					exec_fixed_parser_reset(&rt.guest_parser)
-					continue
+					exec_bridge_fail_guest_protocol_mismatch(rt)
+					// Discard the rest of this corrupted burst so trailing bytes from a
+					// legacy header format (e.g. 8-byte EXEC_MSG_EXIT) cannot wedge the parser.
+					break
 				}
 				if st != .Frame_Ready {
 					continue
