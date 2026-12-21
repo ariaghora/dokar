@@ -640,6 +640,34 @@ PLIST
     rm -f "${link_stage}"
     ln -s "${app_dest}/Contents/Helpers/dokar" "${link_stage}"
     mv -f "${link_stage}" "${BIN_DIR}/dokar"
+
+    # Remove stale legacy guest runtime copies from ${DATA_DIR} for every asset
+    # now bundled inside Dokar.app/Contents/Resources/guest so upgrades never
+    # leave older files shadowing the newly bundled runtime (preserving container
+    # state, OCI images, volumes, networks, snapshots, and preferences untouched).
+    if [ "${DATA_DIR}" != "${app_dest}/Contents/Resources/guest" ]; then
+        for stale_file in Image initramfs.cpio kernel.version; do
+            if [ -f "${app_dest}/Contents/Resources/guest/${stale_file}" ] && \
+               { [ -e "${DATA_DIR}/${stale_file}" ] || [ -L "${DATA_DIR}/${stale_file}" ]; }; then
+                rm -f "${DATA_DIR}/${stale_file}"
+                echo "Removed stale guest asset: ${DATA_DIR}/${stale_file} (now bundled in Dokar.app)"
+            fi
+        done
+        if [ -d "${app_dest}/Contents/Resources/guest/modules" ] && \
+           { [ -d "${DATA_DIR}/modules" ] || [ -L "${DATA_DIR}/modules" ]; }; then
+            rm -rf "${DATA_DIR}/modules"
+            echo "Removed stale guest asset: ${DATA_DIR}/modules (now bundled in Dokar.app)"
+        fi
+        if [ "${WITH_ALPINE}" -eq 1 ]; then
+            for stale_rootfs in alpine.img rootfs.version; do
+                if [ -f "${app_dest}/Contents/Resources/guest/${stale_rootfs}" ] && \
+                   { [ -e "${DATA_DIR}/${stale_rootfs}" ] || [ -L "${DATA_DIR}/${stale_rootfs}" ]; }; then
+                    rm -f "${DATA_DIR}/${stale_rootfs}"
+                    echo "Removed stale guest asset: ${DATA_DIR}/${stale_rootfs} (now bundled in Dokar.app)"
+                fi
+            done
+        fi
+    fi
 }
 
 if [ "${BUILD_APP}" -eq 1 ]; then
