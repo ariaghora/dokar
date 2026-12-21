@@ -573,3 +573,77 @@ test_build_run_cfg_payload_emits_named_user_spec :: proc(t: ^testing.T) {
 	testing.expect(t, !strings.contains(s, "UID="), "UID= omitted when USER= is emitted")
 	testing.expect(t, !strings.contains(s, "GID="), "GID= omitted when USER= is emitted")
 }
+
+@(test)
+test_build_run_cfg_payload_emits_extra_hosts_and_tmpfs :: proc(t: ^testing.T) {
+	hosts := [?]Extra_Host{
+		{hostname = "api.local", ip = {10, 0, 2, 2}},
+		{hostname = "db.internal", ip = {192, 168, 1, 10}},
+	}
+	tmpfs := [?]Tmpfs_Mount{
+		{guest_path = "/run", raw_opts = "rw,size=16m", data_opts = "size=16m"},
+		{guest_path = "/cache", raw_opts = "ro,noexec,nosuid,nodev,mode=1777", data_opts = "mode=1777", read_only = true, noexec = true, nosuid = true, nodev = true},
+		{guest_path = "/scratch"},
+	}
+	cfg := Boot_Config{
+		extra_hosts  = hosts[:],
+		tmpfs_mounts = tmpfs[:],
+		command      = {"/bin/true"},
+	}
+
+	payload := build_run_cfg_payload(cfg, false, 24, 80)
+	defer delete(payload)
+
+	recs := split_nul_records(payload)
+	defer delete(recs)
+
+	has_rec :: proc(recs: []string, target: string) -> bool {
+		for r in recs {
+			if r == target {
+				return true
+			}
+		}
+		return false
+	}
+
+	testing.expect(t, has_rec(recs[:], "HOST=api.local:10.0.2.2"), "HOST= record for api.local")
+	testing.expect(t, has_rec(recs[:], "HOST=db.internal:192.168.1.10"), "HOST= record for db.internal")
+	testing.expect(t, has_rec(recs[:], "TMPFS=0:size=16m:/run"), "TMPFS= record for /run")
+	testing.expect(t, has_rec(recs[:], "TMPFS=15:mode=1777:/cache"), "TMPFS= record for /cache with all flags")
+	testing.expect(t, has_rec(recs[:], "TMPFS=0::/scratch"), "TMPFS= record for bare /scratch")
+}
+
+@(test)
+test_serial_tracker_tees_foreground_output_to_console_log :: proc(t: ^testing.T) {
+	tag := fmt.aprintf("dokar-tee-%d-%d", posix.getpid(), time.tick_now()._nsec)
+	defer delete(tag)
+	log_path := fmt.aprintf("/tmp/%s.log", tag)
+	defer delete(log_path)
+	defer _ = os.remove(log_path)
+
+	cpath := strings.clone_to_cstring(log_path)
+	fd := posix.open(cpath, {.WRONLY, .CREAT, .APPEND, .CLOEXEC}, {.IRUSR, .IWUSR, .IRGRP, .IROTH})
+	delete(cpath)
+	testing.expect(t, fd >= 0, "open temp console log fd")
+	if fd < 0 {
+		return
+	}
+
+	st := Serial_Tracker{
+		quiet           = true, // do not pollute test runner stdout
+		flush_immediate = true,
+		has_tee_fd      = true,
+		tee_fd          = fd,
+	}
+	msg := "hello foreground\r\nline two\n"
+	for ch in transmute([]u8)msg {
+		serial_on_tx(&st, ch)
+	}
+	serial_flush(&st)
+	posix.close(fd)
+
+	data, rerr := os.read_entire_file(log_path, context.allocator)
+	testing.expect(t, rerr == nil, "read teed console log")
+	defer delete(data)
+	testing.expect_value(t, string(data), msg)
+}

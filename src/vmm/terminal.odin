@@ -40,14 +40,53 @@ g_graceful_sig_fd: posix.FD = -1
 g_graceful_sig_armed: bool
 
 @(private)
+g_graceful_sigint_armed: bool
+
+@(private)
+g_supervisor_sig_armed: bool
+
+@(private)
+g_vm_sig_active: bool
+
+@(private)
+g_stop_signal_received: i32
+
+reset_stop_signal :: proc() {
+	sync.atomic_store(&g_stop_signal_received, 0)
+}
+
+stop_signal_received :: proc() -> i32 {
+	return sync.atomic_load(&g_stop_signal_received)
+}
+
+supervisor_signal_arm :: proc() {
+	sync.atomic_store(&g_supervisor_sig_armed, true)
+	sync_signal_handlers()
+}
+
+supervisor_signal_disarm :: proc() {
+	sync.atomic_store(&g_supervisor_sig_armed, false)
+	sync_signal_handlers()
+}
+
+@(private)
 restore_term_on_signal :: proc "c" (sig: posix.Signal) {
-	if sig == .SIGTERM && sync.atomic_exchange(&g_graceful_sig_armed, false) {
-		fd := sync.atomic_load(&g_graceful_sig_fd)
-		if fd >= 0 {
-			b := u8('S')
-			_ = posix.write(fd, &b, 1)
+	want_graceful := sig == .SIGTERM || (sig == .SIGINT && (sync.atomic_load(&g_graceful_sigint_armed) || sync.atomic_load(&g_supervisor_sig_armed)))
+	if want_graceful {
+		if sync.atomic_load(&g_vm_sig_active) {
+			if sync.atomic_exchange(&g_graceful_sig_armed, false) {
+				sync.atomic_store(&g_stop_signal_received, i32(sig))
+				fd := sync.atomic_load(&g_graceful_sig_fd)
+				if fd >= 0 {
+					b := u8('S')
+					_ = posix.write(fd, &b, 1)
+				}
+				return
+			}
+		} else if sync.atomic_exchange(&g_supervisor_sig_armed, false) {
+			sync.atomic_store(&g_stop_signal_received, i32(sig))
+			return
 		}
-		return
 	}
 	if g_active_term.active {
 		_ = posix.tcsetattr(g_active_term.fd, .TCSANOW, &g_active_term.saved)
@@ -72,7 +111,8 @@ sync_signal_handlers :: proc() {
 		sync.atomic_load(&g_cleanup_path_active) ||
 		sync.atomic_load(&g_extra_cleanup_path_active) ||
 		sync.atomic_load(&g_exec_sock_cleanup_active) ||
-		sync.atomic_load(&g_graceful_sig_armed) {
+		sync.atomic_load(&g_graceful_sig_armed) ||
+		sync.atomic_load(&g_supervisor_sig_armed) {
 		posix.signal(.SIGINT, restore_term_on_signal)
 		posix.signal(.SIGTERM, restore_term_on_signal)
 		posix.signal(.SIGHUP, restore_term_on_signal)
@@ -264,11 +304,15 @@ stdin_pump_start :: proc(
 	if posix.pipe(&p.sig_pipe) == .OK {
 		sync.atomic_store(&g_graceful_sig_fd, p.sig_pipe[1])
 		sync.atomic_store(&g_graceful_sig_armed, true)
+		sync.atomic_store(&g_graceful_sigint_armed, !is_tty)
+		sync.atomic_store(&g_vm_sig_active, true)
 		sync_signal_handlers()
 	}
 	p.th = thread.create(stdin_pump_proc)
 	if p.th == nil {
 		sync.atomic_store(&g_graceful_sig_armed, false)
+		sync.atomic_store(&g_graceful_sigint_armed, false)
+		sync.atomic_store(&g_vm_sig_active, false)
 		sync.atomic_store(&g_graceful_sig_fd, -1)
 		sync_signal_handlers()
 		if p.sig_pipe[0] >= 0 do posix.close(p.sig_pipe[0])
@@ -290,6 +334,8 @@ stdin_pump_stop :: proc(p: ^Stdin_Pump) {
 		return
 	}
 	sync.atomic_store(&g_graceful_sig_armed, false)
+	sync.atomic_store(&g_graceful_sigint_armed, false)
+	sync.atomic_store(&g_vm_sig_active, false)
 	sync.atomic_store(&g_graceful_sig_fd, -1)
 	sync_signal_handlers()
 	b: u8 = 'S'

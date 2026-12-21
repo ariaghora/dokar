@@ -35,6 +35,13 @@ VIRTIO_MMIO_BASE :: u64(0x0910_0000)
 VIRTIO_MMIO_SIZE :: u64(0x0000_1000)
 VIRTIO_SPI_BASE  :: u32(16) // GIC SPI 16 -> INTID 48 (32 + 16)
 MAX_BIND_MOUNTS      :: 8
+MAX_EXTRA_HOSTS      :: net.MAX_EXTRA_HOSTS
+MAX_TMPFS_MOUNTS     :: 16
+
+TMPFS_FLAG_RDONLY :: u32(1 << 0)
+TMPFS_FLAG_NOSUID :: u32(1 << 1)
+TMPFS_FLAG_NODEV  :: u32(1 << 2)
+TMPFS_FLAG_NOEXEC :: u32(1 << 3)
 VIRTIO_BLK_SLOT      :: u8(0)
 VIRTIO_NET_SLOT      :: u8(1)
 VIRTIO_FS_SLOT_BASE  :: u8(2)
@@ -113,6 +120,21 @@ Bind_Mount :: struct {
 	is_anonymous: bool,
 }
 
+Extra_Host :: struct {
+	hostname: string,
+	ip:       [4]u8,
+}
+
+Tmpfs_Mount :: struct {
+	guest_path: string,
+	raw_opts:   string, // canonical option list for state/inspect (e.g. "rw,size=16m")
+	data_opts:  string, // kernel tmpfs data options only (e.g. "size=16m,mode=1777")
+	read_only:  bool,
+	noexec:     bool,
+	nosuid:     bool,
+	nodev:      bool,
+}
+
 Boot_Config :: struct {
 	kernel_path:    string,
 	initrd_path:    string,
@@ -128,6 +150,9 @@ Boot_Config :: struct {
 	enable_net:     bool,
 	port_forwards:  []Port_Forward,
 	mounts:         []Bind_Mount,
+	extra_hosts:    []Extra_Host,
+	tmpfs_mounts:   []Tmpfs_Mount,
+	console_log_path: string, // Optional host log file path to tee foreground serial output
 	no_tty:         bool,
 	verbose_boot:   bool,
 	workdir:        string,
@@ -202,6 +227,8 @@ Serial_Tracker :: struct {
 	marker:           string,
 	quiet:            bool,
 	flush_immediate:  bool,
+	has_tee_fd:       bool,
+	tee_fd:           posix.FD,
 	total_bytes:      u64,
 	tx_buf:           [256]u8,
 	tx_len:           int,
@@ -267,10 +294,33 @@ ctrl_on_tx :: proc(ctx: rawptr, ch: u8) {
 }
 
 @(private)
+write_all_fd :: proc(fd: posix.FD, data: []u8) {
+	off := 0
+	for off < len(data) {
+		rem := len(data) - off
+		n := posix.write(fd, &data[off], c.size_t(rem))
+		if n < 0 {
+			if posix.errno() == .EINTR {
+				continue
+			}
+			break
+		}
+		if n == 0 {
+			break
+		}
+		off += int(n)
+	}
+}
+
+@(private)
 serial_flush :: proc(st: ^Serial_Tracker) {
 	if st.tx_len > 0 {
+		chunk := st.tx_buf[:st.tx_len]
 		if !st.quiet {
-			os.write(os.stdout, st.tx_buf[:st.tx_len])
+			os.write(os.stdout, chunk)
+		}
+		if st.has_tee_fd && st.tee_fd >= 0 {
+			write_all_fd(st.tee_fd, chunk)
 		}
 		st.tx_len = 0
 	}
@@ -396,6 +446,39 @@ build_run_cfg_payload :: proc(cfg: Boot_Config, is_tty: bool, rows, cols: int, a
 		}
 		append(&buf, ':')
 		append(&buf, ..transmute([]u8)m.guest_path)
+		append(&buf, 0)
+	}
+	for eh, i in cfg.extra_hosts {
+		if i >= MAX_EXTRA_HOSTS || len(eh.hostname) == 0 {
+			break
+		}
+		ip_buf: [24]u8
+		ip_str := fmt.bprintf(ip_buf[:], "%d.%d.%d.%d", eh.ip[0], eh.ip[1], eh.ip[2], eh.ip[3])
+		append(&buf, ..transmute([]u8)string("HOST="))
+		append(&buf, ..transmute([]u8)eh.hostname)
+		append(&buf, ':')
+		append(&buf, ..transmute([]u8)ip_str)
+		append(&buf, 0)
+	}
+	for tm, i in cfg.tmpfs_mounts {
+		if i >= MAX_TMPFS_MOUNTS || len(tm.guest_path) == 0 {
+			break
+		}
+		flags: u32 = 0
+		if tm.read_only do flags |= TMPFS_FLAG_RDONLY
+		if tm.nosuid do flags |= TMPFS_FLAG_NOSUID
+		if tm.nodev do flags |= TMPFS_FLAG_NODEV
+		if tm.noexec do flags |= TMPFS_FLAG_NOEXEC
+		fbuf: [16]u8
+		fstr := fmt.bprintf(fbuf[:], "%d", flags)
+		append(&buf, ..transmute([]u8)string("TMPFS="))
+		append(&buf, ..transmute([]u8)fstr)
+		append(&buf, ':')
+		if len(tm.data_opts) > 0 {
+			append(&buf, ..transmute([]u8)tm.data_opts)
+		}
+		append(&buf, ':')
+		append(&buf, ..transmute([]u8)tm.guest_path)
 		append(&buf, 0)
 	}
 	if cfg.has_entrypoint && len(cfg.entrypoint) > 0 {
@@ -930,6 +1013,11 @@ boot :: proc(cfg: Boot_Config) -> (res: Boot_Result) {
 	if has_net {
 		net_stack = new(net.Stack)
 		net.stack_init(net_stack)
+		for eh in cfg.extra_hosts {
+			if len(eh.hostname) > 0 {
+				_ = net.stack_add_extra_host(net_stack, eh.hostname, eh.ip)
+			}
+		}
 		for pf, i in cfg.port_forwards {
 			bind_ip := port_forward_bind_ip(pf)
 			actual_port, pf_ok := net.stack_add_port_forward(net_stack, pf.host_port, pf.guest_port, bind_ip, pf.proto)
@@ -1133,10 +1221,30 @@ boot :: proc(cfg: Boot_Config) -> (res: Boot_Result) {
 	// =========================================================================
 	// Phase 3: Virtual Devices, Raw TTY, Stdin Pump & vCPU Execution Loop
 	// =========================================================================
+	tee_fd := posix.FD(-1)
+	has_tee_fd := false
+	if len(cfg.console_log_path) > 0 {
+		if slash := strings.last_index_byte(cfg.console_log_path, '/'); slash > 0 {
+			_ = os.make_directory_all(cfg.console_log_path[:slash])
+		}
+		cpath := strings.clone_to_cstring(cfg.console_log_path)
+		fd := posix.open(cpath, {.WRONLY, .CREAT, .APPEND, .CLOEXEC}, {.IRUSR, .IWUSR, .IRGRP, .IROTH})
+		delete(cpath)
+		if fd >= 0 {
+			tee_fd = fd
+			has_tee_fd = true
+		}
+	}
+	defer if has_tee_fd && tee_fd >= 0 {
+		posix.close(tee_fd)
+	}
+
 	serial_tracker := Serial_Tracker{
 		marker          = cfg.init_marker,
 		quiet           = cfg.quiet_serial,
 		flush_immediate = cfg.run_mode,
+		has_tee_fd      = has_tee_fd,
+		tee_fd          = tee_fd,
 	}
 	guest_ready := false
 	ctrl_tracker := Ctrl_Tracker{
