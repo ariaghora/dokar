@@ -194,6 +194,48 @@ test_ephemeral_fallback_to_overlay_when_clone_fails :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_persistent_cow_clone_survives_cleanup_and_isolates_base :: proc(t: ^testing.T) {
+	tag := fmt.aprintf("dokar-persist-cow-%d-%d", posix.getpid(), time.tick_now()._nsec)
+	defer delete(tag)
+	src_path := fmt.aprintf("/tmp/%s-base.img", tag)
+	defer delete(src_path)
+	dst_dir := fmt.aprintf("/tmp/%s-container", tag)
+	defer delete(dst_dir)
+	dst_path := fmt.aprintf("%s/rootfs.img", dst_dir)
+	defer delete(dst_path)
+
+	orig := "IMMUTABLE_BASE_ROOTFS"
+	testing.expect(t, os.write_entire_file(src_path, transmute([]u8)orig) == nil, "write base image")
+	defer _ = os.remove(src_path)
+	defer _ = os.remove_all(dst_dir)
+
+	ephem, ok := clone_rootfs_to_path_with(src_path, dst_path, clonefile)
+	testing.expect(t, ok, "clone_rootfs_to_path_with succeeds")
+	testing.expect_value(t, ephem.is_clone, true)
+	testing.expect_value(t, ephem.persistent, true)
+	testing.expect_value(t, ephem.use_overlay, false)
+	testing.expect_value(t, ephem.path, dst_path)
+	testing.expect(t, os.is_file(dst_path), "cloned rootfs exists")
+
+	// Mutate clone and verify base image stays immutable.
+	mutated := "CONTAINER_WRITE_12345"
+	testing.expect(t, os.write_entire_file(dst_path, transmute([]u8)mutated) == nil, "mutate clone")
+	base_after, berr := os.read_entire_file(src_path, context.allocator)
+	testing.expect(t, berr == nil && string(base_after) == orig, "base image stays immutable")
+	delete(base_after)
+
+	// ephemeral_cleanup must NOT delete persistent CoW rootfs.
+	ephemeral_cleanup(&ephem)
+	testing.expect(t, os.is_file(dst_path), "persistent CoW rootfs survives cleanup")
+
+	// Overlay fallback path still works cleanly when clonefile fails.
+	fb, fb_ok := clone_rootfs_to_path_with(src_path, dst_path, nil)
+	testing.expect(t, fb_ok && !fb.is_clone && fb.use_overlay && fb.path == src_path, "overlay fallback works")
+	ephemeral_cleanup(&fb)
+	testing.expect(t, os.is_file(src_path), "base image intact after overlay fallback cleanup")
+}
+
+@(test)
 test_mmio_bus_and_fdt_virtio_net_slot_layout :: proc(t: ^testing.T) {
 	// Case 1: networking enabled -> both virtio-blk (slot 0) and virtio-net (slot 1) registered & emitted in FDT.
 	bus_with_net: device.MMIO_Bus

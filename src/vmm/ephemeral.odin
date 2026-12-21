@@ -22,6 +22,7 @@ Ephemeral_Rootfs :: struct {
 	is_clone:     bool,
 	use_overlay:  bool,
 	signal_armed: bool,
+	persistent:   bool,
 	active:       bool,
 }
 
@@ -198,6 +199,66 @@ ephemeral_prepare :: proc(
 	return ephemeral_prepare_with(src_path, run_dir, clonefile, true, allocator)
 }
 
+// Clones src_path to an explicit persistent destination path (e.g. $DOKAR_HOME/containers/<id>/rootfs.img)
+// via APFS clonefile CoW without arming auto-deletion on exit. Falls back to overlayfs if cloning fails.
+clone_rootfs_to_path_with :: proc(
+	src_path: string,
+	dst_path: string,
+	clone_fn: Clone_Fn,
+	allocator := context.allocator,
+) -> (ephem: Ephemeral_Rootfs, ok: bool) {
+	if len(src_path) == 0 {
+		return {}, false
+	}
+
+	if clone_fn != nil && len(dst_path) > 0 {
+		slash := strings.last_index_byte(dst_path, '/')
+		parent := dst_path[:slash] if slash > 0 else "/"
+		if ensure_dir_all(parent) {
+			if os.is_file(dst_path) {
+				_ = os.remove(dst_path)
+			}
+			src_cstr := strings.clone_to_cstring(src_path, context.temp_allocator)
+			dst_cstr := strings.clone_to_cstring(dst_path, context.temp_allocator)
+			rc := clone_fn(src_cstr, dst_cstr, 0)
+			delete(src_cstr, context.temp_allocator)
+			delete(dst_cstr, context.temp_allocator)
+
+			if rc == 0 {
+				return Ephemeral_Rootfs{
+					path         = strings.clone(dst_path, allocator),
+					is_clone     = true,
+					use_overlay  = false,
+					signal_armed = false,
+					persistent   = true,
+					active       = true,
+				}, true
+			}
+		}
+	}
+
+	return Ephemeral_Rootfs{
+		path         = strings.clone(src_path, allocator),
+		is_clone     = false,
+		use_overlay  = true,
+		signal_armed = false,
+		persistent   = false,
+		active       = true,
+	}, true
+}
+
+clone_rootfs_to_path :: proc(
+	src_path: string,
+	dst_path: string,
+	force_overlay := false,
+	allocator := context.allocator,
+) -> (ephem: Ephemeral_Rootfs, ok: bool) {
+	if force_overlay {
+		return clone_rootfs_to_path_with(src_path, dst_path, nil, allocator)
+	}
+	return clone_rootfs_to_path_with(src_path, dst_path, clonefile, allocator)
+}
+
 ephemeral_cleanup :: proc(ephem: ^Ephemeral_Rootfs, allocator := context.allocator) {
 	if !ephem.active {
 		return
@@ -206,7 +267,7 @@ ephemeral_cleanup :: proc(ephem: ^Ephemeral_Rootfs, allocator := context.allocat
 		ephemeral_unregister_signal_cleanup()
 		ephem.signal_armed = false
 	}
-	if ephem.is_clone && len(ephem.path) > 0 {
+	if ephem.is_clone && !ephem.persistent && len(ephem.path) > 0 {
 		_ = os.remove(ephem.path)
 	}
 	if len(ephem.path) > 0 {
@@ -215,5 +276,6 @@ ephemeral_cleanup :: proc(ephem: ^Ephemeral_Rootfs, allocator := context.allocat
 	}
 	ephem.is_clone = false
 	ephem.use_overlay = false
+	ephem.persistent = false
 	ephem.active = false
 }

@@ -36,6 +36,8 @@ Usage:
   dokar image <ls|rm|inspect> [options]
   dokar rmi [-f|--force] <image...>
   dokar ps [-a|--all] [-q|--quiet] [--no-trunc]
+  dokar start [-a|--attach] [-i|--interactive] <container...>
+  dokar restart [-t|--time <seconds>] <container...>
   dokar exec [-i] [-t] [-d] [-e K[=V]] [--env-file <path>] [-w <dir>] [-u <u[:g]>] <container> [--] <cmd> [args...]
   dokar logs [-f|--follow] [--tail <N|all>] [-n <N>] <container>
   dokar wait <container...>
@@ -43,7 +45,7 @@ Usage:
   dokar stop [-t|--time <seconds>] <container...>
   dokar kill [-s|--signal <sig>] <container...>
   dokar inspect [--type <container|image|volume>] <target...>
-  dokar container <ls|ps|exec|logs|wait|rm|stop|kill|inspect> [options]
+  dokar container <ls|ps|start|restart|exec|logs|wait|rm|stop|kill|inspect> [options]
   dokar volume <create|ls|inspect|rm|prune> [options]
   dokar version | -v | --version
   dokar info
@@ -503,6 +505,9 @@ Run_CLI_Options :: struct {
 	read_only:           bool,
 	persist:             bool,
 	no_tty:              bool,
+	tty:                 bool,
+	interactive:         bool,
+	use_init:            bool,
 	verbose_boot:        bool,
 	enable_net:          bool,
 	port_forwards:       [dynamic]vmm.Port_Forward,
@@ -1411,12 +1416,27 @@ parse_run_args_with_context_impl :: proc(
 				return opts, false
 			}
 			opts.detach = true
-		case "--interactive", "--tty", "--init":
+		case "--interactive":
 			if has_eq {
 				destroy_run_cli_options(&opts, allocator)
 				opts.err_msg = arg
 				return opts, false
 			}
+			opts.interactive = true
+		case "--tty":
+			if has_eq {
+				destroy_run_cli_options(&opts, allocator)
+				opts.err_msg = arg
+				return opts, false
+			}
+			opts.tty = true
+		case "--init":
+			if has_eq {
+				destroy_run_cli_options(&opts, allocator)
+				opts.err_msg = arg
+				return opts, false
+			}
+			opts.use_init = true
 		case "-h", "--help":
 			destroy_run_cli_options(&opts, allocator)
 			opts.show_help = true
@@ -1426,9 +1446,14 @@ parse_run_args_with_context_impl :: proc(
 			if !has_eq && len(flag) >= 2 && flag[0] == '-' && flag[1] != '-' {
 				all_short := true
 				has_d := false
+				has_i := false
+				has_t := false
 				for k := 1; k < len(flag); k += 1 {
 					switch flag[k] {
-					case 'i', 't':
+					case 'i':
+						has_i = true
+					case 't':
+						has_t = true
 					case 'd':
 						has_d = true
 					case:
@@ -1436,9 +1461,9 @@ parse_run_args_with_context_impl :: proc(
 					}
 				}
 				if all_short {
-					if has_d {
-						opts.detach = true
-					}
+					if has_d do opts.detach = true
+					if has_i do opts.interactive = true
+					if has_t do opts.tty = true
 					break
 				}
 			}
@@ -1822,45 +1847,6 @@ cmd_run_internal :: proc(args: []string, detached_ctx: Detached_Run_Ctx) -> int 
 		return launch_detached_container(args, env, pre_id, pre_name, opts.auto_rm)
 	}
 
-	effective_rootfs := resolved_rootfs
-	use_overlay := false
-	ephem: vmm.Ephemeral_Rootfs
-	defer vmm.ephemeral_cleanup(&ephem)
-
-	if !opts.read_only && !opts.persist {
-		run_dir := resolve_ephemeral_run_dir(env, context.allocator)
-		defer delete(run_dir)
-
-		force_overlay_val, has_force_overlay := os.lookup_env("DOKAR_NO_CLONEFILE", context.allocator)
-		force_overlay := has_force_overlay && force_overlay_val == "1"
-		if has_force_overlay {
-			delete(force_overlay_val)
-		}
-
-		e, eok := vmm.ephemeral_prepare(resolved_rootfs, run_dir, force_overlay, context.allocator)
-		if !eok {
-			fmt.eprintf("error: failed to prepare ephemeral rootfs from '%s'\n", resolved_rootfs)
-			return 1
-		}
-		ephem = e
-		effective_rootfs = ephem.path
-		use_overlay = ephem.use_overlay
-	}
-
-	// Register daemonless running-container state record (cleaned on normal exit, error, or SIGINT/SIGTERM/SIGHUP).
-	display_image := opts.image_ref if opts.has_image_ref else resolved_rootfs
-	cmd_display := format_command_for_state(cfg_has_entrypoint, cfg_entrypoint, cfg_command, context.allocator)
-	defer delete(cmd_display)
-	port_strs := format_port_forwards_for_state(opts.port_forwards[:], context.allocator)
-	defer {
-		for ps in port_strs do delete(ps)
-		delete(port_strs)
-	}
-	net_mode := "user" if opts.enable_net else "none"
-
-	exec_dir := resolve_exec_dir(env, context.allocator)
-	defer delete(exec_dir)
-
 	pre_id := detached_ctx.id
 	pre_name := detached_ctx.name
 	owns_pre_ident := false
@@ -1879,8 +1865,89 @@ cmd_run_internal :: proc(args: []string, detached_ctx: Detached_Run_Ctx) -> int 
 		pre_name = aname
 		owns_pre_ident = true
 	}
+
+	effective_rootfs := resolved_rootfs
+	rootfs_owned := false
+	use_overlay := false
+	ephem: vmm.Ephemeral_Rootfs
+	defer vmm.ephemeral_cleanup(&ephem)
+
+	if !opts.read_only && !opts.persist {
+		force_overlay_val, has_force_overlay := os.lookup_env("DOKAR_NO_CLONEFILE", context.allocator)
+		force_overlay := has_force_overlay && force_overlay_val == "1"
+		if has_force_overlay {
+			delete(force_overlay_val)
+		}
+
+		if auto_rm_effective {
+			run_dir := resolve_ephemeral_run_dir(env, context.allocator)
+			defer delete(run_dir)
+
+			e, eok := vmm.ephemeral_prepare(resolved_rootfs, run_dir, force_overlay, context.allocator)
+			if !eok {
+				fmt.eprintf("error: failed to prepare ephemeral rootfs from '%s'\n", resolved_rootfs)
+				return 1
+			}
+			ephem = e
+		} else {
+			storage_root := resolve_container_storage_root(env, context.allocator)
+			defer delete(storage_root)
+			dst_rootfs := container_rootfs_path(storage_root, pre_id, context.allocator)
+			defer delete(dst_rootfs)
+
+			e, eok := vmm.clone_rootfs_to_path(resolved_rootfs, dst_rootfs, force_overlay, context.allocator)
+			if !eok {
+				fmt.eprintf("error: failed to prepare container rootfs at '%s'\n", dst_rootfs)
+				return 1
+			}
+			ephem = e
+			rootfs_owned = ephem.is_clone
+		}
+		effective_rootfs = ephem.path
+		use_overlay = ephem.use_overlay
+	}
+
+	// Register daemonless running-container state record (retained as exited when !--rm, cleaned when --rm).
+	display_image := opts.image_ref if opts.has_image_ref else resolved_rootfs
+	cmd_display := format_command_for_state(cfg_has_entrypoint, cfg_entrypoint, cfg_command, context.allocator)
+	defer delete(cmd_display)
+	port_strs := format_port_forwards_for_state(opts.port_forwards[:], context.allocator)
+	defer {
+		for ps in port_strs do delete(ps)
+		delete(port_strs)
+	}
+	port_spec_strs := format_port_specs_for_state(opts.port_forwards[:], context.allocator)
+	defer {
+		for ps in port_spec_strs do delete(ps)
+		delete(port_spec_strs)
+	}
+	net_mode := "user" if opts.enable_net else "none"
+
+	exec_dir := resolve_exec_dir(env, context.allocator)
+	defer delete(exec_dir)
 	exec_sock_path := container_exec_sock_path(exec_dir, pre_id, context.allocator)
 	defer delete(exec_sock_path)
+
+	replay_cfg := Container_Replay_Config{
+		rootfs_path      = effective_rootfs,
+		rootfs_owned     = rootfs_owned,
+		base_rootfs_path = resolved_rootfs,
+		kernel_path      = opts.explicit_kernel if opts.has_explicit_kernel else "",
+		initrd_path      = opts.explicit_initrd if opts.has_explicit_initrd else "",
+		use_overlay      = use_overlay,
+		persist          = opts.persist,
+		argv             = cfg_command,
+		entrypoint       = cfg_entrypoint,
+		has_entrypoint   = cfg_has_entrypoint,
+		env              = cfg_envs,
+		workdir          = cfg_workdir,
+		hostname         = cfg_hostname,
+		user             = cfg_user_spec,
+		use_init         = opts.use_init,
+		tty              = opts.tty,
+		interactive      = opts.interactive,
+		port_specs       = port_spec_strs,
+	}
 
 	final_exit_code := 1
 	container_handle, reg_err, reg_msg := register_container_state(
@@ -1899,14 +1966,22 @@ cmd_run_internal :: proc(args: []string, detached_ctx: Detached_Run_Ctx) -> int 
 		canonical_mounts,
 		opts.cpus,
 		detached_ctx.active,
-		detached_ctx.auto_rm,
+		auto_rm_effective,
 		detached_ctx.log_path,
 		pre_id,
 		pre_name,
 		exec_sock_path,
+		replay_cfg,
 	)
 	defer delete(reg_msg)
 	if reg_err != .None {
+		if rootfs_owned && len(effective_rootfs) > 0 {
+			storage_root := resolve_container_storage_root(env, context.allocator)
+			sdir := container_storage_dir(storage_root, pre_id, context.allocator)
+			_ = os.remove_all(sdir)
+			delete(sdir)
+			delete(storage_root)
+		}
 		fmt.eprintf("error: %s\n", reg_msg)
 		return 125 if (reg_err == .Invalid_Name || reg_err == .Duplicate_Name) else 1
 	}
@@ -2153,6 +2228,8 @@ main :: proc() {
 		code = cmd_run(args[2:])
 	case "_run-detached":
 		code = cmd_run_detached(args[2:])
+	case "_start-detached":
+		code = cmd_start_detached(args[2:])
 	case "pull":
 		code = cmd_pull(args[2:])
 	case "images":
@@ -2163,6 +2240,10 @@ main :: proc() {
 		code = cmd_rmi(args[2:])
 	case "ps":
 		code = cmd_ps(args[2:])
+	case "start":
+		code = cmd_start(args[2:])
+	case "restart":
+		code = cmd_restart(args[2:])
 	case "exec":
 		code = cmd_exec(args[2:])
 	case "logs":

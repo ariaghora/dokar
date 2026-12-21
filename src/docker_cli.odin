@@ -405,16 +405,7 @@ rm_containers_in_dir :: proc(
 		}
 
 		remove_container_state_file(containers_dir, rec.id, allocator)
-		if len(rec.log_path) > 0 {
-			_ = os.remove(rec.log_path)
-		}
-		if len(rec.exec_sock_path) > 0 {
-			_ = os.remove(rec.exec_sock_path)
-		} else {
-			sp := exec_sock_path_from_containers_dir(containers_dir, rec.id, allocator)
-			_ = os.remove(sp)
-			delete(sp, allocator)
-		}
+		cleanup_container_storage(containers_dir, rec, allocator)
 		out[i] = Signal_Target_Outcome{target = target, ok = true}
 	}
 
@@ -843,7 +834,7 @@ stop_containers_in_dir :: proc(
 			}
 		}
 
-		if rec.detached && !rec.auto_rm {
+		if !rec.auto_rm {
 			fname := fmt.aprintf("%s.json", rec.id, allocator = allocator)
 			fpath := join_dir_file(containers_dir, fname, allocator)
 			delete(fname, allocator)
@@ -859,9 +850,7 @@ stop_containers_in_dir :: proc(
 			}
 		} else {
 			remove_container_state_file(containers_dir, rec.id, allocator)
-			if len(rec.log_path) > 0 {
-				_ = os.remove(rec.log_path)
-			}
+			cleanup_container_storage(containers_dir, rec, allocator)
 		}
 		if len(rec.exec_sock_path) > 0 {
 			_ = os.remove(rec.exec_sock_path)
@@ -918,13 +907,11 @@ kill_containers_in_dir :: proc(
 		}
 
 		if wait_for_pid_exit(rec.pid, 250, 10) {
-			if rec.detached && !rec.auto_rm {
+			if !rec.auto_rm {
 				_ = mark_container_exited(containers_dir, rec.id, 128 + int(sig), time.to_unix_seconds(time.now()), allocator)
 			} else {
 				remove_container_state_file(containers_dir, rec.id, allocator)
-				if len(rec.log_path) > 0 {
-					_ = os.remove(rec.log_path)
-				}
+				cleanup_container_storage(containers_dir, rec, allocator)
 			}
 			if len(rec.exec_sock_path) > 0 {
 				_ = os.remove(rec.exec_sock_path)
@@ -986,8 +973,15 @@ append_container_inspect_json :: proc(sb: ^strings.Builder, rec: Container_Recor
 	created_iso := format_unix_rfc3339(rec.created_unix, allocator)
 	defer delete(created_iso, allocator)
 
-	cmd_parts := strings.fields(rec.command, allocator)
-	defer delete(cmd_parts, allocator)
+	cmd_parts: []string
+	owns_cmd_parts := false
+	if len(rec.argv) > 0 {
+		cmd_parts = rec.argv
+	} else {
+		cmd_parts = strings.fields(rec.command, allocator)
+		owns_cmd_parts = true
+	}
+	defer if owns_cmd_parts do delete(cmd_parts, allocator)
 
 	name_with_slash := fmt.aprintf("/%s", rec.name, allocator = allocator)
 	defer delete(name_with_slash, allocator)
@@ -1018,6 +1012,14 @@ append_container_inspect_json :: proc(sb: ^strings.Builder, rec: Container_Recor
 	strings.write_string(sb, ",\n    \"Config\": {\n")
 	strings.write_string(sb, `      "Cmd": `)
 	write_json_string_array(sb, cmd_parts)
+	strings.write_string(sb, ",\n      \"Env\": ")
+	write_json_string_array(sb, rec.env)
+	strings.write_string(sb, ",\n      \"WorkingDir\": ")
+	write_json_escaped_string(sb, rec.workdir)
+	strings.write_string(sb, ",\n      \"Hostname\": ")
+	write_json_escaped_string(sb, rec.hostname)
+	strings.write_string(sb, ",\n      \"User\": ")
+	write_json_escaped_string(sb, rec.user)
 	strings.write_string(sb, ",\n      \"Image\": ")
 	write_json_escaped_string(sb, rec.image)
 	strings.write_string(sb, "\n    },\n")
@@ -1694,9 +1696,11 @@ cmd_rm :: proc(args: []string) -> int {
 
 cmd_container :: proc(args: []string) -> int {
 	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" {
-		fmt.println("Usage: dokar container <ls|ps|exec|logs|wait|rm|stop|kill|inspect> [options]")
+		fmt.println("Usage: dokar container <ls|ps|start|restart|exec|logs|wait|rm|stop|kill|inspect> [options]")
 		fmt.println("  dokar container ls [-a|--all] [-q|--quiet] [--no-trunc]")
 		fmt.println("  dokar container ps [-a|--all] [-q|--quiet] [--no-trunc]")
+		fmt.println("  dokar container start [-a|--attach] [-i|--interactive] <container...>")
+		fmt.println("  dokar container restart [-t|--time <seconds>] <container...>")
 		fmt.println("  dokar container exec [options] <container> <command> [args...]")
 		fmt.println("  dokar container logs [-f|--follow] [--tail <N|all>] <container>")
 		fmt.println("  dokar container wait <container...>")
@@ -1709,6 +1713,10 @@ cmd_container :: proc(args: []string) -> int {
 	switch args[0] {
 	case "ls", "list", "ps":
 		return cmd_ps(args[1:])
+	case "start":
+		return cmd_start(args[1:])
+	case "restart":
+		return cmd_restart(args[1:])
 	case "exec":
 		return cmd_exec(args[1:])
 	case "logs":
@@ -1724,7 +1732,7 @@ cmd_container :: proc(args: []string) -> int {
 	case "inspect":
 		return cmd_inspect(args[1:], .Container_Only)
 	case:
-		fmt.eprintf("error: unknown container subcommand '%s' (supported: ls, ps, exec, logs, wait, rm, stop, kill, inspect)\n", args[0])
+		fmt.eprintf("error: unknown container subcommand '%s' (supported: ls, ps, start, restart, exec, logs, wait, rm, stop, kill, inspect)\n", args[0])
 		return 2
 	}
 }

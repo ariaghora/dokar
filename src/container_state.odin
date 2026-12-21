@@ -45,6 +45,27 @@ when ODIN_OS == .Darwin {
 	}
 }
 
+Container_Replay_Config :: struct {
+	rootfs_path:      string,
+	rootfs_owned:     bool,
+	base_rootfs_path: string,
+	kernel_path:      string,
+	initrd_path:      string,
+	use_overlay:      bool,
+	persist:          bool,
+	argv:             []string,
+	entrypoint:       string,
+	has_entrypoint:   bool,
+	env:              []string,
+	workdir:          string,
+	hostname:         string,
+	user:             string,
+	use_init:         bool,
+	tty:              bool,
+	interactive:      bool,
+	port_specs:       []string,
+}
+
 Container_Record :: struct {
 	id:           string,
 	name:         string,
@@ -66,6 +87,25 @@ Container_Record :: struct {
 	exit_code:    int,
 	log_path:     string,
 	exec_sock_path: string,
+	// Replayable container launch configuration (backward-compatible optional JSON fields).
+	rootfs_path:      string,
+	rootfs_owned:     bool,
+	base_rootfs_path: string,
+	kernel_path:      string,
+	initrd_path:      string,
+	use_overlay:      bool,
+	persist:          bool,
+	argv:             []string,
+	entrypoint:       string,
+	has_entrypoint:   bool,
+	env:              []string,
+	workdir:          string,
+	hostname:         string,
+	user:             string,
+	use_init:         bool,
+	tty:              bool,
+	interactive:      bool,
+	port_specs:       []string,
 }
 
 Container_State_Handle :: struct {
@@ -108,6 +148,20 @@ destroy_container_record :: proc(rec: ^Container_Record, allocator := context.al
 	delete(rec.status, allocator)
 	delete(rec.log_path, allocator)
 	delete(rec.exec_sock_path, allocator)
+	delete(rec.rootfs_path, allocator)
+	delete(rec.base_rootfs_path, allocator)
+	delete(rec.kernel_path, allocator)
+	delete(rec.initrd_path, allocator)
+	for a in rec.argv do delete(a, allocator)
+	delete(rec.argv, allocator)
+	delete(rec.entrypoint, allocator)
+	for e in rec.env do delete(e, allocator)
+	delete(rec.env, allocator)
+	delete(rec.workdir, allocator)
+	delete(rec.hostname, allocator)
+	delete(rec.user, allocator)
+	for ps in rec.port_specs do delete(ps, allocator)
+	delete(rec.port_specs, allocator)
 	rec^ = {}
 }
 
@@ -125,6 +179,65 @@ resolve_containers_dir :: proc(env: Env_Paths, allocator := context.allocator) -
 	run_dir := join_dir_file(data_dir, "run", allocator)
 	defer delete(run_dir, allocator)
 	return join_dir_file(run_dir, "containers", allocator)
+}
+
+// Returns <data_dir>/containers (persistent per-container CoW rootfs storage) without creating directories.
+resolve_container_storage_root :: proc(env: Env_Paths, allocator := context.allocator) -> string {
+	data_dir := resolve_data_dir_from_env(env, allocator)
+	defer delete(data_dir, allocator)
+	return join_dir_file(data_dir, "containers", allocator)
+}
+
+container_storage_dir :: proc(storage_root: string, id: string, allocator := context.allocator) -> string {
+	return join_dir_file(storage_root, id, allocator)
+}
+
+container_rootfs_path :: proc(storage_root: string, id: string, allocator := context.allocator) -> string {
+	cdir := container_storage_dir(storage_root, id, allocator)
+	defer delete(cdir, allocator)
+	return join_dir_file(cdir, "rootfs.img", allocator)
+}
+
+// Derives <data_dir>/containers/<id> from <data_dir>/run/containers when structured as standard layout.
+container_storage_dir_from_containers_dir :: proc(containers_dir: string, id: string, allocator := context.allocator) -> string {
+	trimmed := trim_trailing_slashes(containers_dir)
+	if !strings.has_suffix(trimmed, "/run/containers") || len(id) == 0 {
+		return ""
+	}
+	data_dir := trimmed[:len(trimmed) - len("/run/containers")]
+	storage_root := join_dir_file(data_dir, "containers", allocator)
+	defer delete(storage_root, allocator)
+	return join_dir_file(storage_root, id, allocator)
+}
+
+// Removes container log, exec socket, and owned persistent CoW rootfs storage directory.
+cleanup_container_storage :: proc(containers_dir: string, rec: Container_Record, allocator := context.allocator) {
+	if len(rec.log_path) > 0 {
+		_ = os.remove(rec.log_path)
+	}
+	if len(rec.exec_sock_path) > 0 {
+		_ = os.remove(rec.exec_sock_path)
+	} else if len(containers_dir) > 0 && len(rec.id) > 0 {
+		sp := exec_sock_path_from_containers_dir(containers_dir, rec.id, allocator)
+		_ = os.remove(sp)
+		delete(sp, allocator)
+	}
+	if rec.rootfs_owned && len(rec.rootfs_path) > 0 {
+		_ = os.remove(rec.rootfs_path)
+		if strings.has_suffix(rec.rootfs_path, "/rootfs.img") {
+			parent := rec.rootfs_path[:len(rec.rootfs_path) - len("/rootfs.img")]
+			if len(rec.id) > 0 && strings.has_suffix(parent, rec.id) {
+				_ = os.remove_all(parent)
+			}
+		}
+	}
+	sdir := container_storage_dir_from_containers_dir(containers_dir, rec.id, allocator)
+	if len(sdir) > 0 {
+		if os.is_dir(sdir) {
+			_ = os.remove_all(sdir)
+		}
+		delete(sdir, allocator)
+	}
 }
 
 // Returns <data_dir>/run/logs without creating any directories.
@@ -248,6 +361,28 @@ format_port_forwards_for_state :: proc(pfs: []vmm.Port_Forward, allocator := con
 	return out
 }
 
+format_port_forward_spec :: proc(pf: vmm.Port_Forward, allocator := context.allocator) -> string {
+	ip := vmm.port_forward_bind_ip(pf)
+	proto := "udp" if pf.proto == .UDP else "tcp"
+	return fmt.aprintf(
+		"%d.%d.%d.%d:%d:%d/%s",
+		ip[0], ip[1], ip[2], ip[3],
+		pf.host_port, pf.guest_port, proto,
+		allocator = allocator,
+	)
+}
+
+format_port_specs_for_state :: proc(pfs: []vmm.Port_Forward, allocator := context.allocator) -> []string {
+	if len(pfs) == 0 {
+		return nil
+	}
+	out := make([]string, len(pfs), allocator)
+	for pf, i in pfs {
+		out[i] = format_port_forward_spec(pf, allocator)
+	}
+	return out
+}
+
 format_command_for_state :: proc(
 	has_entrypoint: bool,
 	entrypoint: string,
@@ -348,6 +483,9 @@ marshal_container_record_json :: proc(rec: Container_Record, allocator := contex
 		if m.is_file {
 			strings.write_string(&sb, `, "is_file": true`)
 		}
+		if m.is_anonymous {
+			strings.write_string(&sb, `, "is_anonymous": true`)
+		}
 		strings.write_byte(&sb, '}')
 	}
 	strings.write_string(&sb, "],\n  \"network_mode\": ")
@@ -365,6 +503,80 @@ marshal_container_record_json :: proc(rec: Container_Record, allocator := contex
 	write_json_escaped_string(&sb, rec.log_path)
 	strings.write_string(&sb, ",\n  \"exec_sock_path\": ")
 	write_json_escaped_string(&sb, rec.exec_sock_path)
+	if len(rec.rootfs_path) > 0 {
+		strings.write_string(&sb, ",\n  \"rootfs_path\": ")
+		write_json_escaped_string(&sb, rec.rootfs_path)
+	}
+	if rec.rootfs_owned {
+		strings.write_string(&sb, ",\n  \"rootfs_owned\": true")
+	}
+	if len(rec.base_rootfs_path) > 0 {
+		strings.write_string(&sb, ",\n  \"base_rootfs_path\": ")
+		write_json_escaped_string(&sb, rec.base_rootfs_path)
+	}
+	if len(rec.kernel_path) > 0 {
+		strings.write_string(&sb, ",\n  \"kernel_path\": ")
+		write_json_escaped_string(&sb, rec.kernel_path)
+	}
+	if len(rec.initrd_path) > 0 {
+		strings.write_string(&sb, ",\n  \"initrd_path\": ")
+		write_json_escaped_string(&sb, rec.initrd_path)
+	}
+	if rec.use_overlay {
+		strings.write_string(&sb, ",\n  \"use_overlay\": true")
+	}
+	if rec.persist {
+		strings.write_string(&sb, ",\n  \"persist\": true")
+	}
+	if len(rec.argv) > 0 {
+		strings.write_string(&sb, ",\n  \"argv\": [")
+		for a, i in rec.argv {
+			if i > 0 do strings.write_string(&sb, ", ")
+			write_json_escaped_string(&sb, a)
+		}
+		strings.write_byte(&sb, ']')
+	}
+	if rec.has_entrypoint {
+		strings.write_string(&sb, ",\n  \"has_entrypoint\": true,\n  \"entrypoint\": ")
+		write_json_escaped_string(&sb, rec.entrypoint)
+	}
+	if len(rec.env) > 0 {
+		strings.write_string(&sb, ",\n  \"env\": [")
+		for e, i in rec.env {
+			if i > 0 do strings.write_string(&sb, ", ")
+			write_json_escaped_string(&sb, e)
+		}
+		strings.write_byte(&sb, ']')
+	}
+	if len(rec.workdir) > 0 {
+		strings.write_string(&sb, ",\n  \"workdir\": ")
+		write_json_escaped_string(&sb, rec.workdir)
+	}
+	if len(rec.hostname) > 0 {
+		strings.write_string(&sb, ",\n  \"hostname\": ")
+		write_json_escaped_string(&sb, rec.hostname)
+	}
+	if len(rec.user) > 0 {
+		strings.write_string(&sb, ",\n  \"user\": ")
+		write_json_escaped_string(&sb, rec.user)
+	}
+	if rec.use_init {
+		strings.write_string(&sb, ",\n  \"use_init\": true")
+	}
+	if rec.tty {
+		strings.write_string(&sb, ",\n  \"tty\": true")
+	}
+	if rec.interactive {
+		strings.write_string(&sb, ",\n  \"interactive\": true")
+	}
+	if len(rec.port_specs) > 0 {
+		strings.write_string(&sb, ",\n  \"port_specs\": [")
+		for ps, i in rec.port_specs {
+			if i > 0 do strings.write_string(&sb, ", ")
+			write_json_escaped_string(&sb, ps)
+		}
+		strings.write_byte(&sb, ']')
+	}
 	strings.write_string(&sb, "\n}\n")
 	return strings.to_string(sb)
 }
@@ -481,6 +693,21 @@ load_container_record :: proc(path: string, allocator := context.allocator) -> (
 	rec.exit_code = int(json_obj_i64(obj, "exit_code"))
 	rec.log_path = json_obj_string(obj, "log_path", allocator)
 	rec.exec_sock_path = json_obj_string(obj, "exec_sock_path", allocator)
+	rec.rootfs_path = json_obj_string(obj, "rootfs_path", allocator)
+	rec.rootfs_owned = json_obj_bool(obj, "rootfs_owned")
+	rec.base_rootfs_path = json_obj_string(obj, "base_rootfs_path", allocator)
+	rec.kernel_path = json_obj_string(obj, "kernel_path", allocator)
+	rec.initrd_path = json_obj_string(obj, "initrd_path", allocator)
+	rec.use_overlay = json_obj_bool(obj, "use_overlay")
+	rec.persist = json_obj_bool(obj, "persist")
+	rec.has_entrypoint = json_obj_bool(obj, "has_entrypoint")
+	rec.entrypoint = json_obj_string(obj, "entrypoint", allocator)
+	rec.workdir = json_obj_string(obj, "workdir", allocator)
+	rec.hostname = json_obj_string(obj, "hostname", allocator)
+	rec.user = json_obj_string(obj, "user", allocator)
+	rec.use_init = json_obj_bool(obj, "use_init")
+	rec.tty = json_obj_bool(obj, "tty")
+	rec.interactive = json_obj_bool(obj, "interactive")
 
 	st := json_obj_string(obj, "status", allocator)
 	if len(st) == 0 {
@@ -501,6 +728,42 @@ load_container_record :: proc(path: string, allocator := context.allocator) -> (
 		}
 	}
 
+	if argv_val, has_argv := obj["argv"]; has_argv {
+		if aarr, is_arr := argv_val.(json.Array); is_arr && len(aarr) > 0 {
+			alist := make([dynamic]string, 0, len(aarr), allocator)
+			for elem in aarr {
+				if s, is_s := elem.(json.String); is_s {
+					append(&alist, strings.clone(s, allocator))
+				}
+			}
+			rec.argv = alist[:]
+		}
+	}
+
+	if env_val, has_env := obj["env"]; has_env {
+		if earr, is_arr := env_val.(json.Array); is_arr && len(earr) > 0 {
+			elist := make([dynamic]string, 0, len(earr), allocator)
+			for elem in earr {
+				if s, is_s := elem.(json.String); is_s {
+					append(&elist, strings.clone(s, allocator))
+				}
+			}
+			rec.env = elist[:]
+		}
+	}
+
+	if ps_val, has_ps := obj["port_specs"]; has_ps {
+		if parr, is_arr := ps_val.(json.Array); is_arr && len(parr) > 0 {
+			plist := make([dynamic]string, 0, len(parr), allocator)
+			for elem in parr {
+				if s, is_s := elem.(json.String); is_s {
+					append(&plist, strings.clone(s, allocator))
+				}
+			}
+			rec.port_specs = plist[:]
+		}
+	}
+
 	if mounts_val, has_mounts := obj["mounts"]; has_mounts {
 		if marr, is_arr := mounts_val.(json.Array); is_arr && len(marr) > 0 {
 			mlist := make([dynamic]vmm.Bind_Mount, 0, len(marr), allocator)
@@ -512,16 +775,18 @@ load_container_record :: proc(path: string, allocator := context.allocator) -> (
 					dst := json_obj_string(mobj, "destination", allocator)
 					ro := json_obj_bool(mobj, "read_only")
 					is_file := json_obj_bool(mobj, "is_file")
+					is_anon := json_obj_bool(mobj, "is_anonymous")
 					kind := vmm.Mount_Kind.Volume if mtype == "volume" else vmm.Mount_Kind.Bind
 					delete(mtype, allocator)
 					if len(src) > 0 && len(dst) > 0 {
 						append(&mlist, vmm.Bind_Mount{
-							kind        = kind,
-							volume_name = vname,
-							host_path   = src,
-							guest_path  = dst,
-							read_only   = ro,
-							is_file     = is_file,
+							kind         = kind,
+							volume_name  = vname,
+							host_path    = src,
+							guest_path   = dst,
+							read_only    = ro,
+							is_file      = is_file,
+							is_anonymous = is_anon,
 						})
 					} else {
 						delete(vname, allocator)
@@ -599,15 +864,12 @@ list_containers_with :: proc(
 		if !alive {
 			// Process died without recording an exited status (crash / SIGKILL): prune stale state.
 			_ = os.remove(full_path)
-			if rec.auto_rm && len(rec.log_path) > 0 {
-				_ = os.remove(rec.log_path)
-			}
-			if len(rec.exec_sock_path) > 0 {
-				_ = os.remove(rec.exec_sock_path)
+			if rec.auto_rm {
+				cleanup_container_storage(containers_dir, rec, allocator)
 			} else {
-				sp := exec_sock_path_from_containers_dir(containers_dir, rec.id, allocator)
-				_ = os.remove(sp)
-				delete(sp, allocator)
+				rec_no_log := rec
+				rec_no_log.log_path = ""
+				cleanup_container_storage(containers_dir, rec_no_log, allocator)
 			}
 			destroy_container_record(&rec, allocator)
 			delete(full_path, allocator)
@@ -708,6 +970,61 @@ update_container_ports :: proc(
 	return true
 }
 
+update_container_running_state :: proc(
+	containers_dir: string,
+	id: string,
+	pid: i32,
+	ports: []string,
+	log_path: string,
+	exec_sock_path: string,
+	detached: bool,
+	allocator := context.allocator,
+) -> bool {
+	fname := fmt.aprintf("%s.json", id, allocator = allocator)
+	defer delete(fname, allocator)
+	fpath := join_dir_file(containers_dir, fname, allocator)
+	defer delete(fpath, allocator)
+
+	rec, ok := load_container_record(fpath, allocator)
+	if !ok {
+		return false
+	}
+	defer destroy_container_record(&rec, allocator)
+
+	delete(rec.status, allocator)
+	rec.status = strings.clone("running", allocator)
+	rec.pid = pid
+	rec.finished_unix = 0
+	rec.exit_code = 0
+	rec.detached = detached
+	if len(log_path) > 0 {
+		delete(rec.log_path, allocator)
+		rec.log_path = strings.clone(log_path, allocator)
+	}
+	if len(exec_sock_path) > 0 {
+		delete(rec.exec_sock_path, allocator)
+		rec.exec_sock_path = strings.clone(exec_sock_path, allocator)
+	}
+	for p in rec.ports do delete(p, allocator)
+	delete(rec.ports, allocator)
+	if len(ports) > 0 {
+		new_ports := make([]string, len(ports), allocator)
+		for p, i in ports {
+			new_ports[i] = strings.clone(p, allocator)
+		}
+		rec.ports = new_ports
+	} else {
+		rec.ports = nil
+	}
+
+	saved_path, sok := save_container_record(containers_dir, rec, allocator)
+	if !sok {
+		return false
+	}
+	delete(saved_path, allocator)
+	return true
+}
+
 allocate_container_identity :: proc(
 	containers_dir: string,
 	requested_name: string,
@@ -788,6 +1105,7 @@ register_container_state :: proc(
 	pre_id := "",
 	pre_name := "",
 	exec_sock_path := "",
+	replay: Container_Replay_Config = {},
 ) -> (handle: Container_State_Handle, err: Container_Register_Error, err_msg: string) {
 	id: string
 	name: string
@@ -823,6 +1141,24 @@ register_container_state :: proc(
 		status       = "running",
 		log_path     = log_path,
 		exec_sock_path = exec_sock_path,
+		rootfs_path      = replay.rootfs_path,
+		rootfs_owned     = replay.rootfs_owned,
+		base_rootfs_path = replay.base_rootfs_path,
+		kernel_path      = replay.kernel_path,
+		initrd_path      = replay.initrd_path,
+		use_overlay      = replay.use_overlay,
+		persist          = replay.persist,
+		argv             = replay.argv,
+		entrypoint       = replay.entrypoint,
+		has_entrypoint   = replay.has_entrypoint,
+		env              = replay.env,
+		workdir          = replay.workdir,
+		hostname         = replay.hostname,
+		user             = replay.user,
+		use_init         = replay.use_init,
+		tty              = replay.tty,
+		interactive      = replay.interactive,
+		port_specs       = replay.port_specs,
 	}
 
 	state_path, sok := save_container_record(containers_dir, rec, allocator)
@@ -832,7 +1168,7 @@ register_container_state :: proc(
 		return {}, .IO_Error, fmt.aprintf("failed to write container state under '%s'", containers_dir, allocator = allocator)
 	}
 
-	keep_on_exit := detached && !auto_rm
+	keep_on_exit := !auto_rm
 	remove_log_on_exit := detached && auto_rm
 	armed := arm_signal && !keep_on_exit
 	if armed {
