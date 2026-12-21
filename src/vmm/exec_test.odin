@@ -729,3 +729,74 @@ test_exec_bridge_surfaces_guest_protocol_mismatch_error :: proc(t: ^testing.T) {
 	testing.expect(t, strings.contains(string(err_out[:]), "protocol mismatch"), "client receives protocol mismatch diagnostic")
 	testing.expect(t, strings.contains(string(err_out[:]), "initramfs.cpio"), "diagnostic mentions initramfs.cpio")
 }
+
+@(test)
+test_exec_proto_set_time_roundtrip_and_validation :: proc(t: ^testing.T) {
+	// Post-2038 64-bit timestamp to verify zero 32-bit truncation.
+	sec_in: i64 = 4_102_444_800
+	nsec_in: i64 = 987_654_321
+
+	// 1. Dynamic encoder vs zero-alloc fixed encoder must produce identical bytes.
+	dyn_wire := make([dynamic]u8)
+	defer delete(dyn_wire)
+	testing.expect(t, exec_encode_set_time(&dyn_wire, sec_in, nsec_in, 0), "encode Set_Time dynamic")
+
+	fixed_wire: [EXEC_SET_TIME_FRAME_SIZE]u8
+	exec_encode_set_time_frame_fixed(&fixed_wire, sec_in, nsec_in, 0)
+	testing.expect_value(t, len(dyn_wire), EXEC_SET_TIME_FRAME_SIZE)
+	testing.expect(t, slice.equal(dyn_wire[:], fixed_wire[:]), "fixed and dynamic Set_Time frames match byte-for-byte")
+
+	// 2. Byte-by-byte parsing through both Exec_Frame_Parser and Exec_Fixed_Parser.
+	dp: Exec_Frame_Parser
+	exec_parser_init(&dp)
+	defer exec_parser_destroy(&dp)
+
+	fp := new(Exec_Fixed_Parser)
+	defer free(fp)
+
+	dyn_got := false
+	fix_got := false
+	for i in 0 ..< len(fixed_wire) {
+		c1, f1, st1 := exec_parser_feed(&dp, fixed_wire[i : i + 1])
+		testing.expect_value(t, c1, 1)
+		testing.expect(t, st1 != .Protocol_Error, "Exec_Frame_Parser accepts Set_Time")
+		if st1 == .Frame_Ready {
+			testing.expect_value(t, f1.msg_type, Exec_Msg_Type.Set_Time)
+			testing.expect_value(t, f1.session_id, u32(0))
+			s, ns, ok := exec_decode_set_time(f1.payload)
+			testing.expect(t, ok, "decode Set_Time from Exec_Frame_Parser")
+			testing.expect_value(t, s, sec_in)
+			testing.expect_value(t, ns, nsec_in)
+			dyn_got = true
+		}
+
+		c2, f2, st2 := exec_fixed_parser_feed(fp, fixed_wire[i : i + 1])
+		testing.expect_value(t, c2, 1)
+		testing.expect(t, st2 != .Protocol_Error, "Exec_Fixed_Parser accepts Set_Time")
+		if st2 == .Frame_Ready {
+			testing.expect_value(t, f2.msg_type, Exec_Msg_Type.Set_Time)
+			testing.expect_value(t, f2.session_id, u32(0))
+			s, ns, ok := exec_decode_set_time(f2.payload)
+			testing.expect(t, ok, "decode Set_Time from Exec_Fixed_Parser")
+			testing.expect_value(t, s, sec_in)
+			testing.expect_value(t, ns, nsec_in)
+			fix_got = true
+		}
+	}
+	testing.expect(t, dyn_got, "Exec_Frame_Parser delivered Set_Time")
+	testing.expect(t, fix_got, "Exec_Fixed_Parser delivered Set_Time")
+
+	// 3. Invalid payload rejection.
+	_, _, ok_short := exec_decode_set_time(fixed_wire[EXEC_HEADER_SIZE : EXEC_HEADER_SIZE + 8])
+	testing.expect(t, !ok_short, "short Set_Time payload rejected")
+
+	bad_zero: [EXEC_SET_TIME_FRAME_SIZE]u8
+	exec_encode_set_time_frame_fixed(&bad_zero, 0, 0, 0)
+	_, _, ok_zero := exec_decode_set_time(bad_zero[EXEC_HEADER_SIZE:])
+	testing.expect(t, !ok_zero, "sec=0 rejected")
+
+	bad_nsec: [EXEC_SET_TIME_FRAME_SIZE]u8
+	exec_encode_set_time_frame_fixed(&bad_nsec, 1_700_000_000, 1_000_000_000, 0)
+	_, _, ok_nsec := exec_decode_set_time(bad_nsec[EXEC_HEADER_SIZE:])
+	testing.expect(t, !ok_nsec, "nsec>=1e9 rejected")
+}

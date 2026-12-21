@@ -428,7 +428,23 @@ sign_extend :: proc(val: u64, access_bytes: u64, is_64bit: bool) -> u64 {
 }
 
 @(private)
-build_run_cfg_payload :: proc(cfg: Boot_Config, is_tty: bool, rows, cols: int, allocator := context.allocator) -> []u8 {
+host_wall_clock_utc :: proc() -> (sec: i64, nsec: i64) {
+	now := time.now()
+	if now._nsec <= 0 {
+		return 0, 0
+	}
+	return now._nsec / 1_000_000_000, now._nsec % 1_000_000_000
+}
+
+@(private)
+build_run_cfg_payload :: proc(
+	cfg: Boot_Config,
+	is_tty: bool,
+	rows, cols: int,
+	allocator := context.allocator,
+	wall_sec: i64 = -1,
+	wall_nsec: i64 = 0,
+) -> []u8 {
 	buf := make([dynamic]u8, 0, 1024, allocator)
 	append_rec := proc(buf: ^[dynamic]u8, s: string) {
 		append(buf, ..transmute([]u8)s)
@@ -449,6 +465,17 @@ build_run_cfg_payload :: proc(cfg: Boot_Config, is_tty: bool, rows, cols: int, a
 		append_rec(&buf, "SNAP_IDLE=1")
 	}
 	tmp: [48]u8
+	eff_sec, eff_nsec := wall_sec, wall_nsec
+	if eff_sec < 0 {
+		eff_sec, eff_nsec = host_wall_clock_utc()
+	}
+	if eff_nsec < 0 || eff_nsec >= 1_000_000_000 {
+		eff_nsec = 0
+	}
+	if eff_sec > 0 {
+		append_rec(&buf, fmt.bprintf(tmp[:], "TIME_SEC=%d", eff_sec))
+		append_rec(&buf, fmt.bprintf(tmp[:], "TIME_NSEC=%d", eff_nsec))
+	}
 	if cfg.enable_net {
 		if cfg.net_config.guest_ip != {} {
 			ip := cfg.net_config.guest_ip

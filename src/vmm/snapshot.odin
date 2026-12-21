@@ -565,7 +565,7 @@ direct_exec_pump_proc :: proc(t: ^thread.Thread) {
 							smp_request_shutdown(r.rt, max(u32), .System_Off, "")
 						}
 						return
-					case .None, .Start, .Stdin, .Stdin_EOF, .Winch, .Signal, .Snapshot_Create, .Snapshot_Result:
+					case .None, .Start, .Stdin, .Stdin_EOF, .Winch, .Signal, .Set_Time, .Snapshot_Create, .Snapshot_Result:
 					}
 				}
 			}
@@ -669,6 +669,41 @@ direct_exec_pump_proc :: proc(t: ^thread.Thread) {
 }
 
 @(private)
+push_set_time_to_uart2 :: proc(
+	uart2: ^device.PL011,
+	uart_mu: ^sync.Mutex,
+	wall_sec: i64 = -1,
+	wall_nsec: i64 = 0,
+) -> bool {
+	if uart2 == nil {
+		return false
+	}
+	sec, nsec := wall_sec, wall_nsec
+	if sec < 0 {
+		sec, nsec = host_wall_clock_utc()
+	}
+	if nsec < 0 || nsec >= 1_000_000_000 {
+		nsec = 0
+	}
+	if sec <= 0 {
+		return false
+	}
+	frame: [EXEC_SET_TIME_FRAME_SIZE]u8
+	exec_encode_set_time_frame_fixed(&frame, sec, nsec, 0)
+
+	if uart_mu != nil {
+		sync.mutex_lock(uart_mu)
+	}
+	defer if uart_mu != nil {
+		sync.mutex_unlock(uart_mu)
+	}
+	if device.pl011_rx_space(uart2) < len(frame) {
+		return false
+	}
+	return device.pl011_push_rx_slice(uart2, frame[:]) == len(frame)
+}
+
+@(private)
 direct_exec_runner_start :: proc(
 	r: ^Direct_Exec_Runner,
 	rt: ^VM_Runtime,
@@ -717,6 +752,15 @@ direct_exec_runner_start :: proc(
 
 	r.tx_ring = make([]u8, DIRECT_EXEC_TX_RING_CAP)
 	r.rx_buf = make([]u8, DIRECT_EXEC_RX_RING_CAP)
+
+	// Queue EXEC_MSG_SET_TIME before EXEC_MSG_START so guest PID 1 refreshes CLOCK_REALTIME
+	// to current host UTC before spawning the restored command (zero extra round-trips).
+	if sec, nsec := host_wall_clock_utc(); sec > 0 {
+		time_pl: [EXEC_SET_TIME_PAYLOAD_SIZE]u8
+		endian.put_u64(time_pl[0:8], .Little, u64(sec))
+		endian.put_u64(time_pl[8:16], .Little, u64(nsec))
+		_ = exec_ring_push_frame(r.rx_buf, &r.rx_head, &r.rx_count, .Set_Time, time_pl[:], 0)
+	}
 
 	// Encode EXEC_MSG_START frame and immediately pre-load UART2 RX FIFO before vCPU resumes!
 	start_pl := make([dynamic]u8, 0, 512)
@@ -1237,6 +1281,11 @@ restore_from_snapshot :: proc(cfg: Restore_Config) -> (res: Boot_Result) {
 			return
 		}
 	} else {
+		if has_uart2 {
+			// Pre-load host UTC wall-clock refresh on UART2 before exec_bridge or vCPU resumes
+			// so restored live containers immediately update CLOCK_REALTIME.
+			_ = push_set_time_to_uart2(&uarts[2], &uart_mu)
+		}
 		if rt.run_mode && !cfg.disable_stdin {
 			_ = stdin_pump_start(&stdin_pump, &uarts[0], &uarts[1], &uart_mu, vcpu, &wake_requested, &guest_ready, use_tty)
 		}

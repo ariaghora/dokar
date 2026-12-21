@@ -4,6 +4,7 @@ import "core:c"
 import "core:fmt"
 import "core:mem"
 import "core:os"
+import "core:strconv"
 import "core:strings"
 import "core:sys/posix"
 import "core:testing"
@@ -51,7 +52,7 @@ test_build_run_cfg_payload_encodes_docker_runtime_fields :: proc(t: ^testing.T) 
 		command        = cmd[:],
 	}
 
-	payload := build_run_cfg_payload(cfg, false, 24, 80)
+	payload := build_run_cfg_payload(cfg, false, 24, 80, context.allocator, 1_766_367_844, 123_456_789)
 	defer delete(payload)
 
 	recs := split_nul_records(payload)
@@ -63,6 +64,8 @@ test_build_run_cfg_payload_encodes_docker_runtime_fields :: proc(t: ^testing.T) 
 		"RO=0",
 		"OVERLAY=1",
 		"NET=1",
+		"TIME_SEC=1766367844",
+		"TIME_NSEC=123456789",
 		"TTY=0",
 		"ROWS=24",
 		"COLS=80",
@@ -92,7 +95,7 @@ test_build_run_cfg_payload_encodes_docker_runtime_fields :: proc(t: ^testing.T) 
 		has_entrypoint = true,
 		command        = cmd2[:],
 	}
-	payload2 := build_run_cfg_payload(cfg2, true, 40, 120)
+	payload2 := build_run_cfg_payload(cfg2, true, 40, 120, context.allocator, 0, 0)
 	defer delete(payload2)
 
 	recs2 := split_nul_records(payload2)
@@ -662,7 +665,7 @@ test_build_run_cfg_payload_encodes_custom_network_ip_and_dns :: proc(t: ^testing
 		},
 		command = cmd[:],
 	}
-	payload := build_run_cfg_payload(cfg, false, 24, 80)
+	payload := build_run_cfg_payload(cfg, false, 24, 80, context.allocator, 1_766_367_844, 500)
 	defer delete(payload)
 
 	recs := split_nul_records(payload)
@@ -674,6 +677,8 @@ test_build_run_cfg_payload_encodes_custom_network_ip_and_dns :: proc(t: ^testing
 		"RO=0",
 		"OVERLAY=0",
 		"NET=1",
+		"TIME_SEC=1766367844",
+		"TIME_NSEC=500",
 		"NET_IP=172.20.0.5",
 		"NET_MASK=255.255.255.0",
 		"NET_GW=172.20.0.1",
@@ -690,4 +695,48 @@ test_build_run_cfg_payload_encodes_custom_network_ip_and_dns :: proc(t: ^testing
 			testing.expect_value(t, recs[i], exp)
 		}
 	}
+}
+
+@(test)
+test_build_run_cfg_payload_wall_clock_seeding_and_64bit_range :: proc(t: ^testing.T) {
+	cfg := Boot_Config{command = {"/bin/date"}}
+
+	// Default path uses current host UTC wall-clock time via time.now().
+	before_sec := time.to_unix_seconds(time.now())
+	payload := build_run_cfg_payload(cfg, false, 24, 80)
+	defer delete(payload)
+	after_sec := time.to_unix_seconds(time.now())
+
+	recs := split_nul_records(payload)
+	defer delete(recs)
+
+	got_sec: i64 = -1
+	got_nsec: i64 = -1
+	for r in recs {
+		if strings.has_prefix(r, "TIME_SEC=") {
+			if v, ok := strconv.parse_i64(r[len("TIME_SEC="):]); ok {
+				got_sec = v
+			}
+		} else if strings.has_prefix(r, "TIME_NSEC=") {
+			if v, ok := strconv.parse_i64(r[len("TIME_NSEC="):]); ok {
+				got_nsec = v
+			}
+		}
+	}
+	testing.expect(t, got_sec >= before_sec && got_sec <= after_sec, "default TIME_SEC matches host UTC")
+	testing.expect(t, got_nsec >= 0 && got_nsec < 1_000_000_000, "default TIME_NSEC is within [0, 1e9)")
+
+	// 64-bit post-2038 timestamp (year 2100 = 4_102_444_800 > max(i32)) & invalid nsec clamping.
+	p64 := build_run_cfg_payload(cfg, false, 24, 80, context.allocator, 4_102_444_800, 1_500_000_000)
+	defer delete(p64)
+	recs64 := split_nul_records(p64)
+	defer delete(recs64)
+	has_sec64 := false
+	has_nsec0 := false
+	for r in recs64 {
+		if r == "TIME_SEC=4102444800" do has_sec64 = true
+		if r == "TIME_NSEC=0" do has_nsec0 = true
+	}
+	testing.expect(t, has_sec64, "64-bit post-2038 TIME_SEC serializes without 32-bit overflow")
+	testing.expect(t, has_nsec0, "out-of-range wall_nsec clamps to 0")
 }

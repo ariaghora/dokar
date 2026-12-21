@@ -9,6 +9,8 @@ EXEC_MAGIC_1      :: u8('E')
 EXEC_HEADER_SIZE  :: 12
 EXEC_MAX_PAYLOAD  :: 65536
 EXEC_MAX_SESSIONS :: 16
+EXEC_SET_TIME_PAYLOAD_SIZE :: 16
+EXEC_SET_TIME_FRAME_SIZE   :: EXEC_HEADER_SIZE + EXEC_SET_TIME_PAYLOAD_SIZE
 
 EXEC_FLAG_TTY        :: u8(1 << 0)
 EXEC_FLAG_STDIN_OPEN :: u8(1 << 1)
@@ -28,6 +30,7 @@ Exec_Msg_Type :: enum u8 {
 	Signal          = 7,
 	Exit            = 8,
 	Error           = 9,
+	Set_Time        = 10,
 	Snapshot_Create = 0x80,
 	Snapshot_Result = 0x81,
 }
@@ -416,6 +419,38 @@ exec_decode_exit :: proc(payload: []u8) -> (exit_code: i32, ok: bool) {
 	return i32(v), true
 }
 
+exec_encode_set_time_frame_fixed :: proc(dst: ^[EXEC_SET_TIME_FRAME_SIZE]u8, sec, nsec: i64, session_id: u32 = 0) {
+	dst[0] = EXEC_MAGIC_0
+	dst[1] = EXEC_MAGIC_1
+	dst[2] = u8(Exec_Msg_Type.Set_Time)
+	dst[3] = 0
+	endian.put_u32(dst[4:8], .Little, session_id)
+	endian.put_u32(dst[8:12], .Little, EXEC_SET_TIME_PAYLOAD_SIZE)
+	endian.put_u64(dst[12:20], .Little, u64(sec))
+	endian.put_u64(dst[20:28], .Little, u64(nsec))
+}
+
+exec_encode_set_time :: proc(buf: ^[dynamic]u8, sec, nsec: i64, session_id: u32 = 0) -> bool {
+	payload: [EXEC_SET_TIME_PAYLOAD_SIZE]u8
+	endian.put_u64(payload[0:8], .Little, u64(sec))
+	endian.put_u64(payload[8:16], .Little, u64(nsec))
+	return exec_encode_frame(buf, .Set_Time, payload[:], 0, session_id)
+}
+
+exec_decode_set_time :: proc(payload: []u8) -> (sec, nsec: i64, ok: bool) {
+	if len(payload) != EXEC_SET_TIME_PAYLOAD_SIZE {
+		return 0, 0, false
+	}
+	s, _ := endian.get_u64(payload[0:8], .Little)
+	ns, _ := endian.get_u64(payload[8:16], .Little)
+	si := i64(s)
+	nsi := i64(ns)
+	if si <= 0 || nsi < 0 || nsi >= 1_000_000_000 {
+		return 0, 0, false
+	}
+	return si, nsi, true
+}
+
 exec_parser_feed :: proc(p: ^Exec_Frame_Parser, data: []u8) -> (consumed: int, frame: Exec_Frame, status: Exec_Parse_Result) {
 	if len(data) == 0 {
 		return 0, {}, .Need_More
@@ -435,7 +470,7 @@ exec_parser_feed :: proc(p: ^Exec_Frame_Parser, data: []u8) -> (consumed: int, f
 			return pos, {}, .Protocol_Error
 		}
 		mtype := Exec_Msg_Type(p.hdr[2])
-		valid_mtype := (u8(mtype) >= u8(Exec_Msg_Type.Start) && u8(mtype) <= u8(Exec_Msg_Type.Error)) ||
+		valid_mtype := (u8(mtype) >= u8(Exec_Msg_Type.Start) && u8(mtype) <= u8(Exec_Msg_Type.Set_Time)) ||
 			mtype == .Snapshot_Create || mtype == .Snapshot_Result
 		if !valid_mtype {
 			exec_parser_reset(p)
@@ -497,7 +532,7 @@ exec_fixed_parser_feed :: proc(p: ^Exec_Fixed_Parser, data: []u8) -> (consumed: 
 			return pos, {}, .Protocol_Error
 		}
 		mtype := Exec_Msg_Type(p.hdr[2])
-		valid_mtype := (u8(mtype) >= u8(Exec_Msg_Type.Start) && u8(mtype) <= u8(Exec_Msg_Type.Error)) ||
+		valid_mtype := (u8(mtype) >= u8(Exec_Msg_Type.Start) && u8(mtype) <= u8(Exec_Msg_Type.Set_Time)) ||
 			mtype == .Snapshot_Create || mtype == .Snapshot_Result
 		if !valid_mtype {
 			exec_fixed_parser_reset(p)

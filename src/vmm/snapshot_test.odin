@@ -1,6 +1,8 @@
 package vmm
 
 import "core:testing"
+import "core:sync"
+import "core:time"
 
 import "../device"
 import "../snapshot"
@@ -190,4 +192,44 @@ test_snapshot_ipc_proto_roundtrip_and_cfg_snap_idle :: proc(t: ^testing.T) {
 	}
 	testing.expect(t, found_snap_idle, "build_run_cfg_payload must emit SNAP_IDLE=1 when snapshot_idle_mode is true")
 	_ = snapshot.SNAPSHOT_VERSION
+}
+
+@(test)
+test_snapshot_restore_uart2_set_time_preload_and_fifo_guard :: proc(t: ^testing.T) {
+	u: device.PL011
+	device.pl011_init(&u)
+	u.imsc = device.PL011_INT_RX | device.PL011_INT_RT
+	mu: sync.Mutex
+
+	// 1. Default wall-clock preload writes a complete 28-byte Set_Time frame and raises RX IRQ.
+	before_sec := time.to_unix_seconds(time.now())
+	testing.expect(t, push_set_time_to_uart2(&u, &mu), "push_set_time_to_uart2 succeeds on empty FIFO")
+	after_sec := time.to_unix_seconds(time.now())
+	testing.expect_value(t, u.rx_count, EXEC_SET_TIME_FRAME_SIZE)
+	testing.expect(t, u.irq_level, "UART2 RX IRQ asserted after Set_Time preload")
+
+	raw: [EXEC_SET_TIME_FRAME_SIZE]u8
+	for i in 0 ..< EXEC_SET_TIME_FRAME_SIZE {
+		raw[i] = u8(device.pl011_read(&u, device.PL011_DR))
+	}
+	testing.expect_value(t, u.rx_count, 0)
+
+	p := new(Exec_Fixed_Parser)
+	defer free(p)
+	cons, f, st := exec_fixed_parser_feed(p, raw[:])
+	testing.expect_value(t, cons, EXEC_SET_TIME_FRAME_SIZE)
+	testing.expect_value(t, st, Exec_Parse_Result.Frame_Ready)
+	testing.expect_value(t, f.msg_type, Exec_Msg_Type.Set_Time)
+	sec, nsec, ok := exec_decode_set_time(f.payload)
+	testing.expect(t, ok, "decoded Set_Time payload from UART2 DR")
+	testing.expect(t, sec >= before_sec && sec <= after_sec, "UART2 Set_Time sec matches host UTC")
+	testing.expect(t, nsec >= 0 && nsec < 1_000_000_000, "UART2 Set_Time nsec in valid range")
+
+	// 2. FIFO-full guard: when fewer than 28 bytes of space remain, push must fail atomically with 0 bytes written.
+	fill := make([]u8, device.PL011_RX_FIFO_CAP - (EXEC_SET_TIME_FRAME_SIZE - 1))
+	defer delete(fill)
+	_ = device.pl011_push_rx_slice(&u, fill)
+	before_count := u.rx_count
+	testing.expect(t, !push_set_time_to_uart2(&u, &mu, 1_766_367_844, 42), "push_set_time_to_uart2 fails when FIFO lacks full frame space")
+	testing.expect_value(t, u.rx_count, before_count)
 }
