@@ -215,8 +215,8 @@ test_image_prune_all_protects_container_referenced_images :: proc(t: ^testing.T)
 	testing.expect(t, os.write_entire_file(free_blob, transmute([]u8)string("free-manifest-blob")) == nil, "write free blob")
 
 	append_soa(&store.index.entries, oci.Image_Index_Entry{
-		canonical_ref   = strings.clone("docker.io/library/alpine:3.21", store.allocator),
-		registry        = strings.clone("docker.io", store.allocator),
+		canonical_ref   = strings.clone("registry-1.docker.io/library/alpine:3.21", store.allocator),
+		registry        = strings.clone(oci.DEFAULT_REGISTRY, store.allocator),
 		repository      = strings.clone("library/alpine", store.allocator),
 		tag             = strings.clone("3.21", store.allocator),
 		manifest_digest = strings.clone(fmt.tprintf("sha256:%s", hex_used), store.allocator),
@@ -225,8 +225,8 @@ test_image_prune_all_protects_container_referenced_images :: proc(t: ^testing.T)
 		pulled_at       = 1700000000,
 	})
 	append_soa(&store.index.entries, oci.Image_Index_Entry{
-		canonical_ref   = strings.clone("docker.io/library/unused:1.0", store.allocator),
-		registry        = strings.clone("docker.io", store.allocator),
+		canonical_ref   = strings.clone("registry-1.docker.io/library/unused:1.0", store.allocator),
+		registry        = strings.clone(oci.DEFAULT_REGISTRY, store.allocator),
 		repository      = strings.clone("library/unused", store.allocator),
 		tag             = strings.clone("1.0", store.allocator),
 		manifest_digest = strings.clone(fmt.tprintf("sha256:%s", hex_free), store.allocator),
@@ -280,6 +280,6 @@ test_image_prune_all_protects_container_referenced_images :: proc(t: ^testing.T)
 	defer oci.store_close(&s2)
 	testing.expect_value(t, len(s2.index.entries), 1)
 	if len(s2.index.entries) == 1 {
-		testing.expect_value(t, s2.index.entries[0].canonical_ref, "docker.io/library/alpine:3.21")
+		testing.expect_value(t, s2.index.entries[0].canonical_ref, "registry-1.docker.io/library/alpine:3.21")
 	}
 }
