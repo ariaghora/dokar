@@ -53,6 +53,7 @@ O_RDWR     :: u32(2)
 O_CREAT    :: u32(0o0000100)
 O_NOCTTY   :: u32(0o0000400)
 O_TRUNC    :: u32(0o0001000)
+O_APPEND   :: u32(0o0002000)
 O_NONBLOCK :: u32(0o0004000)
 O_CLOEXEC  :: u32(0o2000000)
 
@@ -64,6 +65,9 @@ FD_CLOEXEC :: uintptr(1)
 
 // Mount flags.
 MS_RDONLY  :: uintptr(1)
+MS_NOSUID  :: uintptr(2)
+MS_NODEV   :: uintptr(4)
+MS_NOEXEC  :: uintptr(8)
 MS_REMOUNT :: uintptr(32)
 MS_BIND    :: uintptr(4096)
 

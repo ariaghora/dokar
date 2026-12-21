@@ -1,15 +1,33 @@
 package guest
 
-MAX_CFG_BYTES   :: 32768
-MAX_ARGS        :: 256
-MAX_ENVS        :: 256
-MAX_BIND_MOUNTS :: 8
+MAX_CFG_BYTES    :: 32768
+MAX_ARGS         :: 256
+MAX_ENVS         :: 256
+MAX_BIND_MOUNTS  :: 8
+MAX_EXTRA_HOSTS  :: 32
+MAX_TMPFS_MOUNTS :: 16
+
+TMPFS_FLAG_RDONLY :: u32(1 << 0)
+TMPFS_FLAG_NOSUID :: u32(1 << 1)
+TMPFS_FLAG_NODEV  :: u32(1 << 2)
+TMPFS_FLAG_NOEXEC :: u32(1 << 3)
 
 Bind_Mount :: struct {
 	tag:        cstring,
 	guest_path: cstring,
 	read_only:  bool,
 	is_file:    bool,
+}
+
+Extra_Host :: struct {
+	hostname: cstring,
+	ip:       cstring,
+}
+
+Tmpfs_Mount :: struct {
+	guest_path: cstring,
+	options:    cstring,
+	flags:      uintptr,
 }
 
 Run_Config :: struct {
@@ -35,8 +53,12 @@ Run_Config :: struct {
 	has_gid:     bool,
 	envc:        int,
 	envs:        [MAX_ENVS]cstring,
-	mount_count: int,
-	mounts:      [MAX_BIND_MOUNTS]Bind_Mount,
+	mount_count:      int,
+	mounts:           [MAX_BIND_MOUNTS]Bind_Mount,
+	extra_host_count: int,
+	extra_hosts:      [MAX_EXTRA_HOSTS]Extra_Host,
+	tmpfs_count:      int,
+	tmpfs_mounts:     [MAX_TMPFS_MOUNTS]Tmpfs_Mount,
 	argc:        int,
 	argv:        [MAX_ARGS + 1]cstring,
 }
@@ -203,6 +225,56 @@ parse_run_config :: proc "contextless" (path: cstring, cfg: ^Run_Config) -> bool
 						m.read_only = has_prefix(mode_slice, "ro")
 						m.is_file = (len(mode_slice) == 7 && has_prefix(mode_slice[2:], ",file"))
 						m.guest_path = cstring(&cfg.raw[c2_abs + 1])
+					}
+				}
+			}
+		} else if has_prefix(rec, "HOST=") {
+			if cfg.extra_host_count < MAX_EXTRA_HOSTS {
+				rest := rec[5:]
+				colon := find_byte(rest, ':')
+				if colon > 0 && colon + 1 < len(rest) {
+					colon_abs := rec_start + 5 + colon
+					cfg.raw[colon_abs] = 0
+					eh := &cfg.extra_hosts[cfg.extra_host_count]
+					cfg.extra_host_count += 1
+					eh.hostname = cstring(&cfg.raw[rec_start + 5])
+					eh.ip = cstring(&cfg.raw[colon_abs + 1])
+				}
+			}
+		} else if has_prefix(rec, "TMPFS=") {
+			if cfg.tmpfs_count < MAX_TMPFS_MOUNTS {
+				rest := rec[6:]
+				c1 := find_byte(rest, ':')
+				if c1 > 0 {
+					after_flags := rest[c1 + 1:]
+					c2 := find_byte(after_flags, ':')
+					if c2 >= 0 && c2 + 1 < len(after_flags) && after_flags[c2 + 1] == '/' {
+						if raw_flags, fok := parse_u32(rest[:c1]); fok {
+							c1_abs := rec_start + 6 + c1
+							c2_abs := c1_abs + 1 + c2
+							cfg.raw[c1_abs] = 0
+							cfg.raw[c2_abs] = 0
+							mflags: uintptr = 0
+							if (raw_flags & TMPFS_FLAG_RDONLY) != 0 {
+								mflags |= MS_RDONLY
+							}
+							if (raw_flags & TMPFS_FLAG_NOSUID) != 0 {
+								mflags |= MS_NOSUID
+							}
+							if (raw_flags & TMPFS_FLAG_NODEV) != 0 {
+								mflags |= MS_NODEV
+							}
+							if (raw_flags & TMPFS_FLAG_NOEXEC) != 0 {
+								mflags |= MS_NOEXEC
+							}
+							tm := &cfg.tmpfs_mounts[cfg.tmpfs_count]
+							cfg.tmpfs_count += 1
+							tm.flags = mflags
+							if c2 > 0 {
+								tm.options = cstring(&cfg.raw[c1_abs + 1])
+							}
+							tm.guest_path = cstring(&cfg.raw[c2_abs + 1])
+						}
 					}
 				}
 			}

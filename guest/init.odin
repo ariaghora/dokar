@@ -165,6 +165,112 @@ mount_virtiofs_retry :: proc "contextless" (tag, target: cstring, read_only: boo
 	return -ENODEV
 }
 
+path_is_existing_dir :: proc "contextless" (root, guest_path: cstring) -> bool {
+	if root == nil || guest_path == nil {
+		return false
+	}
+	rb := cstr_bytes(root)
+	gb := cstr_bytes(guest_path)
+	if len(gb) == 0 || gb[0] != '/' {
+		return false
+	}
+	buf: [1024]u8
+	if len(rb) + len(gb) + 1 > len(buf) {
+		return false
+	}
+	copy_bytes(buf[:], rb)
+	copy_bytes(buf[len(rb):], gb)
+	buf[len(rb) + len(gb)] = 0
+	st: Stat
+	if sys_stat(cstring(&buf[0]), &st) != 0 {
+		return false
+	}
+	return is_dir_mode(st.st_mode)
+}
+
+hosts_has_line :: proc "contextless" (existing: []u8, ip_bytes: []u8, host_bytes: []u8) -> bool {
+	pos := 0
+	for pos < len(existing) {
+		line_start := pos
+		for pos < len(existing) && existing[pos] != '\n' {
+			pos += 1
+		}
+		line_end := pos
+		if pos < len(existing) && existing[pos] == '\n' {
+			pos += 1
+		}
+		line := existing[line_start:line_end]
+		if len(line) > 0 && line[len(line) - 1] == '\r' {
+			line = line[:len(line) - 1]
+		}
+		if len(line) == len(ip_bytes) + 1 + len(host_bytes) {
+			sep := line[len(ip_bytes)]
+			if (sep == '\t' || sep == ' ') &&
+				bytes_eq(line[:len(ip_bytes)], ip_bytes) &&
+				bytes_eq(line[len(ip_bytes) + 1:], host_bytes) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+write_extra_hosts_file :: proc "contextless" (hosts: []Extra_Host) {
+	if len(hosts) == 0 {
+		return
+	}
+	fd := sys_open("/etc/hosts", O_RDWR | O_CREAT | O_APPEND | O_CLOEXEC, 0o644)
+	if fd < 0 {
+		// Read-only rootfs returns EROFS; user-space DNS handler still resolves custom hosts.
+		return
+	}
+	existing: [4096]u8
+	existing_len := 0
+	for existing_len < len(existing) {
+		n := sys_read(fd, &existing[existing_len], len(existing) - existing_len)
+		if n < 0 {
+			if -n == EINTR {
+				continue
+			}
+			break
+		}
+		if n == 0 {
+			break
+		}
+		existing_len += n
+	}
+	need_leading_nl := existing_len > 0 && existing[existing_len - 1] != '\n'
+	for i := 0; i < len(hosts); i += 1 {
+		ip_b := cstr_bytes(hosts[i].ip)
+		host_b := cstr_bytes(hosts[i].hostname)
+		if len(ip_b) == 0 || len(host_b) == 0 {
+			continue
+		}
+		if hosts_has_line(existing[:existing_len], ip_b, host_b) {
+			continue
+		}
+		line: [320]u8
+		p := 0
+		if need_leading_nl {
+			line[p] = '\n'
+			p += 1
+			need_leading_nl = false
+		}
+		p = append_bytes(line[:], p, ip_b)
+		if p < len(line) {
+			line[p] = '\t'
+			p += 1
+		}
+		p = append_bytes(line[:], p, host_b)
+		if p < len(line) {
+			line[p] = '\n'
+			p += 1
+		}
+		write_all(fd, line[:p])
+	}
+	_ = sys_close(fd)
+}
+
 exec_container_child :: proc "contextless" (cfg: ^Run_Config) -> ! {
 	if cfg.has_uid || cfg.has_gid {
 		if r := sys_setgroups(0, nil); r != 0 {
@@ -312,13 +418,51 @@ run_container :: proc "contextless" () -> ! {
 			report_exit_and_poweroff(ctrl_fd, 125)
 		}
 	} else {
-		mflags := g_cfg.read_only ? MS_RDONLY : uintptr(0)
-		if r := mount_root_blk(g_cfg.root_dev, "/mnt", mflags); r != 0 {
-			if app_fd >= 0 {
-				log_err_errno_fd(app_fd, "failed to mount rootfs", -r)
-				tcdrain(app_fd)
+		if g_cfg.read_only && g_cfg.tmpfs_count > 0 {
+			_ = sys_mkdir("/mnt/lower", 0o755)
+			if r := mount_root_blk(g_cfg.root_dev, "/mnt/lower", MS_RDONLY); r != 0 {
+				if app_fd >= 0 {
+					log_err_errno_fd(app_fd, "failed to mount rootfs", -r)
+					tcdrain(app_fd)
+				}
+				report_exit_and_poweroff(ctrl_fd, 125)
 			}
-			report_exit_and_poweroff(ctrl_fd, 125)
+			new_root = "/mnt/lower"
+			missing_tmpfs_dir := false
+			for i := 0; i < g_cfg.tmpfs_count; i += 1 {
+				if !path_is_existing_dir("/mnt/lower", g_cfg.tmpfs_mounts[i].guest_path) {
+					missing_tmpfs_dir = true
+					break
+				}
+			}
+			if missing_tmpfs_dir {
+				// Create missing tmpfs mountpoints on a read-only overlay upper layer without
+				// ever writing to the immutable base rootfs block device.
+				load_module_if_present("/lib/modules/overlay.ko")
+				_ = sys_mkdir("/mnt/upper", 0o755)
+				_ = sys_mkdir("/mnt/root", 0o755)
+				if sys_mount("tmpfs", "/mnt/upper", "tmpfs", 0, nil) == 0 {
+					_ = sys_mkdir("/mnt/upper/upper", 0o755)
+					_ = sys_mkdir("/mnt/upper/work", 0o755)
+					if sys_mount("overlay", "/mnt/root", "overlay", 0, "lowerdir=/mnt/lower,upperdir=/mnt/upper/upper,workdir=/mnt/upper/work") == 0 {
+						tmp_target: [1024]u8
+						for i := 0; i < g_cfg.tmpfs_count; i += 1 {
+							_ = ensure_mount_dir("/mnt/root", g_cfg.tmpfs_mounts[i].guest_path, tmp_target[:])
+						}
+						_ = sys_mount(nil, "/mnt/root", nil, MS_REMOUNT | MS_RDONLY, nil)
+						new_root = "/mnt/root"
+					}
+				}
+			}
+		} else {
+			mflags := g_cfg.read_only ? MS_RDONLY : uintptr(0)
+			if r := mount_root_blk(g_cfg.root_dev, "/mnt", mflags); r != 0 {
+				if app_fd >= 0 {
+					log_err_errno_fd(app_fd, "failed to mount rootfs", -r)
+					tcdrain(app_fd)
+				}
+				report_exit_and_poweroff(ctrl_fd, 125)
+			}
 		}
 	}
 
@@ -423,6 +567,33 @@ run_container :: proc "contextless" () -> ! {
 		}
 	}
 
+	for i := 0; i < g_cfg.tmpfs_count; i += 1 {
+		tm := &g_cfg.tmpfs_mounts[i]
+		target: [1024]u8
+		if r := ensure_mount_dir(new_root, tm.guest_path, target[:]); r != 0 {
+			log_fd := (app_fd >= 0) ? app_fd : ctrl_fd
+			if log_fd >= 0 {
+				emsg: [256]u8
+				ep := append_str(emsg[:], 0, "failed to prepare tmpfs mount target ")
+				ep = append_cstr(emsg[:], ep, tm.guest_path)
+				log_err_bytes_errno_fd(log_fd, emsg[:ep], -r)
+				tcdrain(log_fd)
+			}
+			report_exit_and_poweroff(ctrl_fd, 125)
+		}
+		if r := sys_mount("tmpfs", cstring(&target[0]), "tmpfs", tm.flags, tm.options); r != 0 {
+			log_fd := (app_fd >= 0) ? app_fd : ctrl_fd
+			if log_fd >= 0 {
+				emsg: [256]u8
+				ep := append_str(emsg[:], 0, "failed to mount tmpfs at ")
+				ep = append_cstr(emsg[:], ep, tm.guest_path)
+				log_err_bytes_errno_fd(log_fd, emsg[:ep], -r)
+				tcdrain(log_fd)
+			}
+			report_exit_and_poweroff(ctrl_fd, 125)
+		}
+	}
+
 	setup_guest_network(g_cfg.enable_net, g_cfg.net_ip, g_cfg.net_mask, g_cfg.net_gw)
 
 	if app_fd >= 0 {
@@ -485,6 +656,8 @@ run_container :: proc "contextless" () -> ! {
 			_ = sys_close(rfd)
 		}
 	}
+
+	write_extra_hosts_file(g_cfg.extra_hosts[:g_cfg.extra_host_count])
 
 	if g_cfg.hostname != nil && cstr_len(g_cfg.hostname) > 0 {
 		hb := cstr_bytes(g_cfg.hostname)
