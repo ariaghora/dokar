@@ -23,6 +23,7 @@ test_exec_proto_roundtrip_all_frame_types :: proc(t: ^testing.T) {
 		cols       = 132,
 		uid        = 1000,
 		gid        = 2000,
+		user_spec  = "nobody:nogroup",
 		workdir    = "/tmp/work",
 		argv       = {"/bin/sh", "-c", "echo hi && id"},
 		envs       = {"FOO=bar", "MULTI=a=b=c"},
@@ -71,6 +72,7 @@ test_exec_proto_roundtrip_all_frame_types :: proc(t: ^testing.T) {
 			testing.expect_value(t, dec.cols, u16(132))
 			testing.expect_value(t, dec.uid, u32(1000))
 			testing.expect_value(t, dec.gid, u32(2000))
+			testing.expect_value(t, dec.user_spec, "nobody:nogroup")
 			testing.expect_value(t, dec.workdir, "/tmp/work")
 			testing.expect_value(t, len(dec.argv), 3)
 			if len(dec.argv) == 3 {

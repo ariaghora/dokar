@@ -16,6 +16,7 @@ Exec_CLI_Options :: struct {
 	tty:           bool,
 	detach:        bool,
 	workdir:       string,
+	user_spec:     string,
 	uid:           u32,
 	has_uid:       bool,
 	gid:           u32,
@@ -191,30 +192,33 @@ parse_exec_args_with_env :: proc(
 				opts.err_exit_code = 125
 				return opts, false
 			}
-			uid, has_u, gid, has_g, uok := parse_user_spec(args[i + 1])
+			uspec, uok := parse_user_spec_full(args[i + 1])
 			if !uok {
-				opts.err_msg = "invalid -u/--user specification (expected numeric uid or uid:gid)"
+				opts.err_msg = "invalid -u/--user specification (expected <user|uid>[:<group|gid>])"
 				opts.err_exit_code = 125
 				return opts, false
 			}
-			opts.uid = uid
-			opts.has_uid = has_u
-			opts.gid = gid
-			opts.has_gid = has_g
+			opts.user_spec = args[i + 1]
+			opts.uid = uspec.uid
+			opts.has_uid = uspec.has_uid
+			opts.gid = uspec.gid
+			opts.has_gid = uspec.has_gid
 			i += 2
 			continue
 		}
 		if strings.has_prefix(arg, "--user=") {
-			uid, has_u, gid, has_g, uok := parse_user_spec(arg[len("--user="):])
+			val := arg[len("--user="):]
+			uspec, uok := parse_user_spec_full(val)
 			if !uok {
-				opts.err_msg = "invalid --user specification (expected numeric uid or uid:gid)"
+				opts.err_msg = "invalid --user specification (expected <user|uid>[:<group|gid>])"
 				opts.err_exit_code = 125
 				return opts, false
 			}
-			opts.uid = uid
-			opts.has_uid = has_u
-			opts.gid = gid
-			opts.has_gid = has_g
+			opts.user_spec = val
+			opts.uid = uspec.uid
+			opts.has_uid = uspec.has_uid
+			opts.gid = uspec.gid
+			opts.has_gid = uspec.has_gid
 			i += 1
 			continue
 		}
@@ -408,6 +412,7 @@ run_exec_session :: proc(opts: Exec_CLI_Options, target: Exec_Target_Info) -> in
 		cols       = u16(clamp(cols, 1, 65535)),
 		uid        = opts.uid,
 		gid        = opts.gid,
+		user_spec  = opts.user_spec,
 		workdir    = opts.workdir,
 		argv       = opts.command,
 		envs       = opts.envs[:],
@@ -587,11 +592,11 @@ cmd_exec :: proc(args: []string) -> int {
 	defer destroy_exec_cli_options(&opts, context.allocator)
 	if !ok {
 		fmt.eprintf("error: %s\n", opts.err_msg)
-		fmt.eprintln("Usage: dokar exec [-i] [-t] [-d] [-e K[=V]] [--env-file <path>] [-w <dir>] [-u <uid[:gid]>] <container> [--] <command> [args...]")
+		fmt.eprintln("Usage: dokar exec [-i] [-t] [-d] [-e K[=V]] [--env-file <path>] [-w <dir>] [-u <user|uid[:group|gid]>] <container> [--] <command> [args...]")
 		return opts.err_exit_code if opts.err_exit_code != 0 else 125
 	}
 	if opts.show_help {
-		fmt.println("Usage: dokar exec [-i|--interactive] [-t|--tty] [-d|--detach] [-e K[=V]] [--env-file <path>] [-w <dir>] [-u <uid[:gid]>] <container> [--] <command> [args...]")
+		fmt.println("Usage: dokar exec [-i|--interactive] [-t|--tty] [-d|--detach] [-e K[=V]] [--env-file <path>] [-w <dir>] [-u <user|uid[:group|gid]>] <container> [--] <command> [args...]")
 		fmt.println("Execute a command in a running container.")
 		return 0
 	}

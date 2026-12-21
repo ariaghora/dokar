@@ -85,13 +85,25 @@ test_parse_exec_args_flags_env_file_and_command_isolation :: proc(t: ^testing.T)
 		testing.expect_value(t, o2.command[0], "-flag-cmd")
 	}
 
+	// Named user specs in exec (-u nobody, --user=nobody:65534, -u 1000:nogroup).
+	o3, ok3 := parse_exec_args_with_env([]string{"-u", "nobody:65534", "mybox", "id"}, exec_mock_lookup_env)
+	defer destroy_exec_cli_options(&o3)
+	testing.expect(t, ok3, "exec -u nobody:65534")
+	testing.expect_value(t, o3.user_spec, "nobody:65534")
+	testing.expect_value(t, o3.has_uid, false)
+	testing.expect_value(t, o3.has_gid, true)
+	testing.expect_value(t, o3.gid, u32(65534))
+
 	// Error cases must return exit_code 125.
 	bad_cases := [?][]string{
 		{},
 		{"only-container"},
 		{"only-container", "--"},
 		{"--unknown-flag", "box", "true"},
-		{"-u", "notanumber", "box", "true"},
+		{"-u", "", "box", "true"},
+		{"-u", ":1000", "box", "true"},
+		{"-u", "nobody:", "box", "true"},
+		{"-u", "-1", "box", "true"},
 		{"--env-file", "/tmp/does-not-exist-dokar-exec.env", "box", "true"},
 	}
 	for bad in bad_cases {

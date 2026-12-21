@@ -24,6 +24,7 @@ Run_Config :: struct {
 	cols:        int,
 	workdir:     cstring,
 	hostname:    cstring,
+	user_spec:   cstring,
 	uid:         u32,
 	gid:         u32,
 	has_uid:     bool,
@@ -105,6 +106,12 @@ parse_run_config :: proc "contextless" (path: cstring, cfg: ^Run_Config) -> bool
 				cfg.hostname = cstring(&cfg.raw[rec_start + 9])
 			} else {
 				cfg.hostname = nil
+			}
+		} else if has_prefix(rec, "USER=") {
+			if rlen > 5 {
+				cfg.user_spec = cstring(&cfg.raw[rec_start + 5])
+			} else {
+				cfg.user_spec = nil
 			}
 		} else if has_prefix(rec, "UID=") {
 			if v, ok := parse_u32(rec[4:]); ok {

@@ -134,6 +134,7 @@ Boot_Config :: struct {
 	hostname:       string,
 	entrypoint:     string,
 	has_entrypoint: bool,
+	user_spec:      string,
 	uid:            u32,
 	has_uid:        bool,
 	gid:            u32,
@@ -366,11 +367,15 @@ build_run_cfg_payload :: proc(cfg: Boot_Config, is_tty: bool, rows, cols: int, a
 	if len(cfg.hostname) > 0 {
 		append_kv(&buf, "HOSTNAME=", cfg.hostname)
 	}
-	if cfg.has_uid {
-		append_rec(&buf, fmt.bprintf(tmp[:], "UID=%d", cfg.uid))
-	}
-	if cfg.has_gid {
-		append_rec(&buf, fmt.bprintf(tmp[:], "GID=%d", cfg.gid))
+	if len(cfg.user_spec) > 0 {
+		append_kv(&buf, "USER=", cfg.user_spec)
+	} else {
+		if cfg.has_uid {
+			append_rec(&buf, fmt.bprintf(tmp[:], "UID=%d", cfg.uid))
+		}
+		if cfg.has_gid {
+			append_rec(&buf, fmt.bprintf(tmp[:], "GID=%d", cfg.gid))
+		}
 	}
 	for env_kv in cfg.envs {
 		append_kv(&buf, "ENV=", env_kv)

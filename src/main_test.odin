@@ -367,13 +367,48 @@ test_parse_run_args_docker_runtime_flags :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(o2.command), 1)
 	testing.expect_value(t, o2.command[0], "id")
 
+	// Named and mixed -u/--user specs (nobody, nobody:nogroup, root, nobody:1000, 1000:nogroup).
+	user_cases := [?]struct {
+		raw:       string,
+		has_uid:   bool,
+		uid:       u32,
+		has_gid:   bool,
+		gid:       u32,
+		has_group: bool,
+		group:     string,
+	}{
+		{"nobody", false, 0, false, 0, false, ""},
+		{"nobody:nogroup", false, 0, false, 0, true, "nogroup"},
+		{"root", false, 0, false, 0, false, ""},
+		{"1000", true, 1000, false, 0, false, ""},
+		{"1000:1000", true, 1000, true, 1000, true, "1000"},
+		{"nobody:1000", false, 0, true, 1000, true, "1000"},
+		{"1000:nogroup", true, 1000, false, 0, true, "nogroup"},
+		{"app-user_1.0:staff-group", false, 0, false, 0, true, "staff-group"},
+	}
+	for tc in user_cases {
+		sp, sok := parse_user_spec_full(tc.raw)
+		testing.expectf(t, sok, "parse_user_spec_full(%q) should succeed", tc.raw)
+		testing.expect_value(t, sp.raw, tc.raw)
+		testing.expect_value(t, sp.has_uid, tc.has_uid)
+		testing.expect_value(t, sp.uid, tc.uid)
+		testing.expect_value(t, sp.has_gid, tc.has_gid)
+		testing.expect_value(t, sp.gid, tc.gid)
+		testing.expect_value(t, sp.has_group, tc.has_group)
+		testing.expect_value(t, sp.group, tc.group)
+	}
+
 	// Validation failures must fail cleanly and leak zero env allocations.
 	bad_cases := [?][]string{
 		{"--platform", "linux/amd64", "alpine", "true"},
 		{"-e", "A=1", "--persist", "--read-only", "alpine", "true"},
 		{"-e", "", "alpine", "true"},
 		{"-e", "=val", "alpine", "true"},
-		{"-u", "abc", "alpine", "true"},
+		{"-u", "", "alpine", "true"},
+		{"-u", "-1", "alpine", "true"},
+		{"-u", "bad user", "alpine", "true"},
+		{"-u", "bad/name", "alpine", "true"},
+		{"-u", "99999999999999", "alpine", "true"},
 		{"-u", "1000:", "alpine", "true"},
 		{"-u", ":1000", "alpine", "true"},
 		{"-u", "1:2:3", "alpine", "true"},

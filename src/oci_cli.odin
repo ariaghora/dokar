@@ -54,6 +54,7 @@ OCI_Run_Target :: struct {
 	pulled_now:      bool,
 	rootfs_hit:      bool,
 	resolved_exec:   oci.Resolved_Exec,
+	user_spec:       string,
 	has_uid:         bool,
 	uid:             u32,
 	has_gid:         bool,
@@ -71,6 +72,7 @@ destroy_rmi_cli_options :: proc(opts: ^Rmi_CLI_Options) {
 destroy_oci_run_target :: proc(target: ^OCI_Run_Target, allocator := context.allocator) {
 	delete(target.rootfs_path, allocator)
 	oci.resolved_exec_destroy(&target.resolved_exec, allocator)
+	delete(target.user_spec, allocator)
 	delete(target.err_msg, allocator)
 	delete(target.err_hint, allocator)
 	target^ = {}
@@ -619,7 +621,9 @@ resolve_oci_run_target :: proc(
 	// 5. Resolve Docker-spec Entrypoint / Cmd / Env / WorkingDir / User / Hostname.
 	cli_user := ""
 	cli_user_alloc := false
-	if opts.has_uid && opts.has_gid {
+	if len(opts.user_spec) > 0 {
+		cli_user = opts.user_spec
+	} else if opts.has_uid && opts.has_gid {
 		cli_user = fmt.aprintf("%d:%d", opts.uid, opts.gid, allocator = allocator)
 		cli_user_alloc = true
 	} else if opts.has_uid {
@@ -648,8 +652,14 @@ resolve_oci_run_target :: proc(
 	}
 	target.resolved_exec = resolved
 
-	// 6. Apply uid/gid: CLI -u always wins; otherwise parse numeric image User (ignoring "", "0", "root").
-	if opts.has_uid {
+	// 6. Apply user/uid/gid: CLI -u always wins; otherwise propagate image Config.User (ignoring default root).
+	if len(opts.user_spec) > 0 {
+		target.user_spec = strings.clone(opts.user_spec, allocator)
+		target.has_uid = opts.has_uid
+		target.uid = opts.uid
+		target.has_gid = opts.has_gid
+		target.gid = opts.gid
+	} else if opts.has_uid {
 		target.has_uid = true
 		target.uid = opts.uid
 		target.has_gid = opts.has_gid
@@ -659,13 +669,12 @@ resolve_oci_run_target :: proc(
 		resolved.user != "root" &&
 		resolved.user != "0:0" &&
 		resolved.user != "root:root" {
-		if uid, has_uid, gid, has_gid, uok := parse_user_spec(resolved.user); uok {
-			if uid != 0 || (has_gid && gid != 0) {
-				target.uid = uid
-				target.has_uid = has_uid
-				target.gid = gid
-				target.has_gid = has_gid
-			}
+		if uspec, uok := parse_user_spec_full(resolved.user); uok {
+			target.user_spec = strings.clone(resolved.user, allocator)
+			target.uid = uspec.uid
+			target.has_uid = uspec.has_uid
+			target.gid = uspec.gid
+			target.has_gid = uspec.has_gid
 		}
 	}
 

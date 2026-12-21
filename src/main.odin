@@ -82,7 +82,7 @@ Run options:
   -w, --workdir <dir> Working directory inside the container
   --entrypoint <prog> Override container entrypoint ("" clears entrypoint)
   --hostname <name>   Set container hostname (also sets default HOSTNAME env)
-  -u, --user <u[:g]>  Run as numeric uid or uid:gid
+  -u, --user <u[:g]>  Run as user/uid or user:group/uid:gid (resolves /etc/passwd & /etc/group)
   -p, --publish <spec> Publish container port: [[ip:][host]:]<guest>[/tcp|/udp] (default 127.0.0.1)
   --network, --net <m> Network mode: user, bridge, default (default), or none (disable eth0)
   --ro, --read-only   Attach rootfs block device strictly read-only (no writable overlay)
@@ -512,6 +512,7 @@ Run_CLI_Options :: struct {
 	hostname:            string,
 	entrypoint:          string,
 	has_entrypoint:      bool,
+	user_spec:           string,
 	uid:                 u32,
 	has_uid:             bool,
 	gid:                 u32,
@@ -737,6 +738,97 @@ is_rootfs_image_path :: proc(s: string) -> bool {
 	return strings.has_suffix(s, ".img") ||
 		strings.has_suffix(s, ".ext2") ||
 		strings.has_suffix(s, ".ext4")
+}
+
+Parsed_User_Spec :: struct {
+	raw:       string,
+	user:      string,
+	group:     string,
+	uid:       u32,
+	gid:       u32,
+	has_uid:   bool,
+	has_gid:   bool,
+	has_user:  bool,
+	has_group: bool,
+}
+
+@(private)
+is_all_ascii_digits :: proc(s: string) -> bool {
+	if len(s) == 0 {
+		return false
+	}
+	for i := 0; i < len(s); i += 1 {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+@(private)
+is_valid_user_or_group_name :: proc(tok: string) -> bool {
+	if len(tok) == 0 || len(tok) > 128 {
+		return false
+	}
+	if tok[0] == '-' {
+		return false
+	}
+	for i := 0; i < len(tok); i += 1 {
+		ch := tok[i]
+		if ch <= 0x20 || ch >= 0x7f || ch == ':' || ch == '/' {
+			return false
+		}
+	}
+	return true
+}
+
+// Parses Docker-compatible user specification: <name|uid>[:<group|gid>].
+parse_user_spec_full :: proc(s: string) -> (spec: Parsed_User_Spec, ok: bool) {
+	if len(s) == 0 {
+		return {}, false
+	}
+	colon := strings.index_byte(s, ':')
+	user_tok := s
+	group_tok := ""
+	has_group := false
+	if colon >= 0 {
+		user_tok = s[:colon]
+		group_tok = s[colon + 1:]
+		has_group = true
+		if len(user_tok) == 0 || len(group_tok) == 0 || strings.index_byte(group_tok, ':') >= 0 {
+			return {}, false
+		}
+	}
+
+	spec.raw = s
+	spec.user = user_tok
+	spec.has_user = true
+	if is_all_ascii_digits(user_tok) {
+		u, uok := strconv.parse_u64(user_tok)
+		if !uok || u > u64(max(u32)) {
+			return {}, false
+		}
+		spec.uid = u32(u)
+		spec.has_uid = true
+	} else if !is_valid_user_or_group_name(user_tok) {
+		return {}, false
+	}
+
+	if has_group {
+		spec.group = group_tok
+		spec.has_group = true
+		if is_all_ascii_digits(group_tok) {
+			g, gok := strconv.parse_u64(group_tok)
+			if !gok || g > u64(max(u32)) {
+				return {}, false
+			}
+			spec.gid = u32(g)
+			spec.has_gid = true
+		} else if !is_valid_user_or_group_name(group_tok) {
+			return {}, false
+		}
+	}
+	return spec, true
 }
 
 parse_user_spec :: proc(s: string) -> (uid: u32, has_uid: bool, gid: u32, has_gid: bool, ok: bool) {
@@ -1152,22 +1244,23 @@ parse_run_args_with_context_impl :: proc(
 			if !has_eq {
 				if i + 1 >= len(args) {
 					destroy_run_cli_options(&opts, allocator)
-					opts.err_msg = "--user requires uid or uid:gid"
+					opts.err_msg = "--user requires <user|uid>[:<group|gid>]"
 					return opts, false
 				}
 				i += 1
 				val = args[i]
 			}
-			uid, has_uid, gid, has_gid, uok := parse_user_spec(val)
+			uspec, uok := parse_user_spec_full(val)
 			if !uok {
 				destroy_run_cli_options(&opts, allocator)
-				opts.err_msg = "invalid --user value (expected numeric uid or uid:gid)"
+				opts.err_msg = "invalid --user value (expected <user|uid>[:<group|gid>])"
 				return opts, false
 			}
-			opts.uid = uid
-			opts.has_uid = has_uid
-			opts.gid = gid
-			opts.has_gid = has_gid
+			opts.user_spec = val
+			opts.uid = uspec.uid
+			opts.has_uid = uspec.has_uid
+			opts.gid = uspec.gid
+			opts.has_gid = uspec.has_gid
 		case "--platform":
 			val := inline_val
 			if !has_eq {
@@ -1608,6 +1701,7 @@ cmd_run_internal :: proc(args: []string, detached_ctx: Detached_Run_Ctx) -> int 
 	cfg_hostname := opts.hostname
 	cfg_entrypoint := opts.entrypoint
 	cfg_has_entrypoint := opts.has_entrypoint
+	cfg_user_spec := opts.user_spec
 	cfg_uid := opts.uid
 	cfg_has_uid := opts.has_uid
 	cfg_gid := opts.gid
@@ -1638,6 +1732,7 @@ cmd_run_internal :: proc(args: []string, detached_ctx: Detached_Run_Ctx) -> int 
 			cfg_hostname = oci_target.resolved_exec.hostname
 			cfg_entrypoint = ""
 			cfg_has_entrypoint = false
+			cfg_user_spec = oci_target.user_spec
 			cfg_uid = oci_target.uid
 			cfg_has_uid = oci_target.has_uid
 			cfg_gid = oci_target.gid
@@ -1845,6 +1940,7 @@ cmd_run_internal :: proc(args: []string, detached_ctx: Detached_Run_Ctx) -> int 
 		hostname       = cfg_hostname,
 		entrypoint     = cfg_entrypoint,
 		has_entrypoint = cfg_has_entrypoint,
+		user_spec      = cfg_user_spec,
 		uid            = cfg_uid,
 		has_uid        = cfg_has_uid,
 		gid            = cfg_gid,

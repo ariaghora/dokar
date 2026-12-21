@@ -22,6 +22,7 @@ EXEC_FLAG_STDIN_OPEN :: u8(1 << 1)
 EXEC_FLAG_HAS_UID    :: u8(1 << 2)
 EXEC_FLAG_HAS_GID    :: u8(1 << 3)
 EXEC_FLAG_DETACH     :: u8(1 << 4)
+EXEC_FLAG_HAS_USER_SPEC :: u8(1 << 5)
 
 Exec_Rx_Parser :: struct {
 	hdr:         [EXEC_HEADER_SIZE]u8,
@@ -160,6 +161,7 @@ exec_handle_start :: proc "contextless" (
 	has_uid := (flags & EXEC_FLAG_HAS_UID) != 0
 	has_gid := (flags & EXEC_FLAG_HAS_GID) != 0
 	detach := (flags & EXEC_FLAG_DETACH) != 0
+	has_user_spec := (flags & EXEC_FLAG_HAS_USER_SPEC) != 0
 
 	if pos + 2 > len(pl) {
 		exec_send_exit(exec_fd, 125)
@@ -245,6 +247,40 @@ exec_handle_start :: proc "contextless" (
 		envs[i] = cstring(&g_exec_str_arena[arena_pos])
 		arena_pos += elen + 1
 		pos += elen
+	}
+
+	user_spec: cstring = nil
+	if has_user_spec {
+		if pos + 2 > len(pl) {
+			exec_send_exit(exec_fd, 125)
+			return
+		}
+		ulen := int(exec_get_u16le(pl[pos:]))
+		pos += 2
+		if pos + ulen > len(pl) || arena_pos + ulen + 1 > len(g_exec_str_arena) {
+			exec_send_exit(exec_fd, 125)
+			return
+		}
+		copy_bytes(g_exec_str_arena[arena_pos:], pl[pos : pos + ulen])
+		g_exec_str_arena[arena_pos + ulen] = 0
+		user_spec = cstring(&g_exec_str_arena[arena_pos])
+		arena_pos += ulen + 1
+		pos += ulen
+	}
+
+	exec_user: Resolved_User
+	if user_spec != nil && cstr_len(user_spec) > 0 {
+		uerr_buf: [256]u8
+		uerr_len, uok := resolve_user_spec(cstr_bytes(user_spec), &exec_user, uerr_buf[:])
+		if !uok {
+			exec_send_error(exec_fd, string(uerr_buf[:uerr_len]))
+			exec_send_exit(exec_fd, 125)
+			return
+		}
+		has_uid = exec_user.has_uid
+		uid = exec_user.uid
+		has_gid = exec_user.has_gid
+		gid = exec_user.gid
 	}
 
 	pty_master: i32 = -1
@@ -366,6 +402,15 @@ exec_handle_start :: proc "contextless" (
 			_ = sys_close(p_in[0]); _ = sys_close(p_in[1])
 			_ = sys_close(p_out[0]); _ = sys_close(p_out[1])
 			_ = sys_close(p_err[0]); _ = sys_close(p_err[1])
+		}
+
+		if exec_user.has_home {
+			hkey := "HOME"
+			env_set_kv(&g_env, ([^]u8)(raw_data(hkey))[:len(hkey)], exec_user.home_buf[:exec_user.home_len])
+		}
+		if exec_user.has_uname {
+			ukey := "USER"
+			env_set_kv(&g_env, ([^]u8)(raw_data(ukey))[:len(ukey)], exec_user.uname_buf[:exec_user.uname_len])
 		}
 
 		for i := 0; i < envc; i += 1 {

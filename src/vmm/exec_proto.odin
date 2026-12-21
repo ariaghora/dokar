@@ -14,6 +14,7 @@ EXEC_FLAG_STDIN_OPEN :: u8(1 << 1)
 EXEC_FLAG_HAS_UID    :: u8(1 << 2)
 EXEC_FLAG_HAS_GID    :: u8(1 << 3)
 EXEC_FLAG_DETACH     :: u8(1 << 4)
+EXEC_FLAG_HAS_USER_SPEC :: u8(1 << 5)
 
 Exec_Msg_Type :: enum u8 {
 	None      = 0,
@@ -38,6 +39,7 @@ Exec_Start_Request :: struct {
 	cols:       u16,
 	uid:        u32,
 	gid:        u32,
+	user_spec:  string,
 	workdir:    string,
 	argv:       []string,
 	envs:       []string,
@@ -66,6 +68,7 @@ Exec_Frame_Parser :: struct {
 }
 
 exec_start_request_destroy :: proc(req: ^Exec_Start_Request, allocator := context.allocator) {
+	delete(req.user_spec, allocator)
 	delete(req.workdir, allocator)
 	for a in req.argv do delete(a, allocator)
 	delete(req.argv, allocator)
@@ -143,7 +146,7 @@ exec_encode_frame :: proc(buf: ^[dynamic]u8, msg_type: Exec_Msg_Type, payload: [
 }
 
 exec_encode_start_payload :: proc(buf: ^[dynamic]u8, req: Exec_Start_Request) -> bool {
-	if len(req.argv) == 0 || len(req.argv) > 256 || len(req.envs) > 256 || len(req.workdir) > 0xFFFF {
+	if len(req.argv) == 0 || len(req.argv) > 256 || len(req.envs) > 256 || len(req.workdir) > 0xFFFF || len(req.user_spec) > 0xFFFF {
 		return false
 	}
 	start_len := len(buf)
@@ -153,6 +156,7 @@ exec_encode_start_payload :: proc(buf: ^[dynamic]u8, req: Exec_Start_Request) ->
 	if req.has_uid    do flags |= EXEC_FLAG_HAS_UID
 	if req.has_gid    do flags |= EXEC_FLAG_HAS_GID
 	if req.detach     do flags |= EXEC_FLAG_DETACH
+	if len(req.user_spec) > 0 do flags |= EXEC_FLAG_HAS_USER_SPEC
 
 	append(buf, flags, 0)
 	exec_append_u16le(buf, req.rows)
@@ -187,6 +191,10 @@ exec_encode_start_payload :: proc(buf: ^[dynamic]u8, req: Exec_Start_Request) ->
 		if len(e) > 0 {
 			append(buf, ..transmute([]u8)e)
 		}
+	}
+	if len(req.user_spec) > 0 {
+		exec_append_u16le(buf, u16(len(req.user_spec)))
+		append(buf, ..transmute([]u8)req.user_spec)
 	}
 
 	if len(buf) - start_len > EXEC_MAX_PAYLOAD {
@@ -260,6 +268,22 @@ exec_decode_start_payload :: proc(payload: []u8, allocator := context.allocator)
 		parsed_envs += 1
 	}
 
+	user_spec := ""
+	if (flags & EXEC_FLAG_HAS_USER_SPEC) != 0 {
+		ulen, ok_ul := exec_read_u16le(payload, &pos)
+		if !ok_ul || pos + int(ulen) > len(payload) {
+			for e in envs do delete(e, allocator)
+			delete(envs, allocator)
+			for a in argv do delete(a, allocator)
+			delete(argv, allocator)
+			return {}, false
+		}
+		if ulen > 0 {
+			user_spec = strings.clone(string(payload[pos : pos + int(ulen)]), allocator)
+		}
+		pos += int(ulen)
+	}
+
 	req = Exec_Start_Request{
 		use_tty    = (flags & EXEC_FLAG_TTY) != 0,
 		stdin_open = (flags & EXEC_FLAG_STDIN_OPEN) != 0,
@@ -270,6 +294,7 @@ exec_decode_start_payload :: proc(payload: []u8, allocator := context.allocator)
 		cols       = cols,
 		uid        = uid,
 		gid        = gid,
+		user_spec  = user_spec,
 		workdir    = strings.clone(wd_raw, allocator) if len(wd_raw) > 0 else "",
 		argv       = argv,
 		envs       = envs,

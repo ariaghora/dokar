@@ -487,12 +487,37 @@ run_container :: proc "contextless" () -> ! {
 		}
 	}
 
+	resolved_user: Resolved_User
+	if g_cfg.user_spec != nil && cstr_len(g_cfg.user_spec) > 0 {
+		uerr_buf: [256]u8
+		uerr_len, uok := resolve_user_spec(cstr_bytes(g_cfg.user_spec), &resolved_user, uerr_buf[:])
+		if !uok {
+			if app_fd >= 0 {
+				log_err_bytes_fd(app_fd, uerr_buf[:uerr_len])
+				tcdrain(app_fd)
+			}
+			report_exit_and_poweroff(ctrl_fd, 125)
+		}
+		g_cfg.uid = resolved_user.uid
+		g_cfg.has_uid = resolved_user.has_uid
+		g_cfg.gid = resolved_user.gid
+		g_cfg.has_gid = resolved_user.has_gid
+	}
+
 	env_reset(&g_env)
 	is_root := !g_cfg.has_uid || g_cfg.uid == 0
 	env_set_str(&g_env, "PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
 	env_set_str(&g_env, "TERM", "xterm-256color")
-	env_set_str(&g_env, "HOME", is_root ? "/root" : "/")
-	if is_root {
+	if resolved_user.has_home {
+		hkey := "HOME"
+		env_set_kv(&g_env, ([^]u8)(raw_data(hkey))[:len(hkey)], resolved_user.home_buf[:resolved_user.home_len])
+	} else {
+		env_set_str(&g_env, "HOME", is_root ? "/root" : "/")
+	}
+	if resolved_user.has_uname {
+		ukey := "USER"
+		env_set_kv(&g_env, ([^]u8)(raw_data(ukey))[:len(ukey)], resolved_user.uname_buf[:resolved_user.uname_len])
+	} else if is_root {
 		env_set_str(&g_env, "USER", "root")
 	} else {
 		env_unset(&g_env, "USER")
