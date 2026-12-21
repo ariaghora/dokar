@@ -4,6 +4,7 @@ import "core:encoding/json"
 import "core:fmt"
 import "core:mem"
 import "core:os"
+import "core:slice"
 import "core:strings"
 
 MEDIA_TYPE_OCI_INDEX            :: "application/vnd.oci.image.index.v1+json"
@@ -12,6 +13,7 @@ MEDIA_TYPE_OCI_MANIFEST         :: "application/vnd.oci.image.manifest.v1+json"
 MEDIA_TYPE_DOCKER_MANIFEST_V2   :: "application/vnd.docker.distribution.manifest.v2+json"
 MEDIA_TYPE_OCI_CONFIG           :: "application/vnd.oci.image.config.v1+json"
 MEDIA_TYPE_DOCKER_CONFIG        :: "application/vnd.docker.container.image.v1+json"
+MEDIA_TYPE_OCI_LAYER_GZIP       :: "application/vnd.oci.image.layer.v1.tar+gzip"
 
 ACCEPT_MANIFEST_HEADER :: MEDIA_TYPE_OCI_INDEX + ", " +
 	MEDIA_TYPE_DOCKER_MANIFEST_LIST + ", " +
@@ -46,15 +48,29 @@ Image_Manifest :: struct {
 	layers:         []Descriptor,
 }
 
+Config_KV :: struct {
+	key:   string,
+	value: string,
+}
+
+History_Entry :: struct {
+	created:     string,
+	created_by:  string,
+	empty_layer: bool,
+}
+
 Image_Config :: struct {
-	architecture: string,
-	os:           string,
-	entrypoint:   []string,
-	cmd:          []string,
-	env:          []string,
-	working_dir:  string,
-	user:         string,
-	diff_ids:     []string,
+	architecture:  string,
+	os:            string,
+	entrypoint:    []string,
+	cmd:           []string,
+	env:           []string,
+	working_dir:   string,
+	user:          string,
+	exposed_ports: []string,
+	labels:        []Config_KV,
+	volumes:       []string,
+	diff_ids:      []string,
 }
 
 // =============================================================================
@@ -534,11 +550,14 @@ parse_manifest_or_index :: proc(
 
 @(private)
 JSON_Container_Config :: struct {
-	entrypoint:  []string `json:"Entrypoint"`,
-	cmd:         []string `json:"Cmd"`,
-	env:         []string `json:"Env"`,
-	working_dir: string   `json:"WorkingDir"`,
-	user:        string   `json:"User"`,
+	entrypoint:    []string              `json:"Entrypoint"`,
+	cmd:           []string              `json:"Cmd"`,
+	env:           []string              `json:"Env"`,
+	working_dir:   string                `json:"WorkingDir"`,
+	user:          string                `json:"User"`,
+	exposed_ports: map[string]json.Value `json:"ExposedPorts"`,
+	labels:        map[string]string     `json:"Labels"`,
+	volumes:       map[string]json.Value `json:"Volumes"`,
 }
 
 @(private)
@@ -578,15 +597,54 @@ parse_image_config :: proc(data: []u8, allocator := context.allocator) -> (cfg: 
 		return {}, .Invalid_JSON
 	}
 
+	exposed_ports: []string
+	if len(raw.config.exposed_ports) > 0 {
+		keys := make([dynamic]string, 0, len(raw.config.exposed_ports), a)
+		for k in raw.config.exposed_ports {
+			append(&keys, k)
+		}
+		slice.sort(keys[:])
+		exposed_ports = clone_string_slice(keys[:], allocator)
+	}
+
+	volumes: []string
+	if len(raw.config.volumes) > 0 {
+		keys := make([dynamic]string, 0, len(raw.config.volumes), a)
+		for k in raw.config.volumes {
+			append(&keys, k)
+		}
+		slice.sort(keys[:])
+		volumes = clone_string_slice(keys[:], allocator)
+	}
+
+	labels: []Config_KV
+	if len(raw.config.labels) > 0 {
+		keys := make([dynamic]string, 0, len(raw.config.labels), a)
+		for k in raw.config.labels {
+			append(&keys, k)
+		}
+		slice.sort(keys[:])
+		labels = make([]Config_KV, len(keys), allocator)
+		for k, i in keys {
+			labels[i] = Config_KV{
+				key   = strings.clone(k, allocator),
+				value = strings.clone(raw.config.labels[k], allocator),
+			}
+		}
+	}
+
 	return Image_Config{
-		architecture = strings.clone(raw.architecture, allocator),
-		os           = strings.clone(raw.os, allocator),
-		entrypoint   = clone_string_slice(raw.config.entrypoint, allocator),
-		cmd          = clone_string_slice(raw.config.cmd, allocator),
-		env          = clone_string_slice(raw.config.env, allocator),
-		working_dir  = strings.clone(raw.config.working_dir, allocator),
-		user         = strings.clone(raw.config.user, allocator),
-		diff_ids     = clone_string_slice(raw.rootfs.diff_ids, allocator),
+		architecture  = strings.clone(raw.architecture, allocator),
+		os            = strings.clone(raw.os, allocator),
+		entrypoint    = clone_string_slice(raw.config.entrypoint, allocator),
+		cmd           = clone_string_slice(raw.config.cmd, allocator),
+		env           = clone_string_slice(raw.config.env, allocator),
+		working_dir   = strings.clone(raw.config.working_dir, allocator),
+		user          = strings.clone(raw.config.user, allocator),
+		exposed_ports = exposed_ports,
+		labels        = labels,
+		volumes       = volumes,
+		diff_ids      = clone_string_slice(raw.rootfs.diff_ids, allocator),
 	}, .None
 }
 
@@ -601,7 +659,198 @@ image_config_destroy :: proc(cfg: ^Image_Config, allocator := context.allocator)
 	delete(cfg.env, allocator)
 	delete(cfg.working_dir, allocator)
 	delete(cfg.user, allocator)
+	for s in cfg.exposed_ports do delete(s, allocator)
+	delete(cfg.exposed_ports, allocator)
+	for kv in cfg.labels {
+		delete(kv.key, allocator)
+		delete(kv.value, allocator)
+	}
+	delete(cfg.labels, allocator)
+	for s in cfg.volumes do delete(s, allocator)
+	delete(cfg.volumes, allocator)
 	for s in cfg.diff_ids do delete(s, allocator)
 	delete(cfg.diff_ids, allocator)
 	cfg^ = {}
+}
+
+@(private = "file")
+write_json_string :: proc(sb: ^strings.Builder, s: string) {
+	strings.write_byte(sb, '"')
+	for i := 0; i < len(s); i += 1 {
+		c := s[i]
+		switch c {
+		case '"':  strings.write_string(sb, `\"`)
+		case '\\': strings.write_string(sb, `\\`)
+		case '\b': strings.write_string(sb, `\b`)
+		case '\f': strings.write_string(sb, `\f`)
+		case '\n': strings.write_string(sb, `\n`)
+		case '\r': strings.write_string(sb, `\r`)
+		case '\t': strings.write_string(sb, `\t`)
+		case:
+			if c < 0x20 {
+				fmt.sbprintf(sb, "\\u%04x", c)
+			} else {
+				strings.write_byte(sb, c)
+			}
+		}
+	}
+	strings.write_byte(sb, '"')
+}
+
+@(private = "file")
+write_json_str_array :: proc(sb: ^strings.Builder, items: []string) {
+	strings.write_byte(sb, '[')
+	for item, i in items {
+		if i > 0 {
+			strings.write_byte(sb, ',')
+		}
+		write_json_string(sb, item)
+	}
+	strings.write_byte(sb, ']')
+}
+
+// Serializes an Image_Config to deterministic OCI v1 Image Config JSON bytes.
+marshal_image_config_json :: proc(
+	cfg: Image_Config,
+	created_rfc3339: string,
+	history: []History_Entry = nil,
+	allocator := context.allocator,
+) -> []u8 {
+	sb := strings.builder_make(allocator)
+	arch := cfg.architecture if len(cfg.architecture) > 0 else "arm64"
+	os_name := cfg.os if len(cfg.os) > 0 else "linux"
+
+	strings.write_string(&sb, `{"architecture":`)
+	write_json_string(&sb, arch)
+	strings.write_string(&sb, `,"os":`)
+	write_json_string(&sb, os_name)
+	if len(created_rfc3339) > 0 {
+		strings.write_string(&sb, `,"created":`)
+		write_json_string(&sb, created_rfc3339)
+	}
+
+	strings.write_string(&sb, `,"config":{`)
+	need_comma := false
+	if len(cfg.user) > 0 {
+		strings.write_string(&sb, `"User":`)
+		write_json_string(&sb, cfg.user)
+		need_comma = true
+	}
+	if len(cfg.exposed_ports) > 0 {
+		if need_comma do strings.write_byte(&sb, ',')
+		strings.write_string(&sb, `"ExposedPorts":{`)
+		for p, i in cfg.exposed_ports {
+			if i > 0 do strings.write_byte(&sb, ',')
+			write_json_string(&sb, p)
+			strings.write_string(&sb, `:{}`)
+		}
+		strings.write_byte(&sb, '}')
+		need_comma = true
+	}
+	if len(cfg.env) > 0 {
+		if need_comma do strings.write_byte(&sb, ',')
+		strings.write_string(&sb, `"Env":`)
+		write_json_str_array(&sb, cfg.env)
+		need_comma = true
+	}
+	if len(cfg.entrypoint) > 0 {
+		if need_comma do strings.write_byte(&sb, ',')
+		strings.write_string(&sb, `"Entrypoint":`)
+		write_json_str_array(&sb, cfg.entrypoint)
+		need_comma = true
+	}
+	if len(cfg.cmd) > 0 {
+		if need_comma do strings.write_byte(&sb, ',')
+		strings.write_string(&sb, `"Cmd":`)
+		write_json_str_array(&sb, cfg.cmd)
+		need_comma = true
+	}
+	if len(cfg.volumes) > 0 {
+		if need_comma do strings.write_byte(&sb, ',')
+		strings.write_string(&sb, `"Volumes":{`)
+		for v, i in cfg.volumes {
+			if i > 0 do strings.write_byte(&sb, ',')
+			write_json_string(&sb, v)
+			strings.write_string(&sb, `:{}`)
+		}
+		strings.write_byte(&sb, '}')
+		need_comma = true
+	}
+	if len(cfg.working_dir) > 0 {
+		if need_comma do strings.write_byte(&sb, ',')
+		strings.write_string(&sb, `"WorkingDir":`)
+		write_json_string(&sb, cfg.working_dir)
+		need_comma = true
+	}
+	if len(cfg.labels) > 0 {
+		if need_comma do strings.write_byte(&sb, ',')
+		strings.write_string(&sb, `"Labels":{`)
+		for kv, i in cfg.labels {
+			if i > 0 do strings.write_byte(&sb, ',')
+			write_json_string(&sb, kv.key)
+			strings.write_byte(&sb, ':')
+			write_json_string(&sb, kv.value)
+		}
+		strings.write_byte(&sb, '}')
+	}
+	strings.write_string(&sb, `},"rootfs":{"type":"layers","diff_ids":`)
+	write_json_str_array(&sb, cfg.diff_ids)
+	strings.write_byte(&sb, '}')
+
+	if len(history) > 0 {
+		strings.write_string(&sb, `,"history":[`)
+		for h, i in history {
+			if i > 0 do strings.write_byte(&sb, ',')
+			strings.write_byte(&sb, '{')
+			hc := false
+			if len(h.created) > 0 {
+				strings.write_string(&sb, `"created":`)
+				write_json_string(&sb, h.created)
+				hc = true
+			}
+			if len(h.created_by) > 0 {
+				if hc do strings.write_byte(&sb, ',')
+				strings.write_string(&sb, `"created_by":`)
+				write_json_string(&sb, h.created_by)
+				hc = true
+			}
+			if h.empty_layer {
+				if hc do strings.write_byte(&sb, ',')
+				strings.write_string(&sb, `"empty_layer":true`)
+			}
+			strings.write_byte(&sb, '}')
+		}
+		strings.write_byte(&sb, ']')
+	}
+
+	strings.write_byte(&sb, '}')
+	return transmute([]u8)strings.to_string(sb)
+}
+
+// Serializes an OCI v1 Image Manifest JSON document.
+marshal_image_manifest_json :: proc(
+	config_digest: string,
+	config_size: i64,
+	layers: []Descriptor,
+	allocator := context.allocator,
+) -> []u8 {
+	sb := strings.builder_make(allocator)
+	strings.write_string(&sb, `{"schemaVersion":2,"mediaType":`)
+	write_json_string(&sb, MEDIA_TYPE_OCI_MANIFEST)
+	strings.write_string(&sb, `,"config":{"mediaType":`)
+	write_json_string(&sb, MEDIA_TYPE_OCI_CONFIG)
+	strings.write_string(&sb, `,"digest":`)
+	write_json_string(&sb, config_digest)
+	fmt.sbprintf(&sb, `,"size":%d},"layers":[`, config_size)
+	for l, i in layers {
+		if i > 0 do strings.write_byte(&sb, ',')
+		mt := l.media_type if len(l.media_type) > 0 else MEDIA_TYPE_OCI_LAYER_GZIP
+		strings.write_string(&sb, `{"mediaType":`)
+		write_json_string(&sb, mt)
+		strings.write_string(&sb, `,"digest":`)
+		write_json_string(&sb, l.digest)
+		fmt.sbprintf(&sb, `,"size":%d}`, l.size)
+	}
+	strings.write_string(&sb, `]}`)
+	return transmute([]u8)strings.to_string(sb)
 }

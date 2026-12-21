@@ -474,6 +474,354 @@ store_blob_path :: proc(store: ^Store, digest: string, allocator := context.allo
 	return fmt.aprintf("%s/%s", store.blobs_dir, hex_str, allocator = allocator), true
 }
 
+// Checks whether a sha256 blob exists in the store and returns its byte size.
+store_blob_size :: proc(store: ^Store, digest: string) -> (size: i64, ok: bool) {
+	if store == nil {
+		return 0, false
+	}
+	arena: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&arena)
+	defer mem.dynamic_arena_destroy(&arena)
+	a := mem.dynamic_arena_allocator(&arena)
+
+	bpath, pok := store_blob_path(store, digest, a)
+	if !pok || !os.is_file(bpath) {
+		return 0, false
+	}
+	fi, serr := os.stat(bpath, a)
+	if serr != nil {
+		return 0, false
+	}
+	sz := fi.size
+	os.file_info_delete(fi, a)
+	return sz, true
+}
+
+// Content-addressed atomic blob write into blobs/sha256/<hex>.
+// Deduplicates when an identical blob already exists on disk.
+store_put_blob :: proc(
+	store: ^Store,
+	data: []u8,
+	allocator := context.allocator,
+) -> (digest: string, size: i64, err: OCI_Error) {
+	if store == nil {
+		return "", 0, .Store_IO_Failed
+	}
+	arena: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&arena)
+	defer mem.dynamic_arena_destroy(&arena)
+	a := mem.dynamic_arena_allocator(&arena)
+
+	dig := compute_sha256_digest(data, allocator)
+	defer if err != .None {
+		delete(dig, allocator)
+	}
+	bpath, pok := store_blob_path(store, dig, a)
+	if !pok {
+		return "", 0, .Store_IO_Failed
+	}
+	if os.is_file(bpath) {
+		if fi, serr := os.stat(bpath, a); serr == nil {
+			existing_sz := fi.size
+			os.file_info_delete(fi, a)
+			if existing_sz == i64(len(data)) {
+				return dig, existing_sz, .None
+			}
+		}
+	}
+
+	tmp := next_tmp_path(store, "blob", a)
+	defer _ = os.remove(tmp)
+	if werr := os.write_entire_file(tmp, data); werr != nil {
+		return "", 0, .Store_IO_Failed
+	}
+	if rerr := os.rename(tmp, bpath); rerr != nil {
+		return "", 0, .Store_IO_Failed
+	}
+	return dig, i64(len(data)), .None
+}
+
+@(private = "file")
+format_unix_rfc3339 :: proc(unix_sec: i64, allocator: mem.Allocator) -> string {
+	t := time.unix(unix_sec, 0)
+	y, mon, d := time.date(t)
+	h, m, s := time.clock(t)
+	return fmt.aprintf("%04d-%02d-%02dT%02d:%02d:%02dZ", y, int(mon), d, h, m, s, allocator = allocator)
+}
+
+// Commits a locally built OCI image (config JSON, manifest JSON, and index entries for all tags)
+// into the store. Layer blobs must already be stored via `store_put_blob`.
+// When `refs` is empty, records an untagged `<none>:<none>` entry indexed by manifest_digest.
+store_commit_local_image :: proc(
+	store: ^Store,
+	refs: []string,
+	cfg: Image_Config,
+	layer_digests: []string,
+	layer_sizes: []i64,
+	history: []History_Entry = nil,
+	created_at: i64 = 0,
+	allocator := context.allocator,
+) -> (manifest_digest: string, config_digest: string, err: OCI_Error) {
+	if store == nil || len(layer_digests) != len(layer_sizes) {
+		return "", "", .Store_IO_Failed
+	}
+
+	arena: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&arena)
+	defer mem.dynamic_arena_destroy(&arena)
+	a := mem.dynamic_arena_allocator(&arena)
+
+	// Validate all target refs upfront before mutating store index.
+	parsed_refs := make([]Image_Ref, len(refs), a)
+	for r, i in refs {
+		pr, rerr := parse_image_ref(r, a)
+		if rerr != .None || len(pr.digest) > 0 {
+			return "", "", .Invalid_Reference
+		}
+		parsed_refs[i] = pr
+	}
+
+	// Verify all referenced layer blobs exist.
+	descs := make([]Descriptor, len(layer_digests), a)
+	layers_total: u64 = 0
+	for d, i in layer_digests {
+		sz, ok := store_blob_size(store, d)
+		if !ok {
+			return "", "", .Missing_Blob
+		}
+		eff_sz := layer_sizes[i] if layer_sizes[i] > 0 else sz
+		descs[i] = Descriptor{
+			media_type = MEDIA_TYPE_OCI_LAYER_GZIP,
+			digest     = d,
+			size       = eff_sz,
+		}
+		if eff_sz > 0 {
+			layers_total += u64(eff_sz)
+		}
+	}
+
+	ts := created_at if created_at > 0 else time.to_unix_seconds(time.now())
+	created_str := format_unix_rfc3339(ts, a)
+
+	cfg_bytes := marshal_image_config_json(cfg, created_str, history, a)
+	cfg_dig, cfg_sz, cfg_err := store_put_blob(store, cfg_bytes, allocator)
+	if cfg_err != .None {
+		return "", "", cfg_err
+	}
+	defer if err != .None {
+		delete(cfg_dig, allocator)
+	}
+
+	manifest_bytes := marshal_image_manifest_json(cfg_dig, cfg_sz, descs, a)
+	man_dig, man_sz, man_err := store_put_blob(store, manifest_bytes, allocator)
+	if man_err != .None {
+		return "", "", man_err
+	}
+	defer if err != .None {
+		delete(man_dig, allocator)
+	}
+
+	total_size := layers_total + u64(max(cfg_sz, 0)) + u64(max(man_sz, 0))
+
+	if len(parsed_refs) == 0 {
+		untagged := Image_Ref{
+			registry   = "",
+			repository = "<none>",
+			tag        = "<none>",
+			canonical  = man_dig,
+		}
+		index_upsert(store, untagged, man_dig, cfg_dig, layer_digests, total_size, ts)
+	} else {
+		for pr in parsed_refs {
+			index_upsert(store, pr, man_dig, cfg_dig, layer_digests, total_size, ts)
+		}
+	}
+
+	if serr := index_save(store); serr != .None {
+		return "", "", serr
+	}
+	return man_dig, cfg_dig, .None
+}
+
+// Resolves a store index entry by canonical image ref, exact manifest/config digest,
+// or unambiguous hex digest prefix (>= 3 chars).
+@(private)
+find_index_by_ref_or_id :: proc(store: ^Store, query: string) -> (idx: int, err: OCI_Error) {
+	if store == nil || len(query) == 0 {
+		return -1, .Invalid_Reference
+	}
+	arena: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&arena)
+	defer mem.dynamic_arena_destroy(&arena)
+	a := mem.dynamic_arena_allocator(&arena)
+
+	// 1. Direct exact canonical ref lookup (including untagged manifest_digest canonical refs).
+	if exact := index_find(&store.index, query); exact >= 0 {
+		return exact, .None
+	}
+
+	// 2. Parsed OCI image reference lookup.
+	if ref, ref_err := parse_image_ref(query, a); ref_err == .None {
+		if found := index_find(&store.index, ref.canonical); found >= 0 {
+			return found, .None
+		}
+	}
+
+	// 3. Match by full manifest/config digest or hex prefix (>= 3 chars).
+	q_hex := query
+	if _, h, ok := split_digest(query); ok {
+		q_hex = h
+	}
+	matched_idx := -1
+	matched_manifest := ""
+	distinct_count := 0
+	for i := 0; i < len(store.index.entries); i += 1 {
+		e := store.index.entries[i]
+		hit := false
+		if e.manifest_digest == query || e.config_digest == query {
+			hit = true
+		} else if len(q_hex) >= 3 {
+			if _, mh, ok := split_digest(e.manifest_digest); ok && strings.has_prefix(mh, q_hex) {
+				hit = true
+			} else if _, ch, ok := split_digest(e.config_digest); ok && strings.has_prefix(ch, q_hex) {
+				hit = true
+			}
+		}
+		if hit {
+			if distinct_count == 0 {
+				matched_idx = i
+				matched_manifest = e.manifest_digest
+				distinct_count = 1
+			} else if e.manifest_digest != matched_manifest {
+				distinct_count += 1
+			}
+		}
+	}
+	if distinct_count == 1 {
+		return matched_idx, .None
+	}
+	if distinct_count > 1 {
+		return -1, .Invalid_Reference
+	}
+	return -1, .Image_Not_Cached
+}
+
+// Tags an existing local OCI image (by ref or ID prefix) under a new repository[:tag] reference
+// without duplicating any blobs.
+tag_image :: proc(store: ^Store, source_ref: string, target_ref: string) -> OCI_Error {
+	if store == nil {
+		return .Store_IO_Failed
+	}
+	arena: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&arena)
+	defer mem.dynamic_arena_destroy(&arena)
+	a := mem.dynamic_arena_allocator(&arena)
+
+	dst_ref, dst_err := parse_image_ref(target_ref, a)
+	if dst_err != .None || len(dst_ref.digest) > 0 {
+		return .Invalid_Reference
+	}
+
+	src_idx, serr := find_index_by_ref_or_id(store, source_ref)
+	if serr != .None {
+		return serr
+	}
+
+	src_entry := store.index.entries[src_idx]
+	manifest_dig := strings.clone(src_entry.manifest_digest, a)
+	config_dig := strings.clone(src_entry.config_digest, a)
+	total_sz := src_entry.total_size
+	pulled_at := src_entry.pulled_at
+
+	lstart := int(src_entry.layer_start)
+	lcount := int(src_entry.layer_count)
+	layers_copy := make([]string, lcount, a)
+	for i in 0 ..< lcount {
+		layers_copy[i] = strings.clone(store.index.layer_digests[lstart + i], a)
+	}
+
+	index_upsert(store, dst_ref, manifest_dig, config_dig, layers_copy, total_sz, pulled_at)
+	return index_save(store)
+}
+
+// Looks up a locally cached image by image ref OR by digest/ID prefix (including untagged images).
+lookup_image_by_ref_or_id :: proc(
+	store: ^Store,
+	query: string,
+	allocator := context.allocator,
+) -> (img: Pulled_Image, err: OCI_Error) {
+	idx, ferr := find_index_by_ref_or_id(store, query)
+	if ferr != .None {
+		return {}, ferr
+	}
+	entry := store.index.entries[idx]
+
+	arena: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&arena)
+	defer mem.dynamic_arena_destroy(&arena)
+	a := mem.dynamic_arena_allocator(&arena)
+
+	cfg_path, cfg_pok := store_blob_path(store, entry.config_digest, a)
+	if !cfg_pok || !os.is_file(cfg_path) {
+		return {}, .Missing_Blob
+	}
+	cfg_bytes, rerr := os.read_entire_file(cfg_path, a)
+	if rerr != nil {
+		return {}, .Store_IO_Failed
+	}
+	img_cfg, perr := parse_image_config(cfg_bytes, allocator)
+	if perr != .None {
+		return {}, perr
+	}
+	defer if err != .None {
+		image_config_destroy(&img_cfg, allocator)
+	}
+
+	n_layers := int(entry.layer_count)
+	lstart := int(entry.layer_start)
+	layer_paths := make([]string, n_layers, allocator)
+	layer_digests := make([]string, n_layers, allocator)
+	defer if err != .None {
+		for p in layer_paths do delete(p, allocator)
+		delete(layer_paths, allocator)
+		for d in layer_digests do delete(d, allocator)
+		delete(layer_digests, allocator)
+	}
+
+	for i := 0; i < n_layers; i += 1 {
+		dig := store.index.layer_digests[lstart + i]
+		lpath, pok := store_blob_path(store, dig, allocator)
+		if !pok || !os.is_file(lpath) {
+			delete(lpath, allocator)
+			return {}, .Missing_Blob
+		}
+		layer_paths[i] = lpath
+		layer_digests[i] = strings.clone(dig, allocator)
+	}
+
+	ref := Image_Ref{
+		registry   = strings.clone(entry.registry, allocator),
+		repository = strings.clone(entry.repository, allocator),
+		tag        = strings.clone(entry.tag, allocator),
+		canonical  = strings.clone(entry.canonical_ref, allocator),
+	}
+
+	return Pulled_Image{
+		ref              = ref,
+		manifest_digest  = strings.clone(entry.manifest_digest, allocator),
+		config_digest    = strings.clone(entry.config_digest, allocator),
+		config           = img_cfg,
+		layer_paths      = layer_paths,
+		layer_digests    = layer_digests,
+		total_size       = entry.total_size,
+		pulled_at        = entry.pulled_at,
+		from_cache       = true,
+		bytes_downloaded = 0,
+		blobs_downloaded = 0,
+		blobs_cached     = 1 + n_layers,
+	}, .None
+}
+
 // =============================================================================
 // Authenticated Registry HTTP Helpers
 // =============================================================================

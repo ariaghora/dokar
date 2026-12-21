@@ -403,6 +403,9 @@ image_ref_manifest_reference :: proc(ref: Image_Ref) -> string {
 }
 
 image_ref_display_name :: proc(ref: Image_Ref, allocator := context.allocator) -> string {
+	if len(ref.registry) == 0 {
+		return strings.clone(ref.repository, allocator)
+	}
 	if ref.registry == DEFAULT_REGISTRY {
 		if strings.has_prefix(ref.repository, "library/") {
 			return strings.clone(ref.repository[len("library/"):], allocator)
