@@ -9,7 +9,7 @@ A daemonless, pure-Odin microVM container runtime for Apple Silicon macOS built 
 - **Fast cold boot (~100 ms):** Minimal ARM64 microVM startup directly on macOS `Hypervisor.framework` (`hv_vm_*`, `hv_vcpu_*`, `hv_gic_*`) paired with a tiny static Linux ARM64 guest `/init`.
 - **Pure-Odin VMM and guest `/init`:** Host VMM, VirtIO devices, user-space network stack, OCI client, and `ext2` builder live in `src/`; the freestanding no-CRT Linux ARM64 PID 1 `/init` in `guest/` is cross-compiled from Odin with zero libc and zero heap allocations.
 - **OCI Registry v2 & local image store:** Pulls `linux/arm64` images directly (`dokar pull` or automatic `--pull missing|always|never` on `run`) into a content-addressed store and materializes cached `ext2` rootfs images.
-- **Ephemeral-by-default rootfs:** Clones the rootfs per run via APFS `clonefile` CoW (with automatic `overlayfs` + `tmpfs` fallback), leaving base images immutable unless `--persist` is passed.
+- **APFS CoW rootfs isolation & restartable containers:** Clones the rootfs per container via APFS `clonefile` CoW (with automatic `overlayfs` + `tmpfs` fallback), leaving base images immutable; `--rm` containers auto-delete their clone on exit while non-`--rm` containers retain their CoW rootfs for `dokar start` / `dokar restart` until `dokar rm` or `prune`.
 - **VirtIO I/O & user-space NAT:** VirtIO-Blk rootfs, VirtIO-FS host directory/single-file bind mounts and named/anonymous volumes (`-v`, `--mount`, `dokar volume`), and VirtIO-Net with an in-process IPv4 user-space NAT stack (`10.0.2.15/24`, gateway `10.0.2.2`, `host.docker.internal` / `host.dokar.internal` DNS synthesis, macOS `scutil --dns` VPN/split-DNS discovery, and TCP/UDP port forwarding via `-p` with ephemeral ports and explicit bind IPs).
 - **Drop-in Docker CLI & native macOS app:** Supports familiar container workflows, an optional `docker` CLI symlink shim, and a native macOS GUI (`Dokar.app`) in `desktop/`.
 
@@ -78,7 +78,7 @@ dokar stop web && dokar rm web
 ```
 
 <!-- dowel:claim key=readme-cli-subcommands kind=derived_fact supports=entity-c4c6056d283a213b,entity-6955f39fc2475522,entity-2073e18da276c64b,entity-4acf268e3130bf2b relies=behavior tests=entity-d63e12b1e6e9da1c -->
-Supported subcommands: `run`, `pull`, `images`, `image <ls|rm|inspect>`, `rmi`, `ps`, `exec`, `logs`, `wait`, `rm`, `stop`, `kill`, `inspect`, `container <ls|ps|exec|logs|wait|rm|stop|kill|inspect>`, `volume <create|ls|inspect|rm|prune>`, `version`, and `info` (run `dokar --help` for full flags and low-level `boot` / `mkrootfs` / `pack-initrd` helpers).
+Supported subcommands: `run`, `start`, `restart`, `pull`, `images`, `image <ls|rm|inspect|prune>`, `rmi`, `ps`, `exec`, `logs`, `wait`, `rm`, `stop`, `kill`, `inspect`, `container <ls|ps|start|restart|exec|logs|wait|rm|stop|kill|inspect|prune>`, `volume <create|ls|inspect|rm|prune>`, `system <prune|info>`, `version`, and `info` (run `dokar --help` for full flags and low-level `boot` / `mkrootfs` / `pack-initrd` helpers).
 
 ## Repository Layout
 
@@ -110,8 +110,8 @@ Prefer `make install` / `scripts/install.sh` for day-to-day local installation s
 <!-- dowel:claim key=readme-current-scope kind=derived_fact supports=entity-c4c6056d283a213b,entity-1f99d61648b9e4be,entity-4acf268e3130bf2b,entity-ef9b16a91a0b589d,entity-180a0f7d5b907dee,entity-ebc041135d5a7edc,entity-e6f43ea95413af75 relies=behavior tests=entity-d63e12b1e6e9da1c,entity-994d551341c5081b -->
 - **Platform:** Apple Silicon macOS (`darwin/arm64`) host and `linux/arm64` images only (no `linux/amd64` / Rosetta 2 translation, and no Intel Mac, Linux, or Windows hosts).
 - **Networking:** IPv4 user-space NAT (`10.0.2.15/24`, gateway `10.0.2.2`, `host.docker.internal` / `host.dokar.internal`, macOS `scutil --dns` upstream discovery) and TCP/UDP port publishing (`-p`); no IPv6 or custom container-to-container networks yet.
-- **CLI parity:** Focused on container execution, volumes, and lifecycle; `build` / `buildx`, `compose`, `push`, `network`, and `system`/`container`/`image` `prune` are not implemented yet.
-- **Resources & lifecycle:** Static guest RAM (minimum `32 MiB`, default `128 MiB`) and `1..16` vCPUs per microVM; stopped ephemeral containers cannot be restarted.
+- **CLI parity:** Focused on container execution, volumes, lifecycle (`start`/`restart`), and cleanup (`container`/`image`/`volume`/`system prune`); `build` / `buildx`, `compose`, `push`, `network`, and `system df` are not implemented yet.
+- **Resources & lifecycle:** Static guest RAM (minimum `32 MiB`, default `128 MiB`) and `1..16` vCPUs per microVM; non-`--rm` containers persist APFS CoW rootfs for `start`/`restart` (containers on `overlayfs` fallback reset their upper layer on restart).
 
 ## License
 
