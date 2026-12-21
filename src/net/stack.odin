@@ -61,6 +61,7 @@ Stack_Stats :: struct {
 	tcp_rx:            u64,
 	tcp_resets:        u64,
 	port_fwd_accepts:  u64,
+	dns_local_replies: u64,
 }
 
 Stack :: struct {
@@ -71,6 +72,10 @@ Stack :: struct {
 	gateway_mac:       [6]u8,
 	guest_mac:         [6]u8,
 	upstream_dns_ip:   [4]u8,
+	upstream_dns_ips:  [MAX_UPSTREAM_DNS][4]u8,
+	upstream_dns_count: int,
+	dns_routes:        [MAX_DNS_ROUTES]DNS_Domain_Route,
+	dns_route_count:   int,
 	upstream_dns_port: u16,
 	ip_id_counter:     u16,
 	tcp_isn_counter:   u32,
@@ -79,6 +84,7 @@ Stack :: struct {
 	// Pre-allocated flat SoA NAT tables & packet ring pool
 	rx_ring:       RX_Ring,
 	udp_flows:     #soa[MAX_UDP_FLOWS]UDP_Flow,
+	udp_pf_peers:  #soa[MAX_UDP_PF_PEERS]UDP_PF_Peer,
 	icmp_flows:    #soa[MAX_ICMP_FLOWS]ICMP_Flow,
 	tcp_flows:     #soa[MAX_TCP_FLOWS]TCP_Flow,
 	port_forwards: #soa[MAX_PORT_FORWARDS]Port_Forward,
@@ -191,66 +197,6 @@ parse_ipv4_ascii :: proc(s: []u8) -> (ip: [4]u8, ok: bool) {
 	return ip, true
 }
 
-// Reads /etc/resolv.conf into a stack buffer (zero heap allocations) to discover
-// the host's first IPv4 nameserver; falls back to 1.1.1.1.
-@(private)
-detect_upstream_dns :: proc() -> [4]u8 {
-	fallback := [4]u8{1, 1, 1, 1}
-	fd := posix.open("/etc/resolv.conf", {})
-	if fd < 0 {
-		return fallback
-	}
-	defer posix.close(fd)
-
-	buf: [4096]u8
-	n := posix.read(fd, &buf[0], len(buf))
-	if n <= 0 {
-		return fallback
-	}
-	data := buf[:n]
-	prefix := "nameserver"
-	i := 0
-	for i < len(data) {
-		line_start := i
-		for i < len(data) && data[i] != '\n' {
-			i += 1
-		}
-		line := data[line_start:i]
-		if i < len(data) {
-			i += 1
-		}
-		// Skip leading whitespace
-		p := 0
-		for p < len(line) && (line[p] == ' ' || line[p] == '\t') {
-			p += 1
-		}
-		if p + len(prefix) >= len(line) {
-			continue
-		}
-		match := true
-		for k in 0 ..< len(prefix) {
-			if line[p + k] != prefix[k] {
-				match = false
-				break
-			}
-		}
-		if !match {
-			continue
-		}
-		p += len(prefix)
-		if line[p] != ' ' && line[p] != '\t' {
-			continue
-		}
-		for p < len(line) && (line[p] == ' ' || line[p] == '\t') {
-			p += 1
-		}
-		if ip, ok := parse_ipv4_ascii(line[p:]); ok && ip != {0, 0, 0, 0} {
-			return ip
-		}
-	}
-	return fallback
-}
-
 stack_init :: proc(s: ^Stack, cfg: Stack_Config = {}) {
 	s^ = {}
 	s.gateway_ip = cfg.gateway_ip if cfg.gateway_ip != {} else DEFAULT_GATEWAY_IP
@@ -259,7 +205,18 @@ stack_init :: proc(s: ^Stack, cfg: Stack_Config = {}) {
 	s.netmask = cfg.netmask if cfg.netmask != {} else DEFAULT_NETMASK
 	s.gateway_mac = cfg.gateway_mac if cfg.gateway_mac != {} else DEFAULT_GATEWAY_MAC
 	s.guest_mac = cfg.guest_mac if cfg.guest_mac != {} else DEFAULT_GUEST_MAC
-	s.upstream_dns_ip = cfg.upstream_dns_ip if cfg.upstream_dns_ip != {} else detect_upstream_dns()
+	if cfg.upstream_dns_ip != {} {
+		s.upstream_dns_ip = cfg.upstream_dns_ip
+		s.upstream_dns_ips[0] = cfg.upstream_dns_ip
+		s.upstream_dns_count = 1
+	} else {
+		dns_cfg := detect_upstream_dns_config()
+		s.upstream_dns_ip = dns_cfg.servers[0]
+		s.upstream_dns_ips = dns_cfg.servers
+		s.upstream_dns_count = dns_cfg.server_count
+		s.dns_routes = dns_cfg.routes
+		s.dns_route_count = dns_cfg.route_count
+	}
 	s.upstream_dns_port = cfg.upstream_dns_port if cfg.upstream_dns_port != 0 else 53
 	s.tcp_isn_counter = 0x4100_0000
 	s.pf_port_counter = 49152
@@ -282,6 +239,7 @@ stack_destroy :: proc(s: ^Stack) {
 	for i in 0 ..< MAX_UDP_FLOWS {
 		udp_close_slot(s, i)
 	}
+	udp_pf_clear(s)
 	for i in 0 ..< MAX_ICMP_FLOWS {
 		icmp_close_slot(s, i)
 	}
@@ -299,13 +257,14 @@ stack_destroy :: proc(s: ^Stack) {
 	}
 }
 
-// Binds a non-blocking TCP listener on bind_ip:host_port (pass host_port=0 for an
-// ephemeral port) and forwards accepted connections to guest_ip:guest_port.
+// Binds a non-blocking TCP or UDP socket on bind_ip:host_port (pass host_port=0 for an
+// ephemeral OS-assigned port) and forwards inbound traffic to guest_ip:guest_port.
 stack_add_port_forward :: proc(
 	s: ^Stack,
 	host_port: u16,
 	guest_port: u16,
 	bind_ip := [4]u8{127, 0, 0, 1},
+	proto := Port_Proto.TCP,
 ) -> (bound_port: u16, ok: bool) {
 	slot := -1
 	for i in 0 ..< MAX_PORT_FORWARDS {
@@ -318,7 +277,12 @@ stack_add_port_forward :: proc(
 		return 0, false
 	}
 
-	fd := posix.socket(.INET, .STREAM, .TCP)
+	fd: posix.FD = -1
+	if proto == .UDP {
+		fd = posix.socket(.INET, .DGRAM, .UDP)
+	} else {
+		fd = posix.socket(.INET, .STREAM, .TCP)
+	}
 	if fd < 0 {
 		return 0, false
 	}
@@ -331,9 +295,11 @@ stack_add_port_forward :: proc(
 		posix.close(fd)
 		return 0, false
 	}
-	if posix.listen(fd, 16) != .OK {
-		posix.close(fd)
-		return 0, false
+	if proto == .TCP {
+		if posix.listen(fd, 16) != .OK {
+			posix.close(fd)
+			return 0, false
+		}
 	}
 
 	bound: posix.sockaddr_in
@@ -345,6 +311,8 @@ stack_add_port_forward :: proc(
 	actual_port := u16(bound.sin_port)
 
 	s.port_forwards.active[slot] = true
+	s.port_forwards.proto[slot] = proto
+	s.port_forwards.bind_ip[slot] = bind_ip
 	s.port_forwards.listen_fd[slot] = fd
 	s.port_forwards.host_port[slot] = actual_port
 	s.port_forwards.guest_port[slot] = guest_port
@@ -534,7 +502,12 @@ stack_poll :: proc(s: ^Stack, timeout_ms: i32) -> int {
 			meta := s.poll_meta[idx]
 			switch meta.kind {
 			case .Port_Forward:
-				emitted += port_forward_accept(s, int(meta.slot), now_ns)
+				pf_slot := int(meta.slot)
+				if s.port_forwards.proto[pf_slot] == .UDP {
+					emitted += udp_port_forward_poll(s, pf_slot, now_ns)
+				} else {
+					emitted += port_forward_accept(s, pf_slot, now_ns)
+				}
 			case .UDP:
 				emitted += udp_poll_ready(s, int(meta.slot), now_ns)
 			case .ICMP:
@@ -546,6 +519,7 @@ stack_poll :: proc(s: ^Stack, timeout_ms: i32) -> int {
 	}
 
 	udp_expire_idle(s, now_ns)
+	udp_pf_expire_idle(s, now_ns)
 	icmp_expire_idle(s, now_ns)
 	tcp_expire_idle(s, now_ns)
 	return emitted

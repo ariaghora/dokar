@@ -37,8 +37,15 @@ TCP_Flow :: struct {
 	last_active_ns: i64,
 }
 
+Port_Proto :: enum u8 {
+	TCP,
+	UDP,
+}
+
 Port_Forward :: struct {
 	active:     bool,
+	proto:      Port_Proto,
+	bind_ip:    [4]u8,
 	listen_fd:  posix.FD,
 	host_port:  u16,
 	guest_port: u16,

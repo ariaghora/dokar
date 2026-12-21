@@ -1,0 +1,633 @@
+package net
+
+import "core:encoding/endian"
+import "core:os"
+import "core:sys/posix"
+
+DNS_HDR_LEN        :: 12
+DNS_TYPE_A         :: u16(1)
+DNS_TYPE_AAAA      :: u16(28)
+DNS_TYPE_ANY       :: u16(255)
+DNS_CLASS_IN       :: u16(1)
+DNS_CLASS_ANY      :: u16(255)
+DNS_LOCAL_TTL      :: u32(60)
+
+MAX_UPSTREAM_DNS   :: 8
+MAX_DNS_ROUTES     :: 16
+MAX_DNS_DOMAIN_LEN :: 128
+
+DNS_Domain_Route :: struct {
+	domain:     [MAX_DNS_DOMAIN_LEN]u8,
+	domain_len: u8,
+	dns_ip:     [4]u8,
+}
+
+DNS_Upstream_Config :: struct {
+	servers:      [MAX_UPSTREAM_DNS][4]u8,
+	server_count: int,
+	routes:       [MAX_DNS_ROUTES]DNS_Domain_Route,
+	route_count:  int,
+}
+
+@(private)
+ascii_lower_byte :: #force_inline proc(ch: u8) -> u8 {
+	if ch >= 'A' && ch <= 'Z' {
+		return ch + ('a' - 'A')
+	}
+	return ch
+}
+
+@(private)
+bytes_equal_fold :: proc(a: []u8, b: string) -> bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i in 0 ..< len(a) {
+		if ascii_lower_byte(a[i]) != ascii_lower_byte(b[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+@(private)
+bytes_has_prefix :: proc(s: []u8, prefix: string) -> bool {
+	if len(s) < len(prefix) {
+		return false
+	}
+	for i in 0 ..< len(prefix) {
+		if s[i] != prefix[i] {
+			return false
+		}
+	}
+	return true
+}
+
+@(private)
+bytes_contains_fold :: proc(haystack: []u8, needle: string) -> bool {
+	if len(needle) == 0 {
+		return true
+	}
+	if len(haystack) < len(needle) {
+		return false
+	}
+	limit := len(haystack) - len(needle)
+	for i in 0 ..= limit {
+		match := true
+		for j in 0 ..< len(needle) {
+			if ascii_lower_byte(haystack[i + j]) != ascii_lower_byte(needle[j]) {
+				match = false
+				break
+			}
+		}
+		if match {
+			return true
+		}
+	}
+	return false
+}
+
+@(private)
+trim_ascii_ws :: proc(s: []u8) -> []u8 {
+	start := 0
+	for start < len(s) && (s[start] == ' ' || s[start] == '\t' || s[start] == '\r' || s[start] == '\n') {
+		start += 1
+	}
+	end := len(s)
+	for end > start && (s[end - 1] == ' ' || s[end - 1] == '\t' || s[end - 1] == '\r' || s[end - 1] == '\n') {
+		end -= 1
+	}
+	return s[start:end]
+}
+
+// Strict IPv4 parser that requires the entire trimmed slice to be a valid IPv4 address.
+@(private)
+parse_ipv4_strict :: proc(s: []u8) -> (ip: [4]u8, ok: bool) {
+	trimmed := trim_ascii_ws(s)
+	if len(trimmed) == 0 {
+		return {}, false
+	}
+	octet_idx := 0
+	val: u32 = 0
+	digits := 0
+	for ch in trimmed {
+		if ch >= '0' && ch <= '9' {
+			val = val * 10 + u32(ch - '0')
+			if val > 255 {
+				return {}, false
+			}
+			digits += 1
+		} else if ch == '.' {
+			if digits == 0 || octet_idx >= 3 {
+				return {}, false
+			}
+			ip[octet_idx] = u8(val)
+			octet_idx += 1
+			val = 0
+			digits = 0
+		} else {
+			return {}, false
+		}
+	}
+	if digits == 0 || octet_idx != 3 {
+		return {}, false
+	}
+	ip[3] = u8(val)
+	return ip, true
+}
+
+// Matches host.docker.internal and host.dokar.internal (case-insensitive, optional trailing dot).
+is_local_host_dns_name :: proc(name: string) -> bool {
+	s := name
+	if len(s) > 0 && s[len(s) - 1] == '.' {
+		s = s[:len(s) - 1]
+	}
+	raw := transmute([]u8)s
+	return bytes_equal_fold(raw, "host.docker.internal") || bytes_equal_fold(raw, "host.dokar.internal")
+}
+
+// Parses a DNS QNAME starting at offset 12 into a lowercase dot-separated ASCII buffer.
+// Zero heap allocations. Rejects compression pointers and malformed label lengths.
+@(private)
+dns_parse_qname :: proc(payload: []u8, out: []u8) -> (name_len: int, qname_end: int, ok: bool) {
+	if len(payload) < DNS_HDR_LEN + 1 {
+		return 0, 0, false
+	}
+	off := DNS_HDR_LEN
+	out_len := 0
+	for off < len(payload) {
+		label_len := int(payload[off])
+		off += 1
+		if label_len == 0 {
+			if out_len == 0 {
+				return 0, 0, false
+			}
+			return out_len, off, true
+		}
+		if (label_len & 0xC0) != 0 || label_len > 63 {
+			return 0, 0, false
+		}
+		if off + label_len > len(payload) {
+			return 0, 0, false
+		}
+		if out_len > 0 {
+			if out_len >= len(out) {
+				return 0, 0, false
+			}
+			out[out_len] = '.'
+			out_len += 1
+		}
+		if out_len + label_len > len(out) {
+			return 0, 0, false
+		}
+		for k in 0 ..< label_len {
+			out[out_len] = ascii_lower_byte(payload[off + k])
+			out_len += 1
+		}
+		off += label_len
+	}
+	return 0, 0, false
+}
+
+// Intercepts local DNS queries for host.docker.internal and host.dokar.internal.
+// Returns true if handled locally (A -> gateway_ip 10.0.2.2; AAAA / others -> clean NODATA).
+// Zero heap allocations and zero syscalls on the hot path.
+@(private)
+handle_local_dns :: proc(s: ^Stack, ip_hdr: IPv4_Header, udp_hdr: UDP_Header, payload: []u8) -> bool {
+	if len(payload) < DNS_HDR_LEN {
+		return false
+	}
+	flags, _ := endian.get_u16(payload[2:4], .Big)
+	// Must be a standard query (QR == 0, OPCODE == 0).
+	if (flags & 0x8000) != 0 || ((flags >> 11) & 0x0F) != 0 {
+		return false
+	}
+	qdcount, _ := endian.get_u16(payload[4:6], .Big)
+	if qdcount != 1 {
+		return false
+	}
+
+	name_buf: [256]u8
+	name_len, qname_end, nok := dns_parse_qname(payload, name_buf[:])
+	if !nok || qname_end + 4 > len(payload) {
+		return false
+	}
+	qname := string(name_buf[:name_len])
+	if !is_local_host_dns_name(qname) {
+		return false
+	}
+
+	qtype, _ := endian.get_u16(payload[qname_end : qname_end + 2], .Big)
+	qclass, _ := endian.get_u16(payload[qname_end + 2 : qname_end + 4], .Big)
+	if qclass != DNS_CLASS_IN && qclass != DNS_CLASS_ANY {
+		return false
+	}
+
+	question_end := qname_end + 4
+	resp: [512]u8
+	if question_end + 16 > len(resp) {
+		return false
+	}
+
+	copy(resp[:question_end], payload[:question_end])
+	// QR=1 (0x8000), AA=1 (0x0400), RA=1 (0x0080), preserve RD (0x0100), RCODE=0 (NOERROR).
+	resp_flags := u16(0x8480) | (flags & 0x0100)
+	endian.put_u16(resp[2:4], .Big, resp_flags)
+	endian.put_u16(resp[4:6], .Big, 1) // QDCOUNT = 1
+	endian.put_u16(resp[8:10], .Big, 0) // NSCOUNT = 0
+	endian.put_u16(resp[10:12], .Big, 0) // ARCOUNT = 0
+
+	resp_len := question_end
+	if qtype == DNS_TYPE_A || qtype == DNS_TYPE_ANY {
+		endian.put_u16(resp[6:8], .Big, 1) // ANCOUNT = 1
+		ans := resp[resp_len : resp_len + 16]
+		ans[0] = 0xC0 // Compression pointer to offset 12 (QNAME)
+		ans[1] = 0x0C
+		endian.put_u16(ans[2:4], .Big, DNS_TYPE_A)
+		endian.put_u16(ans[4:6], .Big, DNS_CLASS_IN)
+		endian.put_u32(ans[6:10], .Big, DNS_LOCAL_TTL)
+		endian.put_u16(ans[10:12], .Big, 4)
+		gw := s.gateway_ip
+		copy(ans[12:16], gw[:])
+		resp_len += 16
+	} else {
+		// Clean NODATA (NOERROR, ANCOUNT = 0) for AAAA and other record types.
+		endian.put_u16(resp[6:8], .Big, 0)
+	}
+
+	s.stats.udp_tx += 1
+	slot_buf, slot_ok := rx_ring_alloc(&s.rx_ring)
+	if !slot_ok {
+		s.stats.rx_dropped += 1
+		return true
+	}
+	n := build_udp_frame(
+		slot_buf,
+		s.guest_mac,
+		s.gateway_mac,
+		ip_hdr.dst_ip,
+		ip_hdr.src_ip,
+		udp_hdr.dst_port,
+		udp_hdr.src_port,
+		resp[:resp_len],
+		next_ip_id(s),
+	)
+	if n > 0 {
+		rx_ring_commit(&s.rx_ring, u16(n))
+		s.stats.rx_frames += 1
+		s.stats.udp_rx += 1
+		s.stats.dns_local_replies += 1
+	}
+	return true
+}
+
+// Selects the upstream IPv4 resolver for a forwarded DNS query, honoring any
+// split-DNS domain routes discovered from macOS scutil --dns (longest suffix match).
+// Zero heap allocations.
+@(private)
+dns_select_upstream_ip :: proc(s: ^Stack, payload: []u8) -> [4]u8 {
+	if s.dns_route_count <= 0 || len(payload) < DNS_HDR_LEN + 1 {
+		return s.upstream_dns_ip
+	}
+	name_buf: [256]u8
+	name_len, _, ok := dns_parse_qname(payload, name_buf[:])
+	if !ok || name_len == 0 {
+		return s.upstream_dns_ip
+	}
+	qname := name_buf[:name_len]
+
+	best_len := 0
+	best_ip := s.upstream_dns_ip
+	for i in 0 ..< s.dns_route_count {
+		rlen := int(s.dns_routes[i].domain_len)
+		if rlen == 0 || rlen > name_len || rlen < best_len {
+			continue
+		}
+		dom := s.dns_routes[i].domain[:rlen]
+		if rlen == name_len {
+			match := true
+			for k in 0 ..< rlen {
+				if qname[k] != dom[k] {
+					match = false
+					break
+				}
+			}
+			if match {
+				best_len = rlen
+				best_ip = s.dns_routes[i].dns_ip
+			}
+		} else if qname[name_len - rlen - 1] == '.' {
+			offset := name_len - rlen
+			match := true
+			for k in 0 ..< rlen {
+				if qname[offset + k] != dom[k] {
+					match = false
+					break
+				}
+			}
+			if match {
+				best_len = rlen
+				best_ip = s.dns_routes[i].dns_ip
+			}
+		}
+	}
+	return best_ip
+}
+
+@(private)
+dns_append_unique_ip :: proc(dst: ^[MAX_UPSTREAM_DNS][4]u8, count: ^int, ip: [4]u8) {
+	if ip == {0, 0, 0, 0} || count^ >= MAX_UPSTREAM_DNS {
+		return
+	}
+	for i in 0 ..< count^ {
+		if dst[i] == ip {
+			return
+		}
+	}
+	dst[count^] = ip
+	count^ += 1
+}
+
+@(private)
+dns_append_unique_route :: proc(cfg: ^DNS_Upstream_Config, domain: []u8, ip: [4]u8) {
+	if len(domain) == 0 || len(domain) > MAX_DNS_DOMAIN_LEN || ip == {0, 0, 0, 0} {
+		return
+	}
+	if cfg.route_count >= MAX_DNS_ROUTES {
+		return
+	}
+	for i in 0 ..< cfg.route_count {
+		if int(cfg.routes[i].domain_len) == len(domain) {
+			same := true
+			for k in 0 ..< len(domain) {
+				if cfg.routes[i].domain[k] != domain[k] {
+					same = false
+					break
+				}
+			}
+			if same {
+				return
+			}
+		}
+	}
+	idx := cfg.route_count
+	copy(cfg.routes[idx].domain[:len(domain)], domain)
+	cfg.routes[idx].domain_len = u8(len(domain))
+	cfg.routes[idx].dns_ip = ip
+	cfg.route_count += 1
+}
+
+// Parses macOS `scutil --dns` output into an ordered, deduplicated set of active IPv4
+// upstream resolvers (primary first, then scoped) plus domain-specific split-DNS routes.
+// Pure and deterministic with zero heap allocations.
+parse_scutil_dns :: proc(data: []u8) -> DNS_Upstream_Config {
+	cfg: DNS_Upstream_Config
+	primary_ips: [MAX_UPSTREAM_DNS][4]u8
+	primary_count := 0
+	scoped_ips: [MAX_UPSTREAM_DNS][4]u8
+	scoped_count := 0
+
+	in_scoped_section := false
+	in_block := false
+	blk_domain: [MAX_DNS_DOMAIN_LEN]u8
+	blk_domain_len := 0
+	blk_ips: [MAX_UPSTREAM_DNS][4]u8
+	blk_ip_count := 0
+	blk_is_mdns := false
+	blk_is_scoped := false
+	blk_not_reachable := false
+
+	flush_block := proc(
+		cfg: ^DNS_Upstream_Config,
+		primary_ips: ^[MAX_UPSTREAM_DNS][4]u8,
+		primary_count: ^int,
+		scoped_ips: ^[MAX_UPSTREAM_DNS][4]u8,
+		scoped_count: ^int,
+		in_block: bool,
+		blk_domain: []u8,
+		blk_ips: [][4]u8,
+		blk_is_mdns: bool,
+		blk_is_scoped: bool,
+		blk_not_reachable: bool,
+	) {
+		if !in_block || blk_is_mdns || blk_not_reachable || len(blk_ips) == 0 {
+			return
+		}
+		if len(blk_domain) > 0 {
+			dns_append_unique_route(cfg, blk_domain, blk_ips[0])
+			return
+		}
+		for ip in blk_ips {
+			if blk_is_scoped {
+				dns_append_unique_ip(scoped_ips, scoped_count, ip)
+			} else {
+				dns_append_unique_ip(primary_ips, primary_count, ip)
+			}
+		}
+	}
+
+	i := 0
+	for i < len(data) {
+		line_start := i
+		for i < len(data) && data[i] != '\n' {
+			i += 1
+		}
+		raw_line := data[line_start:i]
+		if i < len(data) {
+			i += 1
+		}
+		line := trim_ascii_ws(raw_line)
+		if len(line) == 0 {
+			continue
+		}
+
+		if bytes_has_prefix(line, "DNS configuration") {
+			flush_block(
+				&cfg, &primary_ips, &primary_count, &scoped_ips, &scoped_count,
+				in_block, blk_domain[:blk_domain_len], blk_ips[:blk_ip_count],
+				blk_is_mdns, blk_is_scoped, blk_not_reachable,
+			)
+			in_block = false
+			blk_domain_len = 0
+			blk_ip_count = 0
+			blk_is_mdns = false
+			blk_not_reachable = false
+			in_scoped_section = bytes_contains_fold(line, "scoped")
+			blk_is_scoped = in_scoped_section
+			continue
+		}
+
+		if bytes_has_prefix(line, "resolver #") {
+			flush_block(
+				&cfg, &primary_ips, &primary_count, &scoped_ips, &scoped_count,
+				in_block, blk_domain[:blk_domain_len], blk_ips[:blk_ip_count],
+				blk_is_mdns, blk_is_scoped, blk_not_reachable,
+			)
+			in_block = true
+			blk_domain_len = 0
+			blk_ip_count = 0
+			blk_is_mdns = false
+			blk_is_scoped = in_scoped_section
+			blk_not_reachable = false
+			continue
+		}
+
+		if !in_block {
+			continue
+		}
+
+		// Split on the first ':' (preserving IPv6 colons in value).
+		colon := -1
+		for k in 0 ..< len(line) {
+			if line[k] == ':' {
+				colon = k
+				break
+			}
+		}
+		if colon < 0 {
+			continue
+		}
+		key := trim_ascii_ws(line[:colon])
+		val := trim_ascii_ws(line[colon + 1:])
+		if len(key) == 0 || len(val) == 0 {
+			continue
+		}
+
+		if bytes_has_prefix(key, "nameserver[") {
+			if ip, ok := parse_ipv4_strict(val); ok && ip != {0, 0, 0, 0} {
+				dns_append_unique_ip(&blk_ips, &blk_ip_count, ip)
+			}
+		} else if bytes_equal_fold(key, "domain") {
+			// Normalize lowercase and trim leading/trailing dots.
+			dstart := 0
+			dend := len(val)
+			for dstart < dend && val[dstart] == '.' {
+				dstart += 1
+			}
+			for dend > dstart && val[dend - 1] == '.' {
+				dend -= 1
+			}
+			dlen := dend - dstart
+			if dlen > 0 && dlen <= MAX_DNS_DOMAIN_LEN {
+				for k in 0 ..< dlen {
+					blk_domain[k] = ascii_lower_byte(val[dstart + k])
+				}
+				blk_domain_len = dlen
+			}
+		} else if bytes_equal_fold(key, "options") {
+			if bytes_contains_fold(val, "mdns") {
+				blk_is_mdns = true
+			}
+		} else if bytes_equal_fold(key, "flags") {
+			if bytes_contains_fold(val, "scoped") {
+				blk_is_scoped = true
+			}
+		} else if bytes_equal_fold(key, "reach") {
+			if bytes_contains_fold(val, "not reachable") || bytes_has_prefix(val, "0x00000000") {
+				blk_not_reachable = true
+			}
+		}
+	}
+
+	flush_block(
+		&cfg, &primary_ips, &primary_count, &scoped_ips, &scoped_count,
+		in_block, blk_domain[:blk_domain_len], blk_ips[:blk_ip_count],
+		blk_is_mdns, blk_is_scoped, blk_not_reachable,
+	)
+
+	for idx in 0 ..< primary_count {
+		dns_append_unique_ip(&cfg.servers, &cfg.server_count, primary_ips[idx])
+	}
+	for idx in 0 ..< scoped_count {
+		dns_append_unique_ip(&cfg.servers, &cfg.server_count, scoped_ips[idx])
+	}
+	return cfg
+}
+
+// Parses IPv4 `nameserver` entries from resolv.conf content into cfg.servers (deduplicated).
+// Pure and deterministic with zero heap allocations.
+parse_resolv_conf :: proc(data: []u8, cfg: ^DNS_Upstream_Config) {
+	prefix := "nameserver"
+	i := 0
+	for i < len(data) {
+		line_start := i
+		for i < len(data) && data[i] != '\n' {
+			i += 1
+		}
+		line := data[line_start:i]
+		if i < len(data) {
+			i += 1
+		}
+		p := 0
+		for p < len(line) && (line[p] == ' ' || line[p] == '\t') {
+			p += 1
+		}
+		if p + len(prefix) >= len(line) {
+			continue
+		}
+		match := true
+		for k in 0 ..< len(prefix) {
+			if line[p + k] != prefix[k] {
+				match = false
+				break
+			}
+		}
+		if !match {
+			continue
+		}
+		p += len(prefix)
+		if line[p] != ' ' && line[p] != '\t' {
+			continue
+		}
+		for p < len(line) && (line[p] == ' ' || line[p] == '\t') {
+			p += 1
+		}
+		if ip, ok := parse_ipv4_ascii(line[p:]); ok && ip != {0, 0, 0, 0} {
+			dns_append_unique_ip(&cfg.servers, &cfg.server_count, ip)
+		}
+	}
+}
+
+// Discovers active host IPv4 DNS resolvers at stack initialization:
+// 1. macOS `scutil --dns` (primary, scoped, and split-DNS resolvers for VPN/Tailscale/Wi-Fi),
+// 2. `/etc/resolv.conf` fallback,
+// 3. Public fallback (`1.1.1.1`, `8.8.8.8`).
+detect_upstream_dns_config :: proc() -> DNS_Upstream_Config {
+	cfg: DNS_Upstream_Config
+
+	when ODIN_OS == .Darwin {
+		st, stdout, stderr, perr := os.process_exec(
+			os.Process_Desc{command = {"/usr/sbin/scutil", "--dns"}},
+			context.allocator,
+		)
+		defer delete(stdout)
+		defer delete(stderr)
+		if perr == nil && st.exit_code == 0 && len(stdout) > 0 {
+			cfg = parse_scutil_dns(stdout)
+		}
+	}
+
+	if cfg.server_count == 0 {
+		fd := posix.open("/etc/resolv.conf", {})
+		if fd >= 0 {
+			defer posix.close(fd)
+			buf: [4096]u8
+			n := posix.read(fd, &buf[0], len(buf))
+			if n > 0 {
+				parse_resolv_conf(buf[:n], &cfg)
+			}
+		}
+	}
+
+	if cfg.server_count == 0 {
+		dns_append_unique_ip(&cfg.servers, &cfg.server_count, {1, 1, 1, 1})
+		dns_append_unique_ip(&cfg.servers, &cfg.server_count, {8, 8, 8, 8})
+	}
+	return cfg
+}
+
+@(private)
+detect_upstream_dns :: proc() -> [4]u8 {
+	cfg := detect_upstream_dns_config()
+	return cfg.servers[0]
+}
