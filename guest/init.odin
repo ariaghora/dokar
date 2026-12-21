@@ -6,6 +6,7 @@ package guest
 g_sigchld_write_fd: i32 = -1
 g_cfg: Run_Config
 g_exec_rx: Exec_Rx_Parser
+g_exec_table: Exec_Session_Table
 
 on_sigchld :: proc "c" (signo: i32) {
 	_ = signo
@@ -796,12 +797,7 @@ run_container :: proc "contextless" () -> ! {
 	io_buf: [4096]u8
 
 	g_exec_rx = {}
-	exec_sess := Exec_Session{
-		pid    = -1,
-		in_fd  = -1,
-		out_fd = -1,
-		err_fd = -1,
-	}
+	exec_table_init(&g_exec_table)
 
 	for !child_done {
 		// Reap any exited children (main container, active exec, or orphans).
@@ -814,18 +810,18 @@ run_container :: proc "contextless" () -> ! {
 			if r == pid {
 				main_status = wst
 				child_done = true
-			} else if exec_sess.active && r == exec_sess.pid {
-				exec_sess.child_exited = true
-				if wifexited(wst) {
-					exec_sess.exit_code = wexitstatus(wst)
-				} else if wifsignaled(wst) {
-					exec_sess.exit_code = 128 + wtermsig(wst)
-				} else {
-					exec_sess.exit_code = 1
-				}
-				if exec_sess.in_fd >= 0 && !exec_sess.use_tty {
-					_ = sys_close(exec_sess.in_fd)
-					exec_sess.in_fd = -1
+			} else {
+				es_idx := exec_table_find_by_pid(&g_exec_table, r)
+				if es_idx >= 0 {
+					g_exec_table.slots[es_idx].child_exited = true
+					if wifexited(wst) {
+						g_exec_table.slots[es_idx].exit_code = wexitstatus(wst)
+					} else if wifsignaled(wst) {
+						g_exec_table.slots[es_idx].exit_code = 128 + wtermsig(wst)
+					} else {
+						g_exec_table.slots[es_idx].exit_code = 1
+					}
+					exec_session_close_in_fd(&g_exec_table, es_idx)
 				}
 			}
 		}
@@ -833,16 +829,17 @@ run_container :: proc "contextless" () -> ! {
 			break
 		}
 
-		exec_session_maybe_finish(&exec_sess, exec_fd)
+		exec_table_maybe_finish(&g_exec_table, exec_fd)
 
-		pfds: [6]Pollfd
+		pfds: [4 + EXEC_MAX_SESSIONS * 3]Pollfd
 		nfds := 0
 		sig_idx := -1
 		app_idx := -1
 		ctrl_idx := -1
 		exec_idx := -1
-		eout_idx := -1
-		eerr_idx := -1
+		eout_idx: [EXEC_MAX_SESSIONS]int
+		eerr_idx: [EXEC_MAX_SESSIONS]int
+		ein_idx: [EXEC_MAX_SESSIONS]int
 
 		sig_idx = nfds
 		pfds[nfds] = Pollfd{fd = sig_pipe[0], events = POLLIN}
@@ -863,15 +860,32 @@ run_container :: proc "contextless" () -> ! {
 			pfds[nfds] = Pollfd{fd = exec_fd, events = POLLIN}
 			nfds += 1
 		}
-		if exec_sess.active && exec_sess.out_fd >= 0 {
-			eout_idx = nfds
-			pfds[nfds] = Pollfd{fd = exec_sess.out_fd, events = POLLIN}
-			nfds += 1
-		}
-		if exec_sess.active && exec_sess.err_fd >= 0 {
-			eerr_idx = nfds
-			pfds[nfds] = Pollfd{fd = exec_sess.err_fd, events = POLLIN}
-			nfds += 1
+		for i := 0; i < EXEC_MAX_SESSIONS; i += 1 {
+			eout_idx[i] = -1
+			eerr_idx[i] = -1
+			ein_idx[i] = -1
+			if !g_exec_table.slots[i].active {
+				continue
+			}
+			if g_exec_table.slots[i].out_fd >= 0 {
+				evs: i16 = POLLIN
+				if g_exec_table.slots[i].use_tty && g_exec_table.slots[i].in_buf_len > 0 {
+					evs |= POLLOUT
+				}
+				eout_idx[i] = nfds
+				pfds[nfds] = Pollfd{fd = g_exec_table.slots[i].out_fd, events = evs}
+				nfds += 1
+			}
+			if g_exec_table.slots[i].err_fd >= 0 {
+				eerr_idx[i] = nfds
+				pfds[nfds] = Pollfd{fd = g_exec_table.slots[i].err_fd, events = POLLIN}
+				nfds += 1
+			}
+			if !g_exec_table.slots[i].use_tty && g_exec_table.slots[i].in_fd >= 0 && g_exec_table.slots[i].in_buf_len > 0 {
+				ein_idx[i] = nfds
+				pfds[nfds] = Pollfd{fd = g_exec_table.slots[i].in_fd, events = POLLOUT}
+				nfds += 1
+			}
 		}
 
 		pr := sys_poll(&pfds[0], nfds, -1)
@@ -928,36 +942,52 @@ run_container :: proc "contextless" () -> ! {
 			}
 		}
 
-		if eout_idx >= 0 && (pfds[eout_idx].revents & (POLLIN | POLLHUP | POLLERR)) != 0 {
-			for {
-				n := sys_read(exec_sess.out_fd, &io_buf[0], len(io_buf))
-				if n > 0 {
-					exec_send_frame(exec_fd, EXEC_MSG_STDOUT, io_buf[:n])
-				} else if n < 0 && (-n == EAGAIN || -n == EINTR) {
-					break
-				} else {
-					fd_to_close := exec_sess.out_fd
-					exec_sess.out_fd = -1
-					if exec_sess.in_fd == fd_to_close {
-						exec_sess.in_fd = -1
+		for i := 0; i < EXEC_MAX_SESSIONS; i += 1 {
+			if !g_exec_table.slots[i].active {
+				continue
+			}
+			if ein_idx[i] >= 0 && (pfds[ein_idx[i]].revents & (POLLOUT | POLLERR | POLLHUP)) != 0 {
+				exec_session_flush_stdin(&g_exec_table, i)
+			}
+			if eout_idx[i] >= 0 {
+				rev := pfds[eout_idx[i]].revents
+				if g_exec_table.slots[i].use_tty && (rev & POLLOUT) != 0 && g_exec_table.slots[i].in_buf_len > 0 {
+					exec_session_flush_stdin(&g_exec_table, i)
+				}
+				if (rev & (POLLIN | POLLHUP | POLLERR)) != 0 && g_exec_table.slots[i].out_fd >= 0 {
+					sid := g_exec_table.slots[i].session_id
+					// Cap chunks per tick so no single chatty session can starve others.
+					for chunk := 0; chunk < 4; chunk += 1 {
+						n := sys_read(g_exec_table.slots[i].out_fd, &io_buf[0], len(io_buf))
+						if n > 0 {
+							exec_send_frame(exec_fd, sid, EXEC_MSG_STDOUT, io_buf[:n])
+						} else if n < 0 && (-n == EAGAIN || -n == EINTR) {
+							break
+						} else {
+							fd_to_close := g_exec_table.slots[i].out_fd
+							g_exec_table.slots[i].out_fd = -1
+							if g_exec_table.slots[i].in_fd == fd_to_close {
+								g_exec_table.slots[i].in_fd = -1
+							}
+							_ = sys_close(fd_to_close)
+							break
+						}
 					}
-					_ = sys_close(fd_to_close)
-					break
 				}
 			}
-		}
-
-		if eerr_idx >= 0 && (pfds[eerr_idx].revents & (POLLIN | POLLHUP | POLLERR)) != 0 {
-			for {
-				n := sys_read(exec_sess.err_fd, &io_buf[0], len(io_buf))
-				if n > 0 {
-					exec_send_frame(exec_fd, EXEC_MSG_STDERR, io_buf[:n])
-				} else if n < 0 && (-n == EAGAIN || -n == EINTR) {
-					break
-				} else {
-					_ = sys_close(exec_sess.err_fd)
-					exec_sess.err_fd = -1
-					break
+			if eerr_idx[i] >= 0 && (pfds[eerr_idx[i]].revents & (POLLIN | POLLHUP | POLLERR)) != 0 && g_exec_table.slots[i].err_fd >= 0 {
+				sid := g_exec_table.slots[i].session_id
+				for chunk := 0; chunk < 4; chunk += 1 {
+					n := sys_read(g_exec_table.slots[i].err_fd, &io_buf[0], len(io_buf))
+					if n > 0 {
+						exec_send_frame(exec_fd, sid, EXEC_MSG_STDERR, io_buf[:n])
+					} else if n < 0 && (-n == EAGAIN || -n == EINTR) {
+						break
+					} else {
+						_ = sys_close(g_exec_table.slots[i].err_fd)
+						g_exec_table.slots[i].err_fd = -1
+						break
+					}
 				}
 			}
 		}
@@ -970,21 +1000,16 @@ run_container :: proc "contextless" () -> ! {
 					break
 				}
 				exec_feed_bytes(
-					&g_exec_rx, &exec_sess, exec_fd, &g_cfg, ebuf[:n],
+					&g_exec_rx, &g_exec_table, exec_fd, &g_cfg, ebuf[:n],
 					app_fd, ctrl_fd, in_pipe[1], sig_pipe[0], sig_pipe[1],
 				)
 			}
 		}
 
-		exec_session_maybe_finish(&exec_sess, exec_fd)
+		exec_table_maybe_finish(&g_exec_table, exec_fd)
 	}
 
-	if exec_sess.active {
-		if exec_sess.pid > 0 && !exec_sess.child_exited {
-			_ = sys_kill(-exec_sess.pid, SIGKILL)
-		}
-		exec_session_close_fds(&exec_sess)
-	}
+	exec_table_kill_all(&g_exec_table)
 	if stdin_open && in_pipe[1] >= 0 {
 		_ = sys_close(in_pipe[1])
 	}

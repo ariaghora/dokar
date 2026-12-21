@@ -2,10 +2,12 @@ package guest
 
 // Binary Exec Protocol over /dev/ttyAMA2 (matches src/vmm/exec_proto.odin).
 
-EXEC_MAGIC_0     :: u8('D')
-EXEC_MAGIC_1     :: u8('E')
-EXEC_HEADER_SIZE :: 8
-EXEC_MAX_PAYLOAD :: 65536
+EXEC_MAGIC_0       :: u8('D')
+EXEC_MAGIC_1       :: u8('E')
+EXEC_HEADER_SIZE   :: 12
+EXEC_MAX_PAYLOAD   :: 65536
+EXEC_MAX_SESSIONS  :: 16
+EXEC_STDIN_BUF_CAP :: 8192
 
 EXEC_MSG_START     :: u8(1)
 EXEC_MSG_STDIN     :: u8(2)
@@ -28,23 +30,34 @@ Exec_Rx_Parser :: struct {
 	hdr:         [EXEC_HEADER_SIZE]u8,
 	hdr_pos:     int,
 	msg_type:    u8,
+	flags:       u8,
+	session_id:  u32,
 	payload_len: u32,
 	payload_pos: int,
 	payload:     [EXEC_MAX_PAYLOAD + 1]u8,
 }
 
 Exec_Session :: struct {
-	active:       bool,
-	pid:          i32,
-	in_fd:        i32,
-	out_fd:       i32,
-	err_fd:       i32,
-	use_tty:      bool,
-	child_exited: bool,
-	exit_code:    i32,
+	active:         bool,
+	session_id:     u32,
+	pid:            i32,
+	in_fd:          i32,
+	out_fd:         i32,
+	err_fd:         i32,
+	use_tty:        bool,
+	child_exited:   bool,
+	exit_code:      i32,
+	in_buf_head:    int,
+	in_buf_len:     int,
+	in_eof_pending: bool,
+}
+
+Exec_Session_Table :: struct {
+	slots: #soa[EXEC_MAX_SESSIONS]Exec_Session,
 }
 
 g_exec_str_arena: [EXEC_MAX_PAYLOAD + 1024]u8
+g_exec_stdin_bufs: [EXEC_MAX_SESSIONS][EXEC_STDIN_BUF_CAP]u8
 
 exec_get_u16le :: proc "contextless" (p: []u8) -> u16 {
 	return u16(p[0]) | (u16(p[1]) << 8)
@@ -61,7 +74,29 @@ exec_put_u32le :: proc "contextless" (p: []u8, v: u32) {
 	p[3] = u8((v >> 24) & 0xFF)
 }
 
-exec_send_frame :: proc "contextless" (fd: i32, msg_type: u8, payload: []u8) {
+exec_write_all_uart :: proc "contextless" (fd: i32, data: []u8) {
+	off := 0
+	for off < len(data) {
+		n := sys_write(fd, &data[off], len(data) - off)
+		if n > 0 {
+			off += n
+			continue
+		}
+		if n < 0 {
+			if -n == EINTR {
+				continue
+			}
+			if -n == EAGAIN {
+				wp := Pollfd{fd = fd, events = POLLOUT}
+				_ = sys_poll(&wp, 1, 50)
+				continue
+			}
+		}
+		break
+	}
+}
+
+exec_send_frame :: proc "contextless" (fd: i32, session_id: u32, msg_type: u8, payload: []u8) {
 	if fd < 0 || len(payload) > EXEC_MAX_PAYLOAD {
 		return
 	}
@@ -70,20 +105,21 @@ exec_send_frame :: proc "contextless" (fd: i32, msg_type: u8, payload: []u8) {
 	hdr[1] = EXEC_MAGIC_1
 	hdr[2] = msg_type
 	hdr[3] = 0
-	exec_put_u32le(hdr[4:], u32(len(payload)))
-	write_all(fd, hdr[:])
+	exec_put_u32le(hdr[4:8], session_id)
+	exec_put_u32le(hdr[8:12], u32(len(payload)))
+	exec_write_all_uart(fd, hdr[:])
 	if len(payload) > 0 {
-		write_all(fd, payload)
+		exec_write_all_uart(fd, payload)
 	}
 }
 
-exec_send_exit :: proc "contextless" (fd: i32, exit_code: i32) {
+exec_send_exit :: proc "contextless" (fd: i32, session_id: u32, exit_code: i32) {
 	body: [4]u8
 	exec_put_u32le(body[:], u32(exit_code))
-	exec_send_frame(fd, EXEC_MSG_EXIT, body[:])
+	exec_send_frame(fd, session_id, EXEC_MSG_EXIT, body[:])
 }
 
-exec_send_error :: proc "contextless" (fd: i32, msg: string) {
+exec_send_error :: proc "contextless" (fd: i32, session_id: u32, msg: string) {
 	if len(msg) == 0 {
 		return
 	}
@@ -91,45 +127,203 @@ exec_send_error :: proc "contextless" (fd: i32, msg: string) {
 	if n > EXEC_MAX_PAYLOAD {
 		n = EXEC_MAX_PAYLOAD
 	}
-	exec_send_frame(fd, EXEC_MSG_ERROR, ([^]u8)(raw_data(msg))[:n])
+	exec_send_frame(fd, session_id, EXEC_MSG_ERROR, ([^]u8)(raw_data(msg))[:n])
 }
 
-exec_session_close_fds :: proc "contextless" (es: ^Exec_Session) {
-	if es.in_fd >= 0 {
-		old_in := es.in_fd
-		es.in_fd = -1
-		if old_in != es.out_fd {
+exec_table_init :: proc "contextless" (tbl: ^Exec_Session_Table) {
+	for i := 0; i < EXEC_MAX_SESSIONS; i += 1 {
+		tbl.slots[i] = Exec_Session{
+			pid    = -1,
+			in_fd  = -1,
+			out_fd = -1,
+			err_fd = -1,
+		}
+	}
+}
+
+exec_table_find_by_id :: proc "contextless" (tbl: ^Exec_Session_Table, session_id: u32) -> int {
+	if session_id == 0 {
+		return -1
+	}
+	for i := 0; i < EXEC_MAX_SESSIONS; i += 1 {
+		if tbl.slots[i].active && tbl.slots[i].session_id == session_id {
+			return i
+		}
+	}
+	return -1
+}
+
+exec_table_find_free :: proc "contextless" (tbl: ^Exec_Session_Table) -> int {
+	for i := 0; i < EXEC_MAX_SESSIONS; i += 1 {
+		if !tbl.slots[i].active {
+			return i
+		}
+	}
+	return -1
+}
+
+exec_table_find_by_pid :: proc "contextless" (tbl: ^Exec_Session_Table, pid: i32) -> int {
+	if pid <= 0 {
+		return -1
+	}
+	for i := 0; i < EXEC_MAX_SESSIONS; i += 1 {
+		if tbl.slots[i].active && tbl.slots[i].pid == pid {
+			return i
+		}
+	}
+	return -1
+}
+
+exec_session_close_in_fd :: proc "contextless" (tbl: ^Exec_Session_Table, idx: int) {
+	if tbl.slots[idx].in_fd >= 0 && !tbl.slots[idx].use_tty {
+		_ = sys_close(tbl.slots[idx].in_fd)
+		tbl.slots[idx].in_fd = -1
+	}
+	tbl.slots[idx].in_buf_head = 0
+	tbl.slots[idx].in_buf_len = 0
+	tbl.slots[idx].in_eof_pending = false
+}
+
+exec_session_close_fds :: proc "contextless" (tbl: ^Exec_Session_Table, idx: int) {
+	if tbl.slots[idx].in_fd >= 0 {
+		old_in := tbl.slots[idx].in_fd
+		tbl.slots[idx].in_fd = -1
+		if old_in != tbl.slots[idx].out_fd {
 			_ = sys_close(old_in)
 		}
 	}
-	if es.out_fd >= 0 {
-		_ = sys_close(es.out_fd)
-		es.out_fd = -1
+	if tbl.slots[idx].out_fd >= 0 {
+		_ = sys_close(tbl.slots[idx].out_fd)
+		tbl.slots[idx].out_fd = -1
 	}
-	if es.err_fd >= 0 {
-		_ = sys_close(es.err_fd)
-		es.err_fd = -1
+	if tbl.slots[idx].err_fd >= 0 {
+		_ = sys_close(tbl.slots[idx].err_fd)
+		tbl.slots[idx].err_fd = -1
+	}
+	tbl.slots[idx].in_buf_head = 0
+	tbl.slots[idx].in_buf_len = 0
+	tbl.slots[idx].in_eof_pending = false
+}
+
+exec_session_flush_stdin :: proc "contextless" (tbl: ^Exec_Session_Table, idx: int) {
+	if !tbl.slots[idx].active || tbl.slots[idx].in_fd < 0 {
+		return
+	}
+	for tbl.slots[idx].in_buf_len > 0 {
+		head := tbl.slots[idx].in_buf_head
+		contig := tbl.slots[idx].in_buf_len
+		if contig > EXEC_STDIN_BUF_CAP - head {
+			contig = EXEC_STDIN_BUF_CAP - head
+		}
+		wn := sys_write(tbl.slots[idx].in_fd, &g_exec_stdin_bufs[idx][head], contig)
+		if wn > 0 {
+			tbl.slots[idx].in_buf_head = (head + wn) & (EXEC_STDIN_BUF_CAP - 1)
+			tbl.slots[idx].in_buf_len -= wn
+			if tbl.slots[idx].in_buf_len == 0 {
+				tbl.slots[idx].in_buf_head = 0
+			}
+			continue
+		}
+		if wn < 0 && -wn == EINTR {
+			continue
+		}
+		if wn < 0 && -wn == EAGAIN {
+			return
+		}
+		// Pipe broken / EPIPE / EIO.
+		exec_session_close_in_fd(tbl, idx)
+		return
+	}
+	if tbl.slots[idx].in_buf_len == 0 && tbl.slots[idx].in_eof_pending {
+		exec_session_close_in_fd(tbl, idx)
 	}
 }
 
-exec_session_maybe_finish :: proc "contextless" (es: ^Exec_Session, exec_fd: i32) {
-	if !es.active {
+exec_session_queue_stdin :: proc "contextless" (tbl: ^Exec_Session_Table, idx: int, data: []u8) {
+	if !tbl.slots[idx].active || tbl.slots[idx].in_fd < 0 || len(data) == 0 {
 		return
 	}
-	if es.child_exited && es.out_fd < 0 && es.err_fd < 0 {
-		exec_session_close_fds(es)
-		exec_send_exit(exec_fd, es.exit_code)
-		es.active = false
-		es.pid = -1
-		es.child_exited = false
-		es.exit_code = 0
-		es.use_tty = false
+	off := 0
+	// Fast path: write directly if no buffered bytes are pending.
+	if tbl.slots[idx].in_buf_len == 0 {
+		for off < len(data) {
+			wn := sys_write(tbl.slots[idx].in_fd, &data[off], len(data) - off)
+			if wn > 0 {
+				off += wn
+				continue
+			}
+			if wn < 0 && -wn == EINTR {
+				continue
+			}
+			if wn < 0 && -wn == EAGAIN {
+				break
+			}
+			exec_session_close_in_fd(tbl, idx)
+			return
+		}
+	}
+	if off >= len(data) {
+		return
+	}
+	// Buffer any remainder in the per-session ring for non-blocking POLLOUT flush.
+	rem := data[off:]
+	free_space := EXEC_STDIN_BUF_CAP - tbl.slots[idx].in_buf_len
+	take := len(rem)
+	if take > free_space {
+		take = free_space
+	}
+	if take > 0 {
+		tail := (tbl.slots[idx].in_buf_head + tbl.slots[idx].in_buf_len) & (EXEC_STDIN_BUF_CAP - 1)
+		first := EXEC_STDIN_BUF_CAP - tail
+		if first > take {
+			first = take
+		}
+		copy_bytes(g_exec_stdin_bufs[idx][tail : tail + first], rem[:first])
+		if first < take {
+			copy_bytes(g_exec_stdin_bufs[idx][0 : take - first], rem[first:take])
+		}
+		tbl.slots[idx].in_buf_len += take
+	}
+}
+
+exec_table_maybe_finish :: proc "contextless" (tbl: ^Exec_Session_Table, exec_fd: i32) {
+	for i := 0; i < EXEC_MAX_SESSIONS; i += 1 {
+		if !tbl.slots[i].active {
+			continue
+		}
+		if tbl.slots[i].child_exited && tbl.slots[i].out_fd < 0 && tbl.slots[i].err_fd < 0 {
+			sid := tbl.slots[i].session_id
+			ec := tbl.slots[i].exit_code
+			exec_session_close_fds(tbl, i)
+			exec_send_exit(exec_fd, sid, ec)
+			tbl.slots[i] = Exec_Session{
+				pid    = -1,
+				in_fd  = -1,
+				out_fd = -1,
+				err_fd = -1,
+			}
+		}
+	}
+}
+
+exec_table_kill_all :: proc "contextless" (tbl: ^Exec_Session_Table) {
+	for i := 0; i < EXEC_MAX_SESSIONS; i += 1 {
+		if !tbl.slots[i].active {
+			continue
+		}
+		if tbl.slots[i].pid > 0 && !tbl.slots[i].child_exited {
+			_ = sys_kill(-tbl.slots[i].pid, SIGKILL)
+		}
+		exec_session_close_fds(tbl, i)
+		tbl.slots[i].active = false
+		tbl.slots[i].pid = -1
 	}
 }
 
 exec_handle_start :: proc "contextless" (
-	es: ^Exec_Session,
+	tbl: ^Exec_Session_Table,
 	exec_fd: i32,
+	session_id: u32,
 	base_cfg: ^Run_Config,
 	pl: []u8,
 	app_fd: i32,
@@ -138,14 +332,14 @@ exec_handle_start :: proc "contextless" (
 	sig_pipe_r: i32,
 	sig_pipe_w: i32,
 ) {
-	if es.active {
-		exec_send_error(exec_fd, "an exec session is already active")
-		exec_send_exit(exec_fd, 125)
+	if session_id == 0 || exec_table_find_by_id(tbl, session_id) >= 0 {
+		exec_send_error(exec_fd, session_id, "duplicate or invalid exec session id")
+		exec_send_exit(exec_fd, session_id, 125)
 		return
 	}
 	if len(pl) < 14 {
-		exec_send_error(exec_fd, "malformed exec start payload")
-		exec_send_exit(exec_fd, 125)
+		exec_send_error(exec_fd, session_id, "malformed exec start payload")
+		exec_send_exit(exec_fd, session_id, 125)
 		return
 	}
 
@@ -163,14 +357,24 @@ exec_handle_start :: proc "contextless" (
 	detach := (flags & EXEC_FLAG_DETACH) != 0
 	has_user_spec := (flags & EXEC_FLAG_HAS_USER_SPEC) != 0
 
+	slot_idx := -1
+	if !detach {
+		slot_idx = exec_table_find_free(tbl)
+		if slot_idx < 0 {
+			exec_send_error(exec_fd, session_id, "maximum concurrent exec sessions reached")
+			exec_send_exit(exec_fd, session_id, 125)
+			return
+		}
+	}
+
 	if pos + 2 > len(pl) {
-		exec_send_exit(exec_fd, 125)
+		exec_send_exit(exec_fd, session_id, 125)
 		return
 	}
 	wd_len := int(exec_get_u16le(pl[pos:]))
 	pos += 2
 	if pos + wd_len > len(pl) {
-		exec_send_exit(exec_fd, 125)
+		exec_send_exit(exec_fd, session_id, 125)
 		return
 	}
 
@@ -178,7 +382,7 @@ exec_handle_start :: proc "contextless" (
 	workdir: cstring = nil
 	if wd_len > 0 {
 		if arena_pos + wd_len + 1 > len(g_exec_str_arena) {
-			exec_send_exit(exec_fd, 125)
+			exec_send_exit(exec_fd, session_id, 125)
 			return
 		}
 		copy_bytes(g_exec_str_arena[arena_pos:], pl[pos : pos + wd_len])
@@ -189,26 +393,26 @@ exec_handle_start :: proc "contextless" (
 	pos += wd_len
 
 	if pos + 2 > len(pl) {
-		exec_send_exit(exec_fd, 125)
+		exec_send_exit(exec_fd, session_id, 125)
 		return
 	}
 	argc := int(exec_get_u16le(pl[pos:]))
 	pos += 2
 	if argc == 0 || argc > MAX_ARGS {
-		exec_send_exit(exec_fd, 125)
+		exec_send_exit(exec_fd, session_id, 125)
 		return
 	}
 
 	argv: [MAX_ARGS + 1]cstring
 	for i := 0; i < argc; i += 1 {
 		if pos + 2 > len(pl) {
-			exec_send_exit(exec_fd, 125)
+			exec_send_exit(exec_fd, session_id, 125)
 			return
 		}
 		alen := int(exec_get_u16le(pl[pos:]))
 		pos += 2
 		if pos + alen > len(pl) || arena_pos + alen + 1 > len(g_exec_str_arena) {
-			exec_send_exit(exec_fd, 125)
+			exec_send_exit(exec_fd, session_id, 125)
 			return
 		}
 		copy_bytes(g_exec_str_arena[arena_pos:], pl[pos : pos + alen])
@@ -220,26 +424,26 @@ exec_handle_start :: proc "contextless" (
 	argv[argc] = nil
 
 	if pos + 2 > len(pl) {
-		exec_send_exit(exec_fd, 125)
+		exec_send_exit(exec_fd, session_id, 125)
 		return
 	}
 	envc := int(exec_get_u16le(pl[pos:]))
 	pos += 2
 	if envc > MAX_ENVS {
-		exec_send_exit(exec_fd, 125)
+		exec_send_exit(exec_fd, session_id, 125)
 		return
 	}
 
 	envs: [MAX_ENVS]cstring
 	for i := 0; i < envc; i += 1 {
 		if pos + 2 > len(pl) {
-			exec_send_exit(exec_fd, 125)
+			exec_send_exit(exec_fd, session_id, 125)
 			return
 		}
 		elen := int(exec_get_u16le(pl[pos:]))
 		pos += 2
 		if pos + elen > len(pl) || arena_pos + elen + 1 > len(g_exec_str_arena) {
-			exec_send_exit(exec_fd, 125)
+			exec_send_exit(exec_fd, session_id, 125)
 			return
 		}
 		copy_bytes(g_exec_str_arena[arena_pos:], pl[pos : pos + elen])
@@ -252,13 +456,13 @@ exec_handle_start :: proc "contextless" (
 	user_spec: cstring = nil
 	if has_user_spec {
 		if pos + 2 > len(pl) {
-			exec_send_exit(exec_fd, 125)
+			exec_send_exit(exec_fd, session_id, 125)
 			return
 		}
 		ulen := int(exec_get_u16le(pl[pos:]))
 		pos += 2
 		if pos + ulen > len(pl) || arena_pos + ulen + 1 > len(g_exec_str_arena) {
-			exec_send_exit(exec_fd, 125)
+			exec_send_exit(exec_fd, session_id, 125)
 			return
 		}
 		copy_bytes(g_exec_str_arena[arena_pos:], pl[pos : pos + ulen])
@@ -273,8 +477,8 @@ exec_handle_start :: proc "contextless" (
 		uerr_buf: [256]u8
 		uerr_len, uok := resolve_user_spec(cstr_bytes(user_spec), &exec_user, uerr_buf[:])
 		if !uok {
-			exec_send_error(exec_fd, string(uerr_buf[:uerr_len]))
-			exec_send_exit(exec_fd, 125)
+			exec_send_error(exec_fd, session_id, string(uerr_buf[:uerr_len]))
+			exec_send_exit(exec_fd, session_id, 125)
 			return
 		}
 		has_uid = exec_user.has_uid
@@ -292,8 +496,8 @@ exec_handle_start :: proc "contextless" (
 
 	if detach {
 		if sys_pipe(&p_status, O_CLOEXEC) != 0 {
-			exec_send_error(exec_fd, "pipe failed for exec")
-			exec_send_exit(exec_fd, 125)
+			exec_send_error(exec_fd, session_id, "pipe failed for exec")
+			exec_send_exit(exec_fd, session_id, 125)
 			return
 		}
 	}
@@ -306,8 +510,8 @@ exec_handle_start :: proc "contextless" (
 		if pty_master < 0 {
 			if p_status[0] >= 0 { _ = sys_close(p_status[0]) }
 			if p_status[1] >= 0 { _ = sys_close(p_status[1]) }
-			exec_send_error(exec_fd, "failed to open /dev/ptmx")
-			exec_send_exit(exec_fd, 125)
+			exec_send_error(exec_fd, session_id, "failed to open /dev/ptmx")
+			exec_send_exit(exec_fd, session_id, 125)
 			return
 		}
 		unlock: i32 = 0
@@ -317,8 +521,8 @@ exec_handle_start :: proc "contextless" (
 			_ = sys_close(pty_master)
 			if p_status[0] >= 0 { _ = sys_close(p_status[0]) }
 			if p_status[1] >= 0 { _ = sys_close(p_status[1]) }
-			exec_send_error(exec_fd, "failed to allocate guest pty")
-			exec_send_exit(exec_fd, 125)
+			exec_send_error(exec_fd, session_id, "failed to allocate guest pty")
+			exec_send_exit(exec_fd, session_id, 125)
 			return
 		}
 		slen := append_str(slave_path[:len(slave_path) - 1], 0, "/dev/pts/")
@@ -329,13 +533,13 @@ exec_handle_start :: proc "contextless" (
 			_ = sys_ioctl(pty_master, TIOCSWINSZ, uintptr(&ws))
 		}
 	} else if !detach {
-		if sys_pipe(&p_in) != 0 || sys_pipe(&p_out) != 0 || sys_pipe(&p_err) != 0 {
+		if sys_pipe(&p_in, O_CLOEXEC) != 0 || sys_pipe(&p_out, O_CLOEXEC) != 0 || sys_pipe(&p_err, O_CLOEXEC) != 0 {
 			if p_in[0] >= 0 { _ = sys_close(p_in[0]); _ = sys_close(p_in[1]) }
 			if p_out[0] >= 0 { _ = sys_close(p_out[0]); _ = sys_close(p_out[1]) }
 			if p_err[0] >= 0 { _ = sys_close(p_err[0]); _ = sys_close(p_err[1]) }
 			if p_status[0] >= 0 { _ = sys_close(p_status[0]); _ = sys_close(p_status[1]) }
-			exec_send_error(exec_fd, "pipe failed for exec")
-			exec_send_exit(exec_fd, 125)
+			exec_send_error(exec_fd, session_id, "pipe failed for exec")
+			exec_send_exit(exec_fd, session_id, 125)
 			return
 		}
 	}
@@ -347,8 +551,8 @@ exec_handle_start :: proc "contextless" (
 		if p_out[0] >= 0 { _ = sys_close(p_out[0]); _ = sys_close(p_out[1]) }
 		if p_err[0] >= 0 { _ = sys_close(p_err[0]); _ = sys_close(p_err[1]) }
 		if p_status[0] >= 0 { _ = sys_close(p_status[0]); _ = sys_close(p_status[1]) }
-		exec_send_error(exec_fd, "fork failed for exec")
-		exec_send_exit(exec_fd, 125)
+		exec_send_error(exec_fd, session_id, "fork failed for exec")
+		exec_send_exit(exec_fd, session_id, 125)
 		return
 	}
 
@@ -362,6 +566,12 @@ exec_handle_start :: proc "contextless" (
 		if in_pipe_w >= 0 { _ = sys_close(in_pipe_w) }
 		if sig_pipe_r >= 0 { _ = sys_close(sig_pipe_r) }
 		if sig_pipe_w >= 0 { _ = sys_close(sig_pipe_w) }
+		// Explicitly close all FDs belonging to other concurrent exec sessions.
+		for i := 0; i < EXEC_MAX_SESSIONS; i += 1 {
+			if tbl.slots[i].active {
+				exec_session_close_fds(tbl, i)
+			}
+		}
 
 		if detach {
 			_ = sys_setsid()
@@ -483,23 +693,29 @@ exec_handle_start :: proc "contextless" (
 		sr := sys_read(p_status[0], &err_code, 1)
 		_ = sys_close(p_status[0])
 		if sr == 1 && err_code != 0 {
-			exec_send_exit(exec_fd, i32(err_code))
+			exec_send_exit(exec_fd, session_id, i32(err_code))
 		} else {
-			exec_send_exit(exec_fd, 0)
+			exec_send_exit(exec_fd, session_id, 0)
 		}
 		return
 	}
 
-	es.active = true
-	es.pid = pid
-	es.use_tty = use_tty
-	es.child_exited = false
-	es.exit_code = 0
+	tbl.slots[slot_idx] = Exec_Session{
+		active       = true,
+		session_id   = session_id,
+		pid          = pid,
+		use_tty      = use_tty,
+		child_exited = false,
+		exit_code    = 0,
+		in_fd        = -1,
+		out_fd       = -1,
+		err_fd       = -1,
+	}
 	if use_tty {
 		_ = sys_fcntl(pty_master, F_SETFL, uintptr(O_NONBLOCK))
-		es.in_fd = pty_master
-		es.out_fd = pty_master
-		es.err_fd = -1
+		tbl.slots[slot_idx].in_fd = pty_master
+		tbl.slots[slot_idx].out_fd = pty_master
+		tbl.slots[slot_idx].err_fd = -1
 	} else {
 		_ = sys_close(p_in[0])
 		_ = sys_close(p_out[1])
@@ -507,19 +723,21 @@ exec_handle_start :: proc "contextless" (
 		_ = sys_fcntl(p_out[0], F_SETFL, uintptr(O_NONBLOCK))
 		_ = sys_fcntl(p_err[0], F_SETFL, uintptr(O_NONBLOCK))
 		if stdin_open {
-			es.in_fd = p_in[1]
+			_ = sys_fcntl(p_in[1], F_SETFL, uintptr(O_NONBLOCK))
+			tbl.slots[slot_idx].in_fd = p_in[1]
 		} else {
 			_ = sys_close(p_in[1])
-			es.in_fd = -1
+			tbl.slots[slot_idx].in_fd = -1
 		}
-		es.out_fd = p_out[0]
-		es.err_fd = p_err[0]
+		tbl.slots[slot_idx].out_fd = p_out[0]
+		tbl.slots[slot_idx].err_fd = p_err[0]
 	}
 }
 
 exec_dispatch_frame :: proc "contextless" (
-	es: ^Exec_Session,
+	tbl: ^Exec_Session_Table,
 	exec_fd: i32,
+	session_id: u32,
 	base_cfg: ^Run_Config,
 	msg_type: u8,
 	pl: []u8,
@@ -531,51 +749,38 @@ exec_dispatch_frame :: proc "contextless" (
 ) {
 	switch msg_type {
 	case EXEC_MSG_START:
-		exec_handle_start(es, exec_fd, base_cfg, pl, app_fd, ctrl_fd, in_pipe_w, sig_pipe_r, sig_pipe_w)
+		exec_handle_start(tbl, exec_fd, session_id, base_cfg, pl, app_fd, ctrl_fd, in_pipe_w, sig_pipe_r, sig_pipe_w)
 	case EXEC_MSG_STDIN:
-		if es.active && es.in_fd >= 0 && len(pl) > 0 {
-			off := 0
-			for off < len(pl) {
-				wn := sys_write(es.in_fd, &pl[off], len(pl) - off)
-				if wn > 0 {
-					off += wn
-					continue
-				}
-				if wn < 0 && -wn == EINTR {
-					continue
-				}
-				if wn < 0 && -wn == EAGAIN {
-					wp := Pollfd{fd = es.in_fd, events = POLLOUT}
-					_ = sys_poll(&wp, 1, 50)
-					continue
-				}
-				if !es.use_tty {
-					_ = sys_close(es.in_fd)
-					es.in_fd = -1
-				}
-				break
-			}
+		idx := exec_table_find_by_id(tbl, session_id)
+		if idx >= 0 && len(pl) > 0 {
+			exec_session_queue_stdin(tbl, idx, pl)
 		}
 	case EXEC_MSG_STDIN_EOF:
-		if es.active && es.in_fd >= 0 && !es.use_tty {
-			_ = sys_close(es.in_fd)
-			es.in_fd = -1
+		idx := exec_table_find_by_id(tbl, session_id)
+		if idx >= 0 && tbl.slots[idx].in_fd >= 0 && !tbl.slots[idx].use_tty {
+			if tbl.slots[idx].in_buf_len == 0 {
+				exec_session_close_in_fd(tbl, idx)
+			} else {
+				tbl.slots[idx].in_eof_pending = true
+			}
 		}
 	case EXEC_MSG_WINCH:
-		if es.active && es.use_tty && es.out_fd >= 0 && len(pl) == 4 {
+		idx := exec_table_find_by_id(tbl, session_id)
+		if idx >= 0 && tbl.slots[idx].use_tty && tbl.slots[idx].out_fd >= 0 && len(pl) == 4 {
 			ws := Winsize{
 				ws_row = exec_get_u16le(pl[0:]),
 				ws_col = exec_get_u16le(pl[2:]),
 			}
 			if ws.ws_row > 0 && ws.ws_col > 0 {
-				_ = sys_ioctl(es.out_fd, TIOCSWINSZ, uintptr(&ws))
+				_ = sys_ioctl(tbl.slots[idx].out_fd, TIOCSWINSZ, uintptr(&ws))
 			}
 		}
 	case EXEC_MSG_SIGNAL:
-		if es.active && es.pid > 0 && !es.child_exited && len(pl) == 4 {
+		idx := exec_table_find_by_id(tbl, session_id)
+		if idx >= 0 && tbl.slots[idx].pid > 0 && !tbl.slots[idx].child_exited && len(pl) == 4 {
 			signo := i32(exec_get_u32le(pl))
 			if signo > 0 && signo < 64 {
-				_ = sys_kill(-es.pid, signo)
+				_ = sys_kill(-tbl.slots[idx].pid, signo)
 			}
 		}
 	}
@@ -583,7 +788,7 @@ exec_dispatch_frame :: proc "contextless" (
 
 exec_feed_bytes :: proc "contextless" (
 	rx: ^Exec_Rx_Parser,
-	es: ^Exec_Session,
+	tbl: ^Exec_Session_Table,
 	exec_fd: i32,
 	base_cfg: ^Run_Config,
 	data: []u8,
@@ -608,14 +813,16 @@ exec_feed_bytes :: proc "contextless" (
 			rx.hdr_pos += 1
 			if rx.hdr_pos == EXEC_HEADER_SIZE {
 				rx.msg_type = rx.hdr[2]
-				rx.payload_len = exec_get_u32le(rx.hdr[4:])
+				rx.flags = rx.hdr[3]
+				rx.session_id = exec_get_u32le(rx.hdr[4:8])
+				rx.payload_len = exec_get_u32le(rx.hdr[8:12])
 				rx.payload_pos = 0
 				if rx.payload_len > EXEC_MAX_PAYLOAD {
 					rx.hdr_pos = 0
 				} else if rx.payload_len == 0 {
 					rx.hdr_pos = 0
 					exec_dispatch_frame(
-						es, exec_fd, base_cfg, rx.msg_type, nil,
+						tbl, exec_fd, rx.session_id, base_cfg, rx.msg_type, nil,
 						app_fd, ctrl_fd, in_pipe_w, sig_pipe_r, sig_pipe_w,
 					)
 				}
@@ -625,11 +832,12 @@ exec_feed_bytes :: proc "contextless" (
 			rx.payload_pos += 1
 			if rx.payload_pos == int(rx.payload_len) {
 				mt := rx.msg_type
+				sid := rx.session_id
 				pl_len := int(rx.payload_len)
 				rx.hdr_pos = 0
 				rx.payload_pos = 0
 				exec_dispatch_frame(
-					es, exec_fd, base_cfg, mt, rx.payload[:pl_len],
+					tbl, exec_fd, sid, base_cfg, mt, rx.payload[:pl_len],
 					app_fd, ctrl_fd, in_pipe_w, sig_pipe_r, sig_pipe_w,
 				)
 			}
