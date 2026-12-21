@@ -1,0 +1,789 @@
+package dokar
+
+import "core:fmt"
+import "core:os"
+import "core:strings"
+import "core:testing"
+
+// =============================================================================
+// Compose YAML Parser, Interpolation, Model, Topo Sort & CLI Unit Tests
+// =============================================================================
+
+@(test)
+test_compose_yaml_parser_constructs :: proc(t: ^testing.T) {
+	src := `---
+x-defaults: &def
+  restart: unless-stopped
+  user: "1000:1000"
+
+name: demo-stack # inline comment
+services:
+  web:
+    <<: *def
+    user: "2000:2000" # explicit key overrides merge
+    image: alpine:3.21
+    url: http://rustfs:9000/bucket#frag
+    ports:
+    - "8080:80"
+    - 9090:90
+    volumes:
+      - type: bind
+        source: ./conf.yml
+        target: /etc/app/conf.yml
+        read_only: true
+    entrypoint:
+      [
+        "/bin/sh",
+        "-c",
+        'echo ''quoted'' && exec "$@"',
+      ]
+    meta: { env: "prod", flags: [1, 2, ], }
+    script: |-
+      line1
+      line2
+    folded: >-
+      hello
+      world
+`
+	root, err, ok := yaml_parse(src, context.allocator)
+	defer yaml_node_destroy(&root, context.allocator)
+	defer delete(err)
+	testing.expectf(t, ok, "yaml_parse failed: %s", err)
+	if !ok do return
+
+	name_n, has_name := yaml_map_get(&root, "name")
+	testing.expect(t, has_name && name_n.kind == .Scalar && name_n.scalar == "demo-stack", "name parsed without inline comment")
+
+	svcs, has_svcs := yaml_map_get(&root, "services")
+	testing.expect(t, has_svcs && svcs.kind == .Mapping, "services is mapping")
+	web, has_web := yaml_map_get(svcs, "web")
+	testing.expect(t, has_web && web.kind == .Mapping, "web is mapping")
+
+	// Merge key & explicit override
+	restart_n, has_r := yaml_map_get(web, "restart")
+	testing.expect(t, has_r && restart_n.scalar == "unless-stopped", "anchor merge brought restart")
+	user_n, has_u := yaml_map_get(web, "user")
+	testing.expect(t, has_u && user_n.scalar == "2000:2000", "explicit key overrode merged user")
+
+	// URL with colon and '#' without preceding space
+	url_n, has_url := yaml_map_get(web, "url")
+	testing.expect(t, has_url && url_n.scalar == "http://rustfs:9000/bucket#frag", "URL preserved '#' and ':'")
+
+	// Zero-indent sequence under mapping key
+	ports_n, has_p := yaml_map_get(web, "ports")
+	testing.expect(t, has_p && ports_n.kind == .Sequence && len(ports_n.items) == 2, "ports seq len 2")
+	testing.expect_value(t, ports_n.items[0].scalar, "8080:80")
+	testing.expect_value(t, ports_n.items[1].scalar, "9090:90")
+
+	// Sequence of mappings
+	vols_n, has_v := yaml_map_get(web, "volumes")
+	testing.expect(t, has_v && vols_n.kind == .Sequence && len(vols_n.items) == 1, "volumes seq len 1")
+	testing.expect(t, vols_n.items[0].kind == .Mapping, "volume item is mapping")
+	vtype, _ := yaml_map_get(&vols_n.items[0], "type")
+	testing.expect_value(t, vtype.scalar, "bind")
+	vro, _ := yaml_map_get(&vols_n.items[0], "read_only")
+	ro_b, ro_ok := yaml_node_as_bool(vro^)
+	testing.expect(t, ro_ok && ro_b, "read_only true")
+
+	// Multi-line flow sequence with trailing comma & single-quote escaping
+	ep_n, has_ep := yaml_map_get(web, "entrypoint")
+	testing.expect(t, has_ep && ep_n.kind == .Sequence && len(ep_n.items) == 3, "multiline flow seq len 3")
+	testing.expect_value(t, ep_n.items[0].scalar, "/bin/sh")
+	testing.expect_value(t, ep_n.items[2].scalar, `echo 'quoted' && exec "$@"`)
+
+	// Flow mapping with nested flow sequence and trailing commas
+	meta_n, has_m := yaml_map_get(web, "meta")
+	testing.expect(t, has_m && meta_n.kind == .Mapping, "flow map parsed")
+	flags_n, has_fl := yaml_map_get(meta_n, "flags")
+	testing.expect(t, has_fl && flags_n.kind == .Sequence && len(flags_n.items) == 2, "nested flow seq len 2")
+
+	// Block scalars
+	scr_n, has_scr := yaml_map_get(web, "script")
+	testing.expect(t, has_scr && scr_n.scalar == "line1\nline2", "literal strip block scalar")
+	fld_n, has_fld := yaml_map_get(web, "folded")
+	testing.expect(t, has_fld && fld_n.scalar == "hello world", "folded strip block scalar")
+
+	// Error cases
+	bad_root, bad_err, bad_ok := yaml_parse("a: \"unterminated\n", context.allocator)
+	defer yaml_node_destroy(&bad_root, context.allocator)
+	defer delete(bad_err)
+	testing.expect(t, !bad_ok && len(bad_err) > 0, "unterminated double quote rejected")
+
+	bad_alias, alias_err, alias_ok := yaml_parse("a: *nonexistent\n", context.allocator)
+	defer yaml_node_destroy(&bad_alias, context.allocator)
+	defer delete(alias_err)
+	testing.expect(t, !alias_ok && strings.contains(alias_err, "nonexistent"), "unknown alias rejected")
+}
+
+@(test)
+test_compose_dotenv_and_interpolation :: proc(t: ^testing.T) {
+	dotenv := make(map[string]string, 8, context.allocator)
+	defer destroy_string_map(&dotenv, context.allocator)
+
+	env_src := `
+# Comment line
+PORT=8080
+export HOST="127.0.0.1"
+EMPTY=
+SINGLE='hello world'
+INLINE=val123 # trailing comment
+`
+	perr, pok := parse_compose_dotenv(env_src, &dotenv, context.allocator)
+	defer delete(perr)
+	testing.expectf(t, pok, "dotenv parse failed: %s", perr)
+	testing.expect_value(t, dotenv["PORT"], "8080")
+	testing.expect_value(t, dotenv["HOST"], "127.0.0.1")
+	testing.expect_value(t, dotenv["EMPTY"], "")
+	testing.expect_value(t, dotenv["SINGLE"], "hello world")
+	testing.expect_value(t, dotenv["INLINE"], "val123")
+
+	mock_host :: proc(key: string, allocator := context.allocator) -> (string, bool) {
+		if key == "PORT" {
+			return strings.clone("9000", allocator), true // overrides .env!
+		}
+		return "", false
+	}
+
+	// Host env overrides .env, $VAR, ${VAR}, :- vs -, :+ vs +, nested default, $$ escape, literal $@
+	r1, e1, ok1 := interpolate_compose_string(
+		`${HOST}:${PORT} $SINGLE ${EMPTY:-def1} [${EMPTY-def2}] ${UNSET:-${HOST}} $$100 "$@" ${HOST:+yes}`,
+		dotenv,
+		mock_host,
+		context.allocator,
+	)
+	defer delete(r1)
+	defer delete(e1)
+	testing.expectf(t, ok1, "interpolation failed: %s", e1)
+	testing.expect_value(t, r1, `127.0.0.1:9000 hello world def1 [] 127.0.0.1 $100 "$@" yes`)
+
+	// ${VAR:?err} errors on empty or unset
+	r2, e2, ok2 := interpolate_compose_string("${EMPTY:?must not be empty}", dotenv, nil, context.allocator)
+	defer delete(r2)
+	defer delete(e2)
+	testing.expect(t, !ok2 && strings.contains(e2, "must not be empty"), ":? rejects empty var")
+
+	// ${VAR?err} accepts set-but-empty var, rejects unset
+	r3, e3, ok3 := interpolate_compose_string("${EMPTY?must be set}", dotenv, nil, context.allocator)
+	defer delete(r3)
+	defer delete(e3)
+	testing.expect(t, ok3 && r3 == "", "? accepts set-but-empty var")
+
+	r4, e4, ok4 := interpolate_compose_string("${MISSING_VAR?required now}", dotenv, nil, context.allocator)
+	defer delete(r4)
+	defer delete(e4)
+	testing.expect(t, !ok4 && strings.contains(e4, "required now"), "? rejects unset var")
+}
+
+@(test)
+test_compose_ports_volumes_and_memory :: proc(t: ^testing.T) {
+	// Short port syntax
+	p1, e1, ok1 := parse_compose_short_port("8080:80", context.allocator)
+	defer { delete(p1.host_ip); delete(p1.published); delete(p1.protocol); delete(e1) }
+	testing.expect(t, ok1, "8080:80 ok")
+	f1 := format_compose_port_spec(p1, context.allocator)
+	defer delete(f1)
+	testing.expect_value(t, f1, "8080:80")
+
+	p2, e2, ok2 := parse_compose_short_port("0.0.0.0:5353:53/udp", context.allocator)
+	defer { delete(p2.host_ip); delete(p2.published); delete(p2.protocol); delete(e2) }
+	testing.expect(t, ok2, "0.0.0.0:5353:53/udp ok")
+	f2 := format_compose_port_spec(p2, context.allocator)
+	defer delete(f2)
+	testing.expect_value(t, f2, "0.0.0.0:5353:53/udp")
+
+	p3, e3, ok3 := parse_compose_short_port("127.0.0.1::8000", context.allocator)
+	defer { delete(p3.host_ip); delete(p3.published); delete(p3.protocol); delete(e3) }
+	testing.expect(t, ok3, "127.0.0.1::8000 ok")
+	f3 := format_compose_port_spec(p3, context.allocator)
+	defer delete(f3)
+	testing.expect_value(t, f3, "127.0.0.1:0:8000")
+
+	// Memory normalization
+	m1, mok1 := normalize_compose_memory("256m", context.allocator)
+	defer delete(m1)
+	testing.expect(t, mok1 && m1 == "256m", "256m -> 256m")
+
+	m2, mok2 := normalize_compose_memory("1.5g", context.allocator)
+	defer delete(m2)
+	testing.expect(t, mok2 && m2 == "1536m", "1.5g -> 1536m")
+
+	m3, mok3 := normalize_compose_memory("268435456", context.allocator)
+	defer delete(m3)
+	testing.expect(t, mok3 && m3 == "256m", "256 MiB in bytes -> 256m")
+
+	// Long & short syntax ports and volumes in a Compose doc
+	yaml_src := `
+name: storage-test
+services:
+  app:
+    image: alpine:3.21
+    ports:
+      - "8080:80"
+      - target: 8443
+        published: 9443
+        host_ip: 127.0.0.1
+        protocol: tcp
+      - target: 53
+        protocol: udp
+    volumes:
+      - ./src:/workspace:ro
+      - ./config.ini:/etc/app/config.ini:ro
+      - data:/var/lib/data
+      - extvol:/ext
+      - /anon/cache
+      - type: bind
+        source: ../shared
+        target: /shared
+        read_only: true
+      - type: volume
+        source: custom
+        target: /custom
+      - type: tmpfs
+        target: /run/fast
+        tmpfs:
+          size: 64m
+volumes:
+  data:
+  custom:
+    name: explicit_custom_vol
+  extvol:
+    external: true
+`
+	dotenv := make(map[string]string, 2, context.allocator)
+	defer destroy_string_map(&dotenv, context.allocator)
+
+	proj, perr, pok := parse_compose_documents(
+		[]string{yaml_src},
+		[]string{"/tmp/proj/sub"},
+		[]string{"/tmp/proj/sub/compose.yml"},
+		"",
+		"/tmp/proj/sub",
+		dotenv,
+		nil,
+		context.allocator,
+	)
+	defer destroy_compose_project(&proj, context.allocator)
+	defer delete(perr)
+	testing.expectf(t, pok, "parse failed: %s", perr)
+	if !pok do return
+
+	svc := &proj.services[0]
+	testing.expect_value(t, len(svc.ports), 3)
+	ps1 := format_compose_port_spec(svc.ports[1], context.allocator)
+	defer delete(ps1)
+	testing.expect_value(t, ps1, "127.0.0.1:9443:8443")
+	ps2 := format_compose_port_spec(svc.ports[2], context.allocator)
+	defer delete(ps2)
+	testing.expect_value(t, ps2, "53/udp")
+
+	// 7 volumes + 1 tmpfs extracted from long-syntax volume
+	testing.expect_value(t, len(svc.volumes), 7)
+	testing.expect_value(t, svc.volumes[0].source, "/tmp/proj/sub/src")
+	testing.expect_value(t, svc.volumes[0].target, "/workspace")
+	testing.expect(t, svc.volumes[0].read_only, "bind ro")
+	testing.expect_value(t, svc.volumes[1].source, "/tmp/proj/sub/config.ini")
+	testing.expect_value(t, svc.volumes[2].source, "storage-test_data")
+	testing.expect_value(t, svc.volumes[3].source, "extvol")
+	testing.expect(t, svc.volumes[4].is_anonymous && svc.volumes[4].target == "/anon/cache", "anonymous volume")
+	testing.expect_value(t, svc.volumes[5].source, "/tmp/proj/shared")
+	testing.expect_value(t, svc.volumes[6].source, "explicit_custom_vol")
+	testing.expect_value(t, len(svc.tmpfs), 1)
+	testing.expect_value(t, svc.tmpfs[0], "/run/fast:size=64m")
+}
+
+@(test)
+test_compose_depends_on_toposort_and_cycles :: proc(t: ^testing.T) {
+	dotenv := make(map[string]string, 2, context.allocator)
+	defer destroy_string_map(&dotenv, context.allocator)
+
+	dag_yaml := `
+services:
+  app:
+    image: alpine
+    depends_on:
+      - api
+      - worker
+  api:
+    image: alpine
+    depends_on:
+      db:
+        condition: service_healthy
+      cache:
+        condition: service_started
+  worker:
+    image: alpine
+    depends_on:
+      - db
+  db:
+    image: alpine
+  cache:
+    image: alpine
+  admin:
+    image: alpine
+    profiles:
+      - tools
+`
+	proj, perr, pok := parse_compose_documents([]string{dag_yaml}, []string{"/tmp"}, []string{"/tmp/compose.yml"}, "dag", "/tmp", dotenv, nil, context.allocator)
+	defer destroy_compose_project(&proj, context.allocator)
+	defer delete(perr)
+	testing.expectf(t, pok, "dag parse failed: %s", perr)
+	if !pok do return
+
+	// Default startup order excludes profiled `admin` and places db/cache before api/worker before app
+	order, oerr, ook := compose_resolve_service_order(&proj, nil, nil, false, context.allocator)
+	defer delete(order)
+	defer delete(oerr)
+	testing.expectf(t, ook, "topo sort failed: %s", oerr)
+	testing.expect_value(t, len(order), 5)
+	pos := make(map[string]int, 8, context.allocator)
+	defer delete(pos)
+	for svc_idx, rank in order {
+		pos[proj.services[svc_idx].name] = rank
+	}
+	testing.expect(t, pos["db"] < pos["api"], "db before api")
+	testing.expect(t, pos["cache"] < pos["api"], "cache before api")
+	testing.expect(t, pos["db"] < pos["worker"], "db before worker")
+	testing.expect(t, pos["api"] < pos["app"], "api before app")
+	testing.expect(t, pos["worker"] < pos["app"], "worker before app")
+	_, has_admin := pos["admin"]
+	testing.expect(t, !has_admin, "profiled service excluded by default")
+
+	// Subgraph selection with and without --no-deps
+	sub_order, sub_err, sub_ok := compose_resolve_service_order(&proj, []string{"api"}, nil, false, context.allocator)
+	defer delete(sub_order)
+	defer delete(sub_err)
+	testing.expect(t, sub_ok && len(sub_order) == 3, "api + db + cache")
+
+	nodeps_order, nd_err, nd_ok := compose_resolve_service_order(&proj, []string{"api"}, nil, true, context.allocator)
+	defer delete(nodeps_order)
+	defer delete(nd_err)
+	testing.expect(t, nd_ok && len(nodeps_order) == 1 && proj.services[nodeps_order[0]].name == "api", "--no-deps returns only api")
+
+	// Active profile includes `admin`
+	prof_order, pr_err, pr_ok := compose_resolve_service_order(&proj, nil, []string{"tools"}, false, context.allocator)
+	defer delete(prof_order)
+	defer delete(pr_err)
+	testing.expect(t, pr_ok && len(prof_order) == 6, "tools profile includes admin")
+
+	// Cycle detection: a -> b -> c -> a
+	cycle_yaml := `
+services:
+  a:
+    image: alpine
+    depends_on: [b]
+  b:
+    image: alpine
+    depends_on: [c]
+  c:
+    image: alpine
+    depends_on: [a]
+`
+	cproj, cerr, cok := parse_compose_documents([]string{cycle_yaml}, []string{"/tmp"}, []string{"/tmp/compose.yml"}, "cyc", "/tmp", dotenv, nil, context.allocator)
+	defer destroy_compose_project(&cproj, context.allocator)
+	defer delete(cerr)
+	testing.expect(t, cok, "cycle YAML parses")
+	cyc_ord, cyc_err, cyc_ok := compose_resolve_service_order(&cproj, nil, nil, false, context.allocator)
+	defer delete(cyc_ord)
+	defer delete(cyc_err)
+	testing.expect(t, !cyc_ok && strings.contains(cyc_err, "cycle"), "cycle detected cleanly")
+
+	// Undefined dependency
+	undef_yaml := `
+services:
+  a:
+    image: alpine
+    depends_on: [ghost]
+`
+	uproj, uerr, uok := parse_compose_documents([]string{undef_yaml}, []string{"/tmp"}, []string{"/tmp/compose.yml"}, "und", "/tmp", dotenv, nil, context.allocator)
+	defer destroy_compose_project(&uproj, context.allocator)
+	defer delete(uerr)
+	testing.expect(t, uok, "undef YAML parses")
+	und_ord, und_err, und_ok := compose_resolve_service_order(&uproj, nil, nil, false, context.allocator)
+	defer delete(und_ord)
+	defer delete(und_err)
+	testing.expect(t, !und_ok && strings.contains(und_err, "ghost"), "undefined dependency detected")
+}
+
+@(test)
+test_compose_to_run_and_build_argv_translation :: proc(t: ^testing.T) {
+	dotenv := make(map[string]string, 2, context.allocator)
+	defer destroy_string_map(&dotenv, context.allocator)
+
+	yaml_src := `
+name: myapp
+services:
+  api:
+    image: myapp/api:v1
+    build:
+      context: ./api
+      dockerfile: Dockerfile.prod
+      target: release
+      args:
+        GO_VERSION: "1.24"
+    container_name: custom-api
+    entrypoint: ["/bin/sh", "-c"]
+    command: "echo hi && sleep 10"
+    working_dir: /srv
+    user: "1000:1000"
+    hostname: api-box
+    restart: unless-stopped
+    stdin_open: true
+    tty: true
+    read_only: true
+    init: true
+    cpus: 2
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+    env_file:
+      - ./api.env
+    environment:
+      APP_ENV: prod
+      INHERITED_VAR:
+    ports:
+      - "8080:80"
+    volumes:
+      - ./data:/data:ro
+    tmpfs:
+      - /tmp:size=64m
+    extra_hosts:
+      - "host.local:127.0.0.1"
+      - "db.local=10.0.0.5"
+    networks:
+      appnet:
+        aliases:
+          - api-v1
+networks:
+  appnet:
+`
+	proj, perr, pok := parse_compose_documents([]string{yaml_src}, []string{"/work"}, []string{"/work/compose.yml"}, "", "/work", dotenv, nil, context.allocator)
+	defer destroy_compose_project(&proj, context.allocator)
+	defer delete(perr)
+	testing.expectf(t, pok, "parse failed: %s", perr)
+	if !pok do return
+
+	svc := &proj.services[0]
+	argv, rerr, rok := build_service_run_args(&proj, svc, COMPOSE_FULL_CAPABILITIES, nil, context.allocator)
+	defer destroy_compose_string_list(&argv, context.allocator)
+	defer delete(rerr)
+	testing.expectf(t, rok, "build_service_run_args failed: %s", rerr)
+
+	has_pair :: proc(args: []string, k, v: string) -> bool {
+		for i := 0; i + 1 < len(args); i += 1 {
+			if args[i] == k && args[i + 1] == v {
+				return true
+			}
+		}
+		return false
+	}
+	has_flag :: proc(args: []string, f: string) -> bool {
+		for a in args {
+			if a == f do return true
+		}
+		return false
+	}
+
+	testing.expect(t, has_flag(argv[:], "-d"), "has -d")
+	testing.expect(t, has_pair(argv[:], "--name", "custom-api"), "has --name custom-api")
+	testing.expect(t, has_pair(argv[:], "--cpus", "2"), "has --cpus 2")
+	testing.expect(t, has_pair(argv[:], "--memory", "512m"), "has --memory 512m")
+	testing.expect(t, has_pair(argv[:], "--hostname", "api-box"), "has --hostname")
+	testing.expect(t, has_pair(argv[:], "-w", "/srv"), "has -w /srv")
+	testing.expect(t, has_pair(argv[:], "-u", "1000:1000"), "has -u 1000:1000")
+	testing.expect(t, has_flag(argv[:], "--read-only"), "has --read-only")
+	testing.expect(t, has_flag(argv[:], "--init"), "has --init")
+	testing.expect(t, has_flag(argv[:], "-i"), "has -i")
+	testing.expect(t, has_flag(argv[:], "-t"), "has -t")
+	testing.expect(t, has_pair(argv[:], "--restart", "unless-stopped"), "has --restart")
+	testing.expect(t, has_pair(argv[:], "--add-host", "host.local:127.0.0.1"), "has --add-host 1")
+	testing.expect(t, has_pair(argv[:], "--add-host", "db.local:10.0.0.5"), "has --add-host 2 normalized")
+	testing.expect(t, has_pair(argv[:], "--tmpfs", "/tmp:size=64m"), "has --tmpfs")
+	testing.expect(t, has_pair(argv[:], "--env-file", "/work/api.env"), "has --env-file resolved")
+	testing.expect(t, has_pair(argv[:], "-e", "APP_ENV=prod"), "has -e APP_ENV=prod")
+	testing.expect(t, has_pair(argv[:], "-e", "INHERITED_VAR"), "has -e INHERITED_VAR")
+	testing.expect(t, has_pair(argv[:], "-p", "8080:80"), "has -p 8080:80")
+	testing.expect(t, has_pair(argv[:], "-v", "/work/data:/data:ro"), "has -v resolved")
+	testing.expect(t, has_pair(argv[:], "--network", "myapp_appnet"), "has --network myapp_appnet")
+	testing.expect(t, has_pair(argv[:], "--network-alias", "api"), "has service name --network-alias")
+	testing.expect(t, has_pair(argv[:], "--network-alias", "api-v1"), "has explicit --network-alias")
+	testing.expect(t, has_pair(argv[:], "--entrypoint", "/bin/sh"), "has --entrypoint /bin/sh")
+
+	// Verify image & extra entrypoint arg "-c" + split command follow
+	n := len(argv)
+	testing.expect(t, n >= 8, "trailing args present")
+	testing.expect_value(t, argv[n - 8], "myapp/api:v1")
+	testing.expect_value(t, argv[n - 7], "--")
+	testing.expect_value(t, argv[n - 6], "-c")
+	testing.expect_value(t, argv[n - 5], "echo")
+	testing.expect_value(t, argv[n - 4], "hi")
+	testing.expect_value(t, argv[n - 3], "&&")
+	testing.expect_value(t, argv[n - 2], "sleep")
+	testing.expect_value(t, argv[n - 1], "10")
+
+	// Verify build args translation
+	bargs, berr, bok := build_service_build_args(&proj, svc, true, []string{"EXTRA=1"}, context.allocator)
+	defer destroy_compose_string_list(&bargs, context.allocator)
+	defer delete(berr)
+	testing.expectf(t, bok, "build_service_build_args failed: %s", berr)
+	testing.expect(t, has_pair(bargs[:], "-t", "myapp/api:v1"), "build -t")
+	testing.expect(t, has_pair(bargs[:], "-f", "/work/api/Dockerfile.prod"), "build -f resolved against context")
+	testing.expect(t, has_pair(bargs[:], "--target", "release"), "build --target")
+	testing.expect(t, has_flag(bargs[:], "--no-cache"), "build --no-cache")
+	testing.expect(t, has_pair(bargs[:], "--build-arg", "GO_VERSION=1.24"), "build --build-arg from yaml")
+	testing.expect(t, has_pair(bargs[:], "--build-arg", "EXTRA=1"), "build --build-arg from cli")
+	testing.expect_value(t, bargs[len(bargs) - 1], "/work/api")
+}
+
+@(test)
+test_compose_multifile_discovery_state_and_config :: proc(t: ^testing.T) {
+	tmp_dir := fmt.aprintf("/tmp/dokar-compose-test-%d", os.get_pid(), allocator = context.allocator)
+	defer delete(tmp_dir)
+	_ = os.remove_all(tmp_dir)
+	defer _ = os.remove_all(tmp_dir)
+	testing.expect(t, os.make_directory_all(tmp_dir) == nil, "mkdir tmp")
+
+	env_path := join_dir_file(tmp_dir, ".env", context.allocator)
+	defer delete(env_path)
+	testing.expect(t, os.write_entire_file(env_path, transmute([]u8)string("WEB_PORT=8888\n")) == nil, "write .env")
+
+	base_path := join_dir_file(tmp_dir, "compose.yml", context.allocator)
+	defer delete(base_path)
+	base_yaml := `
+services:
+  web:
+    image: alpine:3.21
+    ports:
+      - "${WEB_PORT:-8080}:80"
+    environment:
+      MODE: base
+`
+	testing.expect(t, os.write_entire_file(base_path, transmute([]u8)base_yaml) == nil, "write compose.yml")
+
+	// Auto-discovery picks compose.yml and loads .env
+	proj1, err1, ok1 := load_compose_project(nil, nil, "", "", tmp_dir, nil, context.allocator)
+	defer destroy_compose_project(&proj1, context.allocator)
+	defer delete(err1)
+	testing.expectf(t, ok1, "load_compose_project failed: %s", err1)
+	if !ok1 do return
+	testing.expect_value(t, len(proj1.services), 1)
+	testing.expect_value(t, proj1.services[0].ports[0].published, "8888")
+	testing.expect(t, proj1.uses_default_network, "uses default project network")
+
+	// Multi-file merge
+	over_path := join_dir_file(tmp_dir, "override.yml", context.allocator)
+	defer delete(over_path)
+	over_yaml := `
+services:
+  web:
+    environment:
+      MODE: override
+      DEBUG: "1"
+  worker:
+    image: alpine:3.21
+    depends_on: [web]
+`
+	testing.expect(t, os.write_entire_file(over_path, transmute([]u8)over_yaml) == nil, "write override.yml")
+	proj2, err2, ok2 := load_compose_project([]string{base_path, over_path}, nil, "My_Stack!", "", tmp_dir, nil, context.allocator)
+	defer destroy_compose_project(&proj2, context.allocator)
+	defer delete(err2)
+	testing.expectf(t, ok2, "multi-file load failed: %s", err2)
+	if !ok2 do return
+	testing.expect_value(t, proj2.name, "my_stack")
+	testing.expect_value(t, len(proj2.services), 2)
+	testing.expect_value(t, proj2.services[0].environment[0].value, "override")
+	testing.expect_value(t, proj2.services[0].environment[1].key, "DEBUG")
+
+	// Config YAML render re-parses cleanly
+	rendered := render_compose_config_yaml(&proj2, context.allocator)
+	defer delete(rendered)
+	reparsed, rerr, rok := yaml_parse(rendered, context.allocator)
+	defer yaml_node_destroy(&reparsed, context.allocator)
+	defer delete(rerr)
+	testing.expectf(t, rok, "rendered config YAML failed to re-parse: %s", rerr)
+
+	// Project metadata roundtrip under $DOKAR_HOME/compose/<project>/project.json
+	compose_dir := join_dir_file(tmp_dir, "compose-state", context.allocator)
+	defer delete(compose_dir)
+	st := Compose_Project_State{
+		name          = "my_stack",
+		project_dir   = tmp_dir,
+		compose_files = []string{base_path, over_path},
+		updated_unix  = 1700000000,
+		networks      = []Compose_Tracked_Resource{{key = "default", name = "my_stack_default", external = false}},
+		volumes       = []Compose_Tracked_Resource{{key = "db", name = "my_stack_db", external = false}},
+		services      = []Compose_Tracked_Service{{
+			service        = "web",
+			container_name = "my_stack-web-1",
+			container_id   = "abcdef012345",
+			image          = "alpine:3.21",
+			labels         = []string{"com.docker.compose.project=my_stack"},
+		}},
+	}
+	serr, sok := save_compose_project_state(compose_dir, st, context.allocator)
+	defer delete(serr)
+	testing.expectf(t, sok, "save state failed: %s", serr)
+
+	loaded, lok := load_compose_project_state(compose_dir, "my_stack", context.allocator)
+	defer destroy_compose_project_state(&loaded, context.allocator)
+	testing.expect(t, lok, "load state succeeded")
+	testing.expect_value(t, loaded.name, "my_stack")
+	testing.expect_value(t, len(loaded.services), 1)
+	testing.expect_value(t, loaded.services[0].container_id, "abcdef012345")
+	testing.expect_value(t, len(loaded.networks), 1)
+	testing.expect_value(t, loaded.networks[0].name, "my_stack_default")
+
+	listed := list_compose_project_states(compose_dir, context.allocator)
+	defer destroy_compose_project_states(listed, context.allocator)
+	testing.expect_value(t, len(listed), 1)
+
+	delete_compose_project_state(compose_dir, "my_stack", context.allocator)
+	loaded2, lok2 := load_compose_project_state(compose_dir, "my_stack", context.allocator)
+	defer destroy_compose_project_state(&loaded2, context.allocator)
+	testing.expect(t, !lok2, "deleted state no longer loads")
+}
+
+@(test)
+test_compose_cli_option_parsing :: proc(t: ^testing.T) {
+	g, gok := parse_compose_global_args([]string{
+		"-f", "a.yml", "--file=b.yml", "-p", "demo", "--env-file", ".env.dev", "--profile", "tools",
+		"up", "-d", "--build", "--force-recreate", "--no-deps", "web",
+	}, context.allocator)
+	defer destroy_compose_global_options(&g)
+	testing.expect(t, gok, "global args parsed")
+	testing.expect_value(t, len(g.files), 2)
+	testing.expect_value(t, g.project_name, "demo")
+	testing.expect_value(t, len(g.env_files), 1)
+	testing.expect_value(t, len(g.profiles), 1)
+	testing.expect_value(t, g.subcommand, "up")
+
+	up, uok := parse_compose_up_args(g.sub_args, context.allocator)
+	defer delete(up.services)
+	testing.expect(t, uok && up.detach && up.build && up.force_recreate && up.no_deps, "up flags parsed")
+	testing.expect_value(t, len(up.services), 1)
+	testing.expect_value(t, up.services[0], "web")
+
+	ex, eok := parse_compose_exec_args([]string{"-T", "-u", "nobody", "-w", "/tmp", "-e", "A=1", "web", "sh", "-c", "id"}, context.allocator)
+	defer { delete(ex.envs); delete(ex.env_files) }
+	testing.expect(t, eok && ex.no_tty && ex.user == "nobody" && ex.workdir == "/tmp" && ex.service == "web", "exec flags parsed")
+	testing.expect_value(t, len(ex.command), 3)
+
+	lg, lok := parse_compose_logs_args([]string{"-f", "--tail", "25", "--no-color", "web", "db"}, context.allocator)
+	defer delete(lg.services)
+	testing.expect(t, lok && lg.follow && !lg.tail_all && lg.tail_lines == 25 && lg.no_color && len(lg.services) == 2, "logs flags parsed")
+}
+
+@(test)
+test_compose_alabs_style_stack_parse :: proc(t: ^testing.T) {
+	dotenv := make(map[string]string, 4, context.allocator)
+	defer destroy_string_map(&dotenv, context.allocator)
+	upsert_string_map(&dotenv, "PROXY_SERVICE_TOKEN", "secret-tok", context.allocator)
+
+	alabs_excerpt := `
+name: "${COMPOSE_PROJECT_NAME:-alabs}"
+
+services:
+  postgres:
+    container_name: postgres
+    build:
+      context: ./database
+      dockerfile: Dockerfile
+    volumes:
+      - db-data:/var/lib/postgresql/data
+      - ./init_database.sql:/docker-entrypoint-initdb.d/init_database.sql
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres}"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      DEFAULT_ORG_NAME: ${DEFAULT_ORG_NAME:-EAGLYS株式会社}
+    networks:
+      - alabs-net
+
+  rustfs:
+    image: rustfs/rustfs:${RUSTFS_VERSION:-latest}
+    restart: always
+    container_name: rustfs
+    volumes:
+      - rustfs-data:/data
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "curl -f http://localhost:9000/health || exit 1",
+        ]
+      interval: 10s
+      retries: 5
+    networks:
+      - alabs-net
+
+  backend:
+    restart: always
+    container_name: backend
+    ports:
+      - "${BACKEND_PORT:-8000}:8000"
+    build:
+      context: ./backend
+      dockerfile: ${BACKEND_DOCKERFILE:-dockerfile}
+      target: ${BACKEND_TARGET:-production}
+    command: ${BACKEND_COMMAND:-}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rustfs:
+        condition: service_healthy
+    networks:
+      - alabs-net
+    labels:
+      - "traefik.http.routers.backend.rule=${BACKEND_TRAEFIK_RULE:-Host(api.localhost)}"
+
+  proxy_server:
+    restart: always
+    container_name: proxy_server
+    build:
+      context: ./proxy_server
+      dockerfile: Dockerfile
+    environment:
+      BILLING_API_BASE_URL: ${BILLING_API_BASE_URL:-http://backend:8000/console/api}
+      BILLING_SERVICE_TOKEN: ${PROXY_SERVICE_TOKEN:?PROXY_SERVICE_TOKEN is required}
+    depends_on:
+      backend:
+        condition: service_healthy
+    networks:
+      - alabs-net
+
+volumes:
+  db-data:
+    driver: local
+  rustfs-data:
+
+networks:
+  alabs-net:
+    name: alabs-net
+    driver: bridge
+`
+	proj, perr, pok := parse_compose_documents([]string{alabs_excerpt}, []string{"/repo/alabs"}, []string{"/repo/alabs/docker-compose.yml"}, "", "/repo/alabs", dotenv, nil, context.allocator)
+	defer destroy_compose_project(&proj, context.allocator)
+	defer delete(perr)
+	testing.expectf(t, pok, "alabs-style stack parse failed: %s", perr)
+	if !pok do return
+
+	testing.expect_value(t, proj.name, "alabs")
+	testing.expect_value(t, len(proj.services), 4)
+	testing.expect_value(t, proj.networks[0].resolved_name, "alabs-net")
+
+	order, oerr, ook := compose_resolve_service_order(&proj, nil, nil, false, context.allocator)
+	defer delete(order)
+	defer delete(oerr)
+	testing.expectf(t, ook, "alabs topo sort failed: %s", oerr)
+	testing.expect_value(t, len(order), 4)
+	// postgres & rustfs first, then backend, then proxy_server
+	testing.expect_value(t, proj.services[order[2]].name, "backend")
+	testing.expect_value(t, proj.services[order[3]].name, "proxy_server")
+	// Empty `${BACKEND_COMMAND:-}` must NOT override image command
+	testing.expect(t, !proj.services[order[2]].has_command, "empty interpolated command is unset")
+}
