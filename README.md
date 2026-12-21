@@ -4,7 +4,7 @@ A daemonless, pure-Odin microVM container runtime for Apple Silicon macOS built 
 
 ## Highlights
 
-<!-- dowel:claim key=readme-highlights-architecture kind=derived_fact supports=entity-425e6b973f5fe660,entity-1f99d61648b9e4be,entity-c7517b8bedc1e42d,entity-6b7729ffc21b29eb,entity-8ed910fc5f07cb1a,entity-bbdff5ce8d57140e -->
+<!-- dowel:claim key=readme-highlights-architecture kind=derived_fact supports=entity-425e6b973f5fe660,entity-1f99d61648b9e4be,entity-c7517b8bedc1e42d,entity-6b7729ffc21b29eb,entity-8ed910fc5f07cb1a,entity-bbdff5ce8d57140e,entity-fafa509f976262cf -->
 - **Zero-daemon architecture (`0 B` idle footprint):** Every container runs as a self-contained microVM process with no background daemon.
 - **Fast cold boot (~100 ms):** Minimal ARM64 microVM startup directly on macOS `Hypervisor.framework` (`hv_vm_*`, `hv_vcpu_*`, `hv_gic_*`) paired with a tiny static Linux ARM64 guest `/init`.
 - **Pure-Odin VMM and guest `/init`:** Host VMM, VirtIO devices, user-space network stack, OCI client, and `ext2` builder live in `src/`; the freestanding no-CRT Linux ARM64 PID 1 `/init` in `guest/` is cross-compiled from Odin with zero libc and zero heap allocations.
@@ -77,7 +77,7 @@ dokar exec -it web /bin/sh
 dokar stop web && dokar rm web
 ```
 
-<!-- dowel:claim key=readme-cli-subcommands kind=derived_fact supports=entity-c4c6056d283a213b,entity-6955f39fc2475522,entity-2073e18da276c64b,entity-4acf268e3130bf2b relies=behavior tests=entity-d63e12b1e6e9da1c -->
+<!-- dowel:claim key=readme-cli-subcommands kind=derived_fact supports=entity-c4c6056d283a213b,entity-6955f39fc2475522,entity-2073e18da276c64b,entity-4acf268e3130bf2b,entity-8f12b96f069abdb3,entity-dad1028202ac3ac8,entity-9a7ed24c7825a780 relies=behavior tests=entity-daec900fdcd4d620,entity-a867329511b6ea9e -->
 Supported subcommands: `run`, `start`, `restart`, `pull`, `images`, `image <ls|rm|inspect|prune>`, `rmi`, `ps`, `exec`, `logs`, `wait`, `rm`, `stop`, `kill`, `inspect`, `container <ls|ps|start|restart|exec|logs|wait|rm|stop|kill|inspect|prune>`, `volume <create|ls|inspect|rm|prune>`, `system <prune|info>`, `version`, and `info` (run `dokar --help` for full flags and low-level `boot` / `mkrootfs` / `pack-initrd` helpers).
 
 ## Repository Layout
@@ -107,7 +107,7 @@ Prefer `make install` / `scripts/install.sh` for day-to-day local installation s
 
 ## Current Scope
 
-<!-- dowel:claim key=readme-current-scope kind=derived_fact supports=entity-c4c6056d283a213b,entity-1f99d61648b9e4be,entity-4acf268e3130bf2b,entity-ef9b16a91a0b589d,entity-180a0f7d5b907dee,entity-ebc041135d5a7edc,entity-e6f43ea95413af75 relies=behavior tests=entity-d63e12b1e6e9da1c,entity-994d551341c5081b -->
+<!-- dowel:claim key=readme-current-scope kind=derived_fact supports=entity-c4c6056d283a213b,entity-1f99d61648b9e4be,entity-4acf268e3130bf2b,entity-8f12b96f069abdb3,entity-dad1028202ac3ac8,entity-9a7ed24c7825a780,entity-ef9b16a91a0b589d relies=behavior tests=entity-a2ebf3da8283f9b8,entity-0e0f43a7e09aca7e -->
 - **Platform:** Apple Silicon macOS (`darwin/arm64`) host and `linux/arm64` images only (no `linux/amd64` / Rosetta 2 translation, and no Intel Mac, Linux, or Windows hosts).
 - **Networking:** IPv4 user-space NAT (`10.0.2.15/24`, gateway `10.0.2.2`, `host.docker.internal` / `host.dokar.internal`, macOS `scutil --dns` upstream discovery) and TCP/UDP port publishing (`-p`); no IPv6 or custom container-to-container networks yet.
 - **CLI parity:** Focused on container execution, volumes, lifecycle (`start`/`restart`), and cleanup (`container`/`image`/`volume`/`system prune`); `build` / `buildx`, `compose`, `push`, `network`, and `system df` are not implemented yet.
