@@ -1,8 +1,11 @@
 package dokar
 
+import "core:encoding/json"
 import "core:fmt"
+import "core:mem"
 import "core:os"
 import "core:strings"
+import "core:time"
 
 import "ext2"
 import "oci"
@@ -27,6 +30,8 @@ Images_CLI_Options :: struct {
 	quiet:       bool,
 	no_trunc:    bool,
 	filter_repo: string,
+	format:      string,
+	filters:     [dynamic]Filter_KV,
 	show_help:   bool,
 	err_msg:     string,
 }
@@ -67,6 +72,11 @@ OCI_Run_Target :: struct {
 destroy_rmi_cli_options :: proc(opts: ^Rmi_CLI_Options) {
 	delete(opts.refs)
 	opts.refs = nil
+}
+
+destroy_images_cli_options :: proc(opts: ^Images_CLI_Options) {
+	delete(opts.filters)
+	opts.filters = nil
 }
 
 destroy_oci_run_target :: proc(target: ^OCI_Run_Target, allocator := context.allocator) {
@@ -168,28 +178,95 @@ parse_pull_args :: proc(args: []string) -> (opts: Pull_CLI_Options, ok: bool) {
 	return opts, true
 }
 
-parse_images_args :: proc(args: []string) -> (opts: Images_CLI_Options, ok: bool) {
+parse_images_args :: proc(args: []string, allocator := context.allocator) -> (opts: Images_CLI_Options, ok: bool) {
+	opts.filters.allocator = allocator
 	for i := 0; i < len(args); i += 1 {
 		arg := args[i]
 		if arg == "-h" || arg == "--help" {
+			destroy_images_cli_options(&opts)
 			opts.show_help = true
 			return opts, true
 		}
 		if strings.has_prefix(arg, "-") {
-			switch arg {
+			flag, inline_val, has_eq := split_flag_eq(arg)
+			switch flag {
 			case "-q", "--quiet":
+				if has_eq {
+					destroy_images_cli_options(&opts)
+					opts.err_msg = arg
+					return opts, false
+				}
 				opts.quiet = true
 			case "--no-trunc":
+				if has_eq {
+					destroy_images_cli_options(&opts)
+					opts.err_msg = arg
+					return opts, false
+				}
 				opts.no_trunc = true
 			case "-a", "--all":
-				// Accepted Docker-compatible flag.
+				if has_eq {
+					destroy_images_cli_options(&opts)
+					opts.err_msg = arg
+					return opts, false
+				}
+			case "--format":
+				val := inline_val
+				if !has_eq {
+					if i + 1 >= len(args) {
+						destroy_images_cli_options(&opts)
+						opts.err_msg = "--format requires a format string"
+						return opts, false
+					}
+					i += 1
+					val = args[i]
+				}
+				opts.format = val
+			case "-f", "--filter":
+				val := inline_val
+				if !has_eq {
+					if i + 1 >= len(args) {
+						destroy_images_cli_options(&opts)
+						opts.err_msg = "--filter (-f) requires a key=value filter"
+						return opts, false
+					}
+					i += 1
+					val = args[i]
+				}
+				kv, kv_ok := parse_filter_kv(val)
+				if !kv_ok {
+					destroy_images_cli_options(&opts)
+					opts.err_msg = "invalid --filter value (expected key=value)"
+					return opts, false
+				}
+				switch kv.key {
+				case "reference", "before", "since":
+					if len(kv.val) == 0 {
+						destroy_images_cli_options(&opts)
+						opts.err_msg = "images filter value cannot be empty"
+						return opts, false
+					}
+				case "dangling":
+					if kv.val != "true" && kv.val != "false" && kv.val != "TRUE" && kv.val != "FALSE" {
+						destroy_images_cli_options(&opts)
+						opts.err_msg = "invalid dangling filter (expected true or false)"
+						return opts, false
+					}
+				case:
+					destroy_images_cli_options(&opts)
+					opts.err_msg = "unsupported images filter key (supported: reference, dangling, before, since)"
+					return opts, false
+				}
+				append(&opts.filters, kv)
 			case:
+				destroy_images_cli_options(&opts)
 				opts.err_msg = arg
 				return opts, false
 			}
 			continue
 		}
 		if len(opts.filter_repo) > 0 {
+			destroy_images_cli_options(&opts)
 			opts.err_msg = "images accepts at most 1 repository filter"
 			return opts, false
 		}
@@ -278,6 +355,260 @@ image_summary_matches_filter :: proc(s: oci.Image_Summary, filter: string) -> bo
 }
 
 @(private)
+image_summary_is_dangling :: proc(s: oci.Image_Summary) -> bool {
+	return len(s.tag) == 0 || s.tag == "<none>" || len(s.repository) == 0 || s.repository == "<none>"
+}
+
+@(private)
+pattern_has_glob :: proc(p: string) -> bool {
+	for i := 0; i < len(p); i += 1 {
+		if p[i] == '*' || p[i] == '?' || p[i] == '[' {
+			return true
+		}
+	}
+	return false
+}
+
+image_summary_matches_reference :: proc(s: oci.Image_Summary, pattern: string) -> bool {
+	if len(pattern) == 0 {
+		return true
+	}
+	has_glob := pattern_has_glob(pattern)
+	if !has_glob {
+		if image_summary_matches_filter(s, pattern) {
+			return true
+		}
+		if s.canonical_ref == pattern {
+			return true
+		}
+		// Also check normalized repo[:tag] matching (e.g. library/alpine:3.21 vs alpine:3.21)
+		p_repo, p_tag, p_has_tag := split_normalized_image_ref(pattern)
+		repo_disp := s.display_name if len(s.display_name) > 0 else s.repository
+		s_repo, _, _ := split_normalized_image_ref(repo_disp)
+		if p_has_tag {
+			return s_repo == p_repo && s.tag == p_tag
+		}
+		return s_repo == p_repo || strings.has_prefix(s_repo, p_repo)
+	}
+
+	repo_disp := s.display_name if len(s.display_name) > 0 else s.repository
+	repo_full := s.repository
+	tag := s.tag
+
+	disp_buf: [512]u8
+	disp_with_tag := fmt.bprintf(disp_buf[:], "%s:%s", repo_disp, tag) if len(tag) > 0 else repo_disp
+	full_buf: [512]u8
+	full_with_tag := fmt.bprintf(full_buf[:], "%s:%s", repo_full, tag) if len(tag) > 0 else repo_full
+
+	last_slash := strings.last_index_byte(pattern, '/')
+	last_colon := strings.last_index_byte(pattern, ':')
+	if last_colon > last_slash {
+		pat_repo := pattern[:last_colon]
+		pat_tag := pattern[last_colon + 1:]
+		if !glob_match(pat_tag, tag) {
+			return false
+		}
+		return glob_match(pat_repo, repo_disp) ||
+			glob_match(pat_repo, repo_full) ||
+			glob_match(pattern, disp_with_tag) ||
+			glob_match(pattern, full_with_tag) ||
+			glob_match(pattern, s.canonical_ref)
+	}
+
+	return glob_match(pattern, repo_disp) ||
+		glob_match(pattern, repo_full) ||
+		glob_match(pattern, disp_with_tag) ||
+		glob_match(pattern, full_with_tag) ||
+		glob_match(pattern, s.canonical_ref)
+}
+
+@(private)
+resolve_image_anchor :: proc(summaries: []oci.Image_Summary, query: string) -> (anchor: oci.Image_Summary, found: bool) {
+	// 1. Exact ref or digest match.
+	for s in summaries {
+		if s.canonical_ref == query || s.manifest_digest == query || s.config_digest == query {
+			return s, true
+		}
+		repo_disp := s.display_name if len(s.display_name) > 0 else s.repository
+		buf: [512]u8
+		if len(s.tag) > 0 {
+			if fmt.bprintf(buf[:], "%s:%s", repo_disp, s.tag) == query {
+				return s, true
+			}
+			if fmt.bprintf(buf[:], "%s:%s", s.repository, s.tag) == query {
+				return s, true
+			}
+		}
+		if (repo_disp == query || s.repository == query) && s.tag == "latest" {
+			return s, true
+		}
+	}
+	// 2. Repo without explicit tag (if no :latest found, match first entry with that repo).
+	for s in summaries {
+		repo_disp := s.display_name if len(s.display_name) > 0 else s.repository
+		if repo_disp == query || s.repository == query {
+			return s, true
+		}
+	}
+	// 3. Digest hex prefix match (>= 3 hex chars).
+	q_hex := query
+	if _, h, ok := oci.split_digest(query); ok {
+		q_hex = h
+	}
+	if len(q_hex) >= 3 {
+		for s in summaries {
+			if _, mh, ok := oci.split_digest(s.manifest_digest); ok && strings.has_prefix(mh, q_hex) {
+				return s, true
+			}
+			if _, ch, ok := oci.split_digest(s.config_digest); ok && strings.has_prefix(ch, q_hex) {
+				return s, true
+			}
+		}
+	}
+	return {}, false
+}
+
+filter_image_summaries :: proc(
+	summaries: []oci.Image_Summary,
+	opts: Images_CLI_Options,
+	allocator := context.allocator,
+) -> (matched: []oci.Image_Summary, err_msg: string, ok: bool) {
+	before_anchors := make([dynamic]oci.Image_Summary, 0, 2, allocator)
+	defer delete(before_anchors)
+	since_anchors := make([dynamic]oci.Image_Summary, 0, 2, allocator)
+	defer delete(since_anchors)
+
+	has_ref := false
+	has_dangling := false
+	has_before := false
+	has_since := false
+
+	for f in opts.filters {
+		switch f.key {
+		case "reference":
+			has_ref = true
+		case "dangling":
+			has_dangling = true
+		case "before":
+			has_before = true
+			anchor, found := resolve_image_anchor(summaries, f.val)
+			if !found {
+				return nil, fmt.aprintf("No such image: %s", f.val, allocator = allocator), false
+			}
+			append(&before_anchors, anchor)
+		case "since":
+			has_since = true
+			anchor, found := resolve_image_anchor(summaries, f.val)
+			if !found {
+				return nil, fmt.aprintf("No such image: %s", f.val, allocator = allocator), false
+			}
+			append(&since_anchors, anchor)
+		}
+	}
+
+	out := make([dynamic]oci.Image_Summary, 0, len(summaries), allocator)
+	for s in summaries {
+		if len(opts.filter_repo) > 0 && !image_summary_matches_reference(s, opts.filter_repo) {
+			continue
+		}
+		if has_ref {
+			ref_ok := false
+			for f in opts.filters {
+				if f.key == "reference" && image_summary_matches_reference(s, f.val) {
+					ref_ok = true
+					break
+				}
+			}
+			if !ref_ok do continue
+		}
+		if has_dangling {
+			is_d := image_summary_is_dangling(s)
+			d_ok := false
+			for f in opts.filters {
+				if f.key == "dangling" {
+					want := f.val == "true" || f.val == "TRUE"
+					if is_d == want {
+						d_ok = true
+						break
+					}
+				}
+			}
+			if !d_ok do continue
+		}
+		if has_before {
+			b_ok := false
+			for a in before_anchors {
+				if s.canonical_ref != a.canonical_ref && s.pulled_at < a.pulled_at {
+					b_ok = true
+					break
+				}
+			}
+			if !b_ok do continue
+		}
+		if has_since {
+			s_ok := false
+			for a in since_anchors {
+				if s.canonical_ref != a.canonical_ref && s.pulled_at > a.pulled_at {
+					s_ok = true
+					break
+				}
+			}
+			if !s_ok do continue
+		}
+		append(&out, s)
+	}
+	return out[:], "", true
+}
+
+@(private)
+images_table_headers :: proc(alloc: mem.Allocator) -> map[string]string {
+	m := make(map[string]string, 10, alloc)
+	m["ID"] = "IMAGE ID"
+	m["Repository"] = "REPOSITORY"
+	m["Tag"] = "TAG"
+	m["Digest"] = "DIGEST"
+	m["CreatedAt"] = "CREATED AT"
+	m["CreatedSince"] = "CREATED"
+	m["Size"] = "SIZE"
+	m["VirtualSize"] = "VIRTUAL SIZE"
+	return m
+}
+
+@(private)
+build_image_row_json :: proc(
+	s: oci.Image_Summary,
+	no_trunc: bool,
+	now_unix: i64,
+	alloc: mem.Allocator,
+) -> json.Value {
+	dig := s.manifest_digest if len(s.manifest_digest) > 0 else s.config_digest
+	repo := s.display_name if len(s.display_name) > 0 else (s.repository if len(s.repository) > 0 else "<none>")
+	tag := s.tag if len(s.tag) > 0 else "<none>"
+	digest_s := s.manifest_digest if len(s.manifest_digest) > 0 else "<none>"
+	id_s := format_image_id(dig, no_trunc)
+	sz_s := format_human_size(s.total_size, alloc)
+
+	created_at := "N/A"
+	created_since := "N/A"
+	if s.pulled_at > 0 {
+		created_at = format_unix_rfc3339(s.pulled_at, alloc)
+		span := format_relative_span(now_unix - s.pulled_at, alloc)
+		created_since = fmt.aprintf("%s ago", span, allocator = alloc)
+	}
+
+	obj := make(json.Object, 10, alloc)
+	obj["ID"] = json.String(id_s)
+	obj["Repository"] = json.String(repo)
+	obj["Tag"] = json.String(tag)
+	obj["Digest"] = json.String(digest_s)
+	obj["CreatedAt"] = json.String(created_at)
+	obj["CreatedSince"] = json.String(created_since)
+	obj["Size"] = json.String(sz_s)
+	obj["VirtualSize"] = json.String(sz_s)
+	return obj
+}
+
+@(private)
 write_padded_col :: proc(b: ^strings.Builder, text: string, width: int) {
 	strings.write_string(b, text)
 	pad := width - len(text)
@@ -286,23 +617,53 @@ write_padded_col :: proc(b: ^strings.Builder, text: string, width: int) {
 	}
 }
 
-format_images_output :: proc(
+format_images_output_checked :: proc(
 	summaries: []oci.Image_Summary,
 	opts: Images_CLI_Options,
+	now_unix: i64 = -1,
 	allocator := context.allocator,
-) -> string {
+) -> (out: string, err_msg: string, ok: bool) {
+	has_fmt := len(opts.format) > 0
+	tmpl: Template
+	if has_fmt {
+		t, perr, pok := template_parse(opts.format, allocator)
+		if !pok {
+			return "", perr, false
+		}
+		tmpl = t
+	}
+	defer if has_fmt do template_destroy(&tmpl)
+
+	filtered, ferr, fok := filter_image_summaries(summaries, opts, allocator)
+	if !fok {
+		return "", ferr, false
+	}
+	defer delete(filtered, allocator)
+
+	if has_fmt {
+		eff_now := now_unix if now_unix >= 0 else time.to_unix_seconds(time.now())
+		arena: mem.Dynamic_Arena
+		mem.dynamic_arena_init(&arena, allocator)
+		defer mem.dynamic_arena_destroy(&arena)
+		a := mem.dynamic_arena_allocator(&arena)
+
+		headers := images_table_headers(a)
+		items := make([]json.Value, len(filtered), a)
+		for s, i in filtered {
+			items[i] = build_image_row_json(s, opts.no_trunc, eff_now, a)
+		}
+		return template_render_items(&tmpl, items, headers, true, allocator)
+	}
+
 	sb := strings.builder_make(allocator)
 
 	if opts.quiet {
-		for s in summaries {
-			if !image_summary_matches_filter(s, opts.filter_repo) {
-				continue
-			}
+		for s in filtered {
 			dig := s.manifest_digest if len(s.manifest_digest) > 0 else s.config_digest
 			strings.write_string(&sb, format_image_id(dig, opts.no_trunc))
 			strings.write_byte(&sb, '\n')
 		}
-		return strings.to_string(sb)
+		return strings.to_string(sb), "", true
 	}
 
 	Row :: struct {
@@ -312,7 +673,7 @@ format_images_output :: proc(
 		size: string,
 	}
 
-	rows := make([dynamic]Row, 0, len(summaries), allocator)
+	rows := make([dynamic]Row, 0, len(filtered), allocator)
 	defer {
 		for r in rows {
 			delete(r.size, allocator)
@@ -324,10 +685,7 @@ format_images_output :: proc(
 	w_tag := len("TAG")
 	w_id := len("IMAGE ID")
 
-	for s in summaries {
-		if !image_summary_matches_filter(s, opts.filter_repo) {
-			continue
-		}
+	for s in filtered {
 		dig := s.manifest_digest if len(s.manifest_digest) > 0 else s.config_digest
 		repo := s.display_name if len(s.display_name) > 0 else s.repository
 		tag := s.tag if len(s.tag) > 0 else "<none>"
@@ -353,7 +711,20 @@ format_images_output :: proc(
 		strings.write_byte(&sb, '\n')
 	}
 
-	return strings.to_string(sb)
+	return strings.to_string(sb), "", true
+}
+
+format_images_output :: proc(
+	summaries: []oci.Image_Summary,
+	opts: Images_CLI_Options,
+	allocator := context.allocator,
+) -> string {
+	out, err_msg, ok := format_images_output_checked(summaries, opts, -1, allocator)
+	if !ok {
+		delete(err_msg, allocator)
+		return strings.clone("", allocator)
+	}
+	return out
 }
 
 @(private)
@@ -772,18 +1143,19 @@ cmd_pull :: proc(args: []string) -> int {
 }
 
 cmd_images :: proc(args: []string) -> int {
-	opts, ok := parse_images_args(args)
+	opts, ok := parse_images_args(args, context.allocator)
+	defer destroy_images_cli_options(&opts)
 	if !ok {
 		if strings.has_prefix(opts.err_msg, "-") && !strings.contains(opts.err_msg, " ") {
 			fmt.eprintf("error: unknown images option '%s'\n", opts.err_msg)
 		} else {
 			fmt.eprintf("error: %s\n", opts.err_msg)
 		}
-		fmt.eprintln("Usage: dokar images [-q|--quiet] [--no-trunc] [repository]")
+		fmt.eprintln("Usage: dokar images [-q|--quiet] [--no-trunc] [-f|--filter <key=value>] [--format <template>] [repository]")
 		return 2
 	}
 	if opts.show_help {
-		fmt.println("Usage: dokar images [-q|--quiet] [--no-trunc] [repository]")
+		fmt.println("Usage: dokar images [-q|--quiet] [--no-trunc] [-f|--filter <key=value>] [--format <template>] [repository]")
 		fmt.println("List locally cached OCI images.")
 		return 0
 	}
@@ -799,7 +1171,12 @@ cmd_images :: proc(args: []string) -> int {
 	has_index := os.is_file(index_path)
 	delete(index_path)
 	if !has_index {
-		out := format_images_output(nil, opts)
+		out, err_msg, fok := format_images_output_checked(nil, opts, -1, context.allocator)
+		if !fok {
+			defer delete(err_msg)
+			fmt.eprintf("error: %s\n", err_msg)
+			return 1
+		}
 		defer delete(out)
 		fmt.print(out)
 		return 0
@@ -815,7 +1192,12 @@ cmd_images :: proc(args: []string) -> int {
 	summaries := oci.list_images(&store, context.allocator)
 	defer oci.image_summaries_destroy(summaries, context.allocator)
 
-	out := format_images_output(summaries, opts, context.allocator)
+	out, err_msg, fok := format_images_output_checked(summaries, opts, -1, context.allocator)
+	if !fok {
+		defer delete(err_msg)
+		fmt.eprintf("error: %s\n", err_msg)
+		return 1
+	}
 	defer delete(out)
 	fmt.print(out)
 	return 0
@@ -878,9 +1260,9 @@ cmd_rmi :: proc(args: []string) -> int {
 cmd_image :: proc(args: []string) -> int {
 	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" {
 		fmt.println("Usage: dokar image <ls|rm|inspect|prune> [options]")
-		fmt.println("  dokar image ls [-q|--quiet] [--no-trunc] [repository]")
+		fmt.println("  dokar image ls [-q|--quiet] [--no-trunc] [-f|--filter <k=v>] [--format <tpl>] [repository]")
 		fmt.println("  dokar image rm [-f|--force] <image...>")
-		fmt.println("  dokar image inspect <image...>")
+		fmt.println("  dokar image inspect [-f|--format <tpl>] <image...>")
 		fmt.println("  dokar image prune [-a|--all] [-f|--force]")
 		return 0
 	}
