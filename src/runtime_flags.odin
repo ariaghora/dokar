@@ -599,7 +599,7 @@ run_supervised_boot :: proc(
 		exit_code := 1
 		if res.has_exit_code {
 			exit_code = res.exit_code
-		} else if res.stop_reason == .System_Off || res.stop_reason == .System_Reset || res.stop_reason == .CPU_Off {
+		} else if res.stop_reason == .System_Off || res.stop_reason == .CPU_Off {
 			exit_code = 0
 		}
 

@@ -706,17 +706,16 @@ run_vcpu_loop :: proc(rt: ^VM_Runtime, v: ^VCPU_State) -> Stop_Reason {
 				smp_secondary_park_for_pause(rt, v, true)
 				continue run_loop
 			}
-			if is_primary && sync.atomic_exchange(rt.wake_requested, false) {
-				continue run_loop
+			if is_primary {
+				_ = sync.atomic_exchange(rt.wake_requested, false)
 			}
-			if is_primary && sync.atomic_load(&rt.live_snap_pending) {
-				continue run_loop
-			}
-			if !is_primary {
-				continue run_loop
-			}
-			smp_request_shutdown(rt, v.vcpu_idx, .Canceled, "")
-			return .Canceled
+			// On Apple Silicon Hypervisor.framework, HV_EXIT_REASON_CANCELED is returned
+			// whenever host pump threads call hv_vcpus_exit() (net_pump, stdin_pump,
+			// exec_bridge, snapshot IPC) or a host signal interrupts hv_vcpu_run().
+			// Overlapping wake calls can consume wake_requested once while a second
+			// latched hv_vcpus_exit() triggers another .Canceled; never terminate the VM
+			// unless rt.smp.shutdown was explicitly requested.
+			continue run_loop
 
 		case .VTimer_Activated:
 			v.stats.vtimer_exits += 1

@@ -4,6 +4,8 @@ import "core:mem"
 import "core:strings"
 import "core:testing"
 
+import "vmm"
+
 @(test)
 test_parse_tag_args :: proc(t: ^testing.T) {
 	o1, ok1 := parse_tag_args([]string{"alpine:3.21", "myrepo/alpine:custom"})
@@ -103,4 +105,59 @@ test_parse_build_args_standard_and_compose_flags :: proc(t: ^testing.T) {
 	o_badtag, ok_badtag := parse_build_args_with_env([]string{"-t", "INVALID_UPPERCASE:1", "."}, fake_env, context.allocator)
 	defer destroy_build_cli_options(&o_badtag)
 	testing.expect(t, !ok_badtag, "invalid OCI tag should be rejected")
+
+	// Verify default build RAM is >= 1024 MiB (DEFAULT_BUILD_MEM_MIB).
+	o_def, ok_def := parse_build_args_with_env([]string{"."}, fake_env, context.allocator)
+	defer destroy_build_cli_options(&o_def)
+	testing.expect(t, ok_def, "default args should parse")
+	testing.expect_value(t, o_def.mem_mib, DEFAULT_BUILD_MEM_MIB)
+	testing.expect(t, o_def.mem_mib >= 1024, "default build memory should be at least 1024 MiB")
+}
+
+@(test)
+test_evaluate_build_boot_result_rejects_missing_exit_code :: proc(t: ^testing.T) {
+	// Normal clean exit with DOKAR_EXIT=0.
+	r_ok := evaluate_build_boot_result(vmm.Boot_Result{
+		stop_reason   = .System_Off,
+		exit_code     = 0,
+		has_exit_code = true,
+	})
+	defer delete(r_ok.err_msg)
+	testing.expect(t, r_ok.ok && r_ok.exit_code == 0, "System_Off with has_exit_code=true should succeed")
+
+	// Non-zero exit code reported cleanly.
+	r_nz := evaluate_build_boot_result(vmm.Boot_Result{
+		stop_reason   = .System_Off,
+		exit_code     = 127,
+		has_exit_code = true,
+	})
+	defer delete(r_nz.err_msg)
+	testing.expect(t, r_nz.ok && r_nz.exit_code == 127, "clean non-zero exit should propagate exit_code")
+
+	// Canceled without DOKAR_EXIT (the mid-download bug) MUST fail loudly, never exit 0!
+	r_cancel := evaluate_build_boot_result(vmm.Boot_Result{
+		stop_reason   = .Canceled,
+		exit_code     = 0,
+		has_exit_code = false,
+	})
+	defer delete(r_cancel.err_msg)
+	testing.expect(t, !r_cancel.ok && r_cancel.exit_code != 0, "Canceled without exit code must fail")
+	testing.expect(t, strings.contains(r_cancel.err_msg, "Canceled"), "error should mention stop_reason")
+
+	// System_Reset without DOKAR_EXIT (kernel panic) MUST fail loudly!
+	r_panic := evaluate_build_boot_result(vmm.Boot_Result{
+		stop_reason   = .System_Reset,
+		exit_code     = 0,
+		has_exit_code = false,
+	})
+	defer delete(r_panic.err_msg)
+	testing.expect(t, !r_panic.ok, "System_Reset without exit code must fail")
+
+	// Explicit VMM Error MUST fail loudly!
+	r_err := evaluate_build_boot_result(vmm.Boot_Result{
+		stop_reason = .Error,
+		err_msg     = "vCPU fault",
+	})
+	defer delete(r_err.err_msg)
+	testing.expect(t, !r_err.ok && strings.contains(r_err.err_msg, "vCPU fault"), "Error should propagate err_msg")
 }

@@ -10,7 +10,7 @@ import "build"
 import "oci"
 import "vmm"
 
-DEFAULT_BUILD_MEM_MIB :: u64(256)
+DEFAULT_BUILD_MEM_MIB :: u64(2048)
 DEFAULT_BUILD_CPUS    :: u32(1)
 
 // =============================================================================
@@ -162,7 +162,7 @@ Options:
   -q, --quiet               Suppress build output and print image digest on success
   --progress <mode>         Progress output format: auto, plain, or quiet (default: auto)
   --cpus <N>                Guest vCPUs for RUN steps, 1..16 (default: 1)
-  --mem, --memory, -m <sz>  Guest RAM for RUN steps in MiB or m/g suffix (default: 256)
+  --mem, --memory, -m <sz>  Guest RAM for RUN steps in MiB or m/g suffix (default: 2048)
   --kernel <path>           Override ARM64 Linux kernel Image path
   --initrd <path>           Override initramfs.cpio path
   --verbose-boot            Print guest kernel boot logs to stderr during RUN steps
@@ -570,6 +570,46 @@ build_serial_write_cb :: proc(userdata: rawptr, data: []u8) {
 	}
 }
 
+// Translates a vmm.Boot_Result into a build.Run_Step_Result.
+// Never masks missing DOKAR_EXIT status or abnormal VM stops as exit 0.
+evaluate_build_boot_result :: proc(res: vmm.Boot_Result, allocator := context.allocator) -> build.Run_Step_Result {
+	if res.stop_reason == .Error {
+		msg := res.err_msg if len(res.err_msg) > 0 else "microVM execution error"
+		return build.Run_Step_Result{
+			exit_code = 1,
+			err_msg   = strings.clone(msg, allocator),
+			ok        = false,
+		}
+	}
+	if !res.has_exit_code {
+		return build.Run_Step_Result{
+			exit_code = 1,
+			err_msg   = fmt.aprintf(
+				"microVM exited without reporting command exit status (stop_reason=%v; guest may have crashed, panicked, or run out of memory — try increasing --mem or re-running with --verbose-boot)",
+				res.stop_reason,
+				allocator = allocator,
+			),
+			ok = false,
+		}
+	}
+	if res.stop_reason != .System_Off && res.stop_reason != .System_Reset && res.stop_reason != .CPU_Off {
+		return build.Run_Step_Result{
+			exit_code = 1,
+			err_msg   = fmt.aprintf(
+				"microVM terminated abnormally (stop_reason=%v, exit_code=%d)",
+				res.stop_reason,
+				res.exit_code,
+				allocator = allocator,
+			),
+			ok = false,
+		}
+	}
+	return build.Run_Step_Result{
+		exit_code = res.exit_code,
+		ok        = true,
+	}
+}
+
 @(private = "file")
 build_microvm_run_step :: proc(
 	user_data: rawptr,
@@ -673,18 +713,7 @@ build_microvm_run_step :: proc(
 	}
 
 	res := vmm.boot(cfg)
-	if res.stop_reason == .Error {
-		return build.Run_Step_Result{
-			exit_code = 1,
-			err_msg   = strings.clone(res.err_msg, allocator),
-			ok        = false,
-		}
-	}
-	exit_code := res.exit_code if res.has_exit_code else 0
-	return build.Run_Step_Result{
-		exit_code = exit_code,
-		ok        = true,
-	}
+	return evaluate_build_boot_result(res, allocator)
 }
 
 @(private = "file")
