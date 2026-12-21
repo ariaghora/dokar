@@ -640,7 +640,7 @@ run_vcpu_loop :: proc(rt: ^VM_Runtime, v: ^VCPU_State) -> Stop_Reason {
 	err_buf: [256]u8
 
 	run_loop: for {
-		if multi && sync.atomic_load(&rt.smp.shutdown) {
+		if sync.atomic_load(&rt.smp.shutdown) {
 			return rt.smp.stop_reason if rt.smp.stop_reason != .None else .Canceled
 		}
 		if !is_primary && sync.atomic_load(&rt.smp.pause_requested) {

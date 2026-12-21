@@ -562,7 +562,7 @@ direct_exec_pump_proc :: proc(t: ^thread.Thread) {
 							v := r.vcpu
 							_ = hv.hv_vcpus_exit(&v, 1)
 						} else {
-							smp_request_shutdown(r.rt, 0, .System_Off, "")
+							smp_request_shutdown(r.rt, max(u32), .System_Off, "")
 						}
 						return
 					case .None, .Start, .Stdin, .Stdin_EOF, .Winch, .Signal, .Snapshot_Create, .Snapshot_Result:
