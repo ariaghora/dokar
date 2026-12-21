@@ -133,12 +133,15 @@ test_parse_pull_images_rmi_cli_args :: proc(t: ^testing.T) {
 
 	// images
 	im1, imok1 := parse_images_args([]string{})
+	defer destroy_images_cli_options(&im1)
 	testing.expect(t, imok1 && !im1.quiet && !im1.no_trunc && im1.filter_repo == "", "parse empty images")
 
 	im2, imok2 := parse_images_args([]string{"-q", "--no-trunc", "alpine"})
+	defer destroy_images_cli_options(&im2)
 	testing.expect(t, imok2 && im2.quiet && im2.no_trunc && im2.filter_repo == "alpine", "parse images -q --no-trunc alpine")
 
-	_, imok_bad := parse_images_args([]string{"--unknown"})
+	im_bad, imok_bad := parse_images_args([]string{"--unknown"})
+	defer destroy_images_cli_options(&im_bad)
 	testing.expect(t, !imok_bad, "images unknown flag must fail")
 
 	// rmi

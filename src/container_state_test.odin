@@ -44,10 +44,13 @@ test_parse_run_name_and_docker_lifecycle_cli_args :: proc(t: ^testing.T) {
 
 	// ps args
 	p1, pok1 := parse_ps_args([]string{"-a", "-q", "--no-trunc"})
+	defer destroy_ps_cli_options(&p1)
 	testing.expect(t, pok1 && p1.all && p1.quiet && p1.no_trunc, "parse ps -a -q --no-trunc")
 	p2, pok2 := parse_ps_args([]string{"-aq"})
+	defer destroy_ps_cli_options(&p2)
 	testing.expect(t, pok2 && p2.all && p2.quiet, "parse ps -aq")
-	_, pok_bad := parse_ps_args([]string{"--bogus"})
+	p_bad, pok_bad := parse_ps_args([]string{"--bogus"})
+	defer destroy_ps_cli_options(&p_bad)
 	testing.expect(t, !pok_bad, "ps rejects unknown option")
 
 	// stop args

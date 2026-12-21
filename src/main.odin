@@ -32,10 +32,10 @@ print_usage :: proc() {
 Usage:
   dokar run [options] [image] [--] [command args...]
   dokar pull [-q|--quiet] [--platform linux/arm64] <image>
-  dokar images [-q|--quiet] [--no-trunc] [repository]
+  dokar images [-q|--quiet] [--no-trunc] [-f|--filter <k=v>] [--format <tpl>] [repository]
   dokar image <ls|rm|inspect|prune> [options]
   dokar rmi [-f|--force] <image...>
-  dokar ps [-a|--all] [-q|--quiet] [--no-trunc]
+  dokar ps [-a|--all] [-q|--quiet] [--no-trunc] [-f|--filter <k=v>] [--format <tpl>]
   dokar start [-a|--attach] [-i|--interactive] <container...>
   dokar restart [-t|--time <seconds>] <container...>
   dokar exec [-i] [-t] [-d] [-e K[=V]] [--env-file <path>] [-w <dir>] [-u <u[:g]>] <container> [--] <cmd> [args...]
@@ -44,7 +44,7 @@ Usage:
   dokar rm [-f|--force] <container...>
   dokar stop [-t|--time <seconds>] <container...>
   dokar kill [-s|--signal <sig>] <container...>
-  dokar inspect [--type <container|image|volume>] <target...>
+  dokar inspect [--type <container|image|volume>] [-f|--format <tpl>] <target...>
   dokar container <ls|ps|start|restart|exec|logs|wait|rm|stop|kill|inspect|prune> [options]
   dokar volume <create|ls|inspect|rm|prune> [options]
   dokar compose [options] <up|down|ps|logs|exec|stop|start|restart|rm|build|config|ls> [args...]
