@@ -613,6 +613,34 @@ build_microvm_run_step :: proc(
 		userdata = req.output_userdata,
 	}
 
+	vmm_mounts := make([dynamic]vmm.Bind_Mount, 0, len(req.mounts), allocator)
+	defer delete(vmm_mounts)
+	for m in req.mounts {
+		append(&vmm_mounts, vmm.Bind_Mount{
+			kind       = .Bind,
+			host_path  = m.host_path,
+			guest_path = m.guest_path,
+			read_only  = m.read_only,
+			is_file    = m.is_file,
+		})
+	}
+
+	vmm_tmpfs := make([dynamic]vmm.Tmpfs_Mount, 0, len(req.tmpfs_mounts), allocator)
+	defer {
+		for tm in vmm_tmpfs {
+			delete(tm.data_opts, allocator)
+		}
+		delete(vmm_tmpfs)
+	}
+	for tm in req.tmpfs_mounts {
+		dopts := fmt.aprintf("size=%s", tm.size, allocator = allocator) if len(tm.size) > 0 else ""
+		append(&vmm_tmpfs, vmm.Tmpfs_Mount{
+			guest_path = tm.guest_path,
+			data_opts  = dopts,
+			read_only  = tm.read_only,
+		})
+	}
+
 	cfg := vmm.Boot_Config{
 		kernel_path       = vm.kernel_path,
 		initrd_path       = vm.initrd_path,
@@ -623,7 +651,9 @@ build_microvm_run_step :: proc(
 		run_mode          = true,
 		read_only         = false,
 		use_overlay       = false, // Write directly to per-step temporary ext2 image for diff capture
-		enable_net        = true,
+		enable_net        = !req.disable_net,
+		mounts            = vmm_mounts[:],
+		tmpfs_mounts      = vmm_tmpfs[:],
 		no_tty            = true,
 		disable_stdin     = true,
 		verbose_boot      = vm.verbose_boot,
