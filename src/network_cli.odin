@@ -15,6 +15,7 @@ BUILTIN_NONE_NETWORK_ID   :: "000000000002"
 BUILTIN_BRIDGE_SUBNET     :: "10.0.2.0/24"
 BUILTIN_BRIDGE_GATEWAY    :: "10.0.2.2"
 BUILTIN_BRIDGE_DNS        :: "10.0.2.3"
+MAX_NETWORK_ALIASES       :: net.MAX_PEER_ALIASES
 
 Network_Label :: struct {
 	key:   string,
@@ -952,6 +953,7 @@ prepare_container_network_endpoint :: proc(
 	extra_used_ips: [][4]u8 = nil,
 	alive_fn: PID_Alive_Fn = is_pid_alive,
 	allocator := context.allocator,
+	containers_dir := "",
 ) -> (ep: Network_Endpoint, err_msg: string, ok: bool) {
 	if network_target == "none" {
 		return Network_Endpoint{
@@ -998,6 +1000,20 @@ prepare_container_network_endpoint :: proc(
 	defer delete(used)
 	for ip in live_ips do append(&used, ip)
 	for ip in extra_used_ips do append(&used, ip)
+	if len(containers_dir) > 0 {
+		live_c := list_live_containers_with(containers_dir, alive_fn, allocator)
+		defer destroy_container_records(live_c, allocator)
+		for c in live_c {
+			if c.id == container_id || !container_belongs_to_network(c, nrec.name) {
+				continue
+			}
+			if len(c.network_ip) > 0 {
+				if cip, ciok := parse_ipv4_str(c.network_ip); ciok {
+					append(&used, cip)
+				}
+			}
+		}
+	}
 
 	gip, gwip, dnsip, nm, plen, aok := allocate_ip_on_subnet(
 		nrec.subnet,
@@ -1025,6 +1041,39 @@ prepare_container_network_endpoint :: proc(
 		gateway_mac  = mac_for_gateway_ipv4(gwip),
 		is_named     = true,
 	}, "", true
+}
+
+// Builds the VMM net.Stack_Config from a resolved Network_Endpoint.
+build_vmm_net_config :: proc(
+	ep: Network_Endpoint,
+	container_id: string,
+	container_name: string,
+	aliases: []string,
+	pid: i32,
+) -> net.Stack_Config {
+	if ep.network_name == "none" {
+		return {}
+	}
+	cfg := net.Stack_Config{
+		gateway_ip  = ep.gateway_ip,
+		guest_ip    = ep.guest_ip,
+		dns_ip      = ep.dns_ip,
+		netmask     = ep.netmask,
+		gateway_mac = ep.gateway_mac,
+		guest_mac   = ep.guest_mac,
+	}
+	if ep.is_named {
+		cfg.switch_cfg = net.Switch_Config{
+			enabled        = true,
+			peers_dir      = ep.peers_dir,
+			network_id     = ep.network_id,
+			container_id   = container_id,
+			container_name = container_name,
+			aliases        = aliases,
+			pid            = pid,
+		}
+	}
+	return cfg
 }
 
 // =============================================================================
@@ -1177,11 +1226,15 @@ append_network_inspect_json :: proc(
 		mac_str := ""
 		if p_ip, has_p := peer_ip_map[c.id]; has_p {
 			ip_str = p_ip
+		} else if len(c.network_ip) > 0 {
+			ip_str = c.network_ip
 		} else if rec.name == "bridge" {
 			ip_str = "10.0.2.15"
 		}
 		if p_mac, has_m := peer_mac_map[c.id]; has_m {
 			mac_str = p_mac
+		} else if len(c.network_mac) > 0 {
+			mac_str = c.network_mac
 		} else if rec.name == "bridge" {
 			mac_str = "52:54:00:12:34:56"
 		}

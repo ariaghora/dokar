@@ -67,6 +67,11 @@ Container_Replay_Config :: struct {
 	restart_policy:   Restart_Policy,
 	extra_hosts:      []string,
 	tmpfs_specs:      []string,
+	network_id:       string,
+	network_ip:       string,
+	network_gateway:  string,
+	network_mac:      string,
+	network_aliases:  []string,
 }
 
 Container_Record :: struct {
@@ -114,6 +119,11 @@ Container_Record :: struct {
 	manually_stopped: bool,
 	extra_hosts:      []string,
 	tmpfs_specs:      []string,
+	network_id:       string,
+	network_ip:       string,
+	network_gateway:  string,
+	network_mac:      string,
+	network_aliases:  []string,
 }
 
 Container_State_Handle :: struct {
@@ -174,6 +184,12 @@ destroy_container_record :: proc(rec: ^Container_Record, allocator := context.al
 	delete(rec.extra_hosts, allocator)
 	for ts in rec.tmpfs_specs do delete(ts, allocator)
 	delete(rec.tmpfs_specs, allocator)
+	delete(rec.network_id, allocator)
+	delete(rec.network_ip, allocator)
+	delete(rec.network_gateway, allocator)
+	delete(rec.network_mac, allocator)
+	for na in rec.network_aliases do delete(na, allocator)
+	delete(rec.network_aliases, allocator)
 	rec^ = {}
 }
 
@@ -624,6 +640,30 @@ marshal_container_record_json :: proc(rec: Container_Record, allocator := contex
 		}
 		strings.write_byte(&sb, ']')
 	}
+	if len(rec.network_id) > 0 {
+		strings.write_string(&sb, ",\n  \"network_id\": ")
+		write_json_escaped_string(&sb, rec.network_id)
+	}
+	if len(rec.network_ip) > 0 {
+		strings.write_string(&sb, ",\n  \"network_ip\": ")
+		write_json_escaped_string(&sb, rec.network_ip)
+	}
+	if len(rec.network_gateway) > 0 {
+		strings.write_string(&sb, ",\n  \"network_gateway\": ")
+		write_json_escaped_string(&sb, rec.network_gateway)
+	}
+	if len(rec.network_mac) > 0 {
+		strings.write_string(&sb, ",\n  \"network_mac\": ")
+		write_json_escaped_string(&sb, rec.network_mac)
+	}
+	if len(rec.network_aliases) > 0 {
+		strings.write_string(&sb, ",\n  \"network_aliases\": [")
+		for na, i in rec.network_aliases {
+			if i > 0 do strings.write_string(&sb, ", ")
+			write_json_escaped_string(&sb, na)
+		}
+		strings.write_byte(&sb, ']')
+	}
 	strings.write_string(&sb, "\n}\n")
 	return strings.to_string(sb)
 }
@@ -755,6 +795,10 @@ load_container_record :: proc(path: string, allocator := context.allocator) -> (
 	rec.use_init = json_obj_bool(obj, "use_init")
 	rec.tty = json_obj_bool(obj, "tty")
 	rec.interactive = json_obj_bool(obj, "interactive")
+	rec.network_id = json_obj_string(obj, "network_id", allocator)
+	rec.network_ip = json_obj_string(obj, "network_ip", allocator)
+	rec.network_gateway = json_obj_string(obj, "network_gateway", allocator)
+	rec.network_mac = json_obj_string(obj, "network_mac", allocator)
 	rec.restart_count = int(max(json_obj_i64(obj, "restart_count"), 0))
 	rec.manually_stopped = json_obj_bool(obj, "manually_stopped")
 	rp_name := json_obj_string(obj, "restart_policy", allocator)
@@ -845,6 +889,18 @@ load_container_record :: proc(path: string, allocator := context.allocator) -> (
 				}
 			}
 			rec.tmpfs_specs = tlist[:]
+		}
+	}
+
+	if na_val, has_na := obj["network_aliases"]; has_na {
+		if narr, is_arr := na_val.(json.Array); is_arr && len(narr) > 0 {
+			nlist := make([dynamic]string, 0, len(narr), allocator)
+			for elem in narr {
+				if s, is_s := elem.(json.String); is_s {
+					append(&nlist, strings.clone(s, allocator))
+				}
+			}
+			rec.network_aliases = nlist[:]
 		}
 	}
 
@@ -1142,6 +1198,10 @@ update_container_running_state :: proc(
 	exec_sock_path: string,
 	detached: bool,
 	allocator := context.allocator,
+	network_id := "",
+	network_ip := "",
+	network_gateway := "",
+	network_mac := "",
 ) -> bool {
 	fname := fmt.aprintf("%s.json", id, allocator = allocator)
 	defer delete(fname, allocator)
@@ -1169,6 +1229,22 @@ update_container_running_state :: proc(
 	if len(exec_sock_path) > 0 {
 		delete(rec.exec_sock_path, allocator)
 		rec.exec_sock_path = strings.clone(exec_sock_path, allocator)
+	}
+	if len(network_id) > 0 {
+		delete(rec.network_id, allocator)
+		rec.network_id = strings.clone(network_id, allocator)
+	}
+	if len(network_ip) > 0 {
+		delete(rec.network_ip, allocator)
+		rec.network_ip = strings.clone(network_ip, allocator)
+	}
+	if len(network_gateway) > 0 {
+		delete(rec.network_gateway, allocator)
+		rec.network_gateway = strings.clone(network_gateway, allocator)
+	}
+	if len(network_mac) > 0 {
+		delete(rec.network_mac, allocator)
+		rec.network_mac = strings.clone(network_mac, allocator)
 	}
 	for p in rec.ports do delete(p, allocator)
 	delete(rec.ports, allocator)
@@ -1327,6 +1403,11 @@ register_container_state :: proc(
 		restart_policy   = replay.restart_policy,
 		extra_hosts      = replay.extra_hosts,
 		tmpfs_specs      = replay.tmpfs_specs,
+		network_id       = replay.network_id,
+		network_ip       = replay.network_ip,
+		network_gateway  = replay.network_gateway,
+		network_mac      = replay.network_mac,
+		network_aliases  = replay.network_aliases,
 	}
 
 	state_path, sok := save_container_record(containers_dir, rec, allocator)

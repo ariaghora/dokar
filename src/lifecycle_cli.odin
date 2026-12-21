@@ -329,6 +329,32 @@ run_saved_container :: proc(
 		delete(tmpfs_mounts, context.allocator)
 	}
 
+	networks_dir := resolve_networks_dir(env, context.allocator)
+	defer delete(networks_dir)
+
+	ep, ep_err, ep_ok := prepare_container_network_endpoint(
+		networks_dir,
+		rec.network_mode,
+		rec.id,
+		rec.network_ip,
+		nil,
+		is_pid_alive,
+		context.allocator,
+		containers_dir,
+	)
+	defer destroy_network_endpoint(&ep, context.allocator)
+	defer delete(ep_err)
+	if !ep_ok {
+		fmt.eprintf("error: %s\n", ep_err)
+		return 125
+	}
+	net_ip_str := format_ipv4(ep.guest_ip, context.allocator) if ep.network_name != "none" else strings.clone("")
+	defer delete(net_ip_str)
+	net_gw_str := format_ipv4(ep.gateway_ip, context.allocator) if ep.network_name != "none" else strings.clone("")
+	defer delete(net_gw_str)
+	net_mac_str := format_mac(ep.guest_mac, context.allocator) if ep.network_name != "none" else strings.clone("")
+	defer delete(net_mac_str)
+
 	if !update_container_running_state(
 		containers_dir,
 		rec.id,
@@ -338,6 +364,10 @@ run_saved_container :: proc(
 		exec_sock_path,
 		!attached,
 		context.allocator,
+		ep.network_id,
+		net_ip_str,
+		net_gw_str,
+		net_mac_str,
 	) {
 		fmt.eprintf("error: failed to update state for container '%s'\n", rec.name)
 		return 1
@@ -383,8 +413,9 @@ run_saved_container :: proc(
 
 	eff_mem := rec.mem_mib if rec.mem_mib >= 32 else DEFAULT_MEM_MIB
 	eff_vcpus := rec.vcpus if rec.vcpus > 0 else 1
-	enable_net := rec.network_mode != "none"
+	enable_net := ep.network_name != "none"
 	no_tty := !attached || (!rec.tty && !interactive)
+	vmm_net_cfg := build_vmm_net_config(ep, rec.id, rec.name, rec.network_aliases, i32(posix.getpid()))
 
 	cfg := vmm.Boot_Config{
 		kernel_path      = resolved_kernel,
@@ -397,6 +428,7 @@ run_saved_container :: proc(
 		read_only        = rec.read_only,
 		use_overlay      = rec.use_overlay && !rec.read_only,
 		enable_net       = enable_net,
+		net_config       = vmm_net_cfg,
 		port_forwards    = pfs[:],
 		mounts           = canonical_mounts,
 		extra_hosts      = extra_hosts,

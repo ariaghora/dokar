@@ -44,9 +44,10 @@ Usage:
   dokar rm [-f|--force] <container...>
   dokar stop [-t|--time <seconds>] <container...>
   dokar kill [-s|--signal <sig>] <container...>
-  dokar inspect [--type <container|image|volume>] [-f|--format <tpl>] <target...>
+  dokar inspect [--type <container|image|volume|network>] [-f|--format <tpl>] <target...>
   dokar container <ls|ps|start|restart|exec|logs|wait|rm|stop|kill|inspect|prune> [options]
   dokar volume <create|ls|inspect|rm|prune> [options]
+  dokar network <create|ls|inspect|rm|prune> [options]
   dokar compose [options] <up|down|ps|logs|exec|stop|start|restart|rm|build|config|ls> [args...]
   dokar system <prune|info> [options]
   dokar version | -v | --version
@@ -88,7 +89,8 @@ Run options:
   --hostname <name>   Set container hostname (also sets default HOSTNAME env)
   -u, --user <u[:g]>  Run as user/uid or user:group/uid:gid (resolves /etc/passwd & /etc/group)
   -p, --publish <spec> Publish container port: [[ip:][host]:]<guest>[/tcp|/udp] (default 127.0.0.1)
-  --network, --net <m> Network mode: user, bridge, default (default), or none (disable eth0)
+  --network, --net <n> Network: named network, bridge/default/user (default), or none
+  --network-alias <a>  Add network-scoped DNS alias for container (repeatable)
   --restart <policy>  Restart policy: no (default), always, on-failure[:max-retries], unless-stopped
   --add-host <h:ip>   Add custom host-to-IP mapping (repeatable; supports 'host-gateway')
   --tmpfs <path[:o]>  Mount a Linux tmpfs filesystem in guest (repeatable; rw,ro,noexec,nosuid,nodev,size=,mode=)
@@ -515,6 +517,8 @@ Run_CLI_Options :: struct {
 	use_init:            bool,
 	verbose_boot:        bool,
 	enable_net:          bool,
+	network:             string,
+	network_aliases:     [dynamic]string,
 	port_forwards:       [dynamic]vmm.Port_Forward,
 	mounts:              [dynamic]vmm.Bind_Mount,
 	extra_hosts:         [dynamic]vmm.Extra_Host,
@@ -543,6 +547,8 @@ destroy_run_cli_options :: proc(opts: ^Run_CLI_Options, allocator := context.all
 	}
 	delete(opts.envs)
 	opts.envs = nil
+	delete(opts.network_aliases)
+	opts.network_aliases = nil
 	delete(opts.port_forwards)
 	opts.port_forwards = nil
 	destroy_bind_mounts(opts.mounts[:], allocator)
@@ -942,6 +948,20 @@ finalize_run_opts :: proc(
 		opts.err_msg = "--publish (-p) cannot be combined with --network=none"
 		return false
 	}
+	if !opts.enable_net && len(opts.network_aliases) > 0 {
+		destroy_run_cli_options(opts, allocator)
+		opts.err_msg = "--network-alias cannot be combined with --network=none"
+		opts.err_exit_code = 125
+		return false
+	}
+	if len(opts.network_aliases) > MAX_NETWORK_ALIASES {
+		cnt := len(opts.network_aliases)
+		destroy_run_cli_options(opts, allocator)
+		opts.err_msg = fmt.aprintf("too many --network-alias entries (%d specified, maximum is %d)", cnt, MAX_NETWORK_ALIASES, allocator = allocator)
+		opts.err_msg_owned = true
+		opts.err_exit_code = 125
+		return false
+	}
 	if len(opts.mounts) > vmm.MAX_BIND_MOUNTS {
 		cnt := len(opts.mounts)
 		destroy_run_cli_options(opts, allocator)
@@ -1052,6 +1072,7 @@ parse_run_args_with_context_impl :: proc(
 	opts.envs = make([dynamic]string, 0, 0, allocator)
 	opts.port_forwards = make([dynamic]vmm.Port_Forward, 0, 0, allocator)
 	opts.mounts = make([dynamic]vmm.Bind_Mount, 0, 0, allocator)
+	opts.network_aliases = make([dynamic]string, 0, 0, allocator)
 
 	env_files := make([dynamic]string, 0, 0, allocator)
 	defer delete(env_files)
@@ -1421,7 +1442,7 @@ parse_run_args_with_context_impl :: proc(
 			if !has_eq {
 				if i + 1 >= len(args) {
 					destroy_run_cli_options(&opts, allocator)
-					opts.err_msg = "--network requires a mode (user, bridge, default, or none)"
+					opts.err_msg = "--network requires a network name or mode (bridge, default, user, none)"
 					return opts, false
 				}
 				i += 1
@@ -1430,10 +1451,30 @@ parse_run_args_with_context_impl :: proc(
 			en, nok := parse_network_mode(val)
 			if !nok {
 				destroy_run_cli_options(&opts, allocator)
-				opts.err_msg = "unsupported --network mode (supported: user, bridge, default, none)"
+				opts.err_msg = "unsupported or invalid --network value ('host' is unsupported; expected a valid network name, bridge, default, user, or none)"
 				return opts, false
 			}
 			opts.enable_net = en
+			opts.network = val
+		case "--network-alias":
+			val := inline_val
+			if !has_eq {
+				if i + 1 >= len(args) {
+					destroy_run_cli_options(&opts, allocator)
+					opts.err_msg = "--network-alias requires a DNS alias name"
+					opts.err_exit_code = 125
+					return opts, false
+				}
+				i += 1
+				val = args[i]
+			}
+			if !is_valid_network_alias(val) {
+				destroy_run_cli_options(&opts, allocator)
+				opts.err_msg = "invalid --network-alias (expected [a-zA-Z0-9][a-zA-Z0-9_.-]* not ending in '.' or '-')"
+				opts.err_exit_code = 125
+				return opts, false
+			}
+			append(&opts.network_aliases, val)
 		case "--restart":
 			val := inline_val
 			if !has_eq {
@@ -1955,6 +1996,23 @@ cmd_run_internal :: proc(args: []string, detached_ctx: Detached_Run_Ctx) -> int 
 	containers_dir := resolve_containers_dir(env, context.allocator)
 	defer delete(containers_dir)
 
+	networks_dir := resolve_networks_dir(env, context.allocator)
+	defer delete(networks_dir)
+
+	// Validate named network existence up front (before spawning detached child).
+	if opts.enable_net && !is_default_bridge_mode(opts.network) {
+		nrec, nst := resolve_network_in_dir(networks_dir, opts.network, context.allocator)
+		destroy_network_record(&nrec, context.allocator)
+		if nst == .Not_Found {
+			fmt.eprintf("error: network '%s' not found\n", opts.network)
+			return 125
+		}
+		if nst == .Ambiguous {
+			fmt.eprintf("error: multiple networks match prefix '%s'\n", opts.network)
+			return 125
+		}
+	}
+
 	// Detached parent path: validate name uniqueness & allocate ID before spawning fresh child process
 	// (safe on macOS ARM64 — Hypervisor.framework is never initialized before spawn/exec).
 	if opts.detach && !detached_ctx.active {
@@ -1987,6 +2045,30 @@ cmd_run_internal :: proc(args: []string, detached_ctx: Detached_Run_Ctx) -> int 
 		pre_name = aname
 		owns_pre_ident = true
 	}
+
+	net_target := opts.network if opts.enable_net else "none"
+	ep, ep_err, ep_ok := prepare_container_network_endpoint(
+		networks_dir,
+		net_target,
+		pre_id,
+		"",
+		nil,
+		is_pid_alive,
+		context.allocator,
+		containers_dir,
+	)
+	defer destroy_network_endpoint(&ep, context.allocator)
+	defer delete(ep_err)
+	if !ep_ok {
+		fmt.eprintf("error: %s\n", ep_err)
+		return 125
+	}
+	net_ip_str := format_ipv4(ep.guest_ip, context.allocator) if opts.enable_net else strings.clone("")
+	defer delete(net_ip_str)
+	net_gw_str := format_ipv4(ep.gateway_ip, context.allocator) if opts.enable_net else strings.clone("")
+	defer delete(net_gw_str)
+	net_mac_str := format_mac(ep.guest_mac, context.allocator) if opts.enable_net else strings.clone("")
+	defer delete(net_mac_str)
 
 	effective_rootfs := resolved_rootfs
 	rootfs_owned := false
@@ -2053,7 +2135,14 @@ cmd_run_internal :: proc(args: []string, detached_ctx: Detached_Run_Ctx) -> int 
 		for ts in tmpfs_spec_strs do delete(ts)
 		delete(tmpfs_spec_strs)
 	}
-	net_mode := "user" if opts.enable_net else "none"
+	net_mode := "none"
+	if opts.enable_net {
+		if ep.is_named {
+			net_mode = ep.network_name
+		} else {
+			net_mode = opts.network if len(opts.network) > 0 else "user"
+		}
+	}
 
 	exec_dir := resolve_exec_dir(env, context.allocator)
 	defer delete(exec_dir)
@@ -2104,6 +2193,11 @@ cmd_run_internal :: proc(args: []string, detached_ctx: Detached_Run_Ctx) -> int 
 		restart_policy   = opts.restart_policy,
 		extra_hosts      = extra_host_strs,
 		tmpfs_specs      = tmpfs_spec_strs,
+		network_id       = ep.network_id,
+		network_ip       = net_ip_str,
+		network_gateway  = net_gw_str,
+		network_mac      = net_mac_str,
+		network_aliases  = opts.network_aliases[:],
 	}
 
 	final_exit_code := 1
@@ -2162,6 +2256,8 @@ cmd_run_internal :: proc(args: []string, detached_ctx: Detached_Run_Ctx) -> int 
 		detached       = detached_ctx.active,
 	}
 
+	vmm_net_cfg := build_vmm_net_config(ep, container_handle.id, container_handle.name, opts.network_aliases[:], i32(posix.getpid()))
+
 	cfg := vmm.Boot_Config{
 		kernel_path      = resolved_kernel,
 		initrd_path      = resolved_initrd,
@@ -2173,6 +2269,7 @@ cmd_run_internal :: proc(args: []string, detached_ctx: Detached_Run_Ctx) -> int 
 		read_only        = opts.read_only,
 		use_overlay      = use_overlay,
 		enable_net       = opts.enable_net,
+		net_config       = vmm_net_cfg,
 		port_forwards    = opts.port_forwards[:],
 		mounts           = canonical_mounts,
 		extra_hosts      = opts.extra_hosts[:],
@@ -2424,6 +2521,8 @@ main :: proc() {
 		code = cmd_container(args[2:])
 	case "volume":
 		code = cmd_volume(args[2:])
+	case "network":
+		code = cmd_network(args[2:])
 	case "compose":
 		code = cmd_compose(args[2:])
 	case "system":
@@ -2587,6 +2686,8 @@ parse_network_mode :: proc(mode: string) -> (enable_net: bool, ok: bool) {
 		return true, true
 	case "none":
 		return false, true
+	case "host":
+		return false, false
 	}
-	return false, false
+	return is_valid_network_name(mode), is_valid_network_name(mode)
 }

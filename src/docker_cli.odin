@@ -44,6 +44,7 @@ Inspect_Mode :: enum {
 	Container_Only,
 	Image_Only,
 	Volume_Only,
+	Network_Only,
 }
 
 Inspect_CLI_Options :: struct {
@@ -657,7 +658,7 @@ parse_inspect_args :: proc(
 				if !has_eq {
 					if i + 1 >= len(args) {
 						destroy_inspect_cli_options(&opts)
-						opts.err_msg = "--type requires 'container', 'image', or 'volume'"
+						opts.err_msg = "--type requires 'container', 'image', 'volume', or 'network'"
 						return opts, false
 					}
 					i += 1
@@ -670,9 +671,11 @@ parse_inspect_args :: proc(
 					opts.mode = .Image_Only
 				case "volume":
 					opts.mode = .Volume_Only
+				case "network":
+					opts.mode = .Network_Only
 				case:
 					destroy_inspect_cli_options(&opts)
-					opts.err_msg = "invalid --type value (expected 'container', 'image', or 'volume')"
+					opts.err_msg = "invalid --type value (expected 'container', 'image', 'volume', or 'network')"
 					return opts, false
 				}
 			case "-f", "--format":
@@ -848,7 +851,16 @@ container_matches_filter_kv :: proc(rec: Container_Record, kv: Filter_KV, alloca
 		return false
 	case "network":
 		eff_net := rec.network_mode if len(rec.network_mode) > 0 else "default"
-		return eff_net == kv.val
+		if eff_net == kv.val {
+			return true
+		}
+		if kv.val == "bridge" && is_default_bridge_mode(rec.network_mode) {
+			return true
+		}
+		if len(rec.network_id) > 0 && (rec.network_id == kv.val || strings.has_prefix(rec.network_id, kv.val)) {
+			return true
+		}
+		return false
 	}
 	return false
 }
@@ -1480,21 +1492,43 @@ append_container_inspect_json :: proc(sb: ^strings.Builder, rec: Container_Recor
 		strings.write_string(sb, "\n    ],\n")
 	}
 	net_name := rec.network_mode if len(rec.network_mode) > 0 else "default"
-	ip_addr := "10.0.2.15" if (is_running && net_name != "none") else ""
-	gateway := "10.0.2.2" if (is_running && net_name != "none") else ""
+	ip_addr := ""
+	gateway := ""
+	mac_addr := ""
+	if is_running && net_name != "none" {
+		ip_addr = rec.network_ip if len(rec.network_ip) > 0 else "10.0.2.15"
+		gateway = rec.network_gateway if len(rec.network_gateway) > 0 else "10.0.2.2"
+		mac_addr = rec.network_mac if len(rec.network_mac) > 0 else "52:54:00:12:34:56"
+	}
+	net_id := rec.network_id
+	if len(net_id) == 0 {
+		if net_name == "none" {
+			net_id = BUILTIN_NONE_NETWORK_ID
+		} else if is_default_bridge_mode(net_name) {
+			net_id = BUILTIN_BRIDGE_NETWORK_ID
+		}
+	}
 	strings.write_string(sb, "    \"NetworkSettings\": {\n")
 	strings.write_string(sb, `      "IPAddress": `)
 	write_json_escaped_string(sb, ip_addr)
 	strings.write_string(sb, ",\n      \"Gateway\": ")
 	write_json_escaped_string(sb, gateway)
+	strings.write_string(sb, ",\n      \"MacAddress\": ")
+	write_json_escaped_string(sb, mac_addr)
 	strings.write_string(sb, ",\n      \"Networks\": {\n")
 	strings.write_string(sb, "        ")
 	write_json_escaped_string(sb, net_name)
 	strings.write_string(sb, ": {\n")
-	strings.write_string(sb, `          "IPAddress": `)
+	strings.write_string(sb, `          "NetworkID": `)
+	write_json_escaped_string(sb, net_id)
+	strings.write_string(sb, ",\n          \"IPAddress\": ")
 	write_json_escaped_string(sb, ip_addr)
 	strings.write_string(sb, ",\n          \"Gateway\": ")
 	write_json_escaped_string(sb, gateway)
+	strings.write_string(sb, ",\n          \"MacAddress\": ")
+	write_json_escaped_string(sb, mac_addr)
+	strings.write_string(sb, ",\n          \"Aliases\": ")
+	write_json_string_array(sb, rec.network_aliases)
 	strings.write_string(sb, "\n        }\n")
 	strings.write_string(sb, "      }\n")
 	strings.write_string(sb, "    }\n")
@@ -1631,11 +1665,22 @@ build_inspect_json :: proc(
 	vdir := resolve_volumes_dir(env, allocator)
 	defer delete(vdir, allocator)
 
+	ndir := resolve_networks_dir(env, allocator)
+	defer delete(ndir, allocator)
+
 	live: []Container_Record
-	if mode == .Auto || mode == .Container_Only {
+	if mode == .Auto || mode == .Container_Only || mode == .Network_Only {
 		live = list_all_containers(cdir, allocator)
 	}
 	defer destroy_container_records(live, allocator)
+
+	running_for_net := make([dynamic]Container_Record, 0, len(live), allocator)
+	defer delete(running_for_net)
+	for c in live {
+		if container_effective_status(c) == "running" {
+			append(&running_for_net, c)
+		}
+	}
 
 	// Lazily open OCI store only if index.dat exists and we may inspect images.
 	store: oci.Store
@@ -1718,6 +1763,24 @@ build_inspect_json :: proc(
 			}
 		}
 
+		if !resolved && (mode == .Auto || mode == .Network_Only) {
+			nrec, nst := resolve_network_in_dir(ndir, target, allocator)
+			if nst == .Found {
+				defer destroy_network_record(&nrec, allocator)
+				pdir := network_peers_dir(ndir, nrec.name, allocator) if !nrec.builtin else ""
+				defer if len(pdir) > 0 do delete(pdir, allocator)
+				if emitted > 0 {
+					strings.write_string(&sb, ",\n")
+				}
+				append_network_inspect_json(&sb, nrec, running_for_net[:], pdir, allocator)
+				emitted += 1
+				resolved = true
+			} else if nst == .Ambiguous {
+				append(&err_list, fmt.aprintf("multiple networks match prefix '%s'", target, allocator = allocator))
+				resolved = true
+			}
+		}
+
 		if !resolved {
 			append(&err_list, fmt.aprintf("No such object: %s", target, allocator = allocator))
 		}
@@ -1762,11 +1825,22 @@ build_inspect_output :: proc(
 	vdir := resolve_volumes_dir(env, allocator)
 	defer delete(vdir, allocator)
 
+	ndir := resolve_networks_dir(env, allocator)
+	defer delete(ndir, allocator)
+
 	live: []Container_Record
-	if mode == .Auto || mode == .Container_Only {
+	if mode == .Auto || mode == .Container_Only || mode == .Network_Only {
 		live = list_all_containers(cdir, allocator)
 	}
 	defer destroy_container_records(live, allocator)
+
+	running_for_net := make([dynamic]Container_Record, 0, len(live), allocator)
+	defer delete(running_for_net)
+	for c in live {
+		if container_effective_status(c) == "running" {
+			append(&running_for_net, c)
+		}
+	}
 
 	store: oci.Store
 	store_open_ok := false
@@ -1836,6 +1910,20 @@ build_inspect_output :: proc(
 			if vok {
 				defer destroy_volume_record(&vrec, allocator)
 				append_volume_inspect_json(&obj_sb, vrec)
+				resolved = true
+			}
+		}
+
+		if !resolved && (mode == .Auto || mode == .Network_Only) {
+			nrec, nst := resolve_network_in_dir(ndir, target, allocator)
+			if nst == .Found {
+				defer destroy_network_record(&nrec, allocator)
+				pdir := network_peers_dir(ndir, nrec.name, allocator) if !nrec.builtin else ""
+				defer if len(pdir) > 0 do delete(pdir, allocator)
+				append_network_inspect_json(&obj_sb, nrec, running_for_net[:], pdir, a)
+				resolved = true
+			} else if nst == .Ambiguous {
+				append(&err_list, fmt.aprintf("multiple networks match prefix '%s'", target, allocator = allocator))
 				resolved = true
 			}
 		}
@@ -2050,12 +2138,12 @@ cmd_inspect :: proc(args: []string, default_mode := Inspect_Mode.Auto) -> int {
 		} else {
 			fmt.eprintf("error: %s\n", opts.err_msg)
 		}
-		fmt.eprintln("Usage: dokar inspect [--type <container|image|volume>] [-f|--format <template>] <target...>")
+		fmt.eprintln("Usage: dokar inspect [--type <container|image|volume|network>] [-f|--format <template>] <target...>")
 		return 2
 	}
 	if opts.show_help {
-		fmt.println("Usage: dokar inspect [--type <container|image|volume>] [-f|--format <template>] <target...>")
-		fmt.println("Return low-level JSON information on containers, cached OCI images, or volumes.")
+		fmt.println("Usage: dokar inspect [--type <container|image|volume|network>] [-f|--format <template>] <target...>")
+		fmt.println("Return low-level JSON information on containers, cached OCI images, volumes, or networks.")
 		return 0
 	}
 
