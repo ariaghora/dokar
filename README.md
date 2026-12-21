@@ -107,7 +107,7 @@ Prefer `make install` / `scripts/install.sh` for day-to-day local installation s
 
 ## Current Scope
 
-<!-- dowel:claim key=readme-current-scope kind=derived_fact supports=entity-c4c6056d283a213b,entity-1f99d61648b9e4be,entity-6b7729ffc21b29eb -->
+<!-- dowel:claim key=readme-current-scope kind=derived_fact supports=entity-c4c6056d283a213b,entity-1f99d61648b9e4be,entity-ef9b16a91a0b589d,entity-180a0f7d5b907dee,entity-ebc041135d5a7edc,entity-e6f43ea95413af75 relies=behavior tests=entity-a181b65532533902,entity-9ee872b983ff41ef,entity-fc56176ae94b619f,entity-18189b929b234b37,entity-d1e76088c8283243 -->
 - **Platform:** Apple Silicon macOS (`darwin/arm64`) host and `linux/arm64` images only (no `linux/amd64` / Rosetta 2 translation, and no Intel Mac, Linux, or Windows hosts).
 - **Networking:** IPv4 user-space NAT (`10.0.2.15/24`, gateway `10.0.2.2`, `host.docker.internal` / `host.dokar.internal`, macOS `scutil --dns` upstream discovery) and TCP/UDP port publishing (`-p`); no IPv6 or custom container-to-container networks yet.
 - **CLI parity:** Focused on container execution and lifecycle; `build` / `buildx`, `compose`, `push`, `volume`, `network`, and `prune` are not implemented yet.
