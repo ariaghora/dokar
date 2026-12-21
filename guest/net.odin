@@ -66,7 +66,7 @@ setup_default_route :: proc "contextless" (sock: i32, ifname: cstring, gw0, gw1,
 	_ = sys_ioctl(sock, SIOCADDRT, uintptr(&rt))
 }
 
-setup_guest_network :: proc "contextless" (enable_net: bool) {
+setup_guest_network :: proc "contextless" (enable_net: bool, ip, mask, gw: [4]u8) {
 	sock := sys_socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0)
 	if sock < 0 {
 		return
@@ -89,8 +89,8 @@ setup_guest_network :: proc "contextless" (enable_net: bool) {
 			_ = sys_nanosleep(&ts)
 		}
 		if eth0_ready {
-			setup_iface_ipv4(sock, "eth0", 10, 0, 2, 15, 255, 255, 255, 0, 1500)
-			setup_default_route(sock, "eth0", 10, 0, 2, 2)
+			setup_iface_ipv4(sock, "eth0", ip[0], ip[1], ip[2], ip[3], mask[0], mask[1], mask[2], mask[3], 1500)
+			setup_default_route(sock, "eth0", gw[0], gw[1], gw[2], gw[3])
 		}
 	}
 

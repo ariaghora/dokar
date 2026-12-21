@@ -423,7 +423,7 @@ run_container :: proc "contextless" () -> ! {
 		}
 	}
 
-	setup_guest_network(g_cfg.enable_net)
+	setup_guest_network(g_cfg.enable_net, g_cfg.net_ip, g_cfg.net_mask, g_cfg.net_gw)
 
 	if app_fd >= 0 {
 		if g_cfg.rows > 0 && g_cfg.cols > 0 {
@@ -471,7 +471,17 @@ run_container :: proc "contextless" () -> ! {
 	if g_cfg.enable_net {
 		rfd := sys_open("/etc/resolv.conf", O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0o644)
 		if rfd >= 0 {
-			write_all_str(rfd, "nameserver 10.0.2.3\n")
+			rc_buf: [64]u8
+			p := append_str(rc_buf[:], 0, "nameserver ")
+			p = append_u64(rc_buf[:], p, u64(g_cfg.net_dns[0]))
+			p = append_str(rc_buf[:], p, ".")
+			p = append_u64(rc_buf[:], p, u64(g_cfg.net_dns[1]))
+			p = append_str(rc_buf[:], p, ".")
+			p = append_u64(rc_buf[:], p, u64(g_cfg.net_dns[2]))
+			p = append_str(rc_buf[:], p, ".")
+			p = append_u64(rc_buf[:], p, u64(g_cfg.net_dns[3]))
+			p = append_str(rc_buf[:], p, "\n")
+			write_all(rfd, rc_buf[:p])
 			_ = sys_close(rfd)
 		}
 	}

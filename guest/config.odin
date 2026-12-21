@@ -19,6 +19,10 @@ Run_Config :: struct {
 	read_only:   bool,
 	use_overlay: bool,
 	enable_net:  bool,
+	net_ip:      [4]u8,
+	net_mask:    [4]u8,
+	net_gw:      [4]u8,
+	net_dns:     [4]u8,
 	is_tty:      bool,
 	rows:        int,
 	cols:        int,
@@ -37,9 +41,45 @@ Run_Config :: struct {
 	argv:        [MAX_ARGS + 1]cstring,
 }
 
+@(private)
+parse_ipv4_cfg :: proc "contextless" (s: []u8) -> (ip: [4]u8, ok: bool) {
+	octet_idx := 0
+	val: u32 = 0
+	digits := 0
+	for i := 0; i < len(s); i += 1 {
+		ch := s[i]
+		if ch >= '0' && ch <= '9' {
+			val = val * 10 + u32(ch - '0')
+			if val > 255 {
+				return {}, false
+			}
+			digits += 1
+		} else if ch == '.' {
+			if digits == 0 || octet_idx >= 3 {
+				return {}, false
+			}
+			ip[octet_idx] = u8(val)
+			octet_idx += 1
+			val = 0
+			digits = 0
+		} else {
+			return {}, false
+		}
+	}
+	if digits == 0 || octet_idx != 3 {
+		return {}, false
+	}
+	ip[3] = u8(val)
+	return ip, true
+}
+
 parse_run_config :: proc "contextless" (path: cstring, cfg: ^Run_Config) -> bool {
 	cfg^ = {}
 	cfg.root_dev = "/dev/vda"
+	cfg.net_ip = {10, 0, 2, 15}
+	cfg.net_mask = {255, 255, 255, 0}
+	cfg.net_gw = {10, 0, 2, 2}
+	cfg.net_dns = {10, 0, 2, 3}
 	cfg.rows = 24
 	cfg.cols = 80
 
@@ -89,6 +129,22 @@ parse_run_config :: proc "contextless" (path: cstring, cfg: ^Run_Config) -> bool
 			cfg.use_overlay = (rlen > 8 && rec[8] == '1')
 		} else if has_prefix(rec, "NET=") {
 			cfg.enable_net = (rlen > 4 && rec[4] == '1')
+		} else if has_prefix(rec, "NET_IP=") {
+			if ip, ok := parse_ipv4_cfg(rec[7:]); ok {
+				cfg.net_ip = ip
+			}
+		} else if has_prefix(rec, "NET_MASK=") {
+			if ip, ok := parse_ipv4_cfg(rec[9:]); ok {
+				cfg.net_mask = ip
+			}
+		} else if has_prefix(rec, "NET_GW=") {
+			if ip, ok := parse_ipv4_cfg(rec[7:]); ok {
+				cfg.net_gw = ip
+			}
+		} else if has_prefix(rec, "NET_DNS=") {
+			if ip, ok := parse_ipv4_cfg(rec[8:]); ok {
+				cfg.net_dns = ip
+			}
 		} else if has_prefix(rec, "TTY=") {
 			cfg.is_tty = (rlen > 4 && rec[4] == '1')
 		} else if has_prefix(rec, "ROWS=") {
