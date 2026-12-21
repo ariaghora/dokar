@@ -522,7 +522,7 @@ test_inspect_format_and_network_settings :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(lines1), 3)
 	if len(lines1) == 3 {
 		testing.expect_value(t, lines1[0], "/live-net|true|running|0|alpine:3.21|APP=demo,PORT=8080|10.0.2.15|10.0.2.2")
-		testing.expect_value(t, lines1[1], "/isolated-net|true|running|0|alpine:3.21||")
+		testing.expect_value(t, lines1[1], "/isolated-net|true|running|0|alpine:3.21|||")
 		testing.expect_value(t, lines1[2], "/done-net|false|exited|42|busybox:1.37|||")
 	}
 

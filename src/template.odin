@@ -1096,7 +1096,19 @@ tokenize_action :: proc(src: string, alloc: mem.Allocator) -> (toks: []Act_Token
 		case '$':
 			i += 1
 			if i >= len(src) || !is_ident_start(src[i]) {
-				append(&out, Act_Token{kind = .Root, text = "$", had_space = had_space})
+				fields := make([dynamic]string, 0, 2, alloc)
+				for i < len(src) && src[i] == '.' {
+					i += 1
+					fstart := i
+					if i >= len(src) || !is_ident_start(src[i]) {
+						return nil, "invalid field name after '$' in template", false
+					}
+					for i < len(src) && is_ident_char(src[i]) {
+						i += 1
+					}
+					append(&fields, strings.clone(src[fstart:i], alloc))
+				}
+				append(&out, Act_Token{kind = .Root, text = "$", fields = fields[:], had_space = had_space})
 			} else {
 				vstart := i
 				for i < len(src) && is_ident_char(src[i]) {
@@ -1260,7 +1272,7 @@ act_parse_primary :: proc(p: ^Act_Parser) -> (expr: Tmpl_Expr, err_msg: string, 
 	case .Field:
 		return Tmpl_Expr{kind = .Field, fields = t.fields}, "", true
 	case .Root:
-		return Tmpl_Expr{kind = .Root}, "", true
+		return Tmpl_Expr{kind = .Root, fields = t.fields}, "", true
 	case .Var:
 		return Tmpl_Expr{kind = .Var, text = t.text, fields = t.fields}, "", true
 	case .Ident:
@@ -2197,7 +2209,10 @@ tmpl_eval_expr :: proc(
 	case .Dot:
 		return dot, "", true
 	case .Root:
-		return ctx.root, "", true
+		if len(expr.fields) == 0 {
+			return ctx.root, "", true
+		}
+		return tmpl_eval_field_chain(ctx, ctx.root, expr.fields)
 	case .Field:
 		return tmpl_eval_field_chain(ctx, dot, expr.fields)
 	case .Var:
