@@ -10,7 +10,7 @@ A daemonless, pure-Odin microVM container runtime for Apple Silicon macOS built 
 - **Pure-Odin VMM and guest `/init`:** Host VMM, VirtIO devices, user-space network stack, OCI client, and `ext2` builder live in `src/`; the freestanding no-CRT Linux ARM64 PID 1 `/init` in `guest/` is cross-compiled from Odin with zero libc and zero heap allocations.
 - **OCI Registry v2 & local image store:** Pulls `linux/arm64` images directly (`dokar pull` or automatic `--pull missing|always|never` on `run`) into a content-addressed store and materializes cached `ext2` rootfs images.
 - **Ephemeral-by-default rootfs:** Clones the rootfs per run via APFS `clonefile` CoW (with automatic `overlayfs` + `tmpfs` fallback), leaving base images immutable unless `--persist` is passed.
-- **VirtIO I/O & user-space NAT:** VirtIO-Blk rootfs, VirtIO-FS host bind mounts (`-v`, `--mount`), and VirtIO-Net with an in-process IPv4 user-space NAT stack (`10.0.2.15/24`, gateway `10.0.2.2`, DNS forwarder `10.0.2.3`) and loopback TCP port forwarding (`-p`).
+- **VirtIO I/O & user-space NAT:** VirtIO-Blk rootfs, VirtIO-FS host bind mounts (`-v`, `--mount`), and VirtIO-Net with an in-process IPv4 user-space NAT stack (`10.0.2.15/24`, gateway `10.0.2.2`, `host.docker.internal` / `host.dokar.internal` DNS synthesis, macOS `scutil --dns` VPN/split-DNS discovery, and TCP/UDP port forwarding via `-p` with ephemeral ports and explicit bind IPs).
 - **Drop-in Docker CLI & native macOS app:** Supports familiar container workflows, an optional `docker` CLI symlink shim, and a native macOS GUI (`Dokar.app`) in `desktop/`.
 
 ## Requirements
@@ -109,7 +109,7 @@ Prefer `make install` / `scripts/install.sh` for day-to-day local installation s
 
 <!-- dowel:claim key=readme-current-scope kind=derived_fact supports=entity-c4c6056d283a213b,entity-1f99d61648b9e4be,entity-6b7729ffc21b29eb -->
 - **Platform:** Apple Silicon macOS (`darwin/arm64`) host and `linux/arm64` images only (no `linux/amd64` / Rosetta 2 translation, and no Intel Mac, Linux, or Windows hosts).
-- **Networking:** IPv4 user-space NAT (`10.0.2.15/24`, gateway `10.0.2.2`, DNS `10.0.2.3`) and TCP loopback-only port publishing (`127.0.0.1`); no IPv6, UDP port forwarding, or custom container-to-container networks yet.
+- **Networking:** IPv4 user-space NAT (`10.0.2.15/24`, gateway `10.0.2.2`, `host.docker.internal` / `host.dokar.internal`, macOS `scutil --dns` upstream discovery) and TCP/UDP port publishing (`-p`); no IPv6 or custom container-to-container networks yet.
 - **CLI parity:** Focused on container execution and lifecycle; `build` / `buildx`, `compose`, `push`, `volume`, `network`, and `prune` are not implemented yet.
 - **Resources & lifecycle:** Static guest RAM (minimum `32 MiB`, default `128 MiB`) and `1..16` vCPUs per microVM; stopped ephemeral containers cannot be restarted.
 
