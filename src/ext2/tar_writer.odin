@@ -1,0 +1,413 @@
+package ext2
+
+import "core:compress/deflate"
+import "core:fmt"
+import "core:mem"
+import "core:slice"
+import "core:strings"
+
+// Pure-Odin deterministic POSIX ustar/PAX tar writer, VFS diff generator (with OCI
+// .wh.<name> whiteouts), and gzip OCI layer compressor.
+
+Tar_Writer :: struct {
+	buf:       [dynamic]u8,
+	allocator: mem.Allocator,
+}
+
+tar_writer_init :: proc(w: ^Tar_Writer, allocator := context.allocator) {
+	w^ = Tar_Writer{
+		buf       = make([dynamic]u8, 0, 4096, allocator),
+		allocator = allocator,
+	}
+}
+
+tar_writer_destroy :: proc(w: ^Tar_Writer) {
+	delete(w.buf)
+	w^ = {}
+}
+
+@(private = "file")
+write_octal_field :: proc(dst: []u8, val: u64) {
+	n := len(dst)
+	if n == 0 {
+		return
+	}
+	digits := n - 1
+	v := val
+	for i := digits - 1; i >= 0; i -= 1 {
+		dst[i] = u8('0' + (v & 7))
+		v >>= 3
+	}
+	dst[n - 1] = 0
+}
+
+@(private = "file")
+append_pax_record :: proc(pax_buf: ^[dynamic]u8, key, val: string) {
+	body_len := 1 + len(key) + 1 + len(val) + 1
+	total_len := body_len + 1
+	for {
+		tmp: [32]u8
+		s := fmt.bprintf(tmp[:], "%d", total_len)
+		if len(s) + body_len == total_len {
+			append(pax_buf, ..transmute([]u8)s)
+			append(pax_buf, ' ')
+			append(pax_buf, ..transmute([]u8)key)
+			append(pax_buf, '=')
+			append(pax_buf, ..transmute([]u8)val)
+			append(pax_buf, '\n')
+			return
+		}
+		total_len = len(s) + body_len
+	}
+}
+
+@(private = "file")
+write_raw_header :: proc(
+	w: ^Tar_Writer,
+	name: string,
+	mode: u16,
+	uid: u16,
+	gid: u16,
+	size: u64,
+	mtime: u32,
+	typeflag: u8,
+	linkname: string,
+) {
+	hdr: [512]u8
+
+	n_copy := min(len(name), 100)
+	copy(hdr[0:n_copy], transmute([]u8)name[:n_copy])
+	write_octal_field(hdr[100:108], u64(mode & 0o7777))
+	write_octal_field(hdr[108:116], u64(uid))
+	write_octal_field(hdr[116:124], u64(gid))
+	if size <= 0o77777777777 {
+		write_octal_field(hdr[124:136], size)
+	} else {
+		hdr[124] = 0x80
+		v := size
+		for i := 135; i >= 125; i -= 1 {
+			hdr[i] = u8(v & 0xFF)
+			v >>= 8
+		}
+	}
+	write_octal_field(hdr[136:148], u64(mtime))
+	for i in 148 ..< 156 {
+		hdr[i] = ' '
+	}
+	hdr[156] = typeflag
+	l_copy := min(len(linkname), 100)
+	copy(hdr[157 : 157 + l_copy], transmute([]u8)linkname[:l_copy])
+	copy(hdr[257:263], transmute([]u8)string("ustar\x00"))
+	hdr[263] = '0'
+	hdr[264] = '0'
+
+	sum: u64 = 0
+	for b in hdr {
+		sum += u64(b)
+	}
+	write_octal_field(hdr[148:155], sum)
+	hdr[155] = ' '
+
+	append(&w.buf, ..hdr[:])
+}
+
+@(private = "file")
+append_padded_payload :: proc(w: ^Tar_Writer, data: []u8) {
+	if len(data) == 0 {
+		return
+	}
+	append(&w.buf, ..data)
+	rem := len(data) & 511
+	if rem != 0 {
+		pad := 512 - rem
+		zeros: [512]u8
+		append(&w.buf, ..zeros[:pad])
+	}
+}
+
+@(private = "file")
+write_entry_with_pax :: proc(
+	w: ^Tar_Writer,
+	raw_path: string,
+	mode: u16,
+	uid: u16,
+	gid: u16,
+	mtime: u32,
+	typeflag: u8,
+	linkname: string,
+	payload: []u8,
+) {
+	path := strings.trim_left(raw_path, "/")
+	if len(path) == 0 {
+		return
+	}
+
+	need_pax := len(path) > 100 || len(linkname) > 100 || u64(len(payload)) > 0o77777777777
+	if need_pax {
+		pax_buf := make([dynamic]u8, 0, 128, w.allocator)
+		defer delete(pax_buf)
+		if len(path) > 100 {
+			append_pax_record(&pax_buf, "path", path)
+		}
+		if len(linkname) > 100 {
+			append_pax_record(&pax_buf, "linkpath", linkname)
+		}
+		if u64(len(payload)) > 0o77777777777 {
+			sz_tmp: [32]u8
+			sz_str := fmt.bprintf(sz_tmp[:], "%d", len(payload))
+			append_pax_record(&pax_buf, "size", sz_str)
+		}
+		write_raw_header(w, "PaxHeaders.0/entry", 0o644, 0, 0, u64(len(pax_buf)), 0, 'x', "")
+		append_padded_payload(w, pax_buf[:])
+	}
+
+	write_raw_header(w, path, mode, uid, gid, u64(len(payload)), mtime, typeflag, linkname)
+	append_padded_payload(w, payload)
+}
+
+tar_writer_add_dir :: proc(w: ^Tar_Writer, path: string, mode: u16 = 0o755, uid: u16 = 0, gid: u16 = 0, mtime: u32 = 0) {
+	trimmed := strings.trim(path, "/")
+	if len(trimmed) == 0 {
+		return
+	}
+	dir_path := fmt.aprintf("%s/", trimmed, allocator = w.allocator)
+	defer delete(dir_path, w.allocator)
+	write_entry_with_pax(w, dir_path, mode, uid, gid, mtime, '5', "", nil)
+}
+
+tar_writer_add_file :: proc(w: ^Tar_Writer, path: string, data: []u8, mode: u16 = 0o644, uid: u16 = 0, gid: u16 = 0, mtime: u32 = 0) {
+	write_entry_with_pax(w, path, mode, uid, gid, mtime, '0', "", data)
+}
+
+tar_writer_add_symlink :: proc(w: ^Tar_Writer, path: string, target: string, uid: u16 = 0, gid: u16 = 0, mtime: u32 = 0) {
+	write_entry_with_pax(w, path, 0o777, uid, gid, mtime, '2', target, nil)
+}
+
+tar_writer_add_whiteout :: proc(w: ^Tar_Writer, parent_dir: string, name: string) {
+	trimmed_parent := strings.trim(parent_dir, "/")
+	wh_path: string
+	if len(trimmed_parent) == 0 {
+		wh_path = fmt.aprintf(".wh.%s", name, allocator = w.allocator)
+	} else {
+		wh_path = fmt.aprintf("%s/.wh.%s", trimmed_parent, name, allocator = w.allocator)
+	}
+	defer delete(wh_path, w.allocator)
+	write_entry_with_pax(w, wh_path, 0o644, 0, 0, 0, '0', "", nil)
+}
+
+// Appends the standard 1024-byte EOF trailer and transfers ownership of the tar buffer to caller.
+tar_writer_finish :: proc(w: ^Tar_Writer) -> []u8 {
+	eof: [1024]u8
+	append(&w.buf, ..eof[:])
+	out := w.buf[:]
+	w.buf = nil
+	return out
+}
+
+// =============================================================================
+// Deterministic VFS Diff -> OCI Tar Layer (with .wh.<name> Whiteouts)
+// =============================================================================
+
+Diff_Options :: struct {
+	// When true, suppresses the transient `/etc/resolv.conf` ("nameserver 10.0.2.3\n")
+	// written by guest /init during microVM RUN execution.
+	ignore_default_resolv_conf: bool,
+}
+
+Diff_Stats :: struct {
+	added:     int,
+	modified:  int,
+	deleted:   int,
+	whiteouts: int,
+}
+
+@(private = "file")
+DEFAULT_GUEST_RESOLV_CONF :: "nameserver 10.0.2.3\n"
+
+@(private = "file")
+sorted_child_indices :: proc(children: []VChild, allocator: mem.Allocator) -> []int {
+	if len(children) == 0 {
+		return nil
+	}
+	idxs := make([]int, len(children), allocator)
+	for i in 0 ..< len(children) {
+		idxs[i] = i
+	}
+	for i := 1; i < len(idxs); i += 1 {
+		key := idxs[i]
+		key_name := children[key].name
+		j := i - 1
+		for j >= 0 && children[idxs[j]].name > key_name {
+			idxs[j + 1] = idxs[j]
+			j -= 1
+		}
+		idxs[j + 1] = key
+	}
+	return idxs
+}
+
+@(private = "file")
+emit_entire_subtree :: proc(
+	w: ^Tar_Writer,
+	tree: ^VFS_Tree,
+	node_id: u32,
+	rel_path: string,
+	stats: ^Diff_Stats,
+	allocator: mem.Allocator,
+) {
+	n := &tree.nodes[node_id]
+	switch n.kind {
+	case .Free:
+		return
+	case .File:
+		tar_writer_add_file(w, rel_path, n.data, n.mode, n.uid, n.gid, n.mtime)
+		stats.added += 1
+	case .Symlink:
+		tar_writer_add_symlink(w, rel_path, n.target, n.uid, n.gid, n.mtime)
+		stats.added += 1
+	case .Dir:
+		tar_writer_add_dir(w, rel_path, n.mode, n.uid, n.gid, n.mtime)
+		stats.added += 1
+		order := sorted_child_indices(n.children[:], allocator)
+		defer delete(order, allocator)
+		for idx in order {
+			ch := n.children[idx]
+			child_path := fmt.aprintf("%s/%s", rel_path, ch.name, allocator = allocator) if len(rel_path) > 0 else strings.clone(ch.name, allocator)
+			emit_entire_subtree(w, tree, ch.node_id, child_path, stats, allocator)
+			delete(child_path, allocator)
+		}
+	}
+}
+
+@(private = "file")
+vnodes_equal_shallow :: proc(a, b: ^VNode) -> bool {
+	if a.kind != b.kind {
+		return false
+	}
+	if (a.mode & 0o7777) != (b.mode & 0o7777) || a.uid != b.uid || a.gid != b.gid {
+		return false
+	}
+	switch a.kind {
+	case .File:
+		return slice.equal(a.data, b.data)
+	case .Symlink:
+		return a.target == b.target
+	case .Dir, .Free:
+		return true
+	}
+	return false
+}
+
+@(private = "file")
+diff_dirs_recursive :: proc(
+	w: ^Tar_Writer,
+	before: ^VFS_Tree,
+	before_dir_id: u32,
+	after: ^VFS_Tree,
+	after_dir_id: u32,
+	rel_dir: string,
+	opts: Diff_Options,
+	stats: ^Diff_Stats,
+	allocator: mem.Allocator,
+) {
+	bdir := &before.nodes[before_dir_id]
+	adir := &after.nodes[after_dir_id]
+
+	// 1. Deleted children: present in before, absent in after -> emit .wh.<name>.
+	b_order := sorted_child_indices(bdir.children[:], allocator)
+	defer delete(b_order, allocator)
+	for b_idx in b_order {
+		bch := bdir.children[b_idx]
+		if vfs_find_child_index(after, after_dir_id, bch.name) < 0 {
+			tar_writer_add_whiteout(w, rel_dir, bch.name)
+			stats.deleted += 1
+			stats.whiteouts += 1
+		}
+	}
+
+	// 2. Added or modified children in after.
+	a_order := sorted_child_indices(adir.children[:], allocator)
+	defer delete(a_order, allocator)
+	for a_idx in a_order {
+		ach := adir.children[a_idx]
+		child_path := fmt.aprintf("%s/%s", rel_dir, ach.name, allocator = allocator) if len(rel_dir) > 0 else strings.clone(ach.name, allocator)
+		defer delete(child_path, allocator)
+
+		anode := &after.nodes[ach.node_id]
+
+		// Ignore transient /etc/resolv.conf written by guest /init during RUN.
+		if opts.ignore_default_resolv_conf && child_path == "etc/resolv.conf" && anode.kind == .File {
+			if string(anode.data) == DEFAULT_GUEST_RESOLV_CONF {
+				continue
+			}
+		}
+
+		b_child_idx := vfs_find_child_index(before, before_dir_id, ach.name)
+		if b_child_idx < 0 {
+			emit_entire_subtree(w, after, ach.node_id, child_path, stats, allocator)
+			continue
+		}
+
+		bnode_id := bdir.children[b_child_idx].node_id
+		bnode := &before.nodes[bnode_id]
+
+		if bnode.kind != anode.kind {
+			tar_writer_add_whiteout(w, rel_dir, ach.name)
+			stats.whiteouts += 1
+			emit_entire_subtree(w, after, ach.node_id, child_path, stats, allocator)
+			continue
+		}
+
+		switch anode.kind {
+		case .Dir:
+			if !vnodes_equal_shallow(bnode, anode) {
+				tar_writer_add_dir(w, child_path, anode.mode, anode.uid, anode.gid, anode.mtime)
+				stats.modified += 1
+			}
+			diff_dirs_recursive(w, before, bnode_id, after, ach.node_id, child_path, opts, stats, allocator)
+		case .File:
+			if !vnodes_equal_shallow(bnode, anode) {
+				tar_writer_add_file(w, child_path, anode.data, anode.mode, anode.uid, anode.gid, anode.mtime)
+				stats.modified += 1
+			}
+		case .Symlink:
+			if !vnodes_equal_shallow(bnode, anode) {
+				tar_writer_add_symlink(w, child_path, anode.target, anode.uid, anode.gid, anode.mtime)
+				stats.modified += 1
+			}
+		case .Free:
+		}
+	}
+}
+
+// Diffs `before` vs `after` VFS_Trees and emits a deterministic OCI tar archive containing
+// all additions, modifications, and `.wh.<name>` whiteouts.
+// If there are no differences, returns empty slice (len == 0) with ok == true.
+diff_vfs_to_tar :: proc(
+	before: ^VFS_Tree,
+	after: ^VFS_Tree,
+	opts := Diff_Options{},
+	allocator := context.allocator,
+) -> (tar_bytes: []u8, stats: Diff_Stats, ok: bool) {
+	w: Tar_Writer
+	tar_writer_init(&w, allocator)
+	diff_dirs_recursive(&w, before, before.root_id, after, after.root_id, "", opts, &stats, allocator)
+	if len(w.buf) == 0 {
+		tar_writer_destroy(&w)
+		return nil, stats, true
+	}
+	return tar_writer_finish(&w), stats, true
+}
+
+// Compresses an uncompressed tar stream into a standard gzip OCI layer blob using pure Odin deflate.
+compress_tar_to_oci_layer :: proc(
+	tar_bytes: []u8,
+	allocator := context.allocator,
+) -> (gz_bytes: []u8, ok: bool) {
+	out := make([dynamic]u8, 0, max(len(tar_bytes) / 2, 256), allocator)
+	if err := deflate.compress_gzip(&out, tar_bytes, allocator = allocator); err != nil {
+		delete(out)
+		return nil, false
+	}
+	return out[:], true
+}

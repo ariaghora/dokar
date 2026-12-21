@@ -199,7 +199,6 @@ compute_ext2_geometry :: proc(
 
 // --- Flat Data-Oriented In-Memory Filesystem Tree for Multi-Layer OCI Materialization ---
 
-@(private)
 VNode_Kind :: enum u8 {
 	Free,
 	Dir,
@@ -207,13 +206,11 @@ VNode_Kind :: enum u8 {
 	Symlink,
 }
 
-@(private)
 VChild :: struct {
 	name:    string,
 	node_id: u32,
 }
 
-@(private)
 VNode :: struct {
 	kind:      VNode_Kind,
 	mode:      u16,
@@ -227,14 +224,12 @@ VNode :: struct {
 	ext2_ino:  u32,
 }
 
-@(private)
 VFS_Tree :: struct {
 	nodes:     [dynamic]VNode,
 	root_id:   u32,
 	allocator: mem.Allocator,
 }
 
-@(private)
 vfs_init :: proc(tree: ^VFS_Tree, allocator: mem.Allocator) {
 	tree^ = VFS_Tree{
 		nodes     = make([dynamic]VNode, 0, 256, allocator),
@@ -249,7 +244,6 @@ vfs_init :: proc(tree: ^VFS_Tree, allocator: mem.Allocator) {
 	tree.root_id = 0
 }
 
-@(private)
 vfs_destroy :: proc(tree: ^VFS_Tree) {
 	for &n in tree.nodes {
 		if n.kind == .Free {
@@ -330,7 +324,6 @@ vfs_clear_dir_children :: proc(tree: ^VFS_Tree, dir_id: u32) {
 	clear(&d.children)
 }
 
-@(private)
 vfs_find_child_index :: proc(tree: ^VFS_Tree, dir_id: u32, name: string) -> int {
 	d := &tree.nodes[dir_id]
 	if d.kind != .Dir {
@@ -344,7 +337,6 @@ vfs_find_child_index :: proc(tree: ^VFS_Tree, dir_id: u32, name: string) -> int 
 	return -1
 }
 
-@(private)
 vfs_unlink_child :: proc(tree: ^VFS_Tree, dir_id: u32, name: string) -> bool {
 	idx := vfs_find_child_index(tree, dir_id, name)
 	if idx < 0 {
@@ -359,7 +351,6 @@ vfs_unlink_child :: proc(tree: ^VFS_Tree, dir_id: u32, name: string) -> bool {
 }
 
 // Cleans an arbitrary tar path into normalized relative components ("a/b/c", or "" for root).
-@(private)
 clean_oci_path :: proc(raw: string, out_buf: ^[dynamic]u8, parts: ^[dynamic]string) -> string {
 	clear(parts)
 	clear(out_buf)
@@ -403,7 +394,6 @@ path_has_whiteout_component :: proc(parts: []string) -> bool {
 	return false
 }
 
-@(private)
 vfs_lookup_parts :: proc(tree: ^VFS_Tree, parts: []string) -> (node_id: u32, found: bool) {
 	cur := tree.root_id
 	for seg in parts {
@@ -421,7 +411,6 @@ vfs_lookup_parts :: proc(tree: ^VFS_Tree, parts: []string) -> (node_id: u32, fou
 
 // Walks or creates intermediate directories with 0755 permissions, replacing any non-dir
 // encountered along the path (OCI file->dir overwrite semantics).
-@(private)
 vfs_ensure_dir_parts :: proc(tree: ^VFS_Tree, parts: []string) -> u32 {
 	cur := tree.root_id
 	for seg in parts {
@@ -450,7 +439,6 @@ vfs_ensure_dir_parts :: proc(tree: ^VFS_Tree, parts: []string) -> u32 {
 	return cur
 }
 
-@(private)
 vfs_set_dir :: proc(tree: ^VFS_Tree, parts: []string, mode: u16, uid: u16, gid: u16, mtime: u32) {
 	dir_id := vfs_ensure_dir_parts(tree, parts)
 	d := &tree.nodes[dir_id]
@@ -460,7 +448,6 @@ vfs_set_dir :: proc(tree: ^VFS_Tree, parts: []string, mode: u16, uid: u16, gid: 
 	d.mtime = mtime
 }
 
-@(private)
 vfs_set_file :: proc(tree: ^VFS_Tree, parts: []string, payload: []u8, mode: u16, uid: u16, gid: u16, mtime: u32) {
 	if len(parts) == 0 {
 		return
@@ -489,7 +476,6 @@ vfs_set_file :: proc(tree: ^VFS_Tree, parts: []string, payload: []u8, mode: u16,
 	})
 }
 
-@(private)
 vfs_set_symlink :: proc(tree: ^VFS_Tree, parts: []string, target: string, uid: u16, gid: u16, mtime: u32) {
 	if len(parts) == 0 {
 		return
@@ -513,7 +499,6 @@ vfs_set_symlink :: proc(tree: ^VFS_Tree, parts: []string, target: string, uid: u
 	})
 }
 
-@(private)
 vfs_set_hardlink :: proc(tree: ^VFS_Tree, parts: []string, target_parts: []string) -> bool {
 	if len(parts) == 0 || len(target_parts) == 0 {
 		return false
@@ -1148,4 +1133,264 @@ build_ext2_from_oci_layers :: proc(
 	img = b.img
 	b.img = nil
 	return img, stats, true
+}
+
+// Applies a single raw/gzip/zstd OCI layer blob directly onto an existing VFS_Tree.
+vfs_apply_layer_bytes :: proc(
+	tree: ^VFS_Tree,
+	layer_bytes: []u8,
+	allocator := context.allocator,
+) -> (stats: OCI_Build_Stats, ok: bool) {
+	tar_data, _, dec_owned, dec_ok := decompress_layer_bytes(layer_bytes, allocator)
+	if !dec_ok {
+		return stats, false
+	}
+	defer if dec_owned {
+		delete(tar_data, allocator)
+	}
+	if !apply_oci_tar_layer(tree, tar_data, &stats, allocator) {
+		return stats, false
+	}
+	stats.layers_applied = 1
+	return stats, true
+}
+
+// Applies ordered OCI Layer_Sources (paths or in-memory blobs) onto an existing VFS_Tree.
+vfs_apply_layer_sources :: proc(
+	tree: ^VFS_Tree,
+	layers: []Layer_Source,
+	allocator := context.allocator,
+) -> (stats: OCI_Build_Stats, ok: bool) {
+	for layer in layers {
+		raw_blob: []u8
+		raw_owned := false
+		switch src in layer {
+		case string:
+			file_bytes, r_err := os.read_entire_file(src, allocator)
+			if r_err != nil {
+				return stats, false
+			}
+			raw_blob = file_bytes
+			raw_owned = true
+		case []u8:
+			raw_blob = src
+		}
+
+		tar_data, _, dec_owned, dec_ok := decompress_layer_bytes(raw_blob, allocator)
+		if raw_owned && dec_owned {
+			delete(raw_blob, allocator)
+			raw_owned = false
+		}
+		if !dec_ok {
+			if raw_owned {
+				delete(raw_blob, allocator)
+			}
+			return stats, false
+		}
+
+		layer_ok := apply_oci_tar_layer(tree, tar_data, &stats, allocator)
+		if dec_owned {
+			delete(tar_data, allocator)
+		}
+		if raw_owned {
+			delete(raw_blob, allocator)
+		}
+		if !layer_ok {
+			return stats, false
+		}
+		stats.layers_applied += 1
+	}
+	return stats, true
+}
+
+@(private = "file")
+vfs_clone_subtree :: proc(src: ^VFS_Tree, dst: ^VFS_Tree, src_id: u32, id_map: ^map[u32]u32) -> u32 {
+	if existing, found := id_map[src_id]; found {
+		dst.nodes[existing].ref_count += 1
+		return existing
+	}
+	sn := &src.nodes[src_id]
+	switch sn.kind {
+	case .Free:
+		return 0
+	case .Dir:
+		new_id := vfs_alloc_node(dst, VNode{
+			kind      = .Dir,
+			mode      = sn.mode,
+			uid       = sn.uid,
+			gid       = sn.gid,
+			mtime     = sn.mtime,
+			ref_count = 1,
+			children  = make([dynamic]VChild, 0, len(sn.children), dst.allocator),
+		})
+		id_map[src_id] = new_id
+		for ch in sn.children {
+			child_dst := vfs_clone_subtree(src, dst, ch.node_id, id_map)
+			append(&dst.nodes[new_id].children, VChild{
+				name    = strings.clone(ch.name, dst.allocator),
+				node_id = child_dst,
+			})
+		}
+		return new_id
+	case .File:
+		data_copy: []u8
+		if len(sn.data) > 0 {
+			data_copy = make([]u8, len(sn.data), dst.allocator)
+			copy(data_copy, sn.data)
+		}
+		new_id := vfs_alloc_node(dst, VNode{
+			kind      = .File,
+			mode      = sn.mode,
+			uid       = sn.uid,
+			gid       = sn.gid,
+			mtime     = sn.mtime,
+			ref_count = 1,
+			data      = data_copy,
+		})
+		id_map[src_id] = new_id
+		return new_id
+	case .Symlink:
+		new_id := vfs_alloc_node(dst, VNode{
+			kind      = .Symlink,
+			mode      = sn.mode,
+			uid       = sn.uid,
+			gid       = sn.gid,
+			mtime     = sn.mtime,
+			ref_count = 1,
+			target    = strings.clone(sn.target, dst.allocator),
+		})
+		id_map[src_id] = new_id
+		return new_id
+	}
+	return 0
+}
+
+// Deep-clones a VFS_Tree preserving hardlink node sharing.
+vfs_clone :: proc(src: ^VFS_Tree, allocator := context.allocator) -> VFS_Tree {
+	dst := VFS_Tree{
+		nodes     = make([dynamic]VNode, 0, len(src.nodes), allocator),
+		allocator = allocator,
+	}
+	id_map := make(map[u32]u32, len(src.nodes), allocator)
+	defer delete(id_map)
+	dst.root_id = vfs_clone_subtree(src, &dst, src.root_id, &id_map)
+	return dst
+}
+
+// Materializes an existing VFS_Tree into an auto-sized rev-1 ext2 image.
+// Does not structurally mutate `tree`. Caller owns `img`.
+vfs_build_ext2 :: proc(
+	tree: ^VFS_Tree,
+	opts := OCI_Build_Options{},
+	allocator := context.allocator,
+) -> (img: []u8, stats: OCI_Build_Stats, ok: bool) {
+	work_tree: VFS_Tree
+	use_clone := !opts.skip_default_mountpoints
+	target_tree := tree
+	if use_clone {
+		work_tree = vfs_clone(tree, allocator)
+		target_tree = &work_tree
+	}
+	defer if use_clone {
+		vfs_destroy(&work_tree)
+	}
+
+	if !opts.skip_default_mountpoints {
+		req_dirs := [5]string{"dev", "proc", "sys", "etc", "root"}
+		for req in req_dirs {
+			if _, found := vfs_lookup_parts(target_tree, []string{req}); !found {
+				vfs_set_dir(target_tree, []string{req}, 0o755, 0, 0, 0)
+			}
+		}
+		if _, found := vfs_lookup_parts(target_tree, []string{"tmp"}); !found {
+			vfs_set_dir(target_tree, []string{"tmp"}, 0o1777, 0, 0, 0)
+		}
+	}
+
+	// Reset ext2_ino markers so the tree can be materialized repeatedly.
+	for &n in target_tree.nodes {
+		n.ext2_ino = 0
+	}
+
+	used_data_blocks, used_inodes := vfs_account_resources(target_tree, &stats)
+	size_mib, ipg := compute_ext2_geometry(used_data_blocks, used_inodes, opts.min_size_mib, opts.headroom_percent)
+
+	b: Builder
+	if !builder_init_with_geometry(&b, size_mib, ipg, allocator) {
+		return nil, stats, false
+	}
+	defer builder_destroy(&b)
+
+	root_vnode := &target_tree.nodes[target_tree.root_id]
+	root_ext2 := &b.inodes[EXT2_ROOT_INO - 1]
+	root_ext2.mode = S_IFDIR | (root_vnode.mode & 0o7777)
+	root_ext2.uid = root_vnode.uid
+	root_ext2.gid = root_vnode.gid
+	root_ext2.mtime = root_vnode.mtime
+	root_vnode.ext2_ino = EXT2_ROOT_INO
+
+	if !vfs_emit_dir_to_ext2(&b, target_tree, target_tree.root_id, EXT2_ROOT_INO, nil) {
+		return nil, stats, false
+	}
+	if _, fok := finish(&b); !fok {
+		return nil, stats, false
+	}
+
+	total_free_blocks: u32 = 0
+	total_free_inodes: u32 = 0
+	for g in b.groups {
+		total_free_blocks += u32(g.free_blocks)
+		total_free_inodes += u32(g.free_inodes)
+	}
+	stats.image_size_mib = size_mib
+	stats.inodes_per_group = b.inodes_per_group
+	stats.num_groups = b.num_groups
+	stats.total_blocks = b.total_blocks
+	stats.total_inodes = b.total_inodes
+	stats.used_blocks = b.total_blocks - total_free_blocks
+	stats.used_inodes = b.total_inodes - total_free_inodes
+
+	img = b.img
+	b.img = nil
+	return img, stats, true
+}
+
+// Detects whether `data` is a raw, gzip-compressed, or zstd-compressed tar archive.
+is_tar_archive :: proc(data: []u8, allocator := context.allocator) -> bool {
+	if len(data) < 4 {
+		return false
+	}
+	tar_data, enc, owned, ok := decompress_layer_bytes(data, allocator)
+	if !ok {
+		return false
+	}
+	defer if owned {
+		delete(tar_data, allocator)
+	}
+	if len(tar_data) < 512 {
+		return false
+	}
+	hdr := tar_data[:512]
+	if is_zero_block(hdr) {
+		return enc != .Raw
+	}
+	// Check POSIX ustar or GNU tar magic at bytes 257..262.
+	magic := string(hdr[257:263])
+	if magic == "ustar\x00" || magic == "ustar " {
+		return true
+	}
+	// Fall back to validating classic v7 tar header checksum.
+	stored := parse_tar_octal(hdr[148:156])
+	if stored == 0 {
+		return false
+	}
+	sum: u64 = 0
+	for i in 0 ..< 512 {
+		if i >= 148 && i < 156 {
+			sum += u64(' ')
+		} else {
+			sum += u64(hdr[i])
+		}
+	}
+	return sum == stored
 }
