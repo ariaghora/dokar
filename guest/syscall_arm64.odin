@@ -21,6 +21,7 @@ SYS_fstatat       :: uintptr(79)
 SYS_sync          :: uintptr(81)
 SYS_exit_group    :: uintptr(94)
 SYS_nanosleep     :: uintptr(101)
+SYS_clock_settime :: uintptr(112)
 SYS_clock_gettime :: uintptr(113)
 SYS_kill          :: uintptr(129)
 SYS_rt_sigaction  :: uintptr(134)
@@ -77,6 +78,7 @@ LINUX_REBOOT_MAGIC2        :: uintptr(0x28121969)
 LINUX_REBOOT_CMD_POWER_OFF :: uintptr(0x4321fedc)
 
 // Clocks.
+CLOCK_REALTIME  :: i32(0)
 CLOCK_MONOTONIC :: i32(1)
 
 // Signals.
@@ -372,6 +374,10 @@ sys_ioctl :: proc "contextless" (fd: i32, req: uintptr, arg: uintptr = 0) -> int
 
 sys_nanosleep :: proc "contextless" (req: ^Timespec) -> int {
 	return int(intrinsics.syscall(SYS_nanosleep, uintptr(req), 0))
+}
+
+sys_clock_settime :: proc "contextless" (clock_id: i32, ts: ^Timespec) -> int {
+	return int(intrinsics.syscall(SYS_clock_settime, uintptr(clock_id), uintptr(ts)))
 }
 
 sys_clock_gettime :: proc "contextless" (clock_id: i32, ts: ^Timespec) -> int {

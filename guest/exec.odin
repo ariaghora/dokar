@@ -18,6 +18,7 @@ EXEC_MSG_WINCH     :: u8(6)
 EXEC_MSG_SIGNAL    :: u8(7)
 EXEC_MSG_EXIT      :: u8(8)
 EXEC_MSG_ERROR     :: u8(9)
+EXEC_MSG_SET_TIME  :: u8(10)
 
 EXEC_FLAG_TTY        :: u8(1 << 0)
 EXEC_FLAG_STDIN_OPEN :: u8(1 << 1)
@@ -65,6 +66,12 @@ exec_get_u16le :: proc "contextless" (p: []u8) -> u16 {
 
 exec_get_u32le :: proc "contextless" (p: []u8) -> u32 {
 	return u32(p[0]) | (u32(p[1]) << 8) | (u32(p[2]) << 16) | (u32(p[3]) << 24)
+}
+
+exec_get_u64le :: proc "contextless" (p: []u8) -> u64 {
+	lo := u64(exec_get_u32le(p[0:4]))
+	hi := u64(exec_get_u32le(p[4:8]))
+	return lo | (hi << 32)
 }
 
 exec_put_u32le :: proc "contextless" (p: []u8, v: u32) {
@@ -781,6 +788,15 @@ exec_dispatch_frame :: proc "contextless" (
 			signo := i32(exec_get_u32le(pl))
 			if signo > 0 && signo < 64 {
 				_ = sys_kill(-tbl.slots[idx].pid, signo)
+			}
+		}
+	case EXEC_MSG_SET_TIME:
+		if len(pl) == 16 {
+			sec := i64(exec_get_u64le(pl[0:8]))
+			nsec := i64(exec_get_u64le(pl[8:16]))
+			if sec > 0 && nsec >= 0 && nsec < 1_000_000_000 {
+				ts := Timespec{tv_sec = sec, tv_nsec = nsec}
+				_ = sys_clock_settime(CLOCK_REALTIME, &ts)
 			}
 		}
 	}

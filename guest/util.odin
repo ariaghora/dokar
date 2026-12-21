@@ -143,6 +143,26 @@ parse_u32 :: proc "contextless" (s: []u8) -> (u32, bool) {
 	return u32(val), true
 }
 
+parse_i64 :: proc "contextless" (s: []u8) -> (i64, bool) {
+	if len(s) == 0 {
+		return 0, false
+	}
+	val: u64 = 0
+	max_i64 :: u64(0x7FFF_FFFF_FFFF_FFFF)
+	for i := 0; i < len(s); i += 1 {
+		c := s[i]
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+		d := u64(c - '0')
+		if val > (max_i64 - d) / 10 {
+			return 0, false
+		}
+		val = val * 10 + d
+	}
+	return i64(val), true
+}
+
 parse_int_decimal :: proc "contextless" (s: []u8) -> int {
 	i := 0
 	for i < len(s) && (s[i] == ' ' || s[i] == '\t') {

@@ -306,6 +306,13 @@ run_container :: proc "contextless" () -> ! {
 	if !parse_run_config("/dokar.cfg", &g_cfg) {
 		poweroff_now()
 	}
+	if g_cfg.has_time {
+		ts := Timespec{
+			tv_sec  = g_cfg.time_sec,
+			tv_nsec = g_cfg.time_nsec,
+		}
+		_ = sys_clock_settime(CLOCK_REALTIME, &ts)
+	}
 
 	_ = sys_mkdir("/dev", 0o755)
 	_ = sys_mount("devtmpfs", "/dev", "devtmpfs", 0, nil)
