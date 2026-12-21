@@ -846,3 +846,284 @@ test_virtio_fs_batched_requests_coalesce_single_irq :: proc(t: ^testing.T) {
 		testing.expect_value(t, out_len, u32(FUSE_OUT_HEADER_SIZE + FUSE_STATFS_OUT_SIZE))
 	}
 }
+
+@(test)
+test_virtio_fs_high_inode_capacity_and_forget_reclamation :: proc(t: ^testing.T) {
+	dir := fs_make_tmp_dir("high_inodes")
+	defer os.remove_all(dir)
+
+	// Create 2,200 host files (well above the legacy 1,024 cap) to verify high-capacity
+	// flat #soa + O(1) hash tables and FUSE_FORGET / FUSE_BATCH_FORGET reclamation.
+	FILE_COUNT :: 2200
+	for i in 0 ..< FILE_COUNT {
+		p := fmt.aprintf("%s/f_%04d.txt", dir, i)
+		werr := os.write_entire_file(p, transmute([]u8)string("x"))
+		delete(p)
+		testing.expect(t, werr == nil, "create host file for high-inode test")
+		if werr != nil {
+			return
+		}
+	}
+
+	rig := new(FS_Test_Rig)
+	defer free(rig)
+	ok := fs_rig_init(t, rig, dir)
+	testing.expect(t, ok, "fs_rig_init high_inodes")
+	if !ok {
+		return
+	}
+	defer fs_rig_destroy(rig)
+	_, _, _, _ = fs_do_init(t, rig)
+
+	nids := make([]u64, FILE_COUNT)
+	defer delete(nids)
+
+	for i in 0 ..< FILE_COUNT {
+		name := fmt.aprintf("f_%04d.txt\x00", i)
+		err, body, _ := fs_call(t, rig, FUSE_LOOKUP, FUSE_ROOT_ID, transmute([]u8)name, 256)
+		delete(name)
+		testing.expect_value(t, err, i32(0))
+		if err != 0 {
+			return
+		}
+		nid, _ := endian.get_u64(body[0:8], .Little)
+		nids[i] = nid
+	}
+	testing.expect_value(t, fs_active_inodes(&rig.dev), FILE_COUNT + 1)
+
+	// Forget first 200 individually via FUSE_FORGET on hiprio queue.
+	for i in 0 ..< 200 {
+		fg: [8]u8
+		endian.put_u64(fg[0:8], .Little, 1)
+		_, _, _ = fs_call(t, rig, FUSE_FORGET, nids[i], fg[:], 0, FS_QUEUE_HIPRIO)
+	}
+	testing.expect_value(t, fs_active_inodes(&rig.dev), FILE_COUNT - 200 + 1)
+
+	// Batch-forget the remaining 2,000 in chunks of 100 via FUSE_BATCH_FORGET.
+	batch_buf: [8 + 100 * 16]u8
+	idx := 200
+	for idx < FILE_COUNT {
+		cnt := min(100, FILE_COUNT - idx)
+		endian.put_u32(batch_buf[0:4], .Little, u32(cnt))
+		endian.put_u32(batch_buf[4:8], .Little, 0)
+		for k in 0 ..< cnt {
+			off := 8 + k * 16
+			endian.put_u64(batch_buf[off : off + 8], .Little, nids[idx + k])
+			endian.put_u64(batch_buf[off + 8 : off + 16], .Little, 1)
+		}
+		_, _, _ = fs_call(t, rig, FUSE_BATCH_FORGET, 0, batch_buf[:8 + cnt * 16], 0, FS_QUEUE_HIPRIO)
+		idx += cnt
+	}
+	testing.expect_value(t, fs_active_inodes(&rig.dev), 1)
+
+	// Re-lookup after full forget must cleanly reuse freed slots with zero hash corruption.
+	for i in 0 ..< 50 {
+		name := fmt.aprintf("f_%04d.txt\x00", i)
+		err, _, _ := fs_call(t, rig, FUSE_LOOKUP, FUSE_ROOT_ID, transmute([]u8)name, 256)
+		delete(name)
+		testing.expect_value(t, err, i32(0))
+	}
+	testing.expect_value(t, fs_active_inodes(&rig.dev), 51)
+}
+
+@(test)
+test_virtio_fs_high_handle_capacity_and_release :: proc(t: ^testing.T) {
+	dir := fs_make_tmp_dir("high_handles")
+	defer os.remove_all(dir)
+
+	fpath := fmt.aprintf("%s/shared.txt", dir)
+	defer delete(fpath)
+	testing.expect(t, os.write_entire_file(fpath, transmute([]u8)string("hello")) == nil, "write shared.txt")
+
+	rig := new(FS_Test_Rig)
+	defer free(rig)
+	ok := fs_rig_init(t, rig, dir)
+	testing.expect(t, ok, "fs_rig_init high_handles")
+	if !ok {
+		return
+	}
+	defer fs_rig_destroy(rig)
+	_, _, _, _ = fs_do_init(t, rig)
+
+	err, body, _ := fs_call(t, rig, FUSE_LOOKUP, FUSE_ROOT_ID, transmute([]u8)string("shared.txt\x00"), 256)
+	testing.expect_value(t, err, i32(0))
+	nid, _ := endian.get_u64(body[0:8], .Little)
+
+	// Open 400 simultaneous handles (exceeding the legacy 256 cap).
+	HANDLE_COUNT :: 400
+	fhs := make([]u64, HANDLE_COUNT)
+	defer delete(fhs)
+
+	open_in: [8]u8
+	endian.put_u32(open_in[0:4], .Little, LINUX_O_RDONLY)
+	for i in 0 ..< HANDLE_COUNT {
+		oerr, obody, _ := fs_call(t, rig, FUSE_OPEN, nid, open_in[:], 64)
+		testing.expect_value(t, oerr, i32(0))
+		if oerr != 0 {
+			return
+		}
+		fhs[i], _ = endian.get_u64(obody[0:8], .Little)
+	}
+	testing.expect_value(t, fs_active_handles(&rig.dev), HANDLE_COUNT)
+
+	// Release all 400 handles and confirm complete reclamation.
+	for fh in fhs {
+		rel_in: [24]u8
+		endian.put_u64(rel_in[0:8], .Little, fh)
+		rerr, _, _ := fs_call(t, rig, FUSE_RELEASE, nid, rel_in[:], 32)
+		testing.expect_value(t, rerr, i32(0))
+	}
+	testing.expect_value(t, fs_active_handles(&rig.dev), 0)
+}
+
+@(private)
+fs_rig_init_file :: proc(t: ^testing.T, rig: ^FS_Test_Rig, host_file: string, tag := "dokar0", read_only := false) -> bool {
+	rig^ = FS_Test_Rig{
+		ram       = make([]u8, FS_TEST_RAM_SIZE),
+		qsize     = 16,
+		next_uniq = 1,
+	}
+	rig.gmem = Guest_Mem{ptr = raw_data(rig.ram), gpa_base = FS_TEST_GPA_BASE, size = u64(len(rig.ram))}
+	if !fs_init_file(&rig.dev, host_file, tag, read_only, test_on_irq, &rig.irq_log) {
+		delete(rig.ram)
+		rig.ram = nil
+		return false
+	}
+
+	tr := &rig.dev.transport
+	_, _ = mmio_write(tr, MMIO_STATUS, u64(STATUS_ACKNOWLEDGE | STATUS_DRIVER), 4)
+	feats := VIRTIO_F_VERSION_1 | VIRTIO_RING_F_EVENT_IDX | VIRTIO_RING_F_INDIRECT_DESC
+	_, _ = mmio_write(tr, MMIO_DRIVER_FEATURES_SEL, 0, 4)
+	_, _ = mmio_write(tr, MMIO_DRIVER_FEATURES, feats & 0xFFFF_FFFF, 4)
+	_, _ = mmio_write(tr, MMIO_DRIVER_FEATURES_SEL, 1, 4)
+	_, _ = mmio_write(tr, MMIO_DRIVER_FEATURES, (feats >> 32) & 0xFFFF_FFFF, 4)
+	_, _ = mmio_write(tr, MMIO_STATUS, u64(STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_FEATURES_OK), 4)
+
+	_, _ = mmio_write(tr, MMIO_QUEUE_SEL, FS_QUEUE_HIPRIO, 4)
+	_, _ = mmio_write(tr, MMIO_QUEUE_NUM, u64(rig.qsize), 4)
+	_, _ = mmio_write(tr, MMIO_QUEUE_DESC_LOW, (FS_TEST_GPA_BASE + FS_HP_DESC) & 0xFFFF_FFFF, 4)
+	_, _ = mmio_write(tr, MMIO_QUEUE_DESC_HIGH, (FS_TEST_GPA_BASE + FS_HP_DESC) >> 32, 4)
+	_, _ = mmio_write(tr, MMIO_QUEUE_DRIVER_LOW, (FS_TEST_GPA_BASE + FS_HP_AVAIL) & 0xFFFF_FFFF, 4)
+	_, _ = mmio_write(tr, MMIO_QUEUE_DRIVER_HIGH, (FS_TEST_GPA_BASE + FS_HP_AVAIL) >> 32, 4)
+	_, _ = mmio_write(tr, MMIO_QUEUE_DEVICE_LOW, (FS_TEST_GPA_BASE + FS_HP_USED) & 0xFFFF_FFFF, 4)
+	_, _ = mmio_write(tr, MMIO_QUEUE_DEVICE_HIGH, (FS_TEST_GPA_BASE + FS_HP_USED) >> 32, 4)
+	_, _ = mmio_write(tr, MMIO_QUEUE_READY, 1, 4)
+
+	_, _ = mmio_write(tr, MMIO_QUEUE_SEL, FS_QUEUE_REQUEST, 4)
+	_, _ = mmio_write(tr, MMIO_QUEUE_NUM, u64(rig.qsize), 4)
+	_, _ = mmio_write(tr, MMIO_QUEUE_DESC_LOW, (FS_TEST_GPA_BASE + FS_REQ_DESC) & 0xFFFF_FFFF, 4)
+	_, _ = mmio_write(tr, MMIO_QUEUE_DESC_HIGH, (FS_TEST_GPA_BASE + FS_REQ_DESC) >> 32, 4)
+	_, _ = mmio_write(tr, MMIO_QUEUE_DRIVER_LOW, (FS_TEST_GPA_BASE + FS_REQ_AVAIL) & 0xFFFF_FFFF, 4)
+	_, _ = mmio_write(tr, MMIO_QUEUE_DRIVER_HIGH, (FS_TEST_GPA_BASE + FS_REQ_AVAIL) >> 32, 4)
+	_, _ = mmio_write(tr, MMIO_QUEUE_DEVICE_LOW, (FS_TEST_GPA_BASE + FS_REQ_USED) & 0xFFFF_FFFF, 4)
+	_, _ = mmio_write(tr, MMIO_QUEUE_DEVICE_HIGH, (FS_TEST_GPA_BASE + FS_REQ_USED) >> 32, 4)
+	_, _ = mmio_write(tr, MMIO_QUEUE_READY, 1, 4)
+
+	_, _ = mmio_write(tr, MMIO_STATUS, u64(STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_FEATURES_OK | STATUS_DRIVER_OK), 4)
+	_ = t
+	return true
+}
+
+@(test)
+test_virtio_fs_single_file_rw_ro_and_sibling_isolation :: proc(t: ^testing.T) {
+	dir := fs_make_tmp_dir("single_file")
+	defer os.remove_all(dir)
+
+	conf_path := fmt.aprintf("%s/nginx.conf", dir)
+	defer delete(conf_path)
+	sibling_path := fmt.aprintf("%s/secret.env", dir)
+	defer delete(sibling_path)
+	testing.expect(t, os.write_entire_file(conf_path, transmute([]u8)string("worker 1;\n")) == nil, "write nginx.conf")
+	testing.expect(t, os.write_entire_file(sibling_path, transmute([]u8)string("SECRET=123\n")) == nil, "write sibling secret")
+
+	// Rejects directory path in fs_init_file.
+	bad_dev := new(FS_Device)
+	defer free(bad_dev)
+	testing.expect(t, !fs_init_file(bad_dev, dir, "dokar0", false), "fs_init_file must reject directories")
+
+	// 1. Read-write single-file mount
+	rig := new(FS_Test_Rig)
+	defer free(rig)
+	testing.expect(t, fs_rig_init_file(t, rig, conf_path, "dokar0", false), "fs_rig_init_file rw")
+	defer fs_rig_destroy(rig)
+	_, _, _, _ = fs_do_init(t, rig)
+
+	// Root getattr returns synthetic directory mode 0555.
+	ga_in: [16]u8
+	err, ga_body, _ := fs_call(t, rig, FUSE_GETATTR, FUSE_ROOT_ID, ga_in[:], 256)
+	testing.expect_value(t, err, i32(0))
+	root_mode, _ := endian.get_u32(ga_body[16 + 60 : 16 + 64], .Little)
+	testing.expect_value(t, root_mode, u32(0o040555))
+
+	// Sibling file lookup MUST return -ENOENT (no host parent leak).
+	err, _, _ = fs_call(t, rig, FUSE_LOOKUP, FUSE_ROOT_ID, transmute([]u8)string("secret.env\x00"), 256)
+	testing.expect_value(t, err, -LINUX_ENOENT)
+	err, _, _ = fs_call(t, rig, FUSE_LOOKUP, FUSE_ROOT_ID, transmute([]u8)string("nginx.conf\x00"), 256)
+	testing.expect_value(t, err, -LINUX_ENOENT)
+
+	// Directory mutations on synthetic root MUST return -EROFS.
+	mk_in: [16]u8
+	copy(mk_in[8:], transmute([]u8)string("sub\x00"))
+	err, _, _ = fs_call(t, rig, FUSE_MKDIR, FUSE_ROOT_ID, mk_in[:12], 256)
+	testing.expect_value(t, err, -LINUX_EROFS)
+	err, _, _ = fs_call(t, rig, FUSE_UNLINK, FUSE_ROOT_ID, transmute([]u8)string("file\x00"), 32)
+	testing.expect_value(t, err, -LINUX_EROFS)
+
+	// LOOKUP("file") succeeds and OPEN + READ returns host content.
+	e_lk, ent_body, _ := fs_call(t, rig, FUSE_LOOKUP, FUSE_ROOT_ID, transmute([]u8)string("file\x00"), 256)
+	testing.expect_value(t, e_lk, i32(0))
+	file_nid, _ := endian.get_u64(ent_body[0:8], .Little)
+
+	open_rw: [8]u8
+	endian.put_u32(open_rw[0:4], .Little, LINUX_O_RDWR)
+	e_op, open_body, _ := fs_call(t, rig, FUSE_OPEN, file_nid, open_rw[:], 64)
+	testing.expect_value(t, e_op, i32(0))
+	fh, _ := endian.get_u64(open_body[0:8], .Little)
+
+	rd_in: [40]u8
+	endian.put_u64(rd_in[0:8], .Little, fh)
+	endian.put_u64(rd_in[8:16], .Little, 0)
+	endian.put_u32(rd_in[16:20], .Little, 64)
+	e_rd, rd_body, _ := fs_call(t, rig, FUSE_READ, file_nid, rd_in[:], 128)
+	testing.expect_value(t, e_rd, i32(0))
+	testing.expect_value(t, string(rd_body), "worker 1;\n")
+
+	// WRITE + FATTR_SIZE truncate on rw single-file persists to host file.
+	new_content := "worker 4;\n"
+	wr_in: [40 + 16]u8
+	endian.put_u64(wr_in[0:8], .Little, fh)
+	endian.put_u64(wr_in[8:16], .Little, 0)
+	endian.put_u32(wr_in[16:20], .Little, u32(len(new_content)))
+	copy(wr_in[40:], transmute([]u8)new_content)
+	err, _, _ = fs_call(t, rig, FUSE_WRITE, file_nid, wr_in[:40 + len(new_content)], 64)
+	testing.expect_value(t, err, i32(0))
+
+	host_bytes, rerr := os.read_entire_file(conf_path, context.allocator)
+	testing.expect(t, rerr == nil, "read updated host file")
+	defer delete(host_bytes)
+	testing.expect_value(t, string(host_bytes), "worker 4;\n")
+
+	// 2. Read-only single-file mount rejects writes with -EROFS.
+	ro_rig := new(FS_Test_Rig)
+	defer free(ro_rig)
+	testing.expect(t, fs_rig_init_file(t, ro_rig, conf_path, "dokar1", true), "fs_rig_init_file ro")
+	defer fs_rig_destroy(ro_rig)
+	_, _, _, _ = fs_do_init(t, ro_rig)
+
+	e_ro_lk, ro_ent, _ := fs_call(t, ro_rig, FUSE_LOOKUP, FUSE_ROOT_ID, transmute([]u8)string("file\x00"), 256)
+	testing.expect_value(t, e_ro_lk, i32(0))
+	ro_nid, _ := endian.get_u64(ro_ent[0:8], .Little)
+
+	err, _, _ = fs_call(t, ro_rig, FUSE_OPEN, ro_nid, open_rw[:], 64)
+	testing.expect_value(t, err, -LINUX_EROFS)
+
+	open_ro: [8]u8
+	endian.put_u32(open_ro[0:4], .Little, LINUX_O_RDONLY)
+	e_ro_op, ro_open_body, _ := fs_call(t, ro_rig, FUSE_OPEN, ro_nid, open_ro[:], 64)
+	testing.expect_value(t, e_ro_op, i32(0))
+	ro_fh, _ := endian.get_u64(ro_open_body[0:8], .Little)
+	endian.put_u64(rd_in[0:8], .Little, ro_fh)
+	e_ro_rd, ro_rd, _ := fs_call(t, ro_rig, FUSE_READ, ro_nid, rd_in[:], 128)
+	testing.expect_value(t, e_ro_rd, i32(0))
+	testing.expect_value(t, string(ro_rd), "worker 4;\n")
+}

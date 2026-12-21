@@ -1,6 +1,7 @@
 package virtio
 
 import "core:c"
+import "core:mem"
 import "core:encoding/endian"
 import "core:sys/posix"
 
@@ -19,12 +20,13 @@ FS_QUEUE_REQUEST :: 1
 FS_QUEUE_SIZE    :: u16(128)
 FS_TAG_MAX_LEN   :: 36
 
-MAX_FS_INODES    :: 1024
-MAX_FS_HANDLES   :: 256
+MAX_FS_INODES    :: 32768
+MAX_FS_HANDLES   :: 2048
 FS_MAX_WRITE     :: u32(64 * 1024)
 FS_MAX_PAGES     :: u16(16)
-FS_REQ_BUF_SIZE  :: 16 * 1024
+FS_REQ_BUF_SIZE  :: 64 * 1024
 FS_RESP_BUF_SIZE :: 64 * 1024 + 256
+FS_SINGLE_FILE_ENTRY :: "file"
 
 FUSE_KERNEL_VERSION       :: u32(7)
 FUSE_KERNEL_MINOR_VERSION :: u32(31)
@@ -210,16 +212,29 @@ FS_Stats :: struct {
 }
 
 FS_Device :: struct {
-	transport:    MMIO_Transport,
-	read_only:    bool,
-	initialized:  bool,
-	next_node_id: u64,
-	next_fh:      u64,
-	inodes:       #soa[MAX_FS_INODES]FS_Inode,
-	handles:      #soa[MAX_FS_HANDLES]FS_Handle,
-	req_buf:      [FS_REQ_BUF_SIZE]u8,
-	resp_buf:     [FS_RESP_BUF_SIZE]u8,
-	stats:        FS_Stats,
+	transport:            MMIO_Transport,
+	allocator:            mem.Allocator,
+	read_only:            bool,
+	single_file:          bool,
+	single_file_name_len: u16,
+	single_file_name:     [256]u8,
+	initialized:          bool,
+	next_node_id:         u64,
+	next_fh:              u64,
+	inodes:               #soa[]FS_Inode,
+	handles:              #soa[]FS_Handle,
+	node_id_hash:         []i32,
+	dev_ino_hash:         []i32,
+	handle_hash:          []i32,
+	inode_free_next:      []i32,
+	handle_free_next:     []i32,
+	inode_free_head:      i32,
+	handle_free_head:     i32,
+	active_inodes:        int,
+	active_handles:       int,
+	req_buf:              [FS_REQ_BUF_SIZE]u8,
+	resp_buf:             [FS_RESP_BUF_SIZE]u8,
+	stats:                FS_Stats,
 }
 
 // Explicit macOS/Darwin errno -> Linux ARM64 errno mapping.
@@ -333,6 +348,232 @@ fs_name_to_cstr :: proc(buf: ^[256]u8, name: []u8) -> cstring {
 	return cstring(&buf[0])
 }
 
+@(private)
+fs_next_pow2 :: proc(n: int) -> int {
+	p := 8
+	for p < n {
+		p <<= 1
+	}
+	return p
+}
+
+@(private)
+fs_hash_u64 :: proc(x: u64) -> u64 {
+	h := x
+	h ~= h >> 30
+	h *= 0xbf58476d1ce4e5b9
+	h ~= h >> 27
+	h *= 0x94d049bb133111eb
+	h ~= h >> 31
+	return h
+}
+
+@(private)
+fs_hash_dev_ino :: proc(dev: posix.dev_t, ino: posix.ino_t) -> u64 {
+	return fs_hash_u64(u64(ino) ~ (u64(dev) * 0x9e3779b97f4a7c15))
+}
+
+@(private)
+fs_alloc_tables :: proc(d: ^FS_Device, max_inodes, max_handles: int, allocator: mem.Allocator) -> bool {
+	in_cap := max(max_inodes, 4)
+	h_cap := max(max_handles, 16)
+	in_hash_cap := fs_next_pow2(in_cap * 2)
+	h_hash_cap := fs_next_pow2(h_cap * 2)
+
+	d.allocator = allocator
+	d.inodes = make(#soa[]FS_Inode, in_cap, allocator)
+	d.handles = make(#soa[]FS_Handle, h_cap, allocator)
+	d.node_id_hash = make([]i32, in_hash_cap, allocator)
+	d.dev_ino_hash = make([]i32, in_hash_cap, allocator)
+	d.handle_hash = make([]i32, h_hash_cap, allocator)
+	d.inode_free_next = make([]i32, in_cap, allocator)
+	d.handle_free_next = make([]i32, h_cap, allocator)
+
+	for i in 0 ..< in_cap {
+		d.inodes.host_fd[i] = -1
+	}
+	for i in 0 ..< h_cap {
+		d.handles.host_fd[i] = -1
+	}
+	fs_reset_indices(d)
+	return true
+}
+
+@(private)
+fs_reset_indices :: proc(d: ^FS_Device) {
+	for i in 0 ..< len(d.node_id_hash) {
+		d.node_id_hash[i] = -1
+	}
+	for i in 0 ..< len(d.dev_ino_hash) {
+		d.dev_ino_hash[i] = -1
+	}
+	for i in 0 ..< len(d.handle_hash) {
+		d.handle_hash[i] = -1
+	}
+	// Slot 0 is reserved for root; free list links 1 ..< len(d.inodes).
+	d.inode_free_head = -1
+	if len(d.inodes) > 1 {
+		d.inode_free_head = 1
+		for i in 1 ..< len(d.inodes) - 1 {
+			d.inode_free_next[i] = i32(i + 1)
+		}
+		d.inode_free_next[len(d.inodes) - 1] = -1
+	}
+	d.handle_free_head = -1
+	if len(d.handles) > 0 {
+		d.handle_free_head = 0
+		for i in 0 ..< len(d.handles) - 1 {
+			d.handle_free_next[i] = i32(i + 1)
+		}
+		d.handle_free_next[len(d.handles) - 1] = -1
+	}
+}
+
+@(private)
+fs_node_hash_insert :: proc(d: ^FS_Device, node_id: u64, slot: int) {
+	mask := u64(len(d.node_id_hash) - 1)
+	idx := fs_hash_u64(node_id) & mask
+	for d.node_id_hash[idx] >= 0 {
+		if d.inodes.node_id[d.node_id_hash[idx]] == node_id {
+			d.node_id_hash[idx] = i32(slot)
+			return
+		}
+		idx = (idx + 1) & mask
+	}
+	d.node_id_hash[idx] = i32(slot)
+}
+
+@(private)
+fs_node_hash_remove :: proc(d: ^FS_Device, node_id: u64) {
+	if len(d.node_id_hash) == 0 {
+		return
+	}
+	mask := u64(len(d.node_id_hash) - 1)
+	idx := fs_hash_u64(node_id) & mask
+	for {
+		s := d.node_id_hash[idx]
+		if s < 0 {
+			return
+		}
+		if d.inodes.node_id[s] == node_id {
+			break
+		}
+		idx = (idx + 1) & mask
+	}
+	hole := idx
+	curr := (hole + 1) & mask
+	for {
+		s := d.node_id_hash[curr]
+		if s < 0 {
+			d.node_id_hash[hole] = -1
+			return
+		}
+		ideal := fs_hash_u64(d.inodes.node_id[s]) & mask
+		if ((hole - ideal) & mask) < ((curr - ideal) & mask) {
+			d.node_id_hash[hole] = s
+			hole = curr
+		}
+		curr = (curr + 1) & mask
+	}
+}
+
+@(private)
+fs_dev_ino_hash_insert :: proc(d: ^FS_Device, dev: posix.dev_t, ino: posix.ino_t, slot: int) {
+	mask := u64(len(d.dev_ino_hash) - 1)
+	idx := fs_hash_dev_ino(dev, ino) & mask
+	for d.dev_ino_hash[idx] >= 0 {
+		s := d.dev_ino_hash[idx]
+		if d.inodes.dev[s] == dev && d.inodes.ino[s] == ino {
+			d.dev_ino_hash[idx] = i32(slot)
+			return
+		}
+		idx = (idx + 1) & mask
+	}
+	d.dev_ino_hash[idx] = i32(slot)
+}
+
+@(private)
+fs_dev_ino_hash_remove :: proc(d: ^FS_Device, dev: posix.dev_t, ino: posix.ino_t) {
+	if len(d.dev_ino_hash) == 0 {
+		return
+	}
+	mask := u64(len(d.dev_ino_hash) - 1)
+	idx := fs_hash_dev_ino(dev, ino) & mask
+	for {
+		s := d.dev_ino_hash[idx]
+		if s < 0 {
+			return
+		}
+		if d.inodes.dev[s] == dev && d.inodes.ino[s] == ino {
+			break
+		}
+		idx = (idx + 1) & mask
+	}
+	hole := idx
+	curr := (hole + 1) & mask
+	for {
+		s := d.dev_ino_hash[curr]
+		if s < 0 {
+			d.dev_ino_hash[hole] = -1
+			return
+		}
+		ideal := fs_hash_dev_ino(d.inodes.dev[s], d.inodes.ino[s]) & mask
+		if ((hole - ideal) & mask) < ((curr - ideal) & mask) {
+			d.dev_ino_hash[hole] = s
+			hole = curr
+		}
+		curr = (curr + 1) & mask
+	}
+}
+
+@(private)
+fs_handle_hash_insert :: proc(d: ^FS_Device, fh: u64, slot: int) {
+	mask := u64(len(d.handle_hash) - 1)
+	idx := fs_hash_u64(fh) & mask
+	for d.handle_hash[idx] >= 0 {
+		if d.handles.fh[d.handle_hash[idx]] == fh {
+			d.handle_hash[idx] = i32(slot)
+			return
+		}
+		idx = (idx + 1) & mask
+	}
+	d.handle_hash[idx] = i32(slot)
+}
+
+@(private)
+fs_handle_hash_remove :: proc(d: ^FS_Device, fh: u64) {
+	if len(d.handle_hash) == 0 {
+		return
+	}
+	mask := u64(len(d.handle_hash) - 1)
+	idx := fs_hash_u64(fh) & mask
+	for {
+		s := d.handle_hash[idx]
+		if s < 0 {
+			return
+		}
+		if d.handles.fh[s] == fh {
+			break
+		}
+		idx = (idx + 1) & mask
+	}
+	hole := idx
+	curr := (hole + 1) & mask
+	for {
+		s := d.handle_hash[curr]
+		if s < 0 {
+			d.handle_hash[hole] = -1
+			return
+		}
+		ideal := fs_hash_u64(d.handles.fh[s]) & mask
+		if ((hole - ideal) & mask) < ((curr - ideal) & mask) {
+			d.handle_hash[hole] = s
+			hole = curr
+		}
+		curr = (curr + 1) & mask
+	}
+}
+
 // Initializes a VirtIO 1.2 virtio-fs device anchored at host_dir (node_id = 1).
 fs_init :: proc(
 	d: ^FS_Device,
@@ -341,6 +582,9 @@ fs_init :: proc(
 	read_only: bool = false,
 	on_irq: proc(ctx: rawptr, level: bool) = nil,
 	irq_ctx: rawptr = nil,
+	max_inodes: int = MAX_FS_INODES,
+	max_handles: int = MAX_FS_HANDLES,
+	allocator := context.allocator,
 ) -> bool {
 	d^ = {}
 	if len(host_dir) == 0 || len(host_dir) >= 4096 || len(tag) == 0 || len(tag) > FS_TAG_MAX_LEN {
@@ -365,12 +609,7 @@ fs_init :: proc(
 	d.next_node_id = 2
 	d.next_fh = 1
 
-	for i in 0 ..< MAX_FS_INODES {
-		d.inodes.host_fd[i] = -1
-	}
-	for i in 0 ..< MAX_FS_HANDLES {
-		d.handles.host_fd[i] = -1
-	}
+	fs_alloc_tables(d, max_inodes, max_handles, allocator)
 
 	// Slot 0 is permanently anchored to FUSE_ROOT_ID (1).
 	d.inodes.node_id[0] = FUSE_ROOT_ID
@@ -383,6 +622,8 @@ fs_init :: proc(
 	d.inodes.is_symlink[0] = false
 	d.inodes.used[0] = true
 	d.inodes.name_len[0] = 0
+	d.active_inodes = 1
+	fs_dev_ino_hash_insert(d, st.st_dev, st.st_ino, 0)
 
 	features := VIRTIO_F_VERSION_1 | VIRTIO_RING_F_INDIRECT_DESC | VIRTIO_RING_F_EVENT_IDX
 	q_sizes := [2]u16{FS_QUEUE_SIZE, FS_QUEUE_SIZE}
@@ -397,9 +638,89 @@ fs_init :: proc(
 	return true
 }
 
+// Initializes a VirtIO 1.2 virtio-fs device exporting a single regular host file
+// safely inside a synthetic read-only root directory containing only "file".
+fs_init_file :: proc(
+	d: ^FS_Device,
+	host_file_path: string,
+	tag: string = "dokar0",
+	read_only: bool = false,
+	on_irq: proc(ctx: rawptr, level: bool) = nil,
+	irq_ctx: rawptr = nil,
+	max_handles: int = 256,
+	allocator := context.allocator,
+) -> bool {
+	d^ = {}
+	if len(host_file_path) == 0 || len(host_file_path) >= 4096 || len(tag) == 0 || len(tag) > FS_TAG_MAX_LEN {
+		return false
+	}
+
+	slash := -1
+	for i := len(host_file_path) - 1; i >= 0; i -= 1 {
+		if host_file_path[i] == '/' {
+			slash = i
+			break
+		}
+	}
+	if slash < 0 || slash + 1 >= len(host_file_path) {
+		return false
+	}
+	parent_dir := "/" if slash == 0 else host_file_path[:slash]
+	base_name := host_file_path[slash + 1:]
+	if !fs_validate_name(transmute([]u8)base_name) {
+		return false
+	}
+
+	pbuf: [4096]u8
+	copy(pbuf[:len(parent_dir)], transmute([]u8)parent_dir)
+	pbuf[len(parent_dir)] = 0
+
+	parent_fd := posix.open(cstring(&pbuf[0]), {.DIRECTORY, .CLOEXEC})
+	if parent_fd < 0 {
+		return false
+	}
+
+	nbuf: [256]u8
+	cname := fs_name_to_cstr(&nbuf, transmute([]u8)base_name)
+	fst: posix.stat_t
+	if posix.fstatat(parent_fd, cname, &fst, {.SYMLINK_NOFOLLOW}) != .OK || !posix.S_ISREG(fst.st_mode) {
+		_ = posix.close(parent_fd)
+		return false
+	}
+
+	d.read_only = read_only
+	d.single_file = true
+	d.single_file_name_len = u16(len(base_name))
+	copy(d.single_file_name[:len(base_name)], transmute([]u8)base_name)
+	d.single_file_name[len(base_name)] = 0
+	d.next_node_id = 2
+	d.next_fh = 1
+
+	fs_alloc_tables(d, 4, max_handles, allocator)
+
+	d.inodes.node_id[0] = FUSE_ROOT_ID
+	d.inodes.parent_id[0] = FUSE_ROOT_ID
+	d.inodes.refcount[0] = 1
+	d.inodes.host_fd[0] = parent_fd
+	d.inodes.is_dir[0] = true
+	d.inodes.is_symlink[0] = false
+	d.inodes.used[0] = true
+	d.inodes.name_len[0] = 0
+	d.active_inodes = 1
+
+	features := VIRTIO_F_VERSION_1 | VIRTIO_RING_F_INDIRECT_DESC | VIRTIO_RING_F_EVENT_IDX
+	q_sizes := [2]u16{FS_QUEUE_SIZE, FS_QUEUE_SIZE}
+	mmio_init(&d.transport, VIRTIO_ID_FS, features, q_sizes[:], on_irq, irq_ctx)
+
+	copy(d.transport.config[0:len(tag)], transmute([]u8)tag)
+	endian.put_u32(d.transport.config[36:40], .Little, 1)
+	d.transport.config_len = 40
+	return true
+}
+
 @(private)
 fs_close_non_root_state :: proc(d: ^FS_Device) {
-	for i in 0 ..< MAX_FS_HANDLES {
+	for i in 0 ..< len(d.handles) {
 		if d.handles.used[i] {
 			if d.handles.is_dir[i] && d.handles.dir_stream[i] != nil {
 				_ = posix.closedir(d.handles.dir_stream[i])
@@ -413,7 +734,8 @@ fs_close_non_root_state :: proc(d: ^FS_Device) {
 			d.handles.fh[i] = 0
 		}
 	}
-	for i in 1 ..< MAX_FS_INODES {
+	d.active_handles = 0
+	for i in 1 ..< len(d.inodes) {
 		if d.inodes.used[i] {
 			if d.inodes.host_fd[i] >= 0 {
 				_ = posix.close(d.inodes.host_fd[i])
@@ -424,26 +746,47 @@ fs_close_non_root_state :: proc(d: ^FS_Device) {
 			d.inodes.refcount[i] = 0
 		}
 	}
+	d.active_inodes = 1 if (len(d.inodes) > 0 && d.inodes.used[0]) else 0
+	fs_reset_indices(d)
+	if !d.single_file && len(d.inodes) > 0 && d.inodes.used[0] {
+		fs_dev_ino_hash_insert(d, d.inodes.dev[0], d.inodes.ino[0], 0)
+	}
 }
 
 fs_destroy :: proc(d: ^FS_Device) {
 	fs_close_non_root_state(d)
-	if d.inodes.used[0] && d.inodes.host_fd[0] >= 0 {
+	if len(d.inodes) > 0 && d.inodes.used[0] && d.inodes.host_fd[0] >= 0 {
 		_ = posix.close(d.inodes.host_fd[0])
 		d.inodes.host_fd[0] = -1
 		d.inodes.used[0] = false
 	}
+	d.active_inodes = 0
+	d.active_handles = 0
+	if d.allocator.procedure != nil {
+		delete(d.inodes, d.allocator)
+		delete(d.handles, d.allocator)
+		delete(d.node_id_hash, d.allocator)
+		delete(d.dev_ino_hash, d.allocator)
+		delete(d.handle_hash, d.allocator)
+		delete(d.inode_free_next, d.allocator)
+		delete(d.handle_free_next, d.allocator)
+	}
+	d.inodes = nil
+	d.handles = nil
+	d.node_id_hash = nil
+	d.dev_ino_hash = nil
+	d.handle_hash = nil
+	d.inode_free_next = nil
+	d.handle_free_next = nil
 	d.initialized = false
 }
 
 fs_active_inodes :: proc(d: ^FS_Device) -> int {
-	cnt := 0
-	for i in 0 ..< MAX_FS_INODES {
-		if d.inodes.used[i] {
-			cnt += 1
-		}
-	}
-	return cnt
+	return d.active_inodes
+}
+
+fs_active_handles :: proc(d: ^FS_Device) -> int {
+	return d.active_handles
 }
 
 // =============================================================================
@@ -453,42 +796,68 @@ fs_active_inodes :: proc(d: ^FS_Device) -> int {
 @(private)
 fs_find_inode :: proc(d: ^FS_Device, node_id: u64) -> int {
 	if node_id == FUSE_ROOT_ID {
-		return 0 if d.inodes.used[0] else -1
+		return 0 if (len(d.inodes) > 0 && d.inodes.used[0]) else -1
 	}
-	for i in 1 ..< MAX_FS_INODES {
-		if d.inodes.used[i] && d.inodes.node_id[i] == node_id {
-			return i
+	if len(d.node_id_hash) == 0 || node_id == 0 {
+		return -1
+	}
+	mask := u64(len(d.node_id_hash) - 1)
+	idx := fs_hash_u64(node_id) & mask
+	for {
+		s := d.node_id_hash[idx]
+		if s < 0 {
+			return -1
 		}
+		if d.inodes.node_id[s] == node_id {
+			return int(s)
+		}
+		idx = (idx + 1) & mask
 	}
-	return -1
 }
 
 @(private)
 fs_find_inode_by_dev_ino :: proc(d: ^FS_Device, dev: posix.dev_t, ino: posix.ino_t) -> int {
-	for i in 0 ..< MAX_FS_INODES {
-		if d.inodes.used[i] && d.inodes.dev[i] == dev && d.inodes.ino[i] == ino {
-			return i
-		}
+	if len(d.dev_ino_hash) == 0 {
+		return -1
 	}
-	return -1
+	mask := u64(len(d.dev_ino_hash) - 1)
+	idx := fs_hash_dev_ino(dev, ino) & mask
+	for {
+		s := d.dev_ino_hash[idx]
+		if s < 0 {
+			return -1
+		}
+		if d.inodes.dev[s] == dev && d.inodes.ino[s] == ino {
+			return int(s)
+		}
+		idx = (idx + 1) & mask
+	}
 }
 
 @(private)
 fs_find_inode_by_parent_name :: proc(d: ^FS_Device, parent_id: u64, name: []u8) -> int {
+	pslot := fs_find_inode(d, parent_id)
+	if pslot < 0 || !d.inodes.is_dir[pslot] {
+		return -1
+	}
+	cbuf: [256]u8
+	cname := fs_name_to_cstr(&cbuf, name)
+	st: posix.stat_t
+	if posix.fstatat(d.inodes.host_fd[pslot], cname, &st, {.SYMLINK_NOFOLLOW}) != .OK {
+		return -1
+	}
+	slot := fs_find_inode_by_dev_ino(d, st.st_dev, st.st_ino)
+	if slot <= 0 {
+		return -1
+	}
 	nlen := u16(len(name))
-	for i in 1 ..< MAX_FS_INODES {
-		if d.inodes.used[i] && d.inodes.parent_id[i] == parent_id && d.inodes.name_len[i] == nlen {
-			match := true
-			for k in 0 ..< int(nlen) {
-				if d.inodes.name[i][k] != name[k] {
-					match = false
-					break
-				}
-			}
-			if match {
-				return i
+	if d.inodes.parent_id[slot] == parent_id && d.inodes.name_len[slot] == nlen {
+		for k in 0 ..< int(nlen) {
+			if d.inodes.name[slot][k] != name[k] {
+				return -1
 			}
 		}
+		return slot
 	}
 	return -1
 }
@@ -546,19 +915,16 @@ fs_lookup_child :: proc(
 		return existing, st, 0
 	}
 
-	free_slot := -1
-	for i in 1 ..< MAX_FS_INODES {
-		if !d.inodes.used[i] {
-			free_slot = i
-			break
-		}
-	}
-	if free_slot < 0 {
+	if d.inode_free_head < 0 {
 		return -1, {}, LINUX_ENOMEM
 	}
+	free_slot := int(d.inode_free_head)
+	d.inode_free_head = d.inode_free_next[free_slot]
 
 	fd, ferr := fs_open_inode_anchor_fd(parent_fd, cname, &st)
 	if ferr != 0 {
+		d.inode_free_next[free_slot] = d.inode_free_head
+		d.inode_free_head = i32(free_slot)
 		return -1, {}, ferr
 	}
 
@@ -576,6 +942,9 @@ fs_lookup_child :: proc(
 	d.inodes.name_len[free_slot] = u16(len(name))
 	copy(d.inodes.name[free_slot][:len(name)], name)
 	d.inodes.name[free_slot][len(name)] = 0
+	d.active_inodes += 1
+	fs_node_hash_insert(d, nid, free_slot)
+	fs_dev_ino_hash_insert(d, st.st_dev, st.st_ino, free_slot)
 	return free_slot, st, 0
 }
 
@@ -594,45 +963,60 @@ fs_forget_inode :: proc(d: ^FS_Device, node_id: u64, nlookup: u64) {
 		d.inodes.refcount[slot] -= nlookup
 	}
 	if d.inodes.refcount[slot] == 0 {
+		fs_node_hash_remove(d, d.inodes.node_id[slot])
+		fs_dev_ino_hash_remove(d, d.inodes.dev[slot], d.inodes.ino[slot])
 		if d.inodes.host_fd[slot] >= 0 {
 			_ = posix.close(d.inodes.host_fd[slot])
 			d.inodes.host_fd[slot] = -1
 		}
 		d.inodes.used[slot] = false
 		d.inodes.node_id[slot] = 0
+		d.inodes.dev[slot] = 0
+		d.inodes.ino[slot] = 0
+		d.inode_free_next[slot] = d.inode_free_head
+		d.inode_free_head = i32(slot)
+		d.active_inodes -= 1
 	}
 }
 
 @(private)
 fs_alloc_handle :: proc(d: ^FS_Device, node_id: u64, fd: posix.FD, dir_stream: posix.DIR, is_dir: bool) -> (fh: u64, ok: bool) {
-	for i in 0 ..< MAX_FS_HANDLES {
-		if !d.handles.used[i] {
-			fh = d.next_fh
-			d.next_fh += 1
-			d.handles.fh[i] = fh
-			d.handles.node_id[i] = node_id
-			d.handles.host_fd[i] = fd
-			d.handles.dir_stream[i] = dir_stream
-			d.handles.dir_pos[i] = 0
-			d.handles.is_dir[i] = is_dir
-			d.handles.used[i] = true
-			return fh, true
-		}
+	if d.handle_free_head < 0 {
+		return 0, false
 	}
-	return 0, false
+	i := int(d.handle_free_head)
+	d.handle_free_head = d.handle_free_next[i]
+	fh = d.next_fh
+	d.next_fh += 1
+	d.handles.fh[i] = fh
+	d.handles.node_id[i] = node_id
+	d.handles.host_fd[i] = fd
+	d.handles.dir_stream[i] = dir_stream
+	d.handles.dir_pos[i] = 0
+	d.handles.is_dir[i] = is_dir
+	d.handles.used[i] = true
+	d.active_handles += 1
+	fs_handle_hash_insert(d, fh, i)
+	return fh, true
 }
 
 @(private)
 fs_find_handle :: proc(d: ^FS_Device, fh: u64) -> int {
-	if fh == 0 {
+	if fh == 0 || len(d.handle_hash) == 0 {
 		return -1
 	}
-	for i in 0 ..< MAX_FS_HANDLES {
-		if d.handles.used[i] && d.handles.fh[i] == fh {
-			return i
+	mask := u64(len(d.handle_hash) - 1)
+	idx := fs_hash_u64(fh) & mask
+	for {
+		s := d.handle_hash[idx]
+		if s < 0 {
+			return -1
 		}
+		if d.handles.fh[s] == fh {
+			return int(s)
+		}
+		idx = (idx + 1) & mask
 	}
-	return -1
 }
 
 @(private)
@@ -641,6 +1025,7 @@ fs_release_handle :: proc(d: ^FS_Device, fh: u64) {
 	if slot < 0 {
 		return
 	}
+	fs_handle_hash_remove(d, fh)
 	if d.handles.is_dir[slot] && d.handles.dir_stream[slot] != nil {
 		_ = posix.closedir(d.handles.dir_stream[slot])
 		d.handles.dir_stream[slot] = nil
@@ -651,6 +1036,9 @@ fs_release_handle :: proc(d: ^FS_Device, fh: u64) {
 	}
 	d.handles.used[slot] = false
 	d.handles.fh[slot] = 0
+	d.handle_free_next[slot] = d.handle_free_head
+	d.handle_free_head = i32(slot)
+	d.active_handles -= 1
 }
 
 // =============================================================================
@@ -877,6 +1265,33 @@ fs_handle_init :: proc(d: ^FS_Device, body: []u8) -> (resp_len: int, err: i32) {
 }
 
 @(private)
+fs_single_file_root_stat :: proc(d: ^FS_Device) -> posix.stat_t {
+	st: posix.stat_t
+	if len(d.inodes) > 0 && d.inodes.host_fd[0] >= 0 {
+		_ = posix.fstat(d.inodes.host_fd[0], &st)
+	}
+	st.st_ino = posix.ino_t(FUSE_ROOT_ID)
+	st.st_mode = transmute(posix.mode_t)u16(0o040555)
+	st.st_nlink = 2
+	st.st_size = 0
+	st.st_blocks = 0
+	return st
+}
+
+@(private)
+fs_bytes_eq_str :: proc(a: []u8, b: string) -> bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i in 0 ..< len(a) {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+@(private)
 fs_handle_lookup :: proc(d: ^FS_Device, parent_id: u64, body: []u8) -> (resp_len: int, err: i32) {
 	parent_slot := fs_find_inode(d, parent_id)
 	if parent_slot < 0 || !d.inodes.is_dir[parent_slot] {
@@ -885,6 +1300,22 @@ fs_handle_lookup :: proc(d: ^FS_Device, parent_id: u64, body: []u8) -> (resp_len
 	name, _, ok := fs_parse_nul_str(body)
 	if !ok || !fs_validate_name(name) {
 		return 0, -LINUX_EINVAL
+	}
+	if d.single_file {
+		if parent_id != FUSE_ROOT_ID || !fs_bytes_eq_str(name, FS_SINGLE_FILE_ENTRY) {
+			return 0, -LINUX_ENOENT
+		}
+		real_name := d.single_file_name[:d.single_file_name_len]
+		slot, st, lerr := fs_lookup_child(d, 0, real_name, true)
+		if lerr != 0 {
+			return 0, -lerr
+		}
+		if !posix.S_ISREG(st.st_mode) {
+			fs_forget_inode(d, d.inodes.node_id[slot], 1)
+			return 0, -LINUX_ELOOP
+		}
+		fs_encode_entry_out(d.resp_buf[:FUSE_ENTRY_OUT_SIZE], d.inodes.node_id[slot], &st)
+		return FUSE_ENTRY_OUT_SIZE, 0
 	}
 	slot, st, lerr := fs_lookup_child(d, parent_slot, name, true)
 	if lerr != 0 {
@@ -896,6 +1327,11 @@ fs_handle_lookup :: proc(d: ^FS_Device, parent_id: u64, body: []u8) -> (resp_len
 
 @(private)
 fs_handle_getattr :: proc(d: ^FS_Device, node_id: u64, body: []u8) -> (resp_len: int, err: i32) {
+	if d.single_file && node_id == FUSE_ROOT_ID {
+		st := fs_single_file_root_stat(d)
+		fs_encode_attr_out(d.resp_buf[:FUSE_ATTR_OUT_SIZE], FUSE_ROOT_ID, &st)
+		return FUSE_ATTR_OUT_SIZE, 0
+	}
 	fd := posix.FD(-1)
 	if len(body) >= 16 {
 		gflags, _ := endian.get_u32(body[0:4], .Little)
@@ -930,6 +1366,9 @@ fs_handle_setattr :: proc(d: ^FS_Device, node_id: u64, body: []u8) -> (resp_len:
 	valid, _ := endian.get_u32(body[0:4], .Little)
 	mut_mask := FATTR_MODE | FATTR_UID | FATTR_GID | FATTR_SIZE | FATTR_ATIME | FATTR_MTIME | FATTR_ATIME_NOW | FATTR_MTIME_NOW | FATTR_CTIME | FATTR_KILL_SUIDGID
 	if d.read_only && (valid & mut_mask) != 0 {
+		return 0, -LINUX_EROFS
+	}
+	if d.single_file && node_id == FUSE_ROOT_ID {
 		return 0, -LINUX_EROFS
 	}
 
@@ -977,7 +1416,7 @@ fs_handle_setattr :: proc(d: ^FS_Device, node_id: u64, body: []u8) -> (resp_len:
 		}
 		if trunc_fd < 0 {
 			// Fallback to any open handle for this inode
-			for hi in 0 ..< MAX_FS_HANDLES {
+			for hi in 0 ..< len(d.handles) {
 				if d.handles.used[hi] && d.handles.node_id[hi] == node_id && !d.handles.is_dir[hi] {
 					trunc_fd = d.handles.host_fd[hi]
 					break
@@ -1111,7 +1550,7 @@ fs_handle_open :: proc(d: ^FS_Device, node_id: u64, body: []u8) -> (resp_len: in
 
 @(private)
 fs_handle_create :: proc(d: ^FS_Device, parent_id: u64, body: []u8) -> (resp_len: int, err: i32) {
-	if d.read_only {
+	if d.read_only || d.single_file {
 		return 0, -LINUX_EROFS
 	}
 	if len(body) < 17 {
@@ -1325,7 +1764,7 @@ fs_handle_write :: proc(d: ^FS_Device, q: ^Queue, gmem: Guest_Mem, unique: u64, 
 
 @(private)
 fs_handle_mkdir :: proc(d: ^FS_Device, parent_id: u64, body: []u8) -> (resp_len: int, err: i32) {
-	if d.read_only {
+	if d.read_only || d.single_file {
 		return 0, -LINUX_EROFS
 	}
 	if len(body) < 9 {
@@ -1358,7 +1797,7 @@ fs_handle_mkdir :: proc(d: ^FS_Device, parent_id: u64, body: []u8) -> (resp_len:
 
 @(private)
 fs_handle_unlink :: proc(d: ^FS_Device, parent_id: u64, body: []u8, is_rmdir: bool) -> (resp_len: int, err: i32) {
-	if d.read_only {
+	if d.read_only || d.single_file {
 		return 0, -LINUX_EROFS
 	}
 	name, _, ok := fs_parse_nul_str(body)
@@ -1380,7 +1819,7 @@ fs_handle_unlink :: proc(d: ^FS_Device, parent_id: u64, body: []u8, is_rmdir: bo
 
 @(private)
 fs_handle_rename :: proc(d: ^FS_Device, old_dir_id: u64, body: []u8, is_v2: bool) -> (resp_len: int, err: i32) {
-	if d.read_only {
+	if d.read_only || d.single_file {
 		return 0, -LINUX_EROFS
 	}
 	hdr_len := 16 if is_v2 else 8
@@ -1455,7 +1894,7 @@ fs_handle_rename :: proc(d: ^FS_Device, old_dir_id: u64, body: []u8, is_v2: bool
 
 @(private)
 fs_handle_symlink :: proc(d: ^FS_Device, parent_id: u64, body: []u8) -> (resp_len: int, err: i32) {
-	if d.read_only {
+	if d.read_only || d.single_file {
 		return 0, -LINUX_EROFS
 	}
 	name, rest, ok1 := fs_parse_nul_str(body)
@@ -1489,7 +1928,7 @@ fs_handle_symlink :: proc(d: ^FS_Device, parent_id: u64, body: []u8) -> (resp_le
 
 @(private)
 fs_handle_link :: proc(d: ^FS_Device, new_dir_id: u64, body: []u8) -> (resp_len: int, err: i32) {
-	if d.read_only {
+	if d.read_only || d.single_file {
 		return 0, -LINUX_EROFS
 	}
 	if len(body) < 9 {
@@ -1532,6 +1971,14 @@ fs_handle_opendir :: proc(d: ^FS_Device, node_id: u64) -> (resp_len: int, err: i
 	if !d.inodes.is_dir[slot] {
 		return 0, -LINUX_ENOTDIR
 	}
+	if d.single_file {
+		fh, ok := fs_alloc_handle(d, node_id, -1, nil, true)
+		if !ok {
+			return 0, -LINUX_EMFILE
+		}
+		fs_encode_open_out(d.resp_buf[:FUSE_OPEN_OUT_SIZE], fh, 0)
+		return FUSE_OPEN_OUT_SIZE, 0
+	}
 	// Open an independent directory description with its own seek state.
 	dfd := posix.openat(d.inodes.host_fd[slot], ".", {.DIRECTORY, .CLOEXEC})
 	if dfd < 0 {
@@ -1562,6 +2009,66 @@ fs_handle_readdir :: proc(d: ^FS_Device, dir_node_id: u64, body: []u8, plus: boo
 	req_size, _ := endian.get_u32(body[16:20], .Little)
 
 	hslot := fs_find_handle(d, fh)
+	if d.single_file {
+		if hslot < 0 || !d.handles.is_dir[hslot] {
+			return 0, -LINUX_EBADF
+		}
+		if dir_node_id != FUSE_ROOT_ID {
+			return 0, -LINUX_ENOTDIR
+		}
+		limit := min(int(req_size), min(max_out_cap, FS_RESP_BUF_SIZE))
+		pos := 0
+		hdr_size := FUSE_DIRENTPLUS_HDR if plus else FUSE_DIRENT_HDR_SIZE
+		entries := [3]string{".", "..", FS_SINGLE_FILE_ENTRY}
+		for idx := int(offset); idx < len(entries); idx += 1 {
+			name_str := entries[idx]
+			nlen := len(name_str)
+			rec_size := ((hdr_size + nlen) + 7) & ~int(7)
+			if pos + rec_size > limit {
+				break
+			}
+			for z in 0 ..< rec_size {
+				d.resp_buf[pos + z] = 0
+			}
+			ent_ino := FUSE_ROOT_ID
+			ent_type := u32(4) // DT_DIR
+			if idx == 2 {
+				ent_type = u32(8) // DT_REG
+				real_name := d.single_file_name[:d.single_file_name_len]
+				if plus {
+					cslot, cst, lerr := fs_lookup_child(d, 0, real_name, true)
+					if lerr == 0 && posix.S_ISREG(cst.st_mode) {
+						ent_ino = u64(cst.st_ino) if cst.st_ino != 0 else d.inodes.node_id[cslot]
+						fs_encode_entry_out(d.resp_buf[pos : pos + FUSE_ENTRY_OUT_SIZE], d.inodes.node_id[cslot], &cst)
+					} else if lerr == 0 {
+						fs_forget_inode(d, d.inodes.node_id[cslot], 1)
+						continue
+					} else {
+						continue
+					}
+				} else {
+					nbuf: [256]u8
+					cname := fs_name_to_cstr(&nbuf, real_name)
+					fst: posix.stat_t
+					if posix.fstatat(d.inodes.host_fd[0], cname, &fst, {.SYMLINK_NOFOLLOW}) != .OK || !posix.S_ISREG(fst.st_mode) {
+						continue
+					}
+					ent_ino = u64(fst.st_ino) if fst.st_ino != 0 else 2
+				}
+			}
+			next_cookie := u64(idx + 1)
+			doff := (pos + FUSE_ENTRY_OUT_SIZE) if plus else pos
+			endian.put_u64(d.resp_buf[doff : doff + 8], .Little, ent_ino)
+			endian.put_u64(d.resp_buf[doff + 8 : doff + 16], .Little, next_cookie)
+			endian.put_u32(d.resp_buf[doff + 16 : doff + 20], .Little, u32(nlen))
+			endian.put_u32(d.resp_buf[doff + 20 : doff + 24], .Little, ent_type)
+			copy(d.resp_buf[doff + 24 : doff + 24 + nlen], transmute([]u8)name_str)
+			pos += rec_size
+		}
+		d.handles.dir_pos[hslot] = u64(len(entries))
+		return pos, 0
+	}
+
 	if hslot < 0 || !d.handles.is_dir[hslot] || d.handles.dir_stream[hslot] == nil {
 		return 0, -LINUX_EBADF
 	}
@@ -1697,6 +2204,12 @@ fs_handle_access :: proc(d: ^FS_Device, node_id: u64, body: []u8) -> (resp_len: 
 	if (mask & 2) != 0 { amode += {.W_OK} }
 	if (mask & 1) != 0 { amode += {.X_OK} }
 	if slot == 0 {
+		if d.single_file {
+			if (mask & 2) != 0 {
+				return 0, -LINUX_EROFS
+			}
+			return 0, 0
+		}
 		if posix.faccessat(d.inodes.host_fd[0], ".", amode, {}) != .OK {
 			return 0, -darwin_errno_to_linux(posix.errno())
 		}
@@ -1903,7 +2416,11 @@ fs_dispatch_request :: proc(d: ^FS_Device, q: ^Queue, gmem: Guest_Mem, is_hiprio
 		if len(body) >= 8 {
 			fh, _ := endian.get_u64(body[0:8], .Little)
 			hslot := fs_find_handle(d, fh)
-			if hslot < 0 || d.handles.host_fd[hslot] < 0 {
+			if hslot < 0 {
+				err = -LINUX_EBADF
+			} else if d.single_file && opcode == FUSE_FSYNCDIR && d.handles.is_dir[hslot] {
+				err = 0
+			} else if d.handles.host_fd[hslot] < 0 {
 				err = -LINUX_EBADF
 			} else if posix.fsync(d.handles.host_fd[hslot]) != .OK {
 				err = -darwin_errno_to_linux(posix.errno())
