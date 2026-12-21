@@ -348,6 +348,29 @@ fs_name_to_cstr :: proc(buf: ^[256]u8, name: []u8) -> cstring {
 	return cstring(&buf[0])
 }
 
+// Raises the process soft RLIMIT_NOFILE on macOS so high-inode virtio-fs walks
+// and open handle tables do not hit macOS's conservative 256-FD default soft limit.
+fs_raise_nofile_rlimit :: proc() {
+	rl: posix.rlimit
+	if posix.getrlimit(.NOFILE, &rl) != .OK {
+		return
+	}
+	targets := [?]posix.rlim_t{65536, 32768, 24576, 16384, 10240, 8192, 4096}
+	for target in targets {
+		cand := target
+		if rl.rlim_max != posix.RLIM_INFINITY && cand > rl.rlim_max {
+			cand = rl.rlim_max
+		}
+		if cand <= rl.rlim_cur {
+			return
+		}
+		nrl := posix.rlimit{rlim_cur = cand, rlim_max = rl.rlim_max}
+		if posix.setrlimit(.NOFILE, &nrl) == .OK {
+			return
+		}
+	}
+}
+
 @(private)
 fs_next_pow2 :: proc(n: int) -> int {
 	p := 8
@@ -590,6 +613,7 @@ fs_init :: proc(
 	if len(host_dir) == 0 || len(host_dir) >= 4096 || len(tag) == 0 || len(tag) > FS_TAG_MAX_LEN {
 		return false
 	}
+	fs_raise_nofile_rlimit()
 
 	path_buf: [4096]u8
 	copy(path_buf[:len(host_dir)], transmute([]u8)host_dir)
@@ -654,6 +678,7 @@ fs_init_file :: proc(
 	if len(host_file_path) == 0 || len(host_file_path) >= 4096 || len(tag) == 0 || len(tag) > FS_TAG_MAX_LEN {
 		return false
 	}
+	fs_raise_nofile_rlimit()
 
 	slash := -1
 	for i := len(host_file_path) - 1; i >= 0; i -= 1 {
