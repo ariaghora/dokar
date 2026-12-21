@@ -97,6 +97,7 @@ Port_Forward :: struct {
 }
 
 Ports_Bound_Fn :: #type proc(user_data: rawptr, bound_ports: []Port_Forward)
+Serial_Write_Fn :: #type proc(user_data: rawptr, data: []u8)
 
 port_forward_bind_ip :: proc(pf: Port_Forward) -> [4]u8 {
 	if pf.has_bind_ip {
@@ -170,6 +171,9 @@ Boot_Config :: struct {
 	exec_sock_path: string,
 	on_ports_bound:      Ports_Bound_Fn,
 	on_ports_bound_data: rawptr,
+	disable_stdin:       bool,
+	serial_write_fn:     Serial_Write_Fn,
+	serial_write_data:   rawptr,
 }
 
 Stop_Reason :: enum {
@@ -228,6 +232,8 @@ Serial_Tracker :: struct {
 	marker:           string,
 	quiet:            bool,
 	flush_immediate:  bool,
+	write_fn:         Serial_Write_Fn,
+	write_data:       rawptr,
 	has_tee_fd:       bool,
 	tee_fd:           posix.FD,
 	total_bytes:      u64,
@@ -317,7 +323,9 @@ write_all_fd :: proc(fd: posix.FD, data: []u8) {
 serial_flush :: proc(st: ^Serial_Tracker) {
 	if st.tx_len > 0 {
 		chunk := st.tx_buf[:st.tx_len]
-		if !st.quiet {
+		if st.write_fn != nil {
+			st.write_fn(st.write_data, chunk)
+		} else if !st.quiet {
 			os.write(os.stdout, chunk)
 		}
 		if st.has_tee_fd && st.tee_fd >= 0 {
@@ -1267,6 +1275,8 @@ boot :: proc(cfg: Boot_Config) -> (res: Boot_Result) {
 		marker          = cfg.init_marker,
 		quiet           = cfg.quiet_serial,
 		flush_immediate = cfg.run_mode,
+		write_fn        = cfg.serial_write_fn,
+		write_data      = cfg.serial_write_data,
 		has_tee_fd      = has_tee_fd,
 		tee_fd          = tee_fd,
 	}
@@ -1307,7 +1317,7 @@ boot :: proc(cfg: Boot_Config) -> (res: Boot_Result) {
 	defer term_restore(&term_guard)
 
 	stdin_pump: Stdin_Pump
-	if cfg.run_mode {
+	if cfg.run_mode && !cfg.disable_stdin {
 		_ = stdin_pump_start(&stdin_pump, &uarts[0], &uarts[1], &uart_mu, vcpu, &wake_requested, &guest_ready, use_tty)
 	}
 	defer stdin_pump_stop(&stdin_pump)
