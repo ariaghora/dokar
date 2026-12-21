@@ -78,6 +78,7 @@ CLOCK_MONOTONIC :: i32(1)
 // Signals.
 SIGKILL    :: i32(9)
 SIGPIPE    :: i32(13)
+SIGTERM    :: i32(15)
 SIGCHLD    :: i32(17)
 SA_RESTART :: u64(0x10000000)
 SIG_DFL    :: uintptr(0)

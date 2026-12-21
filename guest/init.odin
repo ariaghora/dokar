@@ -585,6 +585,7 @@ run_container :: proc "contextless" () -> ! {
 				}
 			}
 		} else {
+			_ = sys_setpgid(0, 0)
 			_ = sys_dup2(in_pipe[0], STDIN_FILENO)
 			if app_fd >= 0 {
 				_ = sys_dup2(app_fd, STDOUT_FILENO)
@@ -669,7 +670,7 @@ run_container :: proc "contextless" () -> ! {
 			pfds[nfds] = Pollfd{fd = app_fd, events = POLLIN}
 			nfds += 1
 		}
-		if !g_cfg.is_tty && stdin_open && !eof_requested && ctrl_fd >= 0 {
+		if ctrl_fd >= 0 {
 			ctrl_idx = nfds
 			pfds[nfds] = Pollfd{fd = ctrl_fd, events = POLLIN}
 			nfds += 1
@@ -726,6 +727,11 @@ run_container :: proc "contextless" () -> ! {
 			for i := 0; i < n; i += 1 {
 				if cbuf[i] == 'E' {
 					eof_requested = true
+				} else if cbuf[i] == 'S' {
+					// Graceful host SIGTERM: flush ext2 page cache immediately and forward SIGTERM to container pgrp.
+					sys_sync()
+					_ = sys_kill(-pid, SIGTERM)
+					_ = sys_kill(pid, SIGTERM)
 				}
 			}
 		}

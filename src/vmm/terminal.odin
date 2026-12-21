@@ -34,7 +34,21 @@ Term_Guard :: struct {
 g_active_term: Term_Guard
 
 @(private)
+g_graceful_sig_fd: posix.FD = -1
+
+@(private)
+g_graceful_sig_armed: bool
+
+@(private)
 restore_term_on_signal :: proc "c" (sig: posix.Signal) {
+	if sig == .SIGTERM && sync.atomic_exchange(&g_graceful_sig_armed, false) {
+		fd := sync.atomic_load(&g_graceful_sig_fd)
+		if fd >= 0 {
+			b := u8('S')
+			_ = posix.write(fd, &b, 1)
+		}
+		return
+	}
 	if g_active_term.active {
 		_ = posix.tcsetattr(g_active_term.fd, .TCSANOW, &g_active_term.saved)
 		g_active_term.active = false
@@ -57,7 +71,8 @@ sync_signal_handlers :: proc() {
 	if g_active_term.active ||
 		sync.atomic_load(&g_cleanup_path_active) ||
 		sync.atomic_load(&g_extra_cleanup_path_active) ||
-		sync.atomic_load(&g_exec_sock_cleanup_active) {
+		sync.atomic_load(&g_exec_sock_cleanup_active) ||
+		sync.atomic_load(&g_graceful_sig_armed) {
 		posix.signal(.SIGINT, restore_term_on_signal)
 		posix.signal(.SIGTERM, restore_term_on_signal)
 		posix.signal(.SIGHUP, restore_term_on_signal)
@@ -119,6 +134,7 @@ Stdin_Pump :: struct {
 	wake_requested: ^bool,
 	guest_ready:    ^bool,
 	stop_pipe:      [2]posix.FD,
+	sig_pipe:       [2]posix.FD,
 	is_tty:         bool,
 	th:             ^thread.Thread,
 	started:        bool,
@@ -138,22 +154,51 @@ stdin_pump_proc :: proc(t: ^thread.Thread) {
 		}
 	}
 
+	stdin_eof := false
 	for {
-		pfds := [2]posix.pollfd{
-			{fd = posix.STDIN_FILENO, events = {.IN}},
-			{fd = p.stop_pipe[0], events = {.IN}},
+		pfds: [3]posix.pollfd
+		nfds := 0
+		stop_idx := nfds
+		pfds[nfds] = posix.pollfd{fd = p.stop_pipe[0], events = {.IN}}
+		nfds += 1
+
+		sig_idx := -1
+		if p.sig_pipe[0] >= 0 {
+			sig_idx = nfds
+			pfds[nfds] = posix.pollfd{fd = p.sig_pipe[0], events = {.IN}}
+			nfds += 1
 		}
-		r := posix.poll(&pfds[0], 2, -1)
+
+		stdin_idx := -1
+		if !stdin_eof {
+			stdin_idx = nfds
+			pfds[nfds] = posix.pollfd{fd = posix.STDIN_FILENO, events = {.IN}}
+			nfds += 1
+		}
+
+		r := posix.poll(&pfds[0], posix.nfds_t(nfds), -1)
 		if r < 0 {
 			if posix.errno() == .EINTR {
 				continue
 			}
 			break
 		}
-		if (.IN in pfds[1].revents) || (.HUP in pfds[1].revents) {
+		if (.IN in pfds[stop_idx].revents) || (.HUP in pfds[stop_idx].revents) {
 			break
 		}
-		if (.IN in pfds[0].revents) || (.HUP in pfds[0].revents) {
+		if sig_idx >= 0 && (.IN in pfds[sig_idx].revents) {
+			sb: [16]u8
+			sn := posix.read(p.sig_pipe[0], &sb[0], len(sb))
+			if sn > 0 && p.uart1 != nil {
+				sync.mutex_lock(p.uart_mu)
+				_ = device.pl011_push_rx(p.uart1, 'S')
+				sync.mutex_unlock(p.uart_mu)
+				sync.atomic_store(p.wake_requested, true)
+				v := p.vcpu
+				_ = hv.hv_vcpus_exit(&v, 1)
+			}
+		}
+		if stdin_idx >= 0 && ((.IN in pfds[stdin_idx].revents) || (.HUP in pfds[stdin_idx].revents)) {
 			sync.mutex_lock(p.uart_mu)
 			space := device.pl011_rx_space(p.uart0)
 			sync.mutex_unlock(p.uart_mu)
@@ -180,13 +225,13 @@ stdin_pump_proc :: proc(t: ^thread.Thread) {
 					v := p.vcpu
 					_ = hv.hv_vcpus_exit(&v, 1)
 				}
-				break
+				stdin_eof = true
 			} else {
 				err := posix.errno()
 				if err == .EINTR || err == .EAGAIN {
 					continue
 				}
-				break
+				stdin_eof = true
 			}
 		}
 	}
@@ -211,12 +256,24 @@ stdin_pump_start :: proc(
 		guest_ready    = guest_ready,
 		is_tty         = is_tty,
 		stop_pipe      = {-1, -1},
+		sig_pipe       = {-1, -1},
 	}
 	if posix.pipe(&p.stop_pipe) != .OK {
 		return false
 	}
+	if posix.pipe(&p.sig_pipe) == .OK {
+		sync.atomic_store(&g_graceful_sig_fd, p.sig_pipe[1])
+		sync.atomic_store(&g_graceful_sig_armed, true)
+		sync_signal_handlers()
+	}
 	p.th = thread.create(stdin_pump_proc)
 	if p.th == nil {
+		sync.atomic_store(&g_graceful_sig_armed, false)
+		sync.atomic_store(&g_graceful_sig_fd, -1)
+		sync_signal_handlers()
+		if p.sig_pipe[0] >= 0 do posix.close(p.sig_pipe[0])
+		if p.sig_pipe[1] >= 0 do posix.close(p.sig_pipe[1])
+		p.sig_pipe = {-1, -1}
 		posix.close(p.stop_pipe[0])
 		posix.close(p.stop_pipe[1])
 		p.stop_pipe = {-1, -1}
@@ -232,10 +289,16 @@ stdin_pump_stop :: proc(p: ^Stdin_Pump) {
 	if !p.started {
 		return
 	}
+	sync.atomic_store(&g_graceful_sig_armed, false)
+	sync.atomic_store(&g_graceful_sig_fd, -1)
+	sync_signal_handlers()
 	b: u8 = 'S'
 	_ = posix.write(p.stop_pipe[1], &b, 1)
 	thread.join(p.th)
 	thread.destroy(p.th)
+	if p.sig_pipe[0] >= 0 do posix.close(p.sig_pipe[0])
+	if p.sig_pipe[1] >= 0 do posix.close(p.sig_pipe[1])
+	p.sig_pipe = {-1, -1}
 	posix.close(p.stop_pipe[0])
 	posix.close(p.stop_pipe[1])
 	p.stop_pipe = {-1, -1}
