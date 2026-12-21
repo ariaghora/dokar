@@ -1,0 +1,523 @@
+package dokar
+
+import "core:fmt"
+import "core:os"
+import "core:strings"
+import "core:sys/posix"
+
+import "oci"
+
+// =============================================================================
+// Bulk Cleanup: dokar container prune, dokar image prune, dokar system prune
+// =============================================================================
+
+Container_Prune_CLI_Options :: struct {
+	force:     bool,
+	show_help: bool,
+	err_msg:   string,
+}
+
+Image_Prune_CLI_Options :: struct {
+	all:       bool,
+	force:     bool,
+	show_help: bool,
+	err_msg:   string,
+}
+
+System_Prune_CLI_Options :: struct {
+	all:       bool,
+	volumes:   bool,
+	force:     bool,
+	show_help: bool,
+	err_msg:   string,
+}
+
+Container_Prune_Result :: struct {
+	deleted:         []string,
+	bytes_reclaimed: u64,
+}
+
+Image_Prune_Result :: struct {
+	deleted:         []string,
+	blobs_removed:   int,
+	rootfs_removed:  int,
+	tmp_removed:     int,
+	bytes_reclaimed: u64,
+}
+
+System_Prune_Result :: struct {
+	containers:            Container_Prune_Result,
+	volumes:               Volume_Prune_Result,
+	images:                Image_Prune_Result,
+	total_bytes_reclaimed: u64,
+}
+
+destroy_container_prune_result :: proc(res: ^Container_Prune_Result, allocator := context.allocator) {
+	for id in res.deleted do delete(id, allocator)
+	delete(res.deleted, allocator)
+	res^ = {}
+}
+
+destroy_image_prune_result :: proc(res: ^Image_Prune_Result, allocator := context.allocator) {
+	for d in res.deleted do delete(d, allocator)
+	delete(res.deleted, allocator)
+	res^ = {}
+}
+
+destroy_system_prune_result :: proc(res: ^System_Prune_Result, allocator := context.allocator) {
+	destroy_container_prune_result(&res.containers, allocator)
+	destroy_volume_prune_result(&res.volumes, allocator)
+	destroy_image_prune_result(&res.images, allocator)
+	res^ = {}
+}
+
+@(private)
+confirm_prune_prompt :: proc(warning_msg: string) -> bool {
+	fmt.printf("%s\nAre you sure you want to continue? [y/N] ", warning_msg)
+	buf: [64]u8
+	n := posix.read(posix.STDIN_FILENO, &buf[0], len(buf))
+	if n <= 0 {
+		fmt.println()
+		return false
+	}
+	ans := strings.trim_space(string(buf[:n]))
+	return ans == "y" || ans == "Y" || ans == "yes" || ans == "YES"
+}
+
+@(private)
+file_size_bytes :: proc(path: string, allocator := context.allocator) -> u64 {
+	if len(path) == 0 {
+		return 0
+	}
+	cpath := strings.clone_to_cstring(path, allocator)
+	defer delete(cpath, allocator)
+	st: posix.stat_t
+	if posix.lstat(cpath, &st) != .OK || st.st_size <= 0 {
+		return 0
+	}
+	return u64(st.st_size)
+}
+
+// =============================================================================
+// CLI Argument Parsers
+// =============================================================================
+
+parse_container_prune_args :: proc(args: []string) -> (opts: Container_Prune_CLI_Options, ok: bool) {
+	for arg in args {
+		switch arg {
+		case "-h", "--help":
+			opts.show_help = true
+			return opts, true
+		case "-f", "--force":
+			opts.force = true
+		case:
+			opts.err_msg = arg
+			return opts, false
+		}
+	}
+	return opts, true
+}
+
+parse_image_prune_args :: proc(args: []string) -> (opts: Image_Prune_CLI_Options, ok: bool) {
+	for arg in args {
+		switch arg {
+		case "-h", "--help":
+			opts.show_help = true
+			return opts, true
+		case "-a", "--all":
+			opts.all = true
+		case "-f", "--force":
+			opts.force = true
+		case "-af", "-fa":
+			opts.all = true
+			opts.force = true
+		case:
+			opts.err_msg = arg
+			return opts, false
+		}
+	}
+	return opts, true
+}
+
+parse_system_prune_args :: proc(args: []string) -> (opts: System_Prune_CLI_Options, ok: bool) {
+	for arg in args {
+		switch arg {
+		case "-h", "--help":
+			opts.show_help = true
+			return opts, true
+		case "-a", "--all":
+			opts.all = true
+		case "--volumes":
+			opts.volumes = true
+		case "-f", "--force":
+			opts.force = true
+		case "-af", "-fa":
+			opts.all = true
+			opts.force = true
+		case:
+			opts.err_msg = arg
+			return opts, false
+		}
+	}
+	return opts, true
+}
+
+// =============================================================================
+// Core Prune Operations
+// =============================================================================
+
+prune_containers_in_dir :: proc(
+	containers_dir: string,
+	alive_fn: PID_Alive_Fn = is_pid_alive,
+	allocator := context.allocator,
+) -> (res: Container_Prune_Result, exit_code: int) {
+	recs := list_all_containers_with(containers_dir, alive_fn, allocator)
+	defer destroy_container_records(recs, allocator)
+
+	deleted := make([dynamic]string, 0, len(recs), allocator)
+	reclaimed: u64 = 0
+
+	for r in recs {
+		running := r.status != "exited" && (alive_fn(r.pid) if alive_fn != nil else is_pid_alive(r.pid))
+		if running {
+			continue
+		}
+
+		fname := fmt.aprintf("%s.json", r.id, allocator = allocator)
+		fpath := join_dir_file(containers_dir, fname, allocator)
+		delete(fname, allocator)
+		reclaimed += file_size_bytes(fpath, allocator)
+		_ = os.remove(fpath)
+		delete(fpath, allocator)
+
+		if len(r.log_path) > 0 {
+			reclaimed += file_size_bytes(r.log_path, allocator)
+		}
+
+		sdir := container_storage_dir_from_containers_dir(containers_dir, r.id, allocator)
+		counted_storage := false
+		if len(sdir) > 0 && os.is_dir(sdir) {
+			reclaimed += compute_dir_size_bytes(sdir, allocator)
+			counted_storage = true
+		}
+		if r.rootfs_owned && len(r.rootfs_path) > 0 && !counted_storage {
+			reclaimed += file_size_bytes(r.rootfs_path, allocator)
+		}
+		delete(sdir, allocator)
+
+		cleanup_container_storage(containers_dir, r, allocator)
+		append(&deleted, strings.clone(r.id, allocator))
+	}
+
+	return Container_Prune_Result{
+		deleted         = deleted[:],
+		bytes_reclaimed = reclaimed,
+	}, 0
+}
+
+@(private)
+is_image_referenced_by_containers :: proc(
+	store: ^oci.Store,
+	s: oci.Image_Summary,
+	containers: []Container_Record,
+	allocator := context.allocator,
+) -> bool {
+	rpath, has_rpath := oci.rootfs_image_path(store, s.manifest_digest, allocator)
+	defer if has_rpath do delete(rpath, allocator)
+
+	for c in containers {
+		if len(c.image) > 0 {
+			if c.image == s.canonical_ref || c.image == s.display_name || c.image == s.manifest_digest {
+				return true
+			}
+			if pref, perr := oci.parse_image_ref(c.image, allocator); perr == .None {
+				matched := (pref.canonical == s.canonical_ref)
+				oci.destroy_image_ref(&pref, allocator)
+				if matched {
+					return true
+				}
+			}
+		}
+		if has_rpath {
+			if c.base_rootfs_path == rpath || c.rootfs_path == rpath {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+prune_images_in_dir :: proc(
+	store_dir: string,
+	containers_dir: string,
+	all: bool,
+	alive_fn: PID_Alive_Fn = is_pid_alive,
+	allocator := context.allocator,
+) -> (res: Image_Prune_Result, exit_code: int) {
+	if len(store_dir) == 0 || !os.is_dir(store_dir) {
+		return {}, 0
+	}
+
+	containers := list_all_containers_with(containers_dir, alive_fn, allocator)
+	defer destroy_container_records(containers, allocator)
+
+	store, serr := oci.store_open(store_dir, allocator)
+	if serr != .None {
+		return {}, 1
+	}
+	defer oci.store_close(&store)
+
+	protected_rootfs := make([dynamic]string, 0, len(containers) * 2, allocator)
+	defer delete(protected_rootfs)
+	for c in containers {
+		if len(c.base_rootfs_path) > 0 do append(&protected_rootfs, c.base_rootfs_path)
+		if len(c.rootfs_path) > 0 do append(&protected_rootfs, c.rootfs_path)
+	}
+
+	summaries := oci.list_images(&store, allocator)
+	defer oci.image_summaries_destroy(summaries, allocator)
+
+	deleted := make([dynamic]string, 0, len(summaries), allocator)
+	reclaimed: u64 = 0
+	blobs_removed := 0
+	rootfs_removed := 0
+	had_err := false
+
+	for s in summaries {
+		dangling := len(s.tag) == 0 || s.tag == "<none>"
+		if !all && !dangling {
+			continue
+		}
+		if is_image_referenced_by_containers(&store, s, containers, allocator) {
+			continue
+		}
+		rres, rerr := oci.remove_image(&store, s.canonical_ref)
+		if rerr != .None {
+			had_err = true
+			continue
+		}
+		reclaimed += rres.bytes_freed
+		blobs_removed += rres.blobs_removed
+		if rres.rootfs_removed {
+			rootfs_removed += 1
+		}
+		append(&deleted, fmt.aprintf("untagged: %s", s.canonical_ref, allocator = allocator))
+		if len(s.manifest_digest) > 0 {
+			append(&deleted, fmt.aprintf("deleted: %s", s.manifest_digest, allocator = allocator))
+		}
+	}
+
+	sw := oci.sweep_unreferenced_artifacts(&store, protected_rootfs[:])
+	reclaimed += sw.bytes_freed
+	blobs_removed += sw.blobs_removed
+	rootfs_removed += sw.rootfs_removed
+
+	return Image_Prune_Result{
+		deleted         = deleted[:],
+		blobs_removed   = blobs_removed,
+		rootfs_removed  = rootfs_removed,
+		tmp_removed     = sw.tmp_removed,
+		bytes_reclaimed = reclaimed,
+	}, 1 if had_err else 0
+}
+
+prune_system_in_dir :: proc(
+	containers_dir: string,
+	volumes_dir: string,
+	store_dir: string,
+	all: bool,
+	include_volumes: bool,
+	alive_fn: PID_Alive_Fn = is_pid_alive,
+	allocator := context.allocator,
+) -> (res: System_Prune_Result, exit_code: int) {
+	c_res, c_code := prune_containers_in_dir(containers_dir, alive_fn, allocator)
+	res.containers = c_res
+
+	v_code := 0
+	if include_volumes {
+		v_res, vc := prune_volumes_in_dir(volumes_dir, containers_dir, alive_fn, allocator)
+		res.volumes = v_res
+		v_code = vc
+	}
+
+	i_res, i_code := prune_images_in_dir(store_dir, containers_dir, all, alive_fn, allocator)
+	res.images = i_res
+
+	res.total_bytes_reclaimed = res.containers.bytes_reclaimed + res.volumes.bytes_reclaimed + res.images.bytes_reclaimed
+	code := 1 if (c_code != 0 || v_code != 0 || i_code != 0) else 0
+	return res, code
+}
+
+// =============================================================================
+// CLI Subcommand Entrypoints
+// =============================================================================
+
+cmd_container_prune :: proc(args: []string) -> int {
+	opts, ok := parse_container_prune_args(args)
+	if !ok {
+		fmt.eprintf("error: unknown container prune option '%s'\n", opts.err_msg)
+		fmt.eprintln("Usage: dokar container prune [-f|--force]")
+		return 2
+	}
+	if opts.show_help {
+		fmt.println("Usage: dokar container prune [-f|--force]")
+		fmt.println("Remove all stopped containers and their saved rootfs/logs.")
+		return 0
+	}
+
+	if !opts.force {
+		if !confirm_prune_prompt("WARNING! This will remove all stopped containers.") {
+			return 0
+		}
+	}
+
+	env := read_env_paths(context.allocator)
+	defer destroy_env_paths(env, context.allocator)
+	cdir := resolve_containers_dir(env, context.allocator)
+	defer delete(cdir)
+
+	res, code := prune_containers_in_dir(cdir, is_pid_alive, context.allocator)
+	defer destroy_container_prune_result(&res, context.allocator)
+
+	if len(res.deleted) > 0 {
+		fmt.println("Deleted Containers:")
+		for id in res.deleted {
+			fmt.println(id)
+		}
+		fmt.println()
+	}
+	reclaimed_str := format_human_size(res.bytes_reclaimed, context.allocator)
+	defer delete(reclaimed_str)
+	fmt.printf("Total reclaimed space: %s\n", reclaimed_str)
+	return code
+}
+
+cmd_image_prune :: proc(args: []string) -> int {
+	opts, ok := parse_image_prune_args(args)
+	if !ok {
+		fmt.eprintf("error: unknown image prune option '%s'\n", opts.err_msg)
+		fmt.eprintln("Usage: dokar image prune [-a|--all] [-f|--force]")
+		return 2
+	}
+	if opts.show_help {
+		fmt.println("Usage: dokar image prune [-a|--all] [-f|--force]")
+		fmt.println("Remove unreferenced/dangling OCI artifacts (with -a, remove all cached images not used by any container).")
+		return 0
+	}
+
+	if !opts.force {
+		warn := "WARNING! This will remove all images without at least one container associated to them." if opts.all else "WARNING! This will remove all dangling images and orphaned image cache artifacts."
+		if !confirm_prune_prompt(warn) {
+			return 0
+		}
+	}
+
+	env := read_env_paths(context.allocator)
+	defer destroy_env_paths(env, context.allocator)
+	cdir := resolve_containers_dir(env, context.allocator)
+	defer delete(cdir)
+	sdir := resolve_oci_store_dir(env, context.allocator)
+	defer delete(sdir)
+
+	res, code := prune_images_in_dir(sdir, cdir, opts.all, is_pid_alive, context.allocator)
+	defer destroy_image_prune_result(&res, context.allocator)
+
+	if len(res.deleted) > 0 {
+		fmt.println("Deleted Images:")
+		for d in res.deleted {
+			fmt.println(d)
+		}
+		fmt.println()
+	}
+	reclaimed_str := format_human_size(res.bytes_reclaimed, context.allocator)
+	defer delete(reclaimed_str)
+	fmt.printf("Total reclaimed space: %s\n", reclaimed_str)
+	return code
+}
+
+cmd_system_prune :: proc(args: []string) -> int {
+	opts, ok := parse_system_prune_args(args)
+	if !ok {
+		fmt.eprintf("error: unknown system prune option '%s'\n", opts.err_msg)
+		fmt.eprintln("Usage: dokar system prune [-a|--all] [--volumes] [-f|--force]")
+		return 2
+	}
+	if opts.show_help {
+		fmt.println("Usage: dokar system prune [-a|--all] [--volumes] [-f|--force]")
+		fmt.println("Remove all stopped containers, unused images (all with -a), and optionally unused volumes (--volumes).")
+		return 0
+	}
+
+	if !opts.force {
+		sb := strings.builder_make(context.allocator)
+		defer strings.builder_destroy(&sb)
+		strings.write_string(&sb, "WARNING! This will remove:\n  - all stopped containers")
+		if opts.volumes {
+			strings.write_string(&sb, "\n  - all local volumes not used by at least one container")
+		}
+		if opts.all {
+			strings.write_string(&sb, "\n  - all images without at least one container associated to them")
+		} else {
+			strings.write_string(&sb, "\n  - all dangling images and orphaned cache artifacts")
+		}
+		if !confirm_prune_prompt(strings.to_string(sb)) {
+			return 0
+		}
+	}
+
+	env := read_env_paths(context.allocator)
+	defer destroy_env_paths(env, context.allocator)
+	cdir := resolve_containers_dir(env, context.allocator)
+	defer delete(cdir)
+	vdir := resolve_volumes_dir(env, context.allocator)
+	defer delete(vdir)
+	sdir := resolve_oci_store_dir(env, context.allocator)
+	defer delete(sdir)
+
+	res, code := prune_system_in_dir(cdir, vdir, sdir, opts.all, opts.volumes, is_pid_alive, context.allocator)
+	defer destroy_system_prune_result(&res, context.allocator)
+
+	if len(res.containers.deleted) > 0 {
+		fmt.println("Deleted Containers:")
+		for id in res.containers.deleted {
+			fmt.println(id)
+		}
+		fmt.println()
+	}
+	if len(res.volumes.deleted) > 0 {
+		fmt.println("Deleted Volumes:")
+		for name in res.volumes.deleted {
+			fmt.println(name)
+		}
+		fmt.println()
+	}
+	if len(res.images.deleted) > 0 {
+		fmt.println("Deleted Images:")
+		for d in res.images.deleted {
+			fmt.println(d)
+		}
+		fmt.println()
+	}
+	reclaimed_str := format_human_size(res.total_bytes_reclaimed, context.allocator)
+	defer delete(reclaimed_str)
+	fmt.printf("Total reclaimed space: %s\n", reclaimed_str)
+	return code
+}
+
+cmd_system :: proc(args: []string) -> int {
+	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" {
+		fmt.println("Usage: dokar system <prune|info> [options]")
+		fmt.println("  dokar system prune [-a|--all] [--volumes] [-f|--force]")
+		fmt.println("  dokar system info")
+		return 0
+	}
+	switch args[0] {
+	case "prune":
+		return cmd_system_prune(args[1:])
+	case "info":
+		return cmd_info(args[1:])
+	case:
+		fmt.eprintf("error: unknown system subcommand '%s' (supported: prune, info)\n", args[0])
+		return 2
+	}
+}

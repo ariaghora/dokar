@@ -118,6 +118,13 @@ Remove_Result :: struct {
 	rootfs_removed: bool,
 }
 
+Sweep_Result :: struct {
+	blobs_removed:  int,
+	rootfs_removed: int,
+	tmp_removed:    int,
+	bytes_freed:    u64,
+}
+
 // =============================================================================
 // Binary Flat Index Persistence ($DOKAR_HOME/oci/index.dat)
 // =============================================================================
@@ -1662,6 +1669,104 @@ remove_image :: proc(store: ^Store, ref_str: string) -> (res: Remove_Result, err
 		bytes_freed    = bytes_freed,
 		rootfs_removed = rootfs_removed,
 	}, .None
+}
+
+// Sweeps orphaned blobs (blobs/sha256/*), unreferenced cached rootfs images (rootfs/*.img),
+// and stale temporary download parts (tmp/*.part) not referenced by index.dat or protected_rootfs_paths.
+sweep_unreferenced_artifacts :: proc(
+	store: ^Store,
+	protected_rootfs_paths: []string = nil,
+) -> Sweep_Result {
+	if store == nil {
+		return {}
+	}
+	arena: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&arena)
+	defer mem.dynamic_arena_destroy(&arena)
+	a := mem.dynamic_arena_allocator(&arena)
+
+	live_blobs := make(map[string]struct{}, 32, a)
+	live_rootfs := make(map[string]struct{}, 16, a)
+	for i := 0; i < len(store.index.entries); i += 1 {
+		e := store.index.entries[i]
+		if _, mhex, ok := split_digest(e.manifest_digest); ok {
+			live_blobs[mhex] = {}
+			live_rootfs[fmt.aprintf("%s.img", mhex, allocator = a)] = {}
+		}
+		if _, chex, ok := split_digest(e.config_digest); ok {
+			live_blobs[chex] = {}
+		}
+	}
+	for d in store.index.layer_digests {
+		if _, lhex, ok := split_digest(d); ok {
+			live_blobs[lhex] = {}
+		}
+	}
+	for p in protected_rootfs_paths {
+		if len(p) == 0 do continue
+		live_rootfs[p] = {}
+		if slash := strings.last_index_byte(p, '/'); slash >= 0 && slash + 1 < len(p) {
+			live_rootfs[p[slash + 1:]] = {}
+		}
+	}
+
+	res: Sweep_Result
+
+	if os.is_dir(store.blobs_dir) {
+		if entries, derr := os.read_all_directory_by_path(store.blobs_dir, a); derr == nil {
+			for fi in entries {
+				if fi.type == .Directory do continue
+				if _, is_live := live_blobs[fi.name]; is_live do continue
+				full := fmt.aprintf("%s/%s", store.blobs_dir, fi.name, allocator = a)
+				if os.remove(full) == nil {
+					res.blobs_removed += 1
+					if fi.size > 0 {
+						res.bytes_freed += u64(fi.size)
+					}
+				}
+			}
+		}
+	}
+
+	if os.is_dir(store.rootfs_dir) {
+		if entries, derr := os.read_all_directory_by_path(store.rootfs_dir, a); derr == nil {
+			for fi in entries {
+				if fi.type == .Directory do continue
+				if !strings.has_suffix(fi.name, ".img") && !strings.has_suffix(fi.name, ".part") do continue
+				full := fmt.aprintf("%s/%s", store.rootfs_dir, fi.name, allocator = a)
+				if _, is_live_name := live_rootfs[fi.name]; is_live_name do continue
+				if _, is_live_path := live_rootfs[full]; is_live_path do continue
+				if os.remove(full) == nil {
+					if strings.has_suffix(fi.name, ".img") {
+						res.rootfs_removed += 1
+					} else {
+						res.tmp_removed += 1
+					}
+					if fi.size > 0 {
+						res.bytes_freed += u64(fi.size)
+					}
+				}
+			}
+		}
+	}
+
+	if os.is_dir(store.tmp_dir) {
+		if entries, derr := os.read_all_directory_by_path(store.tmp_dir, a); derr == nil {
+			for fi in entries {
+				if fi.type == .Directory do continue
+				if !strings.has_suffix(fi.name, ".part") do continue
+				full := fmt.aprintf("%s/%s", store.tmp_dir, fi.name, allocator = a)
+				if os.remove(full) == nil {
+					res.tmp_removed += 1
+					if fi.size > 0 {
+						res.bytes_freed += u64(fi.size)
+					}
+				}
+			}
+		}
+	}
+
+	return res
 }
 
 pulled_image_destroy :: proc(img: ^Pulled_Image, allocator := context.allocator) {

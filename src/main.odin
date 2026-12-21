@@ -33,7 +33,7 @@ Usage:
   dokar run [options] [image] [--] [command args...]
   dokar pull [-q|--quiet] [--platform linux/arm64] <image>
   dokar images [-q|--quiet] [--no-trunc] [repository]
-  dokar image <ls|rm|inspect> [options]
+  dokar image <ls|rm|inspect|prune> [options]
   dokar rmi [-f|--force] <image...>
   dokar ps [-a|--all] [-q|--quiet] [--no-trunc]
   dokar start [-a|--attach] [-i|--interactive] <container...>
@@ -45,8 +45,9 @@ Usage:
   dokar stop [-t|--time <seconds>] <container...>
   dokar kill [-s|--signal <sig>] <container...>
   dokar inspect [--type <container|image|volume>] <target...>
-  dokar container <ls|ps|start|restart|exec|logs|wait|rm|stop|kill|inspect> [options]
+  dokar container <ls|ps|start|restart|exec|logs|wait|rm|stop|kill|inspect|prune> [options]
   dokar volume <create|ls|inspect|rm|prune> [options]
+  dokar system <prune|info> [options]
   dokar version | -v | --version
   dokar info
   dokar boot [options]
@@ -2262,6 +2263,8 @@ main :: proc() {
 		code = cmd_container(args[2:])
 	case "volume":
 		code = cmd_volume(args[2:])
+	case "system":
+		code = cmd_system(args[2:])
 	case "version", "--version", "-v":
 		code = cmd_version(args[2:])
 	case "info":
