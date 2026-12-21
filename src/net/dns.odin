@@ -15,6 +15,13 @@ DNS_LOCAL_TTL      :: u32(60)
 MAX_UPSTREAM_DNS   :: 8
 MAX_DNS_ROUTES     :: 16
 MAX_DNS_DOMAIN_LEN :: 128
+MAX_EXTRA_HOSTS    :: 32
+
+DNS_Host_Entry :: struct {
+	name:     [MAX_DNS_DOMAIN_LEN]u8,
+	name_len: u8,
+	ip:       [4]u8,
+}
 
 DNS_Domain_Route :: struct {
 	domain:     [MAX_DNS_DOMAIN_LEN]u8,
@@ -146,6 +153,59 @@ is_local_host_dns_name :: proc(name: string) -> bool {
 	return bytes_equal_fold(raw, "host.docker.internal") || bytes_equal_fold(raw, "host.dokar.internal")
 }
 
+// Registers a custom static host-to-IPv4 mapping for authoritative local DNS synthesis.
+// Normalizes hostname to lowercase without trailing dot. Updates in-place if already registered.
+// Zero heap allocations.
+stack_add_extra_host :: proc(s: ^Stack, hostname: string, ip: [4]u8) -> bool {
+	h := hostname
+	for len(h) > 0 && h[len(h) - 1] == '.' {
+		h = h[:len(h) - 1]
+	}
+	if len(h) == 0 || len(h) > MAX_DNS_DOMAIN_LEN {
+		return false
+	}
+	raw := transmute([]u8)h
+	for i in 0 ..< s.extra_host_count {
+		nlen := int(s.extra_hosts[i].name_len)
+		if nlen == len(raw) && bytes_equal_fold(s.extra_hosts[i].name[:nlen], h) {
+			s.extra_hosts[i].ip = ip
+			return true
+		}
+	}
+	if s.extra_host_count >= MAX_EXTRA_HOSTS {
+		return false
+	}
+	slot := &s.extra_hosts[s.extra_host_count]
+	for k in 0 ..< len(raw) {
+		slot.name[k] = ascii_lower_byte(raw[k])
+	}
+	slot.name_len = u8(len(raw))
+	slot.ip = ip
+	s.extra_host_count += 1
+	return true
+}
+
+// Resolves a lowercased QNAME against registered --add-host mappings first,
+// then built-in host.docker.internal / host.dokar.internal aliases.
+// Zero heap allocations.
+@(private)
+lookup_local_dns_host :: proc(s: ^Stack, qname: string) -> (ip: [4]u8, matched: bool) {
+	h := qname
+	if len(h) > 0 && h[len(h) - 1] == '.' {
+		h = h[:len(h) - 1]
+	}
+	for i in 0 ..< s.extra_host_count {
+		nlen := int(s.extra_hosts[i].name_len)
+		if nlen == len(h) && bytes_equal_fold(s.extra_hosts[i].name[:nlen], h) {
+			return s.extra_hosts[i].ip, true
+		}
+	}
+	if is_local_host_dns_name(h) {
+		return s.gateway_ip, true
+	}
+	return {}, false
+}
+
 // Parses a DNS QNAME starting at offset 12 into a lowercase dot-separated ASCII buffer.
 // Zero heap allocations. Rejects compression pointers and malformed label lengths.
 @(private)
@@ -189,8 +249,9 @@ dns_parse_qname :: proc(payload: []u8, out: []u8) -> (name_len: int, qname_end: 
 	return 0, 0, false
 }
 
-// Intercepts local DNS queries for host.docker.internal and host.dokar.internal.
-// Returns true if handled locally (A -> gateway_ip 10.0.2.2; AAAA / others -> clean NODATA).
+// Intercepts local DNS queries for custom --add-host entries as well as
+// host.docker.internal and host.dokar.internal.
+// Returns true if handled locally (A -> mapped IPv4; AAAA / others -> clean NODATA).
 // Zero heap allocations and zero syscalls on the hot path.
 @(private)
 handle_local_dns :: proc(s: ^Stack, ip_hdr: IPv4_Header, udp_hdr: UDP_Header, payload: []u8) -> bool {
@@ -213,7 +274,8 @@ handle_local_dns :: proc(s: ^Stack, ip_hdr: IPv4_Header, udp_hdr: UDP_Header, pa
 		return false
 	}
 	qname := string(name_buf[:name_len])
-	if !is_local_host_dns_name(qname) {
+	target_ip, matched := lookup_local_dns_host(s, qname)
+	if !matched {
 		return false
 	}
 
@@ -247,8 +309,7 @@ handle_local_dns :: proc(s: ^Stack, ip_hdr: IPv4_Header, udp_hdr: UDP_Header, pa
 		endian.put_u16(ans[4:6], .Big, DNS_CLASS_IN)
 		endian.put_u32(ans[6:10], .Big, DNS_LOCAL_TTL)
 		endian.put_u16(ans[10:12], .Big, 4)
-		gw := s.gateway_ip
-		copy(ans[12:16], gw[:])
+		copy(ans[12:16], target_ip[:])
 		resp_len += 16
 	} else {
 		// Clean NODATA (NOERROR, ANCOUNT = 0) for AAAA and other record types.

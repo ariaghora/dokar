@@ -1416,3 +1416,97 @@ test_udp_inbound_port_forward_round_trip :: proc(t: ^testing.T) {
 		testing.expect_value(t, u16(peer2.sin_port), bound_port)
 	}
 }
+
+@(test)
+test_local_dns_extra_hosts_synthesis :: proc(t: ^testing.T) {
+	s := new(Stack)
+	defer free(s)
+	stack_init(s, Stack_Config{upstream_dns_ip = {127, 0, 0, 1}, upstream_dns_port = 53})
+	defer stack_destroy(s)
+
+	testing.expect(t, stack_add_extra_host(s, "api.local", {10, 0, 2, 2}), "add api.local")
+	testing.expect(t, stack_add_extra_host(s, "DB.Internal.", {192, 168, 10, 50}), "add DB.Internal with trailing dot")
+	// Updating existing entry in place overwrites IP without consuming another slot.
+	testing.expect(t, stack_add_extra_host(s, "api.local", {10, 0, 2, 99}), "overwrite api.local")
+	testing.expect_value(t, s.extra_host_count, 2)
+	testing.expect(t, !stack_add_extra_host(s, "", {1, 2, 3, 4}), "empty hostname rejected")
+
+	tx: [FRAME_BUF_SIZE]u8
+	rx: [FRAME_BUF_SIZE]u8
+	qbuf: [256]u8
+
+	// 1. A query for api.local -> 10.0.2.99
+	qlen := test_build_dns_query(qbuf[:], 0x7701, "API.LOCAL", DNS_TYPE_A)
+	n := build_udp_frame(tx[:], DEFAULT_GATEWAY_MAC, DEFAULT_GUEST_MAC, DEFAULT_GUEST_IP, DEFAULT_DNS_IP, 54001, 53, qbuf[:qlen], 301)
+	stack_push_tx_frame(s, tx[:n])
+
+	rl, has := stack_pop_rx_frame(s, rx[:])
+	testing.expect(t, has, "extra host A query must reply immediately")
+	if has {
+		_, epay, _ := parse_eth(rx[:rl])
+		ip, ipay, _ := parse_ipv4(epay)
+		udp, upay, uok := parse_udp(ip.src_ip, ip.dst_ip, ipay)
+		testing.expect(t, uok, "valid UDP DNS reply")
+		testing.expect_value(t, udp.dst_port, u16(54001))
+		if len(upay) >= 16 {
+			ancount, _ := endian.get_u16(upay[6:8], .Big)
+			testing.expect_value(t, ancount, u16(1))
+			got_ip: [4]u8
+			copy(got_ip[:], upay[len(upay) - 4:])
+			testing.expect_value(t, got_ip, [4]u8{10, 0, 2, 99})
+		}
+	}
+
+	// 2. A query for db.internal -> 192.168.10.50
+	qlen = test_build_dns_query(qbuf[:], 0x7702, "db.internal", DNS_TYPE_A)
+	n = build_udp_frame(tx[:], DEFAULT_GATEWAY_MAC, DEFAULT_GUEST_MAC, DEFAULT_GUEST_IP, DEFAULT_DNS_IP, 54002, 53, qbuf[:qlen], 302)
+	stack_push_tx_frame(s, tx[:n])
+
+	rl, has = stack_pop_rx_frame(s, rx[:])
+	testing.expect(t, has, "db.internal A query must reply immediately")
+	if has {
+		_, epay, _ := parse_eth(rx[:rl])
+		ip, ipay, _ := parse_ipv4(epay)
+		_, upay, uok := parse_udp(ip.src_ip, ip.dst_ip, ipay)
+		testing.expect(t, uok, "valid UDP DNS reply")
+		if len(upay) >= 16 {
+			got_ip: [4]u8
+			copy(got_ip[:], upay[len(upay) - 4:])
+			testing.expect_value(t, got_ip, [4]u8{192, 168, 10, 50})
+		}
+	}
+
+	// 3. AAAA query for custom extra host -> clean NODATA (NOERROR, ANCOUNT=0)
+	qlen = test_build_dns_query(qbuf[:], 0x7703, "api.local", DNS_TYPE_AAAA)
+	n = build_udp_frame(tx[:], DEFAULT_GATEWAY_MAC, DEFAULT_GUEST_MAC, DEFAULT_GUEST_IP, DEFAULT_DNS_IP, 54003, 53, qbuf[:qlen], 303)
+	stack_push_tx_frame(s, tx[:n])
+
+	rl, has = stack_pop_rx_frame(s, rx[:])
+	testing.expect(t, has, "extra host AAAA query must return clean NODATA")
+	if has {
+		_, epay, _ := parse_eth(rx[:rl])
+		ip, ipay, _ := parse_ipv4(epay)
+		_, upay, _ := parse_udp(ip.src_ip, ip.dst_ip, ipay)
+		if len(upay) >= DNS_HDR_LEN {
+			flags, _ := endian.get_u16(upay[2:4], .Big)
+			ancount, _ := endian.get_u16(upay[6:8], .Big)
+			testing.expect_value(t, flags & 0x000F, u16(0)) // NOERROR
+			testing.expect_value(t, ancount, u16(0))
+		}
+	}
+
+	// 4. Built-in host.docker.internal still resolves to gateway_ip (10.0.2.2)
+	qlen = test_build_dns_query(qbuf[:], 0x7704, "host.docker.internal", DNS_TYPE_A)
+	n = build_udp_frame(tx[:], DEFAULT_GATEWAY_MAC, DEFAULT_GUEST_MAC, DEFAULT_GUEST_IP, DEFAULT_DNS_IP, 54004, 53, qbuf[:qlen], 304)
+	stack_push_tx_frame(s, tx[:n])
+	rl, has = stack_pop_rx_frame(s, rx[:])
+	testing.expect(t, has, "host.docker.internal still resolves locally")
+	if has {
+		_, epay, _ := parse_eth(rx[:rl])
+		ip, ipay, _ := parse_ipv4(epay)
+		_, upay, _ := parse_udp(ip.src_ip, ip.dst_ip, ipay)
+		got_ip: [4]u8
+		copy(got_ip[:], upay[len(upay) - 4:])
+		testing.expect_value(t, got_ip, DEFAULT_GATEWAY_IP)
+	}
+}

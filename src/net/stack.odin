@@ -76,6 +76,8 @@ Stack :: struct {
 	upstream_dns_count: int,
 	dns_routes:        [MAX_DNS_ROUTES]DNS_Domain_Route,
 	dns_route_count:   int,
+	extra_hosts:       [MAX_EXTRA_HOSTS]DNS_Host_Entry,
+	extra_host_count:  int,
 	upstream_dns_port: u16,
 	ip_id_counter:     u16,
 	tcp_isn_counter:   u32,
