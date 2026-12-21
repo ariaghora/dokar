@@ -394,9 +394,146 @@ path_has_whiteout_component :: proc(parts: []string) -> bool {
 	return false
 }
 
-vfs_lookup_parts :: proc(tree: ^VFS_Tree, parts: []string) -> (node_id: u32, found: bool) {
-	cur := tree.root_id
-	for seg in parts {
+@(private = "file")
+MAX_SYMLINK_HOPS :: 40
+
+// Splits `path` by '/' and pushes non-empty, non-'.' segments onto `pending` in reverse
+// order so popping from `pending` traverses segments left-to-right with zero string copies.
+@(private = "file")
+vfs_push_path_segments_rev :: proc(pending: ^[dynamic]string, path: string) {
+	i := len(path)
+	for i > 0 {
+		for i > 0 && path[i - 1] == '/' {
+			i -= 1
+		}
+		if i == 0 {
+			break
+		}
+		end := i
+		for i > 0 && path[i - 1] != '/' {
+			i -= 1
+		}
+		seg := path[i:end]
+		if seg == "." {
+			continue
+		}
+		append(pending, seg)
+	}
+}
+
+// Resolves a symlink target string starting from `init_stack` (the parent directory stack),
+// clamping `..` to root and enforcing `MAX_SYMLINK_HOPS`.
+@(private = "file")
+vfs_lookup_from_stack :: proc(
+	tree: ^VFS_Tree,
+	init_stack: []u32,
+	target: string,
+	follow_final: bool,
+	start_hops: int,
+) -> (node_id: u32, found: bool, hit_loop: bool) {
+	if len(target) == 0 {
+		return 0, false, false
+	}
+	dir_stack := make([dynamic]u32, 0, len(init_stack) + 8, tree.allocator)
+	defer delete(dir_stack)
+	if target[0] == '/' || len(init_stack) == 0 {
+		append(&dir_stack, tree.root_id)
+	} else {
+		append(&dir_stack, ..init_stack)
+	}
+
+	pending := make([dynamic]string, 0, 16, tree.allocator)
+	defer delete(pending)
+	vfs_push_path_segments_rev(&pending, target)
+
+	hops := start_hops + 1
+	if hops > MAX_SYMLINK_HOPS {
+		return 0, false, true
+	}
+
+	for len(pending) > 0 {
+		seg := pop(&pending)
+		is_last := len(pending) == 0
+		if seg == ".." {
+			if len(dir_stack) > 1 {
+				pop(&dir_stack)
+			}
+			continue
+		}
+		cur := dir_stack[len(dir_stack) - 1]
+		if tree.nodes[cur].kind != .Dir {
+			return 0, false, false
+		}
+		idx := vfs_find_child_index(tree, cur, seg)
+		if idx < 0 {
+			return 0, false, false
+		}
+		child_id := tree.nodes[cur].children[idx].node_id
+		switch tree.nodes[child_id].kind {
+		case .Dir:
+			append(&dir_stack, child_id)
+		case .Symlink:
+			if is_last && !follow_final {
+				return child_id, true, false
+			}
+			hops += 1
+			if hops > MAX_SYMLINK_HOPS {
+				return 0, false, true
+			}
+			sym_target := tree.nodes[child_id].target
+			if len(sym_target) == 0 {
+				return 0, false, false
+			}
+			if sym_target[0] == '/' {
+				clear(&dir_stack)
+				append(&dir_stack, tree.root_id)
+			}
+			vfs_push_path_segments_rev(&pending, sym_target)
+		case .File:
+			if is_last {
+				return child_id, true, false
+			}
+			return 0, false, false
+		case .Free:
+			return 0, false, false
+		}
+	}
+	return dir_stack[len(dir_stack) - 1], true, false
+}
+
+// Resolves `parts` from the VFS root, following symlinks in intermediate path components
+// (with root clamping for `..` and a cycle guard of MAX_SYMLINK_HOPS). When `follow_final`
+// is true, a symlink at the final component is also resolved (`stat` semantics); otherwise
+// the symlink node itself is returned (`lstat` semantics).
+vfs_lookup_parts :: proc(tree: ^VFS_Tree, parts: []string, follow_final := false) -> (node_id: u32, found: bool) {
+	if len(parts) == 0 {
+		return tree.root_id, true
+	}
+	dir_stack := make([dynamic]u32, 0, len(parts) + 4, tree.allocator)
+	defer delete(dir_stack)
+	append(&dir_stack, tree.root_id)
+
+	pending := make([dynamic]string, 0, len(parts) + 8, tree.allocator)
+	defer delete(pending)
+	for i := len(parts) - 1; i >= 0; i -= 1 {
+		seg := parts[i]
+		if len(seg) == 0 || seg == "." {
+			continue
+		}
+		append(&pending, seg)
+	}
+
+	hops := 0
+	for len(pending) > 0 {
+		seg := pop(&pending)
+		is_last := len(pending) == 0
+		if seg == ".." {
+			if len(dir_stack) > 1 {
+				pop(&dir_stack)
+			}
+			continue
+		}
+		cur := dir_stack[len(dir_stack) - 1]
 		if tree.nodes[cur].kind != .Dir {
 			return 0, false
 		}
@@ -404,25 +541,111 @@ vfs_lookup_parts :: proc(tree: ^VFS_Tree, parts: []string) -> (node_id: u32, fou
 		if idx < 0 {
 			return 0, false
 		}
-		cur = tree.nodes[cur].children[idx].node_id
+		child_id := tree.nodes[cur].children[idx].node_id
+		switch tree.nodes[child_id].kind {
+		case .Dir:
+			append(&dir_stack, child_id)
+		case .Symlink:
+			if is_last && !follow_final {
+				return child_id, true
+			}
+			hops += 1
+			if hops > MAX_SYMLINK_HOPS {
+				return 0, false
+			}
+			sym_target := tree.nodes[child_id].target
+			if len(sym_target) == 0 {
+				return 0, false
+			}
+			if sym_target[0] == '/' {
+				clear(&dir_stack)
+				append(&dir_stack, tree.root_id)
+			}
+			vfs_push_path_segments_rev(&pending, sym_target)
+		case .File:
+			if is_last {
+				return child_id, true
+			}
+			return 0, false
+		case .Free:
+			return 0, false
+		}
 	}
-	return cur, true
+	return dir_stack[len(dir_stack) - 1], true
 }
 
-// Walks or creates intermediate directories with 0755 permissions, replacing any non-dir
-// encountered along the path (OCI file->dir overwrite semantics).
-vfs_ensure_dir_parts :: proc(tree: ^VFS_Tree, parts: []string) -> u32 {
-	cur := tree.root_id
-	for seg in parts {
+// Walks or creates directories along `parts` with 0755 permissions while preserving symlinks
+// (e.g. usr-merged `/bin -> usr/bin`): symlinks pointing to directories or not-yet-created
+// directory chains are followed instead of unlinked, with `..` clamped to root and cycle
+// protection at MAX_SYMLINK_HOPS. Regular files (or symlinks pointing to regular files) are
+// replaced with directories per OCI file->dir overwrite semantics.
+vfs_ensure_dir_parts_checked :: proc(tree: ^VFS_Tree, parts: []string) -> (dir_id: u32, ok: bool) {
+	if len(parts) == 0 {
+		return tree.root_id, true
+	}
+	dir_stack := make([dynamic]u32, 0, len(parts) + 4, tree.allocator)
+	defer delete(dir_stack)
+	append(&dir_stack, tree.root_id)
+
+	pending := make([dynamic]string, 0, len(parts) + 8, tree.allocator)
+	defer delete(pending)
+	for i := len(parts) - 1; i >= 0; i -= 1 {
+		seg := parts[i]
+		if len(seg) == 0 || seg == "." {
+			continue
+		}
+		append(&pending, seg)
+	}
+
+	hops := 0
+	for len(pending) > 0 {
+		seg := pop(&pending)
+		if seg == ".." {
+			if len(dir_stack) > 1 {
+				pop(&dir_stack)
+			}
+			continue
+		}
+		cur := dir_stack[len(dir_stack) - 1]
 		idx := vfs_find_child_index(tree, cur, seg)
 		if idx >= 0 {
 			child_id := tree.nodes[cur].children[idx].node_id
-			if tree.nodes[child_id].kind == .Dir {
-				cur = child_id
+			switch tree.nodes[child_id].kind {
+			case .Dir:
+				append(&dir_stack, child_id)
 				continue
+			case .Symlink:
+				sym_target := tree.nodes[child_id].target
+				if len(sym_target) == 0 {
+					vfs_unlink_child(tree, cur, seg)
+				} else {
+					resolved_id, found, hit_loop := vfs_lookup_from_stack(tree, dir_stack[:], sym_target, true, hops)
+					if hit_loop {
+						return 0, false
+					}
+					if found && tree.nodes[resolved_id].kind == .File {
+						// Symlink resolves to a regular file: replace the symlink itself
+						// with a directory instead of clobbering the target file.
+						vfs_unlink_child(tree, cur, seg)
+					} else {
+						// Symlink points to an existing dir or a dangling target: follow it
+						// so the symlink stays intact and its target dir chain is created/merged.
+						hops += 1
+						if hops > MAX_SYMLINK_HOPS {
+							return 0, false
+						}
+						if sym_target[0] == '/' {
+							clear(&dir_stack)
+							append(&dir_stack, tree.root_id)
+						}
+						vfs_push_path_segments_rev(&pending, sym_target)
+						continue
+					}
+				}
+			case .File, .Free:
+				// Replace existing non-directory with a new directory.
+				vfs_unlink_child(tree, cur, seg)
 			}
-			// Replace existing non-directory with a new directory.
-			vfs_unlink_child(tree, cur, seg)
 		}
 		new_id := vfs_alloc_node(tree, VNode{
 			kind      = .Dir,
@@ -434,13 +657,24 @@ vfs_ensure_dir_parts :: proc(tree: ^VFS_Tree, parts: []string) -> u32 {
 			name    = strings.clone(seg, tree.allocator),
 			node_id = new_id,
 		})
-		cur = new_id
+		append(&dir_stack, new_id)
 	}
-	return cur
+	return dir_stack[len(dir_stack) - 1], true
+}
+
+vfs_ensure_dir_parts :: proc(tree: ^VFS_Tree, parts: []string) -> u32 {
+	dir_id, ok := vfs_ensure_dir_parts_checked(tree, parts)
+	if !ok {
+		return tree.root_id
+	}
+	return dir_id
 }
 
 vfs_set_dir :: proc(tree: ^VFS_Tree, parts: []string, mode: u16, uid: u16, gid: u16, mtime: u32) {
-	dir_id := vfs_ensure_dir_parts(tree, parts)
+	dir_id, ok := vfs_ensure_dir_parts_checked(tree, parts)
+	if !ok {
+		return
+	}
 	d := &tree.nodes[dir_id]
 	d.mode = mode & 0o7777
 	d.uid = uid
@@ -452,7 +686,10 @@ vfs_set_file :: proc(tree: ^VFS_Tree, parts: []string, payload: []u8, mode: u16,
 	if len(parts) == 0 {
 		return
 	}
-	parent_id := vfs_ensure_dir_parts(tree, parts[:len(parts) - 1])
+	parent_id, ok := vfs_ensure_dir_parts_checked(tree, parts[:len(parts) - 1])
+	if !ok {
+		return
+	}
 	name := parts[len(parts) - 1]
 	vfs_unlink_child(tree, parent_id, name)
 
@@ -480,7 +717,10 @@ vfs_set_symlink :: proc(tree: ^VFS_Tree, parts: []string, target: string, uid: u
 	if len(parts) == 0 {
 		return
 	}
-	parent_id := vfs_ensure_dir_parts(tree, parts[:len(parts) - 1])
+	parent_id, ok := vfs_ensure_dir_parts_checked(tree, parts[:len(parts) - 1])
+	if !ok {
+		return
+	}
 	name := parts[len(parts) - 1]
 	vfs_unlink_child(tree, parent_id, name)
 
@@ -503,11 +743,14 @@ vfs_set_hardlink :: proc(tree: ^VFS_Tree, parts: []string, target_parts: []strin
 	if len(parts) == 0 || len(target_parts) == 0 {
 		return false
 	}
-	target_id, ok := vfs_lookup_parts(tree, target_parts)
+	target_id, ok := vfs_lookup_parts(tree, target_parts, false)
 	if !ok || tree.nodes[target_id].kind == .Dir || tree.nodes[target_id].kind == .Free {
 		return false
 	}
-	parent_id := vfs_ensure_dir_parts(tree, parts[:len(parts) - 1])
+	parent_id, pok := vfs_ensure_dir_parts_checked(tree, parts[:len(parts) - 1])
+	if !pok {
+		return false
+	}
 	name := parts[len(parts) - 1]
 	if idx := vfs_find_child_index(tree, parent_id, name); idx >= 0 {
 		if tree.nodes[parent_id].children[idx].node_id == target_id {
@@ -706,7 +949,7 @@ apply_oci_tar_layer :: proc(
 			}
 
 			if base == ".wh..wh..opq" {
-				if dir_id, found := vfs_lookup_parts(tree, parent_parts); found && tree.nodes[dir_id].kind == .Dir {
+				if dir_id, found := vfs_lookup_parts(tree, parent_parts, true); found && tree.nodes[dir_id].kind == .Dir {
 					vfs_clear_dir_children(tree, dir_id)
 				}
 				stats.opaque_dirs_applied += 1
@@ -718,7 +961,7 @@ apply_oci_tar_layer :: proc(
 				if len(target_name) == 0 {
 					continue
 				}
-				if dir_id, found := vfs_lookup_parts(tree, parent_parts); found && tree.nodes[dir_id].kind == .Dir {
+				if dir_id, found := vfs_lookup_parts(tree, parent_parts, true); found && tree.nodes[dir_id].kind == .Dir {
 					if vfs_unlink_child(tree, dir_id, target_name) {
 						stats.whiteouts_applied += 1
 					}

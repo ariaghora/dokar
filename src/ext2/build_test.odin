@@ -141,3 +141,132 @@ test_tar_writer_pax_diff_whiteouts_and_gzip_layer :: proc(t: ^testing.T) {
 	pid, pok := vfs_lookup_parts(&rebuilt, []string{"deep", long_seg, "payload.txt"})
 	testing.expect(t, pok && string(rebuilt.nodes[pid].data) == "pax-ok" && rebuilt.nodes[pid].uid == 1000, "PAX long path mismatch")
 }
+
+@(test)
+test_usr_merged_symlink_preservation_and_resolution :: proc(t: ^testing.T) {
+	// Simulate a usr-merged Debian/Python base image: /usr/bin/dash, /usr/bin/sh -> dash, /bin -> usr/bin.
+	base: VFS_Tree
+	vfs_init(&base, context.allocator)
+	defer vfs_destroy(&base)
+
+	vfs_set_dir(&base, []string{"usr"}, 0o755, 0, 0, 0)
+	vfs_set_dir(&base, []string{"usr", "bin"}, 0o755, 0, 0, 0)
+	vfs_set_file(&base, []string{"usr", "bin", "dash"}, transmute([]u8)string("ELF-dash"), 0o755, 0, 0, 0)
+	vfs_set_symlink(&base, []string{"usr", "bin", "sh"}, "dash", 0, 0, 0)
+	vfs_set_symlink(&base, []string{"bin"}, "usr/bin", 0, 0, 0)
+
+	// 1. Writing /bin/uv via vfs_set_file (e.g. COPY --from=... /uv /bin/) must preserve /bin -> usr/bin
+	//    and keep /bin/sh intact while placing uv inside /usr/bin.
+	after := vfs_clone(&base)
+	defer vfs_destroy(&after)
+	vfs_set_file(&after, []string{"bin", "uv"}, transmute([]u8)string("ELF-uv"), 0o755, 0, 0, 0)
+	// Also test directory-over-symlink leaf semantics: tar entry `bin/` must merge into usr/bin, not unlink /bin.
+	vfs_set_dir(&after, []string{"bin"}, 0o755, 0, 0, 0)
+
+	bin_lid, bin_lok := vfs_lookup_parts(&after, []string{"bin"}, false)
+	testing.expect(t, bin_lok && after.nodes[bin_lid].kind == .Symlink && after.nodes[bin_lid].target == "usr/bin", "/bin symlink must remain intact")
+	bin_did, bin_dok := vfs_lookup_parts(&after, []string{"bin"}, true)
+	testing.expect(t, bin_dok && after.nodes[bin_did].kind == .Dir, "/bin with follow_final=true must resolve to usr/bin dir")
+
+	sh_id, sh_ok := vfs_lookup_parts(&after, []string{"bin", "sh"}, false)
+	testing.expect(t, sh_ok && after.nodes[sh_id].kind == .Symlink && after.nodes[sh_id].target == "dash", "/bin/sh symlink must remain intact")
+	sh_real, sh_real_ok := vfs_lookup_parts(&after, []string{"bin", "sh"}, true)
+	testing.expect(t, sh_real_ok && after.nodes[sh_real].kind == .File && string(after.nodes[sh_real].data) == "ELF-dash", "/bin/sh target must resolve to dash")
+
+	uv_via_bin, uv1_ok := vfs_lookup_parts(&after, []string{"bin", "uv"})
+	uv_via_usr, uv2_ok := vfs_lookup_parts(&after, []string{"usr", "bin", "uv"})
+	testing.expect(t, uv1_ok && uv2_ok && uv_via_bin == uv_via_usr && string(after.nodes[uv_via_usr].data) == "ELF-uv", "/bin/uv must land in /usr/bin/uv")
+
+	// 2. Verify diff_vfs_to_tar emits usr/bin/uv without clobbering /bin symlink, and round-trips through ext2.
+	diff_tar, _, dok := diff_vfs_to_tar(&base, &after)
+	testing.expect(t, dok && len(diff_tar) > 0, "diff_vfs_to_tar should capture usr/bin/uv")
+	defer delete(diff_tar)
+
+	rebuilt := vfs_clone(&base)
+	defer vfs_destroy(&rebuilt)
+	_, aok := vfs_apply_layer_bytes(&rebuilt, diff_tar)
+	testing.expect(t, aok, "apply diff tar onto usr-merged base")
+
+	img, _, bok := vfs_build_ext2(&rebuilt, OCI_Build_Options{min_size_mib = 4, skip_default_mountpoints = true})
+	testing.expect(t, bok && len(img) > 0, "build ext2 from usr-merged VFS")
+	defer delete(img)
+
+	from_ext2, rok := read_ext2_to_vfs(img)
+	testing.expect(t, rok, "read_ext2_to_vfs on usr-merged image")
+	defer vfs_destroy(&from_ext2)
+
+	e_bin, e_bin_ok := vfs_lookup_parts(&from_ext2, []string{"bin"}, false)
+	testing.expect(t, e_bin_ok && from_ext2.nodes[e_bin].kind == .Symlink && from_ext2.nodes[e_bin].target == "usr/bin", "ext2 round-trip must preserve /bin -> usr/bin")
+	e_sh, e_sh_ok := vfs_lookup_parts(&from_ext2, []string{"bin", "sh"}, true)
+	testing.expect(t, e_sh_ok && string(from_ext2.nodes[e_sh].data) == "ELF-dash", "ext2 round-trip must preserve /bin/sh")
+	e_uv, e_uv_ok := vfs_lookup_parts(&from_ext2, []string{"bin", "uv"})
+	testing.expect(t, e_uv_ok && string(from_ext2.nodes[e_uv].data) == "ELF-uv", "ext2 round-trip must preserve /bin/uv")
+
+	// 3. Verify OCI tar extraction with `bin/` + `bin/uvx` over `/bin -> usr/bin` preserves symlink.
+	tw: Tar_Writer
+	tar_writer_init(&tw, context.allocator)
+	tar_writer_add_dir(&tw, "bin", 0o755, 0, 0, 0)
+	tar_writer_add_file(&tw, "bin/uvx", transmute([]u8)string("ELF-uvx"), 0o755, 0, 0, 0)
+	layer_tar := tar_writer_finish(&tw)
+	defer delete(layer_tar)
+
+	_, lok := vfs_apply_layer_bytes(&from_ext2, layer_tar)
+	testing.expect(t, lok, "apply OCI tar containing bin/ and bin/uvx")
+	e_bin2, e_bin2_ok := vfs_lookup_parts(&from_ext2, []string{"bin"}, false)
+	testing.expect(t, e_bin2_ok && from_ext2.nodes[e_bin2].kind == .Symlink && from_ext2.nodes[e_bin2].target == "usr/bin", "OCI tar dir entry must keep /bin symlink")
+	e_uvx, e_uvx_ok := vfs_lookup_parts(&from_ext2, []string{"usr", "bin", "uvx"})
+	testing.expect(t, e_uvx_ok && string(from_ext2.nodes[e_uvx].data) == "ELF-uvx", "OCI tar /bin/uvx must land in /usr/bin/uvx")
+	e_sh2, e_sh2_ok := vfs_lookup_parts(&from_ext2, []string{"bin", "sh"}, true)
+	testing.expect(t, e_sh2_ok && string(from_ext2.nodes[e_sh2].data) == "ELF-dash", "/bin/sh must survive OCI tar layer")
+}
+
+@(test)
+test_vfs_symlink_edge_cases_chains_clamping_dangling_and_loops :: proc(t: ^testing.T) {
+	tree: VFS_Tree
+	vfs_init(&tree, context.allocator)
+	defer vfs_destroy(&tree)
+
+	// Relative, absolute, chained symlinks, and `..` clamping past root.
+	vfs_set_dir(&tree, []string{"real", "target"}, 0o755, 0, 0, 0)
+	vfs_set_symlink(&tree, []string{"a", "b", "rel_link"}, "../../real/target", 0, 0, 0)
+	vfs_set_symlink(&tree, []string{"abs_link"}, "/a/b/rel_link", 0, 0, 0)
+	vfs_set_symlink(&tree, []string{"escape_link"}, "../../../../../../real/target", 0, 0, 0)
+
+	vfs_set_file(&tree, []string{"abs_link", "hello.txt"}, transmute([]u8)string("chained-ok"), 0o644, 0, 0, 0)
+	fid, fok := vfs_lookup_parts(&tree, []string{"real", "target", "hello.txt"})
+	testing.expect(t, fok && string(tree.nodes[fid].data) == "chained-ok", "chained relative+absolute symlink write should reach /real/target/hello.txt")
+
+	eid, eok := vfs_lookup_parts(&tree, []string{"escape_link", "hello.txt"})
+	testing.expect(t, eok && eid == fid, ".. clamping symlink should resolve inside root")
+
+	// Dangling symlink: writing through it must create target directory chain and keep symlink intact.
+	vfs_set_symlink(&tree, []string{"dangling_bin"}, "opt/custom/bin", 0, 0, 0)
+	vfs_set_file(&tree, []string{"dangling_bin", "tool"}, transmute([]u8)string("tool-data"), 0o755, 0, 0, 0)
+	dlid, dlok := vfs_lookup_parts(&tree, []string{"dangling_bin"}, false)
+	testing.expect(t, dlok && tree.nodes[dlid].kind == .Symlink && tree.nodes[dlid].target == "opt/custom/bin", "dangling symlink must stay intact")
+	tid, tok := vfs_lookup_parts(&tree, []string{"opt", "custom", "bin", "tool"})
+	testing.expect(t, tok && string(tree.nodes[tid].data) == "tool-data", "dangling symlink target chain must be auto-created")
+
+	// Symlink to regular file: creating dir over symlink replaces symlink, not target file.
+	vfs_set_file(&tree, []string{"precious.txt"}, transmute([]u8)string("keep-me"), 0o644, 0, 0, 0)
+	vfs_set_symlink(&tree, []string{"sym_to_file"}, "precious.txt", 0, 0, 0)
+	vfs_set_dir(&tree, []string{"sym_to_file"}, 0o755, 0, 0, 0)
+	pfid, pfok := vfs_lookup_parts(&tree, []string{"precious.txt"})
+	testing.expect(t, pfok && tree.nodes[pfid].kind == .File && string(tree.nodes[pfid].data) == "keep-me", "target file must not be clobbered")
+	sfid, sfok := vfs_lookup_parts(&tree, []string{"sym_to_file"}, false)
+	testing.expect(t, sfok && tree.nodes[sfid].kind == .Dir, "symlink-to-file replaced with dir")
+
+	// Symlink loop protection (must terminate cleanly and not corrupt tree).
+	vfs_set_symlink(&tree, []string{"loop_a"}, "loop_b", 0, 0, 0)
+	vfs_set_symlink(&tree, []string{"loop_b"}, "loop_a", 0, 0, 0)
+	_, loop_ok := vfs_lookup_parts(&tree, []string{"loop_a", "child"})
+	testing.expect(t, !loop_ok, "symlink loop lookup must fail cleanly")
+	_, loop_follow_ok := vfs_lookup_parts(&tree, []string{"loop_a"}, true)
+	testing.expect(t, !loop_follow_ok, "symlink loop follow_final must fail cleanly")
+	_, ensure_ok := vfs_ensure_dir_parts_checked(&tree, []string{"loop_a", "sub"})
+	testing.expect(t, !ensure_ok, "vfs_ensure_dir_parts_checked must fail cleanly on symlink loop")
+	// Loop symlinks remain intact and writing through them is a safe no-op.
+	vfs_set_file(&tree, []string{"loop_a", "x"}, transmute([]u8)string("nope"), 0o644, 0, 0, 0)
+	la_id, la_ok := vfs_lookup_parts(&tree, []string{"loop_a"}, false)
+	testing.expect(t, la_ok && tree.nodes[la_id].kind == .Symlink, "loop_a symlink intact")
+}
