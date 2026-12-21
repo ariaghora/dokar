@@ -249,3 +249,180 @@ test_network_cli_arg_parsers :: proc(t: ^testing.T) {
 	pr1, pr_ok := parse_network_prune_args([]string{"-f"})
 	testing.expect(t, pr_ok && pr1.force, "network prune -f parses")
 }
+
+@(test)
+test_run_args_custom_network_and_aliases :: proc(t: ^testing.T) {
+	mock_env :: proc(key: string, allocator := context.allocator) -> (string, bool) {
+		_ = key
+		_ = allocator
+		return "", false
+	}
+
+	o1, ok1 := parse_run_args_with_env([]string{
+		"--network", "appnet",
+		"--network-alias", "api",
+		"--network-alias=backend.internal",
+		"alpine", "sh",
+	}, mock_env)
+	defer destroy_run_cli_options(&o1)
+	testing.expect(t, ok1, "custom --network and repeatable --network-alias must parse")
+	testing.expect_value(t, o1.enable_net, true)
+	testing.expect_value(t, o1.network, "appnet")
+	testing.expect_value(t, len(o1.network_aliases), 2)
+	if len(o1.network_aliases) == 2 {
+		testing.expect_value(t, o1.network_aliases[0], "api")
+		testing.expect_value(t, o1.network_aliases[1], "backend.internal")
+	}
+
+	// Default bridge with --network-alias parses (used by compose capability probe).
+	o2, ok2 := parse_run_args_with_env([]string{"--network-alias", "web", "alpine"}, mock_env)
+	defer destroy_run_cli_options(&o2)
+	testing.expect(t, ok2 && o2.enable_net && len(o2.network_aliases) == 1, "--network-alias on default network parses")
+
+	// Invalid combinations must fail cleanly with zero leaks.
+	bad_cases := [?][]string{
+		{"--network=none", "--network-alias", "web", "alpine"},
+		{"--network-alias", "web", "--net=none", "alpine"},
+		{"--network-alias", "bad/alias", "alpine"},
+		{"--network-alias", "trailing.", "alpine"},
+		{"--network-alias"},
+		{"--network", "host", "alpine"},
+		{"--network", "bad/net", "alpine"},
+		{
+			"--network", "appnet",
+			"--network-alias", "a1", "--network-alias", "a2", "--network-alias", "a3",
+			"--network-alias", "a4", "--network-alias", "a5", "--network-alias", "a6",
+			"--network-alias", "a7", "--network-alias", "a8", "--network-alias", "a9",
+			"alpine",
+		},
+	}
+	for bad in bad_cases {
+		bo, bok := parse_run_args_with_env(bad, mock_env)
+		defer destroy_run_cli_options(&bo)
+		testing.expect(t, !bok, "invalid network / alias option must fail")
+	}
+
+	// parse_inspect_args supports --type network.
+	io1, iok1 := parse_inspect_args([]string{"--type", "network", "appnet"})
+	defer destroy_inspect_cli_options(&io1)
+	testing.expect(t, iok1 && io1.mode == .Network_Only && len(io1.targets) == 1, "inspect --type network parses")
+}
+
+@(test)
+test_container_network_state_endpoint_collision_and_inspect_type_network :: proc(t: ^testing.T) {
+	base := fmt.aprintf("/tmp/dokar-netint-test-%d-%d", posix.getpid(), time.tick_now()._nsec)
+	defer {
+		_ = os.remove_all(base)
+		delete(base)
+	}
+	env := Env_Paths{dokar_home = base}
+	ndir := resolve_networks_dir(env)
+	cdir := resolve_containers_dir(env)
+	defer delete(ndir)
+	defer delete(cdir)
+
+	nrec, nerr, nok := create_network_in_dir(ndir, "mesh", "bridge", "172.28.0.0/24", "172.28.0.1")
+	defer destroy_network_record(&nrec)
+	defer delete(nerr)
+	testing.expectf(t, nok, "create mesh failed: %s", nerr)
+
+	// Prepare endpoint for container A, register state, then verify container B avoids A's IP
+	// even before A writes a .peer file.
+	my_pid := i32(posix.getpid())
+	ep_a, err_a, ok_a := prepare_container_network_endpoint(ndir, "mesh", "aaaa11112222", "", nil, is_pid_alive, context.allocator, cdir)
+	defer destroy_network_endpoint(&ep_a)
+	defer delete(err_a)
+	testing.expectf(t, ok_a && ep_a.is_named, "prepare endpoint A failed: %s", err_a)
+
+	ip_a := format_ipv4(ep_a.guest_ip)
+	gw_a := format_ipv4(ep_a.gateway_ip)
+	mac_a := format_mac(ep_a.guest_mac)
+	defer delete(ip_a)
+	defer delete(gw_a)
+	defer delete(mac_a)
+
+	aliases_a := [?]string{"api", "svc"}
+	rec_a := Container_Record{
+		id              = "aaaa11112222",
+		name            = "web",
+		pid             = my_pid,
+		image           = "alpine",
+		command         = "sleep 60",
+		created_unix    = time.to_unix_seconds(time.now()),
+		mem_mib         = 128,
+		vcpus           = 1,
+		network_mode    = "mesh",
+		status          = "running",
+		network_id      = ep_a.network_id,
+		network_ip      = ip_a,
+		network_gateway = gw_a,
+		network_mac     = mac_a,
+		network_aliases = aliases_a[:],
+	}
+	path_a, sok_a := save_container_record(cdir, rec_a)
+	defer delete(path_a)
+	testing.expect(t, sok_a, "save container A record")
+
+	// Reload container A and verify full network state roundtrip.
+	loaded_a, lok_a := load_container_record(path_a)
+	defer destroy_container_record(&loaded_a)
+	testing.expect(t, lok_a, "reload container A")
+	testing.expect_value(t, loaded_a.network_mode, "mesh")
+	testing.expect_value(t, loaded_a.network_id, ep_a.network_id)
+	testing.expect_value(t, loaded_a.network_ip, ip_a)
+	testing.expect_value(t, loaded_a.network_gateway, gw_a)
+	testing.expect_value(t, loaded_a.network_mac, mac_a)
+	testing.expect_value(t, len(loaded_a.network_aliases), 2)
+
+	// Container B requesting A's IP as preferred must be shifted to a distinct IP because A is live in cdir.
+	ep_b, err_b, ok_b := prepare_container_network_endpoint(ndir, "mesh", "bbbb33334444", ip_a, nil, is_pid_alive, context.allocator, cdir)
+	defer destroy_network_endpoint(&ep_b)
+	defer delete(err_b)
+	testing.expect(t, ok_b && ep_b.guest_ip != ep_a.guest_ip && ep_b.guest_mac != ep_a.guest_mac, "container B avoids live container A IP/MAC")
+
+	// build_vmm_net_config sets up switch_cfg for named networks and disables switch for default bridge / none.
+	vcfg_a := build_vmm_net_config(ep_a, rec_a.id, rec_a.name, aliases_a[:], my_pid)
+	testing.expect(t, vcfg_a.switch_cfg.enabled && vcfg_a.guest_ip == ep_a.guest_ip && vcfg_a.gateway_ip == ep_a.gateway_ip, "VMM net_config enables switch for named network")
+
+	// dokar inspect --type network mesh returns valid JSON with container A's IP/MAC from state.
+	net_json, net_errs, net_code := build_inspect_json(env, []string{"mesh"}, .Network_Only)
+	defer delete(net_json)
+	defer {
+		for e in net_errs do delete(e)
+		delete(net_errs)
+	}
+	testing.expect_value(t, net_code, 0)
+	testing.expect(t, strings.contains(net_json, `"Name": "mesh"`), "inspect --type network includes network name")
+	testing.expect(t, strings.contains(net_json, ip_a), "inspect --type network includes attached container IP")
+	testing.expect(t, strings.contains(net_json, mac_a), "inspect --type network includes attached container MAC")
+
+	// dokar inspect --type network -f '{{.Name}}:{{.Driver}}' works with Go-style templates.
+	fmt_out, fmt_errs, fmt_code := build_inspect_output(env, []string{"mesh"}, .Network_Only, "{{.Name}}:{{.Driver}}")
+	defer delete(fmt_out)
+	defer {
+		for e in fmt_errs do delete(e)
+		delete(fmt_errs)
+	}
+	testing.expect_value(t, fmt_code, 0)
+	testing.expect_value(t, strings.trim_space(fmt_out), "mesh:bridge")
+
+	// dokar inspect web shows NetworkSettings with custom IP, Gateway, MacAddress, NetworkID, and Aliases.
+	c_json, c_errs, c_code := build_inspect_json(env, []string{"web"}, .Container_Only)
+	defer delete(c_json)
+	defer {
+		for e in c_errs do delete(e)
+		delete(c_errs)
+	}
+	testing.expect_value(t, c_code, 0)
+	testing.expect(t, strings.contains(c_json, ip_a), "container inspect reports assigned IP")
+	testing.expect(t, strings.contains(c_json, gw_a), "container inspect reports assigned gateway")
+	testing.expect(t, strings.contains(c_json, mac_a), "container inspect reports assigned MAC")
+	testing.expect(t, strings.contains(c_json, `"api"`), "container inspect reports network aliases")
+
+	// update_container_running_state updates live IP/MAC cleanly on restart.
+	upd_ok := update_container_running_state(cdir, "aaaa11112222", my_pid, nil, "", "", false, context.allocator, ep_a.network_id, "172.28.0.77", "172.28.0.1", "02:42:ac:1c:00:4d")
+	testing.expect(t, upd_ok, "update_container_running_state updates network fields")
+	loaded_a2, lok_a2 := load_container_record(path_a)
+	defer destroy_container_record(&loaded_a2)
+	testing.expect(t, lok_a2 && loaded_a2.network_ip == "172.28.0.77" && loaded_a2.network_mac == "02:42:ac:1c:00:4d", "updated IP/MAC persisted")
+}
