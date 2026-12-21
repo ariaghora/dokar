@@ -33,6 +33,7 @@ test:
 	$(ODIN) test src/ext2
 	$(ODIN) test src/oci
 	$(ODIN) test src/snapshot
+	$(ODIN) test src/build
 
 test-desktop:
 	go -C desktop test -count=1 ./...
