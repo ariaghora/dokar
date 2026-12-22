@@ -371,6 +371,10 @@ sys_unlink :: proc "contextless" (path: cstring) -> int {
 	return int(intrinsics.syscall(SYS_unlinkat, AT_FDCWD, uintptr(rawptr(path)), 0))
 }
 
+sys_rmdir :: proc "contextless" (path: cstring) -> int {
+	return int(intrinsics.syscall(SYS_unlinkat, AT_FDCWD, uintptr(rawptr(path)), 0x200)) // AT_REMOVEDIR
+}
+
 sys_symlink :: proc "contextless" (target, linkpath: cstring) -> int {
 	return int(intrinsics.syscall(SYS_symlinkat, uintptr(rawptr(target)), AT_FDCWD, uintptr(rawptr(linkpath))))
 }

@@ -11,6 +11,16 @@ g_vol_copy_buf: [16384]u8
 g_initramfs_root_fd: i32 = -1
 g_overlay_upper_mounted: bool = false
 
+bytes_equal_slice :: proc "contextless" (a, b: []u8) -> bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := 0; i < len(a); i += 1 {
+		if a[i] != b[i] do return false
+	}
+	return true
+}
+
 on_sigchld :: proc "c" (signo: i32) {
 	_ = signo
 	fd := g_sigchld_write_fd
@@ -564,6 +574,26 @@ run_container :: proc "contextless" () -> ! {
 	}
 
 	if has_upper_dev {
+		for k := 0; k < g_cfg.overlay_lower_count; k += 1 {
+			ldev := g_cfg.overlay_lower_devs[k]
+			l_ready := false
+			for attempt := 0; attempt < 2000; attempt += 1 {
+				if sys_stat(ldev, &st) == 0 {
+					l_ready = true
+					break
+				}
+				ts := Timespec{tv_sec = 0, tv_nsec = 1_000_000}
+				_ = sys_nanosleep(&ts)
+			}
+			if !l_ready {
+				if app_fd >= 0 {
+					log_err_bytes_fd(app_fd, transmute([]u8)string("overlay lower delta block device did not appear"))
+					tcdrain(app_fd)
+				}
+				report_exit_and_poweroff(ctrl_fd, 125)
+			}
+		}
+
 		upper_ready := false
 		for attempt := 0; attempt < 2000; attempt += 1 {
 			if sys_stat(g_cfg.overlay_upper_dev, &st) == 0 {
@@ -600,6 +630,21 @@ run_container :: proc "contextless" () -> ! {
 			}
 			report_exit_and_poweroff(ctrl_fd, 125)
 		}
+		for k := 0; k < g_cfg.overlay_lower_count; k += 1 {
+			lpath: [32]u8
+			lp := append_str(lpath[:], 0, "/mnt/l")
+			lp = append_u64(lpath[:], lp, u64(k))
+			lpath[lp] = 0
+			_ = sys_mkdir(cstring(&lpath[0]), 0o755)
+			if r := mount_root_blk(g_cfg.overlay_lower_devs[k], cstring(&lpath[0]), MS_RDONLY); r != 0 {
+				if app_fd >= 0 {
+					log_err_errno_fd(app_fd, "failed to mount overlay lower delta read-only", -r)
+					tcdrain(app_fd)
+				}
+				report_exit_and_poweroff(ctrl_fd, 125)
+			}
+		}
+
 		if has_upper_dev {
 			if r := mount_root_blk(g_cfg.overlay_upper_dev, "/mnt/upper", 0); r != 0 {
 				if app_fd >= 0 {
@@ -628,12 +673,24 @@ run_container :: proc "contextless" () -> ! {
 			}
 			report_exit_and_poweroff(ctrl_fd, 125)
 		}
+
+		// Build OverlayFS mount options with topmost (newest) delta lowerdir listed first.
+		ov_opts: [512]u8
+		op := append_str(ov_opts[:], 0, "lowerdir=")
+		for k := g_cfg.overlay_lower_count - 1; k >= 0; k -= 1 {
+			op = append_str(ov_opts[:], op, "/mnt/l")
+			op = append_u64(ov_opts[:], op, u64(k))
+			op = append_str(ov_opts[:], op, "/upper:")
+		}
+		op = append_str(ov_opts[:], op, "/mnt/lower,upperdir=/mnt/upper/upper,workdir=/mnt/upper/work")
+		ov_opts[op] = 0
+
 		if r := sys_mount(
 			"overlay",
 			"/mnt/root",
 			"overlay",
 			0,
-			"lowerdir=/mnt/lower,upperdir=/mnt/upper/upper,workdir=/mnt/upper/work",
+			cstring(&ov_opts[0]),
 		); r != 0 {
 			if app_fd >= 0 {
 				log_err_errno_fd(app_fd, "failed to mount overlayfs on /mnt/root", -r)
@@ -957,21 +1014,39 @@ run_container :: proc "contextless" () -> ! {
 		report_exit_and_poweroff(ctrl_fd, 125)
 	}
 
+	resolv_created_by_init := false
+	resolv_default_buf: [64]u8
+	resolv_default_len := 0
 	if g_cfg.enable_net {
-		rfd := sys_open("/etc/resolv.conf", O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0o644)
-		if rfd >= 0 {
-			rc_buf: [64]u8
-			p := append_str(rc_buf[:], 0, "nameserver ")
-			p = append_u64(rc_buf[:], p, u64(g_cfg.net_dns[0]))
-			p = append_str(rc_buf[:], p, ".")
-			p = append_u64(rc_buf[:], p, u64(g_cfg.net_dns[1]))
-			p = append_str(rc_buf[:], p, ".")
-			p = append_u64(rc_buf[:], p, u64(g_cfg.net_dns[2]))
-			p = append_str(rc_buf[:], p, ".")
-			p = append_u64(rc_buf[:], p, u64(g_cfg.net_dns[3]))
-			p = append_str(rc_buf[:], p, "\n")
-			write_all(rfd, rc_buf[:p])
-			_ = sys_close(rfd)
+		p := append_str(resolv_default_buf[:], 0, "nameserver ")
+		p = append_u64(resolv_default_buf[:], p, u64(g_cfg.net_dns[0]))
+		p = append_str(resolv_default_buf[:], p, ".")
+		p = append_u64(resolv_default_buf[:], p, u64(g_cfg.net_dns[1]))
+		p = append_str(resolv_default_buf[:], p, ".")
+		p = append_u64(resolv_default_buf[:], p, u64(g_cfg.net_dns[2]))
+		p = append_str(resolv_default_buf[:], p, ".")
+		p = append_u64(resolv_default_buf[:], p, u64(g_cfg.net_dns[3]))
+		p = append_str(resolv_default_buf[:], p, "\n")
+		resolv_default_len = p
+
+		need_write_resolv := true
+		rst: Stat
+		if sys_lstat("/etc/resolv.conf", &rst) != 0 {
+			resolv_created_by_init = true
+		} else if efd := sys_open("/etc/resolv.conf", O_RDONLY | O_CLOEXEC); efd >= 0 {
+			existing_buf: [64]u8
+			en := sys_read(efd, &existing_buf[0], len(existing_buf))
+			_ = sys_close(efd)
+			if en == resolv_default_len && bytes_equal_slice(existing_buf[:en], resolv_default_buf[:resolv_default_len]) {
+				need_write_resolv = false
+			}
+		}
+		if need_write_resolv {
+			rfd := sys_open("/etc/resolv.conf", O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0o644)
+			if rfd >= 0 {
+				write_all(rfd, resolv_default_buf[:resolv_default_len])
+				_ = sys_close(rfd)
+			}
 		}
 	}
 
@@ -1518,6 +1593,19 @@ run_container :: proc "contextless" () -> ! {
 	}
 
 	for sys_waitpid(-1, nil, WNOHANG) > 0 {}
+
+	// Keep block-backed OverlayFS upperdir free of transient default /etc/resolv.conf
+	// when it did not exist in the lower layers and was left unmodified by the command.
+	if g_overlay_upper_mounted && resolv_created_by_init && resolv_default_len > 0 {
+		if cfd := sys_open("/etc/resolv.conf", O_RDONLY | O_CLOEXEC); cfd >= 0 {
+			chk_buf: [64]u8
+			cn := sys_read(cfd, &chk_buf[0], len(chk_buf))
+			_ = sys_close(cfd)
+			if cn == resolv_default_len && bytes_equal_slice(chk_buf[:cn], resolv_default_buf[:resolv_default_len]) {
+				_ = sys_unlink("/etc/resolv.conf")
+			}
+		}
+	}
 
 	report_exit_and_poweroff(ctrl_fd, exit_code)
 }

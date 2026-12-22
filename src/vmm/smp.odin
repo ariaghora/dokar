@@ -102,9 +102,9 @@ VM_Runtime :: struct {
 	blk_dev:        ^virtio.Blk_Device,
 	blk_mu:         sync.Mutex,
 
-	has_blk1:       bool,
-	blk1_dev:       ^virtio.Blk_Device,
-	blk1_mu:        sync.Mutex,
+	extra_blk_count: int,
+	extra_blk_devs:  ^[MAX_EXTRA_BLK_DISKS]virtio.Blk_Device,
+	extra_blk_mus:   [MAX_EXTRA_BLK_DISKS]sync.Mutex,
 
 	has_net:        bool,
 	net_dev:        ^virtio.Net_Device,

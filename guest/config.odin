@@ -6,6 +6,7 @@ MAX_ENVS         :: 256
 MAX_BIND_MOUNTS  :: 8
 MAX_EXTRA_HOSTS  :: 32
 MAX_TMPFS_MOUNTS :: 16
+MAX_OVERLAY_LOWER_DEVS :: 7
 
 TMPFS_FLAG_RDONLY :: u32(1 << 0)
 TMPFS_FLAG_NOSUID :: u32(1 << 1)
@@ -36,6 +37,8 @@ Run_Config :: struct {
 	raw_len:     int,
 	root_dev:    cstring,
 	overlay_upper_dev: cstring,
+	overlay_lower_count: int,
+	overlay_lower_devs:  [MAX_OVERLAY_LOWER_DEVS]cstring,
 	read_only:   bool,
 	use_overlay: bool,
 	enable_net:  bool,
@@ -156,6 +159,11 @@ parse_run_config :: proc "contextless" (path: cstring, cfg: ^Run_Config) -> bool
 			cfg.read_only = (rlen > 3 && rec[3] == '1')
 		} else if has_prefix(rec, "OVERLAY=") {
 			cfg.use_overlay = (rlen > 8 && rec[8] == '1')
+		} else if has_prefix(rec, "OVERLAY_LOWER_DEV=") {
+			if rlen > 18 && cfg.overlay_lower_count < MAX_OVERLAY_LOWER_DEVS {
+				cfg.overlay_lower_devs[cfg.overlay_lower_count] = cstring(&cfg.raw[rec_start + 18])
+				cfg.overlay_lower_count += 1
+			}
 		} else if has_prefix(rec, "OVERLAY_UPPER_DEV=") {
 			if rlen > 18 {
 				cfg.overlay_upper_dev = cstring(&cfg.raw[rec_start + 18])
