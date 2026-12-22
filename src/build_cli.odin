@@ -1246,10 +1246,11 @@ Build_Run_Subproc_Tmpfs_Mount :: struct {
 }
 
 Build_Run_Subproc_Spec :: struct {
-	kernel_path:       string                          `json:"kernel_path"`,
-	initrd_path:       string                          `json:"initrd_path"`,
-	rootfs_path:       string                          `json:"rootfs_path"`,
-	upper_rootfs_path: string                          `json:"upper_rootfs_path"`,
+	kernel_path:        string                          `json:"kernel_path"`,
+	initrd_path:        string                          `json:"initrd_path"`,
+	rootfs_path:        string                          `json:"rootfs_path"`,
+	upper_rootfs_path:  string                          `json:"upper_rootfs_path"`,
+	lower_rootfs_paths: []string                        `json:"lower_rootfs_paths"`,
 	result_path:       string                          `json:"result_path"`,
 	cpus:              u32                             `json:"cpus"`,
 	mem_mib:           u64                             `json:"mem_mib"`,
@@ -1364,10 +1365,11 @@ build_microvm_run_step_subprocess :: proc(
 	}
 
 	spec := Build_Run_Subproc_Spec{
-		kernel_path       = vm.kernel_path,
-		initrd_path       = vm.initrd_path,
-		rootfs_path       = req.rootfs_path,
-		upper_rootfs_path = req.upper_rootfs_path,
+		kernel_path        = vm.kernel_path,
+		initrd_path        = vm.initrd_path,
+		rootfs_path        = req.rootfs_path,
+		upper_rootfs_path  = req.upper_rootfs_path,
+		lower_rootfs_paths = req.lower_rootfs_paths,
 		result_path       = res_path,
 		cpus              = vm.cpus,
 		mem_mib           = vm.mem_mib,
@@ -1532,10 +1534,11 @@ build_microvm_run_step :: proc(
 
 	use_overlay_upper := len(req.upper_rootfs_path) > 0
 	cfg := vmm.Boot_Config{
-		kernel_path       = vm.kernel_path,
-		initrd_path       = vm.initrd_path,
-		rootfs_path       = req.rootfs_path,
-		upper_rootfs_path = req.upper_rootfs_path,
+		kernel_path        = vm.kernel_path,
+		initrd_path        = vm.initrd_path,
+		rootfs_path        = req.rootfs_path,
+		upper_rootfs_path  = req.upper_rootfs_path,
+		extra_lower_paths  = req.lower_rootfs_paths,
 		cmdline           = RUN_CMDLINE_VERBOSE if vm.verbose_boot else RUN_CMDLINE_QUIET,
 		mem_mib           = vm.mem_mib,
 		vcpu_count        = vm.cpus,
@@ -1620,9 +1623,10 @@ cmd_build_run_internal :: proc(args: []string) -> int {
 		verbose_boot = spec.verbose_boot,
 	}
 	step_res := build_microvm_run_step(&vm, build.Run_Step_Request{
-		rootfs_path       = spec.rootfs_path,
-		upper_rootfs_path = spec.upper_rootfs_path,
-		argv              = spec.argv,
+		rootfs_path        = spec.rootfs_path,
+		upper_rootfs_path  = spec.upper_rootfs_path,
+		lower_rootfs_paths = spec.lower_rootfs_paths,
+		argv               = spec.argv,
 		env               = spec.env,
 		workdir           = spec.workdir,
 		user              = spec.user,

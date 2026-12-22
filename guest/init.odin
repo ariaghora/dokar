@@ -844,11 +844,21 @@ run_container :: proc "contextless" () -> ! {
 		mount_order[j] = k
 	}
 
+	created_bind_mp: [MAX_BIND_MOUNTS]bool
+	created_tmpfs_mp: [MAX_TMPFS_MOUNTS]bool
 	for ord := 0; ord < g_cfg.mount_count; ord += 1 {
 		i := mount_order[ord]
 		m := &g_cfg.mounts[i]
 		target: [1024]u8
 		if m.is_file {
+			if g_overlay_upper_mounted {
+				chk: [1024]u8
+				cp := join_root_path(chk[:], new_root, string(cstr_bytes(m.guest_path)))
+				st_chk: Stat
+				if sys_lstat(cp, &st_chk) != 0 {
+					created_bind_mp[i] = true
+				}
+			}
 			if r := ensure_mount_file(new_root, m.guest_path, target[:]); r != 0 {
 				log_fd := (app_fd >= 0) ? app_fd : ctrl_fd
 				if log_fd >= 0 {
@@ -900,6 +910,14 @@ run_container :: proc "contextless" () -> ! {
 				_ = sys_mount(nil, cstring(&target[0]), nil, MS_BIND | MS_REMOUNT | MS_RDONLY, nil)
 			}
 		} else {
+			if g_overlay_upper_mounted {
+				chk: [1024]u8
+				cp := join_root_path(chk[:], new_root, string(cstr_bytes(m.guest_path)))
+				st_chk: Stat
+				if sys_lstat(cp, &st_chk) != 0 {
+					created_bind_mp[i] = true
+				}
+			}
 			if r := ensure_mount_dir(new_root, m.guest_path, target[:]); r != 0 {
 				log_fd := (app_fd >= 0) ? app_fd : ctrl_fd
 				if log_fd >= 0 {
@@ -941,6 +959,14 @@ run_container :: proc "contextless" () -> ! {
 	for i := 0; i < g_cfg.tmpfs_count; i += 1 {
 		tm := &g_cfg.tmpfs_mounts[i]
 		target: [1024]u8
+		if g_overlay_upper_mounted {
+			chk: [1024]u8
+			cp := join_root_path(chk[:], new_root, string(cstr_bytes(tm.guest_path)))
+			st_chk: Stat
+			if sys_lstat(cp, &st_chk) != 0 {
+				created_tmpfs_mp[i] = true
+			}
+		}
 		if r := ensure_mount_dir(new_root, tm.guest_path, target[:]); r != 0 {
 			log_fd := (app_fd >= 0) ? app_fd : ctrl_fd
 			if log_fd >= 0 {
@@ -1603,6 +1629,29 @@ run_container :: proc "contextless" () -> ! {
 			_ = sys_close(cfd)
 			if cn == resolv_default_len && bytes_equal_slice(chk_buf[:cn], resolv_default_buf[:resolv_default_len]) {
 				_ = sys_unlink("/etc/resolv.conf")
+			}
+		}
+	}
+
+	// Remove transient ephemeral bind/tmpfs mountpoint stubs created in the OverlayFS
+	// upperdir so chained multi-lowerdir RUN steps never observe stale mountpoints.
+	if g_overlay_upper_mounted {
+		for i := g_cfg.tmpfs_count - 1; i >= 0; i -= 1 {
+			if created_tmpfs_mp[i] {
+				_ = sys_umount2(g_cfg.tmpfs_mounts[i].guest_path, MNT_DETACH)
+				_ = sys_rmdir(g_cfg.tmpfs_mounts[i].guest_path)
+			}
+		}
+		for ord := g_cfg.mount_count - 1; ord >= 0; ord -= 1 {
+			i := mount_order[ord]
+			if created_bind_mp[i] {
+				m := &g_cfg.mounts[i]
+				_ = sys_umount2(m.guest_path, MNT_DETACH)
+				if m.is_file {
+					_ = sys_unlink(m.guest_path)
+				} else {
+					_ = sys_rmdir(m.guest_path)
+				}
 			}
 		}
 	}

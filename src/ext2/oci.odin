@@ -2189,11 +2189,26 @@ vfs_build_ext2_delta_to_file :: proc(
 	if _, ok := add_dir(&b, "upper", 0o755, 0, 0, 0); !ok {
 		return false
 	}
+	ancestor_buf := make([dynamic]u8, 0, 256, allocator)
+	defer delete(ancestor_buf)
 	for p in paths {
 		clear(&parts_buf)
 		rest := p
 		for seg in strings.split_iterator(&rest, "/") {
 			if len(seg) > 0 do append(&parts_buf, seg)
+		}
+		// Preserve exact ancestor directory mode/uid/gid/mtime from `tree` so OverlayFS
+		// lowerdir merges never reset existing parent permissions (e.g. /tmp 01777 or non-root dirs).
+		if len(parts_buf) > 1 {
+			for d := 1; d < len(parts_buf); d += 1 {
+				if aid, aok := vfs_lookup_parts(tree, parts_buf[:d], false); aok {
+					an := &tree.nodes[aid]
+					if an.kind == .Dir {
+						apath := fmt.aprintf("upper/%s", strings.join(parts_buf[:d], "/", context.temp_allocator), allocator = context.temp_allocator)
+						if _, dok := add_dir(&b, apath, an.mode, an.uid, an.gid, an.mtime); !dok do return false
+					}
+				}
+			}
 		}
 		nid, found := vfs_lookup_parts(tree, parts_buf[:], false)
 		if !found do continue
