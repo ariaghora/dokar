@@ -4,6 +4,8 @@ import "base:intrinsics"
 import "core:c"
 import "core:mem"
 import "core:simd"
+import "core:sync"
+import "core:thread"
 
 // =============================================================================
 // Hardware-Accelerated Gzip (macOS system libz), Hardware SHA-256 (Apple
@@ -315,6 +317,335 @@ gzip_stream_finish :: proc(enc: ^Gzip_Stream_Encoder, cb: Gzip_Out_Proc, user_da
 			return false
 		}
 	}
+}
+
+// --- Parallel Multi-Member RFC 1952 Gzip Stream Encoder (pigz-style) ---
+// Compresses independent 1 MiB blocks across worker threads with libz Z_BEST_SPEED,
+// emitting valid concatenated RFC 1952 gzip members in strict sequence order.
+// Streams <= 1 MiB stay single-threaded with zero thread spawn overhead.
+
+PGZ_BLOCK_SIZE      :: 1024 * 1024
+PGZ_OUT_CAP         :: PGZ_BLOCK_SIZE + 65536
+PGZ_SLOTS           :: 8
+PGZ_DEFAULT_WORKERS :: 4
+
+@(private = "file")
+PGZ_Slot_State :: enum u8 {
+	Free,
+	Pending,
+	Working,
+	Done,
+}
+
+@(private = "file")
+PGZ_Slot :: struct {
+	state:   PGZ_Slot_State,
+	seq:     u64,
+	in_buf:  []u8,
+	in_len:  int,
+	out_buf: []u8,
+	out_len: int,
+	ok:      bool,
+}
+
+Parallel_Gzip_Stream :: struct {
+	level:         c.int,
+	num_workers:   int,
+	cb:            Gzip_Out_Proc,
+	user_data:     rawptr,
+	allocator:     mem.Allocator,
+
+	// Staging buffer for accumulating up to PGZ_BLOCK_SIZE before dispatching.
+	stage_buf:     [dynamic]u8,
+
+	// Lazily started worker pool (only allocated/spawned when input exceeds PGZ_BLOCK_SIZE).
+	pool_active:   bool,
+	mu:            sync.Mutex,
+	work_cond:     sync.Cond,
+	done_cond:     sync.Cond,
+	stop:          bool,
+	failed:        bool,
+	next_submit:   u64,
+	next_flush:    u64,
+	slots:         [PGZ_SLOTS]PGZ_Slot,
+	workers:       [PGZ_DEFAULT_WORKERS]^thread.Thread,
+	worker_count:  int,
+}
+
+@(private = "file")
+pgz_compress_block_into :: proc(src: []u8, dst: []u8, level: c.int) -> (out_len: int, ok: bool) {
+	zs: Z_Stream
+	if deflateInit2_(&zs, level, Z_DEFLATED, 15 + 16, 8, Z_DEFAULT_STRATEGY, zlibVersion(), size_of(Z_Stream)) != Z_OK {
+		return 0, false
+	}
+	defer _ = deflateEnd(&zs)
+
+	zs.next_in = raw_data(src) if len(src) > 0 else nil
+	zs.avail_in = c.uint(len(src))
+	zs.next_out = raw_data(dst)
+	zs.avail_out = c.uint(len(dst))
+
+	ret := deflate(&zs, Z_FINISH)
+	if ret != Z_STREAM_END {
+		return 0, false
+	}
+	return len(dst) - int(zs.avail_out), true
+}
+
+@(private = "file")
+pgz_worker_proc :: proc(th: ^thread.Thread) {
+	p := (^Parallel_Gzip_Stream)(th.data)
+	if p == nil {
+		return
+	}
+	for {
+		sync.mutex_lock(&p.mu)
+		slot_idx := -1
+		for !p.stop {
+			best_seq := max(u64)
+			for i in 0 ..< PGZ_SLOTS {
+				if p.slots[i].state == .Pending && p.slots[i].seq < best_seq {
+					best_seq = p.slots[i].seq
+					slot_idx = i
+				}
+			}
+			if slot_idx >= 0 {
+				p.slots[slot_idx].state = .Working
+				break
+			}
+			sync.cond_wait(&p.work_cond, &p.mu)
+		}
+		if slot_idx < 0 {
+			sync.mutex_unlock(&p.mu)
+			return
+		}
+		src := p.slots[slot_idx].in_buf[:p.slots[slot_idx].in_len]
+		dst := p.slots[slot_idx].out_buf
+		lvl := p.level
+		sync.mutex_unlock(&p.mu)
+
+		olen, cok := pgz_compress_block_into(src, dst, lvl)
+
+		sync.mutex_lock(&p.mu)
+		p.slots[slot_idx].out_len = olen
+		p.slots[slot_idx].ok = cok
+		p.slots[slot_idx].state = .Done
+		if !cok {
+			p.failed = true
+		}
+		sync.cond_broadcast(&p.done_cond)
+		sync.mutex_unlock(&p.mu)
+	}
+}
+
+@(private = "file")
+pgz_activate_pool :: proc(p: ^Parallel_Gzip_Stream) -> bool {
+	if p.pool_active {
+		return true
+	}
+	for i in 0 ..< PGZ_SLOTS {
+		p.slots[i] = PGZ_Slot{
+			state   = .Free,
+			in_buf  = make([]u8, PGZ_BLOCK_SIZE, p.allocator),
+			out_buf = make([]u8, PGZ_OUT_CAP, p.allocator),
+		}
+	}
+	nw := clamp(p.num_workers, 1, PGZ_DEFAULT_WORKERS)
+	p.worker_count = 0
+	for i in 0 ..< nw {
+		th := thread.create(pgz_worker_proc)
+		if th == nil {
+			break
+		}
+		th.data = p
+		p.workers[p.worker_count] = th
+		p.worker_count += 1
+		thread.start(th)
+	}
+	if p.worker_count == 0 {
+		for i in 0 ..< PGZ_SLOTS {
+			delete(p.slots[i].in_buf, p.allocator)
+			delete(p.slots[i].out_buf, p.allocator)
+			p.slots[i] = {}
+		}
+		return false
+	}
+	p.pool_active = true
+	return true
+}
+
+@(private = "file")
+pgz_flush_ready :: proc(p: ^Parallel_Gzip_Stream, wait_all: bool) -> bool {
+	for {
+		sync.mutex_lock(&p.mu)
+		target := p.next_flush
+		if target >= p.next_submit {
+			sync.mutex_unlock(&p.mu)
+			return !p.failed
+		}
+		slot_idx := int(target % PGZ_SLOTS)
+		for p.slots[slot_idx].state != .Done && !p.failed {
+			if !wait_all {
+				sync.mutex_unlock(&p.mu)
+				return true
+			}
+			sync.cond_wait(&p.done_cond, &p.mu)
+		}
+		if p.failed || !p.slots[slot_idx].ok {
+			sync.mutex_unlock(&p.mu)
+			return false
+		}
+		out_slice := p.slots[slot_idx].out_buf[:p.slots[slot_idx].out_len]
+		sync.mutex_unlock(&p.mu)
+
+		cb_ok := true
+		if len(out_slice) > 0 && p.cb != nil {
+			cb_ok = p.cb(p.user_data, out_slice)
+		}
+
+		sync.mutex_lock(&p.mu)
+		p.slots[slot_idx].state = .Free
+		p.next_flush += 1
+		if !cb_ok {
+			p.failed = true
+		}
+		sync.cond_broadcast(&p.done_cond)
+		sync.mutex_unlock(&p.mu)
+
+		if !cb_ok {
+			return false
+		}
+	}
+}
+
+@(private = "file")
+pgz_submit_block :: proc(p: ^Parallel_Gzip_Stream, block: []u8) -> bool {
+	if len(block) == 0 {
+		return true
+	}
+	if !pgz_activate_pool(p) {
+		return false
+	}
+	if !pgz_flush_ready(p, false) {
+		return false
+	}
+
+	seq := p.next_submit
+	slot_idx := int(seq % PGZ_SLOTS)
+	for {
+		sync.mutex_lock(&p.mu)
+		if p.failed {
+			sync.mutex_unlock(&p.mu)
+			return false
+		}
+		if p.slots[slot_idx].state == .Free {
+			copy(p.slots[slot_idx].in_buf[:len(block)], block)
+			p.slots[slot_idx].in_len = len(block)
+			p.slots[slot_idx].seq = seq
+			p.slots[slot_idx].ok = false
+			p.slots[slot_idx].state = .Pending
+			p.next_submit += 1
+			sync.cond_signal(&p.work_cond)
+			sync.mutex_unlock(&p.mu)
+			return true
+		}
+		// Slot still occupied by seq - PGZ_SLOTS; wait for head to complete and flush it.
+		if p.slots[int(p.next_flush % PGZ_SLOTS)].state != .Done {
+			sync.cond_wait(&p.done_cond, &p.mu)
+		}
+		sync.mutex_unlock(&p.mu)
+		if !pgz_flush_ready(p, false) {
+			return false
+		}
+	}
+}
+
+pgz_stream_init :: proc(
+	p: ^Parallel_Gzip_Stream,
+	cb: Gzip_Out_Proc,
+	user_data: rawptr,
+	level: c.int = GZIP_DEFAULT_LEVEL,
+	workers: int = PGZ_DEFAULT_WORKERS,
+	allocator := context.allocator,
+) {
+	p^ = Parallel_Gzip_Stream{
+		level       = level,
+		num_workers = workers,
+		cb          = cb,
+		user_data   = user_data,
+		allocator   = allocator,
+		stage_buf   = make([dynamic]u8, 0, 4096, allocator),
+	}
+}
+
+pgz_stream_write :: proc(p: ^Parallel_Gzip_Stream, data: []u8) -> bool {
+	if len(data) == 0 {
+		return true
+	}
+	off := 0
+	for off < len(data) {
+		space := PGZ_BLOCK_SIZE - len(p.stage_buf)
+		take := min(len(data) - off, space)
+		append(&p.stage_buf, ..data[off : off + take])
+		off += take
+		if len(p.stage_buf) == PGZ_BLOCK_SIZE && (off < len(data) || p.pool_active) {
+			if !pgz_submit_block(p, p.stage_buf[:]) {
+				return false
+			}
+			clear(&p.stage_buf)
+		}
+	}
+	return true
+}
+
+pgz_stream_finish :: proc(p: ^Parallel_Gzip_Stream) -> bool {
+	if !p.pool_active {
+		// Fast single-threaded path for layers <= 1 MiB (0 threads, 0 pool allocations).
+		enc: Gzip_Stream_Encoder
+		if !gzip_stream_init(&enc, p.level) {
+			return false
+		}
+		defer gzip_stream_destroy(&enc)
+		if len(p.stage_buf) > 0 {
+			if !gzip_stream_write(&enc, p.stage_buf[:], p.cb, p.user_data) {
+				return false
+			}
+		}
+		return gzip_stream_finish(&enc, p.cb, p.user_data)
+	}
+
+	if len(p.stage_buf) > 0 {
+		if !pgz_submit_block(p, p.stage_buf[:]) {
+			return false
+		}
+		clear(&p.stage_buf)
+	}
+	return pgz_flush_ready(p, true)
+}
+
+pgz_stream_destroy :: proc(p: ^Parallel_Gzip_Stream) {
+	if p.pool_active {
+		sync.mutex_lock(&p.mu)
+		p.stop = true
+		sync.cond_broadcast(&p.work_cond)
+		sync.mutex_unlock(&p.mu)
+		for i in 0 ..< p.worker_count {
+			if p.workers[i] != nil {
+				thread.join(p.workers[i])
+				thread.destroy(p.workers[i])
+				p.workers[i] = nil
+			}
+		}
+		for i in 0 ..< PGZ_SLOTS {
+			delete(p.slots[i].in_buf, p.allocator)
+			delete(p.slots[i].out_buf, p.allocator)
+			p.slots[i] = {}
+		}
+		p.pool_active = false
+		p.worker_count = 0
+	}
+	delete(p.stage_buf)
+	p.stage_buf = nil
 }
 
 // --- Apple CommonCrypto Hardware SHA-256 (ARMv8.2 SHA2 instructions) ---

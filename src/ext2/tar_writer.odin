@@ -472,7 +472,7 @@ OCI_Layer_Stream_Writer :: struct {
 	tar:               Tar_Writer,
 	diff_sha:          SHA256_Stream,
 	blob_sha:          SHA256_Stream,
-	gz:                Gzip_Stream_Encoder,
+	pgz:               Parallel_Gzip_Stream,
 	fd:                posix.FD,
 	owns_fd:           bool,
 	compressed_size:   i64,
@@ -525,7 +525,7 @@ oci_layer_stream_tar_sink :: proc(user_data: rawptr, chunk: []u8) -> bool {
 	}
 	sha256_update(&sw.diff_sha, chunk)
 	sw.uncompressed_size += u64(len(chunk))
-	if !gzip_stream_write(&sw.gz, chunk, oci_layer_stream_gz_sink, sw) {
+	if !pgz_stream_write(&sw.pgz, chunk) {
 		sw.io_failed = true
 		return false
 	}
@@ -548,20 +548,17 @@ oci_layer_stream_init_file :: proc(
 	if fd < 0 {
 		return false
 	}
-	if !gzip_stream_init(&sw.gz, level) {
-		posix.close(fd)
-		return false
-	}
 	sw.fd = fd
 	sw.owns_fd = true
 	sha256_init(&sw.diff_sha)
 	sha256_init(&sw.blob_sha)
+	pgz_stream_init(&sw.pgz, oci_layer_stream_gz_sink, sw, level, PGZ_DEFAULT_WORKERS, allocator)
 	tar_writer_init_sink(&sw.tar, oci_layer_stream_tar_sink, sw, allocator)
 	return true
 }
 
 oci_layer_stream_destroy :: proc(sw: ^OCI_Layer_Stream_Writer) {
-	gzip_stream_destroy(&sw.gz)
+	pgz_stream_destroy(&sw.pgz)
 	if sw.owns_fd && sw.fd >= 0 {
 		posix.close(sw.fd)
 		sw.fd = -1
@@ -584,10 +581,10 @@ oci_layer_stream_finish :: proc(
 	if sw.io_failed || sw.tar.had_error {
 		return "", "", 0, false
 	}
-	if !gzip_stream_finish(&sw.gz, oci_layer_stream_gz_sink, sw) || sw.io_failed {
+	if !pgz_stream_finish(&sw.pgz) || sw.io_failed {
 		return "", "", 0, false
 	}
-	gzip_stream_destroy(&sw.gz)
+	pgz_stream_destroy(&sw.pgz)
 	if sw.owns_fd && sw.fd >= 0 {
 		posix.close(sw.fd)
 		sw.fd = -1
@@ -896,7 +893,11 @@ apply_overlay_upper_dir_in_place :: proc(
 				vfs_append_child(base, base_dir_id, ch.name, existing_bid)
 			} else {
 				dcopy: []u8
-				if len(unode.data) > 0 {
+				if upper.allocator == base.allocator {
+					// Zero-copy move when allocators match (upper is immediately destroyed by caller).
+					dcopy = unode.data
+					unode.data = nil
+				} else if len(unode.data) > 0 {
 					dcopy = make([]u8, len(unode.data), base.allocator)
 					copy(dcopy, unode.data)
 				}
@@ -921,6 +922,13 @@ apply_overlay_upper_dir_in_place :: proc(
 				base.nodes[existing_bid].ref_count += 1
 				vfs_append_child(base, base_dir_id, ch.name, existing_bid)
 			} else {
+				tcopy: string
+				if upper.allocator == base.allocator {
+					tcopy = unode.target
+					unode.target = ""
+				} else {
+					tcopy = strings.clone(unode.target, base.allocator)
+				}
 				new_id := vfs_alloc_node(base, VNode{
 					kind      = .Symlink,
 					mode      = 0o777,
@@ -928,7 +936,7 @@ apply_overlay_upper_dir_in_place :: proc(
 					gid       = unode.gid,
 					mtime     = unode.mtime,
 					ref_count = 1,
-					target    = strings.clone(unode.target, base.allocator),
+					target    = tcopy,
 				})
 				if unode.ref_count > 1 {
 					node_map[ch.node_id] = new_id
@@ -951,7 +959,7 @@ vfs_apply_overlay_upper :: proc(base: ^VFS_Tree, upper: ^VFS_Tree, allocator := 
 
 // Deterministic pre-order tree comparator for relative `/`-delimited paths:
 // parent directories precede children, and siblings are ordered lexicographically.
-@(private = "file")
+@(private)
 path_less_tree_order :: proc(a, b: string) -> bool {
 	ia, ib := 0, 0
 	for ia < len(a) && ib < len(b) {

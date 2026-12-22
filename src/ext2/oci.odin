@@ -1,7 +1,9 @@
 package ext2
 
+import "core:fmt"
 import "core:mem"
 import "core:os"
+import "core:slice"
 import "core:strings"
 import "core:sys/posix"
 
@@ -2119,6 +2121,96 @@ vfs_build_ext2_to_file :: proc(
 	stats.used_blocks = b.total_blocks - total_free_blocks
 	stats.used_inodes = b.total_inodes - total_free_inodes
 	return stats, true
+}
+
+// Materializes ONLY the specified canonical relative paths from `tree` into a tiny sparse
+// ext2 image with an `/upper` root directory suitable for mounting as an OverlayFS lowerdir
+// delta disk (`/mnt/l<k>/upper`). Avoids rebuilding the full stage rootfs after COPY/ADD.
+vfs_build_ext2_delta_to_file :: proc(
+	tree: ^VFS_Tree,
+	changed: ^map[string]bool,
+	out_path: string,
+	allocator := context.allocator,
+) -> bool {
+	if changed == nil || len(changed) == 0 {
+		return false
+	}
+
+	paths := make([]string, len(changed), allocator)
+	defer delete(paths, allocator)
+	pi := 0
+	for k in changed {
+		paths[pi] = k
+		pi += 1
+	}
+	slice.sort_by(paths, path_less_tree_order)
+
+	// Compute exact data blocks and inode count for the delta subset.
+	used_data_blocks: u64 = 4
+	used_inodes: u64 = 16
+	parts_buf := make([dynamic]string, 0, 16, allocator)
+	defer delete(parts_buf)
+
+	for p in paths {
+		clear(&parts_buf)
+		rest := p
+		for seg in strings.split_iterator(&rest, "/") {
+			if len(seg) > 0 do append(&parts_buf, seg)
+		}
+		nid, found := vfs_lookup_parts(tree, parts_buf[:], false)
+		if !found do continue
+		n := &tree.nodes[nid]
+		used_inodes += u64(len(parts_buf)) + 1
+		if n.kind == .File {
+			blks := (u64(len(n.data)) + u64(BLOCK_SIZE) - 1) / u64(BLOCK_SIZE)
+			used_data_blocks += blks + (blks / u64(PTRS_PER_BLOCK)) + 2
+		} else if n.kind == .Symlink && len(n.target) > FAST_SYMLINK_MAX {
+			used_data_blocks += 2
+		} else if n.kind == .Dir {
+			used_data_blocks += 1
+		}
+	}
+	size_mib, ipg := compute_ext2_geometry(u32(min(used_data_blocks, u64(max(u32)))), u32(min(used_inodes, u64(max(u32)))), 4, 25)
+
+	cpath := strings.clone_to_cstring(out_path, allocator)
+	defer delete(cpath, allocator)
+	fd := posix.open(cpath, {.RDWR, .CREAT, .TRUNC, .CLOEXEC}, {.IRUSR, .IWUSR, .IRGRP, .IROTH})
+	if fd < 0 {
+		return false
+	}
+	defer posix.close(fd)
+
+	b: Builder
+	if !builder_init_file_with_geometry(&b, fd, size_mib, ipg, allocator) {
+		return false
+	}
+	defer builder_destroy(&b)
+
+	if _, ok := add_dir(&b, "upper", 0o755, 0, 0, 0); !ok {
+		return false
+	}
+	for p in paths {
+		clear(&parts_buf)
+		rest := p
+		for seg in strings.split_iterator(&rest, "/") {
+			if len(seg) > 0 do append(&parts_buf, seg)
+		}
+		nid, found := vfs_lookup_parts(tree, parts_buf[:], false)
+		if !found do continue
+		n := &tree.nodes[nid]
+		upath := fmt.aprintf("upper/%s", p, allocator = allocator)
+		defer delete(upath, allocator)
+		switch n.kind {
+		case .Dir:
+			if _, ok := add_dir(&b, upath, n.mode, n.uid, n.gid, n.mtime); !ok do return false
+		case .File:
+			if _, ok := add_file(&b, upath, n.data, n.mode, n.uid, n.gid, n.mtime); !ok do return false
+		case .Symlink:
+			if _, ok := add_symlink(&b, upath, n.target, n.uid, n.gid, n.mtime); !ok do return false
+		case .Whiteout, .Free:
+		}
+	}
+	return finish_to_file(&b)
 }
 
 // Detects whether `data` is a raw, gzip-compressed, or zstd-compressed tar archive.
