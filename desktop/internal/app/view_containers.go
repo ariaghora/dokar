@@ -15,24 +15,14 @@ import (
 // viewContainersListIsland renders Island 2 (296px Container List) matching design/dokar-desktop.design.json.
 func (a *App) viewContainersListIsland(c *ui.Context) {
 	q := strings.TrimSpace(strings.ToLower(a.filterQuery))
-	var running, exited []dokar.ContainerRecord
 	totalRunning := 0
 	for _, rec := range a.containers {
 		if rec.IsRunning() {
 			totalRunning++
 		}
-		if q != "" {
-			hay := strings.ToLower(rec.Name + " " + rec.Image + " " + rec.ID)
-			if !strings.Contains(hay, q) {
-				continue
-			}
-		}
-		if rec.IsRunning() {
-			running = append(running, rec)
-		} else {
-			exited = append(exited, rec)
-		}
 	}
+	running, exited := a.splitFilteredContainers(a.filterQuery)
+	visibleCount := len(running) + len(exited)
 
 	ui.Column(c).
 		Width(296).
@@ -74,6 +64,21 @@ func (a *App) viewContainersListIsland(c *ui.Context) {
 					})
 
 					ui.Row(c).Gap(4).AlignItems(ui.Center).Children(func() {
+						selActive := a.showContainerCheckboxes()
+						selCol := colMuted
+						selTip := "Select Multiple"
+						if selActive {
+							selCol = colText
+							selTip = "Done Selecting (Esc)"
+						}
+						selBtn := iconButton(c.Key("containers-select"), iconSquareChk, 16, selCol, selTip)
+						if selActive {
+							selBtn.Background(colRowActive)
+						}
+						if selBtn.Disabled(len(a.containers) == 0 || a.isBusy()).Clicked() {
+							a.toggleContainerSelectMode()
+						}
+
 						searchCol := colMuted
 						if a.filterOpen {
 							searchCol = colText
@@ -133,11 +138,24 @@ func (a *App) viewContainersListIsland(c *ui.Context) {
 					})
 				}
 			})
+
+			if a.showContainerCheckboxes() {
+				viewSelectionFooter(
+					c,
+					"containers",
+					a.selectedContainerCount(),
+					visibleCount,
+					a.isBusy(),
+					a.selectAllVisibleContainers,
+					a.exitContainerMultiSelect,
+				)
+			}
 		})
 }
 
 func (a *App) viewContainerRow(c *ui.Context, rec dokar.ContainerRecord) {
-	selected := rec.ID == a.selectedContainerID
+	selected := a.isContainerSelected(rec.ID)
+	showCheck := a.showContainerCheckboxes()
 	running := rec.IsRunning()
 	ports := rec.ParsedPorts()
 
@@ -158,7 +176,16 @@ func (a *App) viewContainerRow(c *ui.Context, rec dokar.ContainerRecord) {
 	}
 
 	var portClicked bool
+	var checkClicked bool
 	row.Children(func() {
+		if showCheck {
+			chk := selectionCheckIndicator(c.Key("chk-c-"+rec.ID), selected, "Select "+rec.Name)
+			if chk.Clicked() {
+				checkClicked = true
+				a.handleContainerRowClick(rec.ID, chk.ClickModifiers(), true)
+			}
+		}
+
 		ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Gap(1).Children(func() {
 			nameCol := colText
 			fw := 500
@@ -223,8 +250,8 @@ func (a *App) viewContainerRow(c *ui.Context, rec dokar.ContainerRecord) {
 		}
 	})
 
-	if !portClicked && (row.Pressed() || row.Clicked()) {
-		a.selectContainer(rec.ID)
+	if !portClicked && !checkClicked && row.Clicked() {
+		a.handleContainerRowClick(rec.ID, row.ClickModifiers(), false)
 	}
 }
 
@@ -240,6 +267,23 @@ func (a *App) viewContainerInspectorIsland(c *ui.Context) {
 		Radius(radiusPane).
 		Clip().
 		Children(func() {
+			if a.isContainerMultiSelect() {
+				a.viewContainersBulkInspector(c)
+				return
+			}
+
+			if a.containerSelectMode && a.selectedContainerCount() == 0 {
+				ui.Column(c).Grow(1).Center().Gap(8).Padding(32).Children(func() {
+					ui.Text(c, "No containers selected").FontSize(14).FontWeight(500).TextColor(colMuted)
+					ui.Text(c, "Select 2 or more containers from the list to run bulk actions.").FontSize(12.5).TextColor(colDim)
+					ui.Box(c).Height(6)
+					if quietButton(c.Key("c-sel-done"), "Done").Clicked() {
+						a.exitContainerMultiSelect()
+					}
+				})
+				return
+			}
+
 			rec := a.selectedContainer()
 			if rec == nil {
 				ui.Column(c).Grow(1).Center().Gap(8).Padding(32).Children(func() {
@@ -302,20 +346,20 @@ func (a *App) viewContainerInspectorIsland(c *ui.Context) {
 							ui.Text(c, a.busyAction).FontSize(11.5).TextColor(colMuted).SingleLine()
 						}
 						if running {
-							if iconButton(c.Key("act-restart"), iconRotateCW, 16, colMuted, "Restart").Disabled(a.busyAction != "").Clicked() {
+							if iconButton(c.Key("act-restart"), iconRotateCW, 16, colMuted, "Restart").Disabled(a.isBusy()).Clicked() {
 								a.restartContainer(*rec)
 							}
-							if iconButton(c.Key("act-stop"), iconSquare, 16, colMuted, "Stop").Disabled(a.busyAction != "").Clicked() {
+							if iconButton(c.Key("act-stop"), iconSquare, 16, colMuted, "Stop").Disabled(a.isBusy()).Clicked() {
 								a.stopContainer(rec.ID)
 							}
-							if iconButton(c.Key("act-remove"), iconTrash, 16, colMuted, "Remove").Disabled(a.busyAction != "").Clicked() {
+							if iconButton(c.Key("act-remove"), iconTrash, 16, colMuted, "Remove").Disabled(a.isBusy()).Clicked() {
 								a.removeContainer(*rec)
 							}
 						} else {
-							if iconChipButton(c.Key("act-start"), iconPlay, "Start").Tooltip("Start container in place").Disabled(a.busyAction != "").Clicked() {
+							if iconChipButton(c.Key("act-start"), iconPlay, "Start").Tooltip("Start container in place").Disabled(a.isBusy()).Clicked() {
 								a.startContainer(*rec)
 							}
-							if iconButton(c.Key("act-remove"), iconTrash, 16, colMuted, "Remove").Disabled(a.busyAction != "").Clicked() {
+							if iconButton(c.Key("act-remove"), iconTrash, 16, colMuted, "Remove").Disabled(a.isBusy()).Clicked() {
 								a.removeContainer(*rec)
 							}
 						}

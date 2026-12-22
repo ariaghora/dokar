@@ -59,6 +59,24 @@ type App struct {
 	containerTab        int
 	selectedImageRef    string
 
+	// Multi-selection state (independent for Containers and Images)
+	selectedContainerIDs       map[string]bool
+	containerAnchorID          string
+	containerSelectMode        bool
+	containerBulkDeleteConfirm bool
+	selectedImageRefs          map[string]bool
+	imageAnchorRef             string
+	imageSelectMode            bool
+	imageBulkDeleteConfirm     bool
+	imageBulkDeleteForce       bool
+
+	// Live async bulk operation state
+	bulk       *bulkOp
+	bulkCancel context.CancelFunc
+
+	// Optional dispatch hook (nil in production -> mygo.RunOnMain; injectable in tests)
+	dispatchFn func(func())
+
 	// Live backend snapshot
 	containers       []dokar.ContainerRecord
 	imageStore       dokar.ImageStoreSummary
@@ -168,6 +186,9 @@ func (a *App) Stop() {
 		if a.runCancel != nil {
 			a.runCancel()
 		}
+		if a.bulkCancel != nil {
+			a.bulkCancel()
+		}
 		a.closeTerminal()
 	})
 }
@@ -214,39 +235,97 @@ func (a *App) applySnapshot(snap snapshot) {
 	a.client.Binary = snap.envStatus.BinaryPath
 
 	// Keep container selection valid; auto-select first container if none selected.
-	if a.selectedContainerID != "" {
-		found := false
-		for _, c := range a.containers {
-			if c.ID == a.selectedContainerID {
-				found = true
-				break
+	validContainers := make(map[string]struct{}, len(a.containers))
+	for _, c := range a.containers {
+		validContainers[c.ID] = struct{}{}
+	}
+	if len(a.selectedContainerIDs) > 0 {
+		for id := range a.selectedContainerIDs {
+			if _, ok := validContainers[id]; !ok {
+				delete(a.selectedContainerIDs, id)
 			}
 		}
-		if !found {
+		if len(a.selectedContainerIDs) == 0 {
+			a.selectedContainerIDs = nil
+			a.containerSelectMode = false
+			a.containerBulkDeleteConfirm = false
+		} else if len(a.selectedContainerIDs) == 1 && !a.containerSelectMode {
+			for id := range a.selectedContainerIDs {
+				a.selectedContainerID = id
+			}
+			a.selectedContainerIDs = nil
+			a.containerBulkDeleteConfirm = false
+		}
+	}
+	if a.containerAnchorID != "" {
+		if _, ok := validContainers[a.containerAnchorID]; !ok {
+			a.containerAnchorID = ""
+		}
+	}
+	if a.selectedContainerID != "" {
+		if _, ok := validContainers[a.selectedContainerID]; !ok {
 			a.selectedContainerID = ""
 			a.closeTerminal()
 		}
 	}
-	if a.selectedContainerID == "" && len(a.containers) > 0 {
+	if a.selectedContainerID == "" && len(a.selectedContainerIDs) > 0 {
+		for _, c := range a.orderedContainers() {
+			if a.selectedContainerIDs[c.ID] {
+				a.selectedContainerID = c.ID
+				break
+			}
+		}
+	}
+	if a.selectedContainerID == "" && !a.containerSelectMode && len(a.containers) > 0 {
 		a.selectContainer(a.containers[0].ID)
 	} else if sel := a.selectedContainer(); sel != nil {
 		a.ensureTailerFor(sel)
 	}
 
 	// Keep image selection valid.
-	if a.selectedImageRef != "" {
-		found := false
-		for _, img := range a.imageStore.Images {
-			if img.CanonicalRef == a.selectedImageRef {
-				found = true
-				break
+	validImages := make(map[string]struct{}, len(a.imageStore.Images))
+	for _, img := range a.imageStore.Images {
+		validImages[img.CanonicalRef] = struct{}{}
+	}
+	if len(a.selectedImageRefs) > 0 {
+		for ref := range a.selectedImageRefs {
+			if _, ok := validImages[ref]; !ok {
+				delete(a.selectedImageRefs, ref)
 			}
 		}
-		if !found {
+		if len(a.selectedImageRefs) == 0 {
+			a.selectedImageRefs = nil
+			a.imageSelectMode = false
+			a.imageBulkDeleteConfirm = false
+			a.imageBulkDeleteForce = false
+		} else if len(a.selectedImageRefs) == 1 && !a.imageSelectMode {
+			for ref := range a.selectedImageRefs {
+				a.selectedImageRef = ref
+			}
+			a.selectedImageRefs = nil
+			a.imageBulkDeleteConfirm = false
+			a.imageBulkDeleteForce = false
+		}
+	}
+	if a.imageAnchorRef != "" {
+		if _, ok := validImages[a.imageAnchorRef]; !ok {
+			a.imageAnchorRef = ""
+		}
+	}
+	if a.selectedImageRef != "" {
+		if _, ok := validImages[a.selectedImageRef]; !ok {
 			a.selectedImageRef = ""
 		}
 	}
-	if a.selectedImageRef == "" && len(a.imageStore.Images) > 0 {
+	if a.selectedImageRef == "" && len(a.selectedImageRefs) > 0 {
+		for _, img := range a.orderedImages() {
+			if a.selectedImageRefs[img.CanonicalRef] {
+				a.selectedImageRef = img.CanonicalRef
+				break
+			}
+		}
+	}
+	if a.selectedImageRef == "" && !a.imageSelectMode && len(a.imageStore.Images) > 0 {
 		a.selectedImageRef = a.imageStore.Images[0].CanonicalRef
 	}
 }
@@ -304,7 +383,7 @@ func (a *App) StartPoller() {
 							needRedraw = true
 						}
 					}
-					if a.hasActivePulls() || a.runSubmitting {
+					if a.hasActivePulls() || a.runSubmitting || a.bulk != nil {
 						a.animTick++
 						needRedraw = true
 					}
@@ -318,6 +397,10 @@ func (a *App) StartPoller() {
 }
 
 func (a *App) dispatch(fn func()) {
+	if a.dispatchFn != nil {
+		a.dispatchFn(fn)
+		return
+	}
 	if a.mainWin != nil {
 		mygo.RunOnMain(fn)
 	}

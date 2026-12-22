@@ -25,20 +25,8 @@ func (a *App) viewImagesListIsland(c *ui.Context) {
 		}
 		filteredPulls = append(filteredPulls, job)
 	}
-	var used, unused []dokar.ImageRecord
-	for _, img := range a.imageStore.Images {
-		if q != "" {
-			hay := strings.ToLower(img.DisplayRef + " " + img.CanonicalRef + " " + img.ManifestDigest)
-			if !strings.Contains(hay, q) {
-				continue
-			}
-		}
-		if len(img.UsedBy) > 0 {
-			used = append(used, img)
-		} else {
-			unused = append(unused, img)
-		}
-	}
+	used, unused := a.splitFilteredImages(a.filterQuery)
+	visibleLocalCount := len(used) + len(unused)
 
 	ui.Column(c).
 		Width(296).
@@ -85,6 +73,21 @@ func (a *App) viewImagesListIsland(c *ui.Context) {
 					})
 
 					ui.Row(c).Gap(4).AlignItems(ui.Center).Children(func() {
+						selActive := a.showImageCheckboxes()
+						selCol := colMuted
+						selTip := "Select Multiple"
+						if selActive {
+							selCol = colText
+							selTip = "Done Selecting (Esc)"
+						}
+						selBtn := iconButton(c.Key("images-select"), iconSquareChk, 16, selCol, selTip)
+						if selActive {
+							selBtn.Background(colRowActive)
+						}
+						if selBtn.Disabled(len(a.imageStore.Images) == 0 || a.isBusy()).Clicked() {
+							a.toggleImageSelectMode()
+						}
+
 						searchCol := colMuted
 						if a.filterOpen {
 							searchCol = colText
@@ -167,6 +170,17 @@ func (a *App) viewImagesListIsland(c *ui.Context) {
 			}
 
 			// 40px Storage / Prune Footer matching frames 02 & 05 in design/dokar-desktop.design.json
+			if a.showImageCheckboxes() {
+				viewSelectionFooter(
+					c,
+					"images",
+					a.selectedImageCount(),
+					visibleLocalCount,
+					a.isBusy(),
+					a.selectAllVisibleImages,
+					a.exitImageMultiSelect,
+				)
+			}
 			ui.Row(c).
 				FillWidth().
 				Height(40).
@@ -188,7 +202,7 @@ func (a *App) viewImagesListIsland(c *ui.Context) {
 							Padding(4, 8).
 							Radius(6).
 							Cursor(ui.CursorPointer).
-							Disabled(a.imageStore.UnusedCount == 0 || a.busyAction != "").
+							Disabled(a.imageStore.UnusedCount == 0 || a.isBusy()).
 							Label("Prune")
 						if pruneBtn.Hovered() && a.imageStore.UnusedCount > 0 {
 							pruneBtn.Background(colRowHover)
@@ -301,13 +315,18 @@ func (a *App) viewPullingRow(c *ui.Context, job *pullJob) {
 		}
 		return
 	}
-	if row.Pressed() || row.Clicked() {
+	if row.Clicked() {
 		a.selectedPullID = job.id
+		a.imageSelectMode = false
+		a.selectedImageRefs = nil
+		a.imageBulkDeleteConfirm = false
+		a.imageBulkDeleteForce = false
 	}
 }
 
 func (a *App) viewImageRow(c *ui.Context, img dokar.ImageRecord, unused bool) {
-	selected := a.selectedPullID == "" && img.CanonicalRef == a.selectedImageRef
+	selected := a.isImageSelected(img.CanonicalRef)
+	showCheck := a.showImageCheckboxes()
 	row := ui.Row(c.Key(img.CanonicalRef)).
 		FillWidth().
 		Height(48).
@@ -323,7 +342,16 @@ func (a *App) viewImageRow(c *ui.Context, img dokar.ImageRecord, unused bool) {
 		row.Background(colRowHover)
 	}
 
+	var checkClicked bool
 	row.Children(func() {
+		if showCheck {
+			chk := selectionCheckIndicator(c.Key("chk-i-"+img.CanonicalRef), selected, "Select "+img.DisplayRef)
+			if chk.Clicked() {
+				checkClicked = true
+				a.handleImageRowClick(img.CanonicalRef, chk.ClickModifiers(), true)
+			}
+		}
+
 		ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Gap(1).Children(func() {
 			repoCol := colText
 			fw := 500
@@ -359,9 +387,8 @@ func (a *App) viewImageRow(c *ui.Context, img dokar.ImageRecord, unused bool) {
 			FontSize(11).FontWeight(400).TextColor(szCol).FontFeatures("tnum").SingleLine()
 	})
 
-	if row.Pressed() || row.Clicked() {
-		a.selectedPullID = ""
-		a.selectedImageRef = img.CanonicalRef
+	if !checkClicked && row.Clicked() {
+		a.handleImageRowClick(img.CanonicalRef, row.ClickModifiers(), false)
 	}
 }
 
@@ -379,6 +406,23 @@ func (a *App) viewImageInspectorIsland(c *ui.Context) {
 		Children(func() {
 			if job := a.selectedPull(); job != nil {
 				a.viewPullInspectorContent(c, job)
+				return
+			}
+
+			if a.isImageMultiSelect() {
+				a.viewImagesBulkInspector(c)
+				return
+			}
+
+			if a.imageSelectMode && a.selectedImageCount() == 0 {
+				ui.Column(c).Grow(1).Center().Gap(8).Padding(32).Children(func() {
+					ui.Text(c, "No images selected").FontSize(14).FontWeight(500).TextColor(colMuted)
+					ui.Text(c, "Select 2 or more local images from the list to run bulk actions.").FontSize(12.5).TextColor(colDim)
+					ui.Box(c).Height(6)
+					if quietButton(c.Key("i-sel-done"), "Done").Clicked() {
+						a.exitImageMultiSelect()
+					}
+				})
 				return
 			}
 
@@ -416,7 +460,7 @@ func (a *App) viewImageInspectorIsland(c *ui.Context) {
 						if iconChipButton(c.Key("img-run"), iconPlay, "Run").Clicked() {
 							a.openRunSheet(img.DisplayRef)
 						}
-						if iconButton(c.Key("img-delete"), iconTrash, 16, colMuted, "Delete image").Disabled(a.busyAction != "").Clicked() {
+						if iconButton(c.Key("img-delete"), iconTrash, 16, colMuted, "Delete image").Disabled(a.isBusy()).Clicked() {
 							a.removeImage(img.CanonicalRef)
 						}
 					})

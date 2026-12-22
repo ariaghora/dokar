@@ -41,8 +41,27 @@ func (a *App) ViewMain(c *ui.Context) {
 		if c.Shortcut(ui.Cmd, ui.KeyBackslash) {
 			a.sidebarCollapsed = !a.sidebarCollapsed
 		}
+		if !c.FocusTakesText() && c.Shortcut(ui.Cmd, ui.KeyA) {
+			if a.page == PageContainers && (a.isContainerMultiSelect() || a.containerTab != TabTerminal) {
+				a.selectAllVisibleContainers()
+			} else if a.page == PageImages {
+				a.selectAllVisibleImages()
+			}
+		}
 		if c.Shortcut(0, ui.KeyEscape) {
-			if a.filterOpen {
+			if a.filterOpen && c.FocusTakesText() {
+				a.filterOpen = false
+				a.filterQuery = ""
+			} else if a.page == PageContainers && a.containerBulkDeleteConfirm {
+				a.containerBulkDeleteConfirm = false
+			} else if a.page == PageContainers && (a.isContainerMultiSelect() || a.containerSelectMode) {
+				a.exitContainerMultiSelect()
+			} else if a.page == PageImages && a.imageBulkDeleteConfirm {
+				a.imageBulkDeleteConfirm = false
+				a.imageBulkDeleteForce = false
+			} else if a.page == PageImages && (a.isImageMultiSelect() || a.imageSelectMode) {
+				a.exitImageMultiSelect()
+			} else if a.filterOpen {
 				a.filterOpen = false
 				a.filterQuery = ""
 			}

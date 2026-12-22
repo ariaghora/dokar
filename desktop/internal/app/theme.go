@@ -134,6 +134,60 @@ func iconChipButton(c *ui.Context, svg *ui.SVG, label string) ui.Element {
 	return b
 }
 
+// dangerChipButton renders a quiet dark destructive chip button with subtle rose accent on hover.
+func dangerChipButton(c *ui.Context, svg *ui.SVG, label string) ui.Element {
+	b := ui.ButtonBase(c).
+		Height(28).
+		Padding(0, 12).
+		Gap(6).
+		Radius(radiusSm).
+		AlignItems(ui.Center).
+		Justify(ui.Center).
+		Background(ui.Hex("#20181A")).
+		Border(1, ui.Hex("#3F282E")).
+		Cursor(ui.CursorPointer).
+		Label(label)
+	if b.Hovered() {
+		b.Background(ui.Hex("#2C1B20"))
+	}
+	if b.Pressed() {
+		b.Background(ui.Hex("#361E24"))
+	}
+	b.Children(func() {
+		if svg != nil {
+			ui.Icon(c, svg).Size(12, 12).TextColor(colDanger)
+		}
+		ui.Text(c, label).FontSize(13).FontWeight(500).TextColor(colDanger).SingleLine()
+	})
+	return b
+}
+
+// selectionCheckIndicator renders a quiet 16x16 monochrome check indicator used in multi-select mode.
+func selectionCheckIndicator(c *ui.Context, checked bool, label string) ui.Element {
+	b := ui.ButtonBase(c).
+		Size(16, 16).
+		Shrink(0).
+		Radius(4).
+		AlignItems(ui.Center).
+		Justify(ui.Center).
+		Cursor(ui.CursorPointer).
+		Label(label)
+	if checked {
+		b.Background(colText)
+	} else {
+		b.Border(1, colChipLine)
+		if b.Hovered() {
+			b.Background(colChip)
+		}
+	}
+	b.Children(func() {
+		if checked {
+			ui.Icon(c, iconCheckBold).Size(10, 10).TextColor(colOnWhite)
+		}
+	})
+	return b
+}
+
 // ghostButton renders a minimal frameless action button that reveals a subtle fill on hover.
 func ghostButton(c *ui.Context, label string, textColor ui.Color) ui.Element {
 	b := ui.ButtonBase(c).
