@@ -556,6 +556,7 @@ run_supervised_boot :: proc(
 	container_id: string,
 	orig_port_forwards: []vmm.Port_Forward,
 	ports_ctx: ^Run_Ports_Bound_Ctx,
+	healthcheck := Healthcheck_Config{},
 ) -> Supervised_Boot_Result {
 	is_supervised := policy.kind != .No
 	vmm.reset_stop_signal()
@@ -584,9 +585,34 @@ run_supervised_boot :: proc(
 			ports_ctx.ready_path = ""
 		}
 
+		hc_runner: Healthcheck_Runner
+		hc_active := healthcheck_is_active(healthcheck)
+		if hc_active {
+			if restart_count > 0 {
+				_ = reset_container_health_starting(containers_dir, container_id, context.allocator)
+			}
+			_ = healthcheck_runner_start(&hc_runner, Healthcheck_Runner_Config{
+				healthcheck    = healthcheck,
+				containers_dir = containers_dir,
+				container_id   = container_id,
+				exec_sock_path = attempt_cfg.exec_sock_path,
+				workdir        = attempt_cfg.workdir,
+				user_spec      = attempt_cfg.user_spec,
+				uid            = attempt_cfg.uid,
+				has_uid        = attempt_cfg.has_uid,
+				gid            = attempt_cfg.gid,
+				has_gid        = attempt_cfg.has_gid,
+				envs           = attempt_cfg.envs,
+			})
+		}
+
 		attempt_start := time.tick_now()
 		res := vmm.boot(attempt_cfg)
 		run_ms := i64(time.duration_milliseconds(time.tick_since(attempt_start)))
+
+		if hc_active {
+			healthcheck_runner_stop(&hc_runner)
+		}
 
 		if res.stop_reason == .Error {
 			return Supervised_Boot_Result{

@@ -458,7 +458,7 @@ run_saved_container :: proc(
 		on_ports_bound_data = &ports_ctx,
 	}
 
-	sup := run_supervised_boot(cfg, rec.restart_policy, containers_dir, rec.id, pfs[:], &ports_ctx)
+	sup := run_supervised_boot(cfg, rec.restart_policy, containers_dir, rec.id, pfs[:], &ports_ctx, rec.healthcheck)
 	res := sup.last_boot_result
 	if res.stop_reason == .Error {
 		fmt.eprintf("dokar error: %s\n", res.err_msg)

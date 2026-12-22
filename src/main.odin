@@ -104,6 +104,13 @@ Run options:
   --restart <policy>  Restart policy: no (default), always, on-failure[:max-retries], unless-stopped
   --add-host <h:ip>   Add custom host-to-IP mapping (repeatable; supports 'host-gateway')
   --tmpfs <path[:o]>  Mount a Linux tmpfs filesystem in guest (repeatable; rw,ro,noexec,nosuid,nodev,size=,mode=)
+  --health-cmd <cmd>  Command to run to check container health (CMD-SHELL)
+  --health-interval <d> Time between running the check (ms|s|m|h) (default: 30s)
+  --health-retries <n> Consecutive failures needed to report unhealthy (default: 3)
+  --health-timeout <d> Maximum time to allow one check to run (ms|s|m|h) (default: 30s)
+  --health-start-period <d> Start period for container initialization before retries count (default: 0s)
+  --health-start-interval <d> Time between checks during start period (default: 5s)
+  --no-healthcheck    Disable any container-specified or image-inherited HEALTHCHECK
   --ro, --read-only   Attach rootfs block device strictly read-only (no writable overlay)
   --persist           Attach rootfs image read-write in place (default is ephemeral CoW)
   --no-tty            Force non-interactive mode (no host raw TTY)
@@ -548,6 +555,7 @@ Run_CLI_Options :: struct {
 	extra_hosts:         [dynamic]vmm.Extra_Host,
 	tmpfs_mounts:        [dynamic]vmm.Tmpfs_Mount,
 	restart_policy:      Restart_Policy,
+	healthcheck:         Healthcheck_CLI_Flags,
 	show_help:           bool,
 	workdir:             string,
 	hostname:            string,
@@ -591,6 +599,7 @@ destroy_run_cli_options :: proc(opts: ^Run_CLI_Options, allocator := context.all
 	destroy_tmpfs_mounts(opts.tmpfs_mounts[:], allocator)
 	delete(opts.tmpfs_mounts)
 	opts.tmpfs_mounts = nil
+	destroy_healthcheck_cli_flags(&opts.healthcheck, allocator)
 	if opts.err_msg_owned {
 		delete(opts.err_msg, allocator)
 		opts.err_msg = ""
@@ -998,6 +1007,18 @@ finalize_run_opts :: proc(
 	if opts.auto_rm && opts.restart_policy.kind != .No {
 		destroy_run_cli_options(opts, allocator)
 		opts.err_msg = "conflicting options: --restart and --rm cannot be combined"
+		opts.err_exit_code = 125
+		return false
+	}
+	if opts.healthcheck.no_healthcheck && healthcheck_cli_has_any_health_flag(opts.healthcheck) {
+		destroy_run_cli_options(opts, allocator)
+		opts.err_msg = "--no-healthcheck cannot be combined with --health-* options"
+		opts.err_exit_code = 125
+		return false
+	}
+	if opts.healthcheck.has_cmd && opts.healthcheck.has_exec_test {
+		destroy_run_cli_options(opts, allocator)
+		opts.err_msg = "--health-cmd cannot be combined with --health-test-json"
 		opts.err_exit_code = 125
 		return false
 	}
@@ -1703,6 +1724,162 @@ parse_run_args_with_context_impl :: proc(
 				return opts, false
 			}
 			append(&opts.tmpfs_mounts, tm)
+		case "--health-cmd":
+			val := inline_val
+			if !has_eq {
+				if i + 1 >= len(args) {
+					destroy_run_cli_options(&opts, allocator)
+					opts.err_msg = "--health-cmd requires a command string"
+					opts.err_exit_code = 125
+					return opts, false
+				}
+				i += 1
+				val = args[i]
+			}
+			if len(strings.trim_space(val)) == 0 {
+				destroy_run_cli_options(&opts, allocator)
+				opts.err_msg = "--health-cmd requires a non-empty command string"
+				opts.err_exit_code = 125
+				return opts, false
+			}
+			opts.healthcheck.cmd = val
+			opts.healthcheck.has_cmd = true
+		case "--health-test-json":
+			val := inline_val
+			if !has_eq {
+				if i + 1 >= len(args) {
+					destroy_run_cli_options(&opts, allocator)
+					opts.err_msg = "--health-test-json requires a JSON string array"
+					opts.err_exit_code = 125
+					return opts, false
+				}
+				i += 1
+				val = args[i]
+			}
+			parsed_test, pt_err, pt_ok := parse_health_test_json(val, allocator)
+			if !pt_ok {
+				destroy_run_cli_options(&opts, allocator)
+				opts.err_msg = pt_err
+				opts.err_exit_code = 125
+				return opts, false
+			}
+			for prev in opts.healthcheck.exec_test do delete(prev, allocator)
+			delete(opts.healthcheck.exec_test)
+			opts.healthcheck.exec_test = parsed_test
+			opts.healthcheck.has_exec_test = true
+		case "--health-interval":
+			val := inline_val
+			if !has_eq {
+				if i + 1 >= len(args) {
+					destroy_run_cli_options(&opts, allocator)
+					opts.err_msg = "--health-interval requires a duration (e.g. 500ms, 30s, 1m)"
+					opts.err_exit_code = 125
+					return opts, false
+				}
+				i += 1
+				val = args[i]
+			}
+			ns, dok := parse_healthcheck_duration_ns(val)
+			if !dok {
+				destroy_run_cli_options(&opts, allocator)
+				opts.err_msg = "invalid --health-interval duration (expected non-negative Go/Docker duration such as 500ms, 30s, 1m30s, 0s)"
+				opts.err_exit_code = 125
+				return opts, false
+			}
+			opts.healthcheck.interval_ns = ns
+			opts.healthcheck.has_interval = true
+		case "--health-timeout":
+			val := inline_val
+			if !has_eq {
+				if i + 1 >= len(args) {
+					destroy_run_cli_options(&opts, allocator)
+					opts.err_msg = "--health-timeout requires a duration (e.g. 500ms, 30s, 1m)"
+					opts.err_exit_code = 125
+					return opts, false
+				}
+				i += 1
+				val = args[i]
+			}
+			ns, dok := parse_healthcheck_duration_ns(val)
+			if !dok {
+				destroy_run_cli_options(&opts, allocator)
+				opts.err_msg = "invalid --health-timeout duration (expected non-negative Go/Docker duration such as 500ms, 30s, 1m30s, 0s)"
+				opts.err_exit_code = 125
+				return opts, false
+			}
+			opts.healthcheck.timeout_ns = ns
+			opts.healthcheck.has_timeout = true
+		case "--health-start-period":
+			val := inline_val
+			if !has_eq {
+				if i + 1 >= len(args) {
+					destroy_run_cli_options(&opts, allocator)
+					opts.err_msg = "--health-start-period requires a duration (e.g. 0s, 5s, 1m)"
+					opts.err_exit_code = 125
+					return opts, false
+				}
+				i += 1
+				val = args[i]
+			}
+			ns, dok := parse_healthcheck_duration_ns(val)
+			if !dok {
+				destroy_run_cli_options(&opts, allocator)
+				opts.err_msg = "invalid --health-start-period duration (expected non-negative Go/Docker duration such as 0s, 5s, 1m30s)"
+				opts.err_exit_code = 125
+				return opts, false
+			}
+			opts.healthcheck.start_period_ns = ns
+			opts.healthcheck.has_start_period = true
+		case "--health-start-interval":
+			val := inline_val
+			if !has_eq {
+				if i + 1 >= len(args) {
+					destroy_run_cli_options(&opts, allocator)
+					opts.err_msg = "--health-start-interval requires a duration (e.g. 500ms, 5s, 0s)"
+					opts.err_exit_code = 125
+					return opts, false
+				}
+				i += 1
+				val = args[i]
+			}
+			ns, dok := parse_healthcheck_duration_ns(val)
+			if !dok {
+				destroy_run_cli_options(&opts, allocator)
+				opts.err_msg = "invalid --health-start-interval duration (expected non-negative Go/Docker duration such as 500ms, 5s, 0s)"
+				opts.err_exit_code = 125
+				return opts, false
+			}
+			opts.healthcheck.start_interval_ns = ns
+			opts.healthcheck.has_start_interval = true
+		case "--health-retries":
+			val := inline_val
+			if !has_eq {
+				if i + 1 >= len(args) {
+					destroy_run_cli_options(&opts, allocator)
+					opts.err_msg = "--health-retries requires a non-negative integer"
+					opts.err_exit_code = 125
+					return opts, false
+				}
+				i += 1
+				val = args[i]
+			}
+			rv, rok := strconv.parse_int(val)
+			if !rok || rv < 0 {
+				destroy_run_cli_options(&opts, allocator)
+				opts.err_msg = "invalid --health-retries value (expected non-negative integer)"
+				opts.err_exit_code = 125
+				return opts, false
+			}
+			opts.healthcheck.retries = rv
+			opts.healthcheck.has_retries = true
+		case "--no-healthcheck":
+			if has_eq {
+				destroy_run_cli_options(&opts, allocator)
+				opts.err_msg = arg
+				opts.err_exit_code = 125
+				return opts, false
+			}
+			opts.healthcheck.no_healthcheck = true
 		case "--ro", "--read-only":
 			if has_eq {
 				destroy_run_cli_options(&opts, allocator)
@@ -2345,6 +2522,10 @@ cmd_run_internal :: proc(args: []string, detached_ctx: Detached_Run_Ctx) -> int 
 	merged_labels := merge_container_labels(image_labels, opts.labels[:], context.allocator)
 	defer destroy_container_labels(merged_labels, context.allocator)
 
+	has_img_hc := has_oci_target && !oci_target.used_local_fast && oci_target.has_healthcheck
+	eff_healthcheck := resolve_effective_healthcheck(has_img_hc, oci_target.healthcheck, opts.healthcheck, context.allocator)
+	defer destroy_healthcheck_config(&eff_healthcheck, context.allocator)
+
 	replay_cfg := Container_Replay_Config{
 		rootfs_path      = effective_rootfs,
 		rootfs_owned     = rootfs_owned,
@@ -2373,6 +2554,7 @@ cmd_run_internal :: proc(args: []string, detached_ctx: Detached_Run_Ctx) -> int 
 		network_mac      = net_mac_str,
 		network_aliases  = opts.network_aliases[:],
 		labels           = merged_labels,
+		healthcheck      = eff_healthcheck,
 	}
 
 	final_exit_code := 1
@@ -2468,7 +2650,7 @@ cmd_run_internal :: proc(args: []string, detached_ctx: Detached_Run_Ctx) -> int 
 		on_ports_bound_data = &ports_ctx,
 	}
 
-	sup := run_supervised_boot(cfg, opts.restart_policy, containers_dir, container_handle.id, opts.port_forwards[:], &ports_ctx)
+	sup := run_supervised_boot(cfg, opts.restart_policy, containers_dir, container_handle.id, opts.port_forwards[:], &ports_ctx, eff_healthcheck)
 	res := sup.last_boot_result
 
 	if opts.verbose_boot {

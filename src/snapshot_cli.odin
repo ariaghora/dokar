@@ -933,6 +933,9 @@ run_from_snapshot_internal :: proc(
 		}
 	}
 
+	eff_healthcheck := resolve_effective_healthcheck(false, {}, opts.healthcheck, context.allocator)
+	defer destroy_healthcheck_config(&eff_healthcheck, context.allocator)
+
 	final_exit_code := 1
 	container_handle, reg_err, reg_msg := register_container_state(
 		containers_dir,
@@ -958,6 +961,7 @@ run_from_snapshot_internal :: proc(
 		Container_Replay_Config{
 			rootfs_path  = effective_rootfs,
 			rootfs_owned = rootfs_owned,
+			healthcheck  = eff_healthcheck,
 		},
 	)
 	defer delete(reg_msg)
@@ -1006,7 +1010,29 @@ run_from_snapshot_internal :: proc(
 		has_gid             = opts.has_gid,
 	}
 
+	hc_runner: Healthcheck_Runner
+	hc_active := healthcheck_is_active(eff_healthcheck)
+	if hc_active {
+		_ = healthcheck_runner_start(&hc_runner, Healthcheck_Runner_Config{
+			healthcheck    = eff_healthcheck,
+			containers_dir = containers_dir,
+			container_id   = container_handle.id,
+			exec_sock_path = exec_sock_path,
+			workdir        = eff_workdir,
+			user_spec      = eff_user_spec,
+			uid            = opts.uid,
+			has_uid        = opts.has_uid,
+			gid            = opts.gid,
+			has_gid        = opts.has_gid,
+			envs           = merged_envs[:],
+		})
+	}
+
 	res := vmm.restore_from_snapshot(rcfg)
+
+	if hc_active {
+		healthcheck_runner_stop(&hc_runner)
+	}
 
 	if opts.verbose_boot {
 		fmt.eprintf(

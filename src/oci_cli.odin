@@ -60,6 +60,8 @@ OCI_Run_Target :: struct {
 	rootfs_hit:      bool,
 	resolved_exec:   oci.Resolved_Exec,
 	image_labels:    []Container_Label,
+	healthcheck:     oci.Healthcheck_Config,
+	has_healthcheck: bool,
 	user_spec:       string,
 	has_uid:         bool,
 	uid:             u32,
@@ -84,6 +86,8 @@ destroy_oci_run_target :: proc(target: ^OCI_Run_Target, allocator := context.all
 	delete(target.rootfs_path, allocator)
 	oci.resolved_exec_destroy(&target.resolved_exec, allocator)
 	destroy_container_labels(target.image_labels, allocator)
+	for s in target.healthcheck.test do delete(s, allocator)
+	delete(target.healthcheck.test, allocator)
 	delete(target.user_spec, allocator)
 	delete(target.err_msg, allocator)
 	delete(target.err_hint, allocator)
@@ -1034,6 +1038,21 @@ resolve_oci_run_target :: proc(
 			}
 		}
 		target.image_labels = ilabels
+	}
+	if img.config.has_healthcheck && len(img.config.healthcheck.test) > 0 {
+		t := make([]string, len(img.config.healthcheck.test), allocator)
+		for s, i in img.config.healthcheck.test {
+			t[i] = strings.clone(s, allocator)
+		}
+		target.has_healthcheck = true
+		target.healthcheck = oci.Healthcheck_Config{
+			test           = t,
+			interval       = img.config.healthcheck.interval,
+			timeout        = img.config.healthcheck.timeout,
+			start_period   = img.config.healthcheck.start_period,
+			start_interval = img.config.healthcheck.start_interval,
+			retries        = img.config.healthcheck.retries,
+		}
 	}
 
 	// 6. Apply user/uid/gid: CLI -u always wins; otherwise propagate image Config.User (ignoring default root).
