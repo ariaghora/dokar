@@ -2311,7 +2311,7 @@ func TestComposeStacksGroupingCollapseMultiSelectAndStackActions(t *testing.T) {
 	}
 
 	doneCh := make(chan struct{}, 8)
-	a := New(dokar.EnvPaths{DokarHome: dataDir, Home: t.TempDir()})
+	a := New(dokar.EnvPaths{DokarHome: dataDir, DokarBinDir: binDir, Home: t.TempDir()})
 	defer a.Stop()
 	a.client.SetBinary(fakeBin)
 	a.dispatchFn = func(fn func()) {
@@ -2456,6 +2456,9 @@ func TestComposeStacksGroupingCollapseMultiSelectAndStackActions(t *testing.T) {
 		t.Fatalf("click Start stack shop: %v", err)
 	}
 	waitDone()
+	if a.errorBanner != "" {
+		t.Fatalf("unexpected error after Start stack shop: %q", a.errorBanner)
+	}
 	// Restore in-memory containers after fake CLI refresh so subsequent stack buttons render.
 	a.containers = []dokar.ContainerRecord{
 		{ID: "shop-web-id", Name: "shop-web-1", PID: os.Getpid(), Image: "nginx:alpine", Status: "running", Labels: map[string]string{dokar.LabelComposeProject: "shop", dokar.LabelComposeService: "web"}},
@@ -2467,6 +2470,9 @@ func TestComposeStacksGroupingCollapseMultiSelectAndStackActions(t *testing.T) {
 		t.Fatalf("click Stop stack shop: %v", err)
 	}
 	waitDone()
+	if a.errorBanner != "" {
+		t.Fatalf("unexpected error after Stop stack shop: %q", a.errorBanner)
+	}
 	a.containers = []dokar.ContainerRecord{
 		{ID: "analytics-etl-id", Name: "analytics-etl-1", Image: "alpine:3.21", Status: "exited", Labels: map[string]string{dokar.LabelComposeProject: "analytics", dokar.LabelComposeService: "etl"}},
 	}
