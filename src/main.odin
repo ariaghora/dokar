@@ -25,7 +25,7 @@ DEFAULT_CMDLINE     :: "console=ttyAMA0 earlycon=pl011,0x09000000 rdinit=/init p
 RUN_CMDLINE_QUIET   :: "console=ttyAMA1 rdinit=/init panic=-1 quiet loglevel=0"
 RUN_CMDLINE_VERBOSE :: "console=ttyAMA1 earlycon=pl011,0x09010000 rdinit=/init panic=-1"
 DEFAULT_MARKER      :: "DOKAR_INIT_OK"
-DEFAULT_MEM_MIB     :: u64(128)
+DEFAULT_MEM_MIB     :: u64(2048)
 DEFAULT_ROOTFS_MIB  :: u32(64)
 
 print_usage :: proc() {
@@ -88,7 +88,7 @@ Run options:
                       (optional; omit to run an OCI image such as 'alpine')
   --from-snapshot <n> Restore a microVM from a saved snapshot into an isolated CoW container
   --cpus <N>          Number of guest vCPUs, 1..16 (accepts fractional Docker values, default: 1)
-  --mem, --memory, -m <size> Guest RAM in MiB, or with m/g suffix (default: 128)
+  --mem, --memory, -m <size> Guest RAM in MiB, or with m/g suffix (default: 2048)
   -e, --env <K[=V]>   Set container env var (repeatable; -e KEY inherits from host if set)
   --env-file <path>   Read env vars from a Docker .env file (repeatable; -e overrides)
   -l, --label <K[=V]> Set container metadata label (repeatable; -l KEY inherits from host or "")
@@ -130,7 +130,7 @@ Boot options:
                       (default: $DOKAR_HOME/initramfs.cpio, $XDG_DATA_HOME/dokar/initramfs.cpio,
                        ~/.local/share/dokar/initramfs.cpio, or .cache/initramfs.cpio)
   --cpus <N>          Number of guest vCPUs, 1..16 (default: 1)
-  --mem, --memory <size> Guest RAM in MiB, >= 32 (default: 128)
+  --mem, --memory <size> Guest RAM in MiB, >= 32 (default: 2048)
   --cmdline <str>     Kernel command line
   --marker <str>      Serial marker string timed for /init (default: DOKAR_INIT_OK)
   --quiet-serial      Suppress guest serial console output

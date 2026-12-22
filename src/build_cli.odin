@@ -13,7 +13,7 @@ import "build"
 import "oci"
 import "vmm"
 
-DEFAULT_BUILD_MEM_MIB :: u64(2048)
+DEFAULT_BUILD_MEM_MIB :: u64(4096)
 DEFAULT_BUILD_CPUS    :: u32(1)
 
 // =============================================================================
@@ -165,7 +165,7 @@ Options:
   -q, --quiet               Suppress build output and print image digest on success
   --progress <mode>         Progress output format: auto, plain, or quiet (default: auto)
   --cpus <N>                Guest vCPUs for RUN steps, 1..16 (default: 1)
-  --mem, --memory, -m <sz>  Guest RAM for RUN steps in MiB or m/g suffix (default: 2048)
+  --mem, --memory, -m <sz>  Guest RAM for RUN steps in MiB or m/g suffix (default: 4096)
   --kernel <path>           Override ARM64 Linux kernel Image path
   --initrd <path>           Override initramfs.cpio path
   --verbose-boot            Print guest kernel boot logs to stderr during RUN steps
