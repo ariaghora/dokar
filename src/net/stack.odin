@@ -5,7 +5,7 @@ import "core:sys/posix"
 import "core:time"
 
 FRAME_BUF_SIZE    :: 2048
-RX_RING_CAP       :: 512
+RX_RING_CAP       :: 1024
 RX_RING_MASK      :: RX_RING_CAP - 1
 MAX_UDP_FLOWS     :: 128
 MAX_ICMP_FLOWS    :: 32
@@ -156,6 +156,9 @@ set_nonblocking :: proc(fd: posix.FD) {
 set_tcp_socket_opts :: proc(fd: posix.FD) {
 	one: c.int = 1
 	_ = posix.setsockopt(fd, c.int(posix.Protocol.TCP), posix.Sock_Option(posix.TCP_NODELAY), &one, size_of(one))
+	buf_sz: c.int = 1024 * 1024
+	_ = posix.setsockopt(fd, posix.SOL_SOCKET, .RCVBUF, &buf_sz, size_of(buf_sz))
+	_ = posix.setsockopt(fd, posix.SOL_SOCKET, .SNDBUF, &buf_sz, size_of(buf_sz))
 	when ODIN_OS == .Darwin {
 		SO_NOSIGPIPE :: posix.Sock_Option(0x1022)
 		_ = posix.setsockopt(fd, posix.SOL_SOCKET, SO_NOSIGPIPE, &one, size_of(one))

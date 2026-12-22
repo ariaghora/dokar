@@ -498,27 +498,45 @@ tcp_poll_event :: proc(s: ^Stack, slot: int, revents: posix.Poll_Event, now_ns: 
 
 	// 3. Read host -> guest RX bytes if readable and connection can send to guest
 	if (.IN in revents || .HUP in revents || .ERR in revents) && (state == .Established || state == .Close_Wait) {
-		buf: [TCP_MSS]u8
-		for _ in 0 ..< 64 {
-			if rx_ring_free(&s.rx_ring) < 2 {
+		mss := int(min(u32(s.tcp_flows.mss[slot]), u32(TCP_MSS)))
+		if mss <= 0 {
+			mss = int(TCP_MSS)
+		}
+		buf: [32 * TCP_MSS]u8
+		segs_emitted := 0
+		for segs_emitted < 128 {
+			free_slots := rx_ring_free(&s.rx_ring) - 1
+			if free_slots <= 0 {
 				break
 			}
 			in_flight := s.tcp_flows.snd_nxt[slot] - s.tcp_flows.snd_una[slot]
 			if in_flight >= s.tcp_flows.snd_wnd[slot] {
 				break
 			}
-			avail_wnd := s.tcp_flows.snd_wnd[slot] - in_flight
-			max_chunk := int(min(avail_wnd, u32(s.tcp_flows.mss[slot]), u32(TCP_MSS)))
-			if max_chunk <= 0 {
+			avail_wnd := int(s.tcp_flows.snd_wnd[slot] - in_flight)
+			max_segs := min(free_slots, 128 - segs_emitted)
+			max_read := min(avail_wnd, min(max_segs * mss, len(buf)))
+			if max_read <= 0 {
 				break
 			}
 
-			rn := posix.recv(fd, &buf[0], c.size_t(max_chunk), {})
+			rn := posix.recv(fd, &buf[0], c.size_t(max_read), {})
 			if rn > 0 {
 				s.tcp_flows.last_active_ns[slot] = now_ns
-				if tcp_emit_flow(s, slot, TCP_PSH | TCP_ACK, 0, buf[:rn]) {
-					s.tcp_flows.snd_nxt[slot] += u32(rn)
+				off := 0
+				for off < int(rn) {
+					seg_len := min(int(rn) - off, mss)
+					flags: u8 = (TCP_PSH | TCP_ACK) if (off + seg_len >= int(rn)) else TCP_ACK
+					if !tcp_emit_flow(s, slot, flags, 0, buf[off : off + seg_len]) {
+						break
+					}
+					s.tcp_flows.snd_nxt[slot] += u32(seg_len)
 					emitted += 1
+					segs_emitted += 1
+					off += seg_len
+				}
+				if int(rn) < max_read {
+					break
 				}
 				continue
 			}
