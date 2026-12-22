@@ -86,6 +86,19 @@ Port_Binding :: struct {
 	proto:          string, // "tcp" or "udp"
 }
 
+Health_Log_Entry :: struct {
+	start:     string,
+	end:       string,
+	exit_code: int,
+	output:    string,
+}
+
+Health_State :: struct {
+	status:         string, // "", "starting", "healthy", "unhealthy"
+	failing_streak: int,
+	log:            []Health_Log_Entry,
+}
+
 Container_Info :: struct {
 	id:                  string,
 	name:                string,
@@ -121,6 +134,7 @@ Container_Info :: struct {
 	network_mac:         string,
 	network_aliases:     []string,
 	labels:              []Label_KV,
+	health:              Health_State,
 }
 
 Peer_Info :: struct {
@@ -214,6 +228,17 @@ destroy_labels :: proc(labels: []Label_KV, allocator := context.allocator) {
 	delete(labels, allocator)
 }
 
+destroy_health_state :: proc(h: ^Health_State, allocator := context.allocator) {
+	delete(h.status, allocator)
+	for e in h.log {
+		delete(e.start, allocator)
+		delete(e.end, allocator)
+		delete(e.output, allocator)
+	}
+	delete(h.log, allocator)
+	h^ = {}
+}
+
 destroy_container_info :: proc(c: ^Container_Info, allocator := context.allocator) {
 	delete(c.id, allocator)
 	delete(c.name, allocator)
@@ -248,6 +273,7 @@ destroy_container_info :: proc(c: ^Container_Info, allocator := context.allocato
 	for na in c.network_aliases do delete(na, allocator)
 	delete(c.network_aliases, allocator)
 	destroy_labels(c.labels, allocator)
+	destroy_health_state(&c.health, allocator)
 	c^ = {}
 }
 
@@ -463,6 +489,34 @@ load_container_file :: proc(
 				}
 			}
 			c.mounts = mlist[:]
+		}
+	}
+
+	if hv, has_h := obj["health"]; has_h {
+		if hobj, is_hobj := hv.(json.Object); is_hobj {
+			hst := jstr(hobj, "status", allocator)
+			if len(hst) > 0 {
+				c.health.status = hst
+				c.health.failing_streak = int(max(ji64(hobj, "failing_streak"), 0))
+				if lv, has_l := hobj["log"]; has_l {
+					if larr, is_larr := lv.(json.Array); is_larr && len(larr) > 0 {
+						entries := make([dynamic]Health_Log_Entry, 0, len(larr), allocator)
+						for elem in larr {
+							if eobj, is_eobj := elem.(json.Object); is_eobj {
+								append(&entries, Health_Log_Entry{
+									start     = jstr(eobj, "start", allocator),
+									end       = jstr(eobj, "end", allocator),
+									exit_code = int(ji64(eobj, "exit_code")),
+									output    = jstr(eobj, "output", allocator),
+								})
+							}
+						}
+						c.health.log = entries[:]
+					}
+				}
+			} else {
+				delete(hst, allocator)
+			}
 		}
 	}
 

@@ -599,3 +599,227 @@ test_events_diff_and_concurrent_bridge_streaming :: proc(t: ^testing.T) {
 	testing.expect(t, strings.contains(out2_s, "\r\n\r\nOK"), "concurrent conn 2 received /_ping OK")
 	testing.expect(t, strings.contains(out2_s, "HTTP/1.1 200 OK"), "concurrent conn 2 received /containers/json")
 }
+
+@(test)
+test_container_health_state_filter_status_and_events :: proc(t: ^testing.T) {
+	root := fmt.aprintf("/tmp/dokar_health_api_%d_%d", os.get_pid(), time.tick_now()._nsec)
+	defer {
+		_ = os.remove_all(root)
+		delete(root)
+	}
+	cdir := fmt.aprintf("%s/run/containers", root)
+	defer delete(cdir)
+	_ = os.make_directory_all(cdir)
+
+	write_rec :: proc(dir, fname, content: string) {
+		p := fmt.aprintf("%s/%s", dir, fname)
+		defer delete(p)
+		_ = os.write_entire_file(p, transmute([]u8)content)
+	}
+
+	write_rec(cdir, "111111111111.json", `{
+  "id": "111111111111",
+  "name": "svc-starting",
+  "pid": 1001,
+  "image": "alpine:3.21",
+  "status": "running",
+  "created_unix": 1700000400,
+  "health": {
+    "status": "starting",
+    "failing_streak": 0,
+    "log": []
+  }
+}`)
+
+	write_rec(cdir, "222222222222.json", `{
+  "id": "222222222222",
+  "name": "svc-healthy",
+  "pid": 1002,
+  "image": "alpine:3.21",
+  "status": "running",
+  "created_unix": 1700000300,
+  "labels": {"traefik.enable": "true"},
+  "health": {
+    "status": "healthy",
+    "failing_streak": 0,
+    "log": [
+      {"start": "2026-01-01T00:00:00Z", "end": "2026-01-01T00:00:01Z", "exit_code": 0, "output": "ok\n"}
+    ]
+  }
+}`)
+
+	write_rec(cdir, "333333333333.json", `{
+  "id": "333333333333",
+  "name": "svc-unhealthy",
+  "pid": 1003,
+  "image": "alpine:3.21",
+  "status": "running",
+  "created_unix": 1700000200,
+  "health": {
+    "status": "unhealthy",
+    "failing_streak": 3,
+    "log": [
+      {"start": "2026-01-01T00:00:05Z", "end": "2026-01-01T00:00:06Z", "exit_code": 1, "output": "probe failed\n"}
+    ]
+  }
+}`)
+
+	write_rec(cdir, "444444444444.json", `{
+  "id": "444444444444",
+  "name": "svc-none",
+  "pid": 1004,
+  "image": "alpine:3.21",
+  "status": "running",
+  "created_unix": 1700000100
+}`)
+
+	cfg := Config{
+		dokar_home     = root,
+		read_only      = true,
+		server_version = "0.2.0",
+		alive_fn       = always_alive,
+	}
+
+	// 1. GET /containers/json appends health suffixes to Status
+	{
+		sl, _, body, raw := exec_raw_req(t, cfg, "GET /v1.44/containers/json HTTP/1.1\r\nHost: localhost\r\n\r\n")
+		defer delete(raw)
+		testing.expect_value(t, sl, "HTTP/1.1 200 OK")
+		v, jerr := json.parse(transmute([]u8)body)
+		testing.expect_value(t, jerr, json.Error.None)
+		defer json.destroy_value(v)
+		arr := v.(json.Array)
+		testing.expect_value(t, len(arr), 4)
+		for elem in arr {
+			obj := elem.(json.Object)
+			id := obj["Id"].(json.String)
+			st := obj["Status"].(json.String)
+			switch id {
+			case "111111111111":
+				testing.expect(t, strings.has_suffix(st, "(health: starting)"), "starting suffix")
+			case "222222222222":
+				testing.expect(t, strings.has_suffix(st, "(healthy)"), "healthy suffix")
+			case "333333333333":
+				testing.expect(t, strings.has_suffix(st, "(unhealthy)"), "unhealthy suffix")
+			case "444444444444":
+				testing.expect(t, !strings.contains(st, "("), "no health suffix for none")
+			}
+		}
+	}
+
+	// 2. GET /containers/json?filters={"health":[...]} for starting, healthy, unhealthy, none
+	health_cases := [4][2]string{
+		{"starting", "111111111111"},
+		{"healthy", "222222222222"},
+		{"unhealthy", "333333333333"},
+		{"none", "444444444444"},
+	}
+	for hc in health_cases {
+		req_s := fmt.aprintf("GET /v1.44/containers/json?filters=%%7B%%22health%%22%%3A%%5B%%22%s%%22%%5D%%7D HTTP/1.1\r\nHost: localhost\r\n\r\n", hc[0])
+		defer delete(req_s)
+		sl, _, body, raw := exec_raw_req(t, cfg, req_s)
+		defer delete(raw)
+		testing.expect_value(t, sl, "HTTP/1.1 200 OK")
+		v, jerr := json.parse(transmute([]u8)body)
+		testing.expect_value(t, jerr, json.Error.None)
+		defer json.destroy_value(v)
+		arr := v.(json.Array)
+		testing.expect_value(t, len(arr), 1)
+		if len(arr) == 1 {
+			testing.expect_value(t, arr[0].(json.Object)["Id"].(json.String), hc[1])
+		}
+	}
+
+	// 3. GET /containers/{id}/json includes State.Health with Status, FailingStreak, Log
+	{
+		sl, _, body, raw := exec_raw_req(t, cfg, "GET /v1.44/containers/svc-healthy/json HTTP/1.1\r\nHost: localhost\r\n\r\n")
+		defer delete(raw)
+		testing.expect_value(t, sl, "HTTP/1.1 200 OK")
+		v, jerr := json.parse(transmute([]u8)body, parse_integers = true)
+		testing.expect_value(t, jerr, json.Error.None)
+		defer json.destroy_value(v)
+		st_obj := v.(json.Object)["State"].(json.Object)
+		h_val, has_h := st_obj["Health"]
+		testing.expect(t, has_h, "State.Health present")
+		h_obj := h_val.(json.Object)
+		testing.expect_value(t, h_obj["Status"].(json.String), "healthy")
+		testing.expect_value(t, h_obj["FailingStreak"].(json.Integer), 0)
+		logs := h_obj["Log"].(json.Array)
+		testing.expect_value(t, len(logs), 1)
+		if len(logs) == 1 {
+			e0 := logs[0].(json.Object)
+			testing.expect_value(t, e0["Start"].(json.String), "2026-01-01T00:00:00Z")
+			testing.expect_value(t, e0["End"].(json.String), "2026-01-01T00:00:01Z")
+			testing.expect_value(t, e0["ExitCode"].(json.Integer), 0)
+			testing.expect_value(t, e0["Output"].(json.String), "ok\n")
+		}
+	}
+	{
+		sl, _, body, raw := exec_raw_req(t, cfg, "GET /v1.44/containers/svc-unhealthy/json HTTP/1.1\r\nHost: localhost\r\n\r\n")
+		defer delete(raw)
+		testing.expect_value(t, sl, "HTTP/1.1 200 OK")
+		v, jerr := json.parse(transmute([]u8)body, parse_integers = true)
+		testing.expect_value(t, jerr, json.Error.None)
+		defer json.destroy_value(v)
+		h_obj := v.(json.Object)["State"].(json.Object)["Health"].(json.Object)
+		testing.expect_value(t, h_obj["Status"].(json.String), "unhealthy")
+		testing.expect_value(t, h_obj["FailingStreak"].(json.Integer), 3)
+		e0 := h_obj["Log"].(json.Array)[0].(json.Object)
+		testing.expect_value(t, e0["ExitCode"].(json.Integer), 1)
+		testing.expect_value(t, e0["Output"].(json.String), "probe failed\n")
+	}
+	{
+		sl, _, body, raw := exec_raw_req(t, cfg, "GET /v1.44/containers/svc-none/json HTTP/1.1\r\nHost: localhost\r\n\r\n")
+		defer delete(raw)
+		testing.expect_value(t, sl, "HTTP/1.1 200 OK")
+		v, jerr := json.parse(transmute([]u8)body)
+		testing.expect_value(t, jerr, json.Error.None)
+		defer json.destroy_value(v)
+		_, has_h := v.(json.Object)["State"].(json.Object)["Health"]
+		testing.expect(t, !has_h, "State.Health omitted when inactive")
+	}
+
+	// 4. diff_container_snaps emits health_status: healthy / health_status: unhealthy on transitions
+	prev := []Container_Snap{
+		{id = "h1", name = "api", image = "alpine", status = "running", health_status = "starting", labels = []Label_KV{{key = "svc", value = "api"}}},
+		{id = "h2", name = "db", image = "postgres", status = "running", health_status = "healthy"},
+		{id = "h3", name = "noop", image = "alpine", status = "running", health_status = "healthy"},
+	}
+	curr := []Container_Snap{
+		{id = "h1", name = "api", image = "alpine", status = "running", health_status = "healthy", labels = []Label_KV{{key = "svc", value = "api"}}},
+		{id = "h2", name = "db", image = "postgres", status = "running", health_status = "unhealthy"},
+		{id = "h3", name = "noop", image = "alpine", status = "running", health_status = "healthy"},
+	}
+	evs := diff_container_snaps(prev, curr, 1700000800, 1700000800_000_000_000)
+	defer destroy_docker_events(evs)
+	testing.expect_value(t, len(evs), 2)
+	if len(evs) == 2 {
+		testing.expect_value(t, evs[0].id, "h1")
+		testing.expect_value(t, evs[0].action, "health_status: healthy")
+		testing.expect_value(t, evs[1].id, "h2")
+		testing.expect_value(t, evs[1].action, "health_status: unhealthy")
+
+		ev_js := marshal_event_json(evs[0])
+		defer delete(ev_js)
+		v, jerr := json.parse(transmute([]u8)ev_js)
+		testing.expect_value(t, jerr, json.Error.None)
+		defer json.destroy_value(v)
+		eobj := v.(json.Object)
+		testing.expect_value(t, eobj["Action"].(json.String), "health_status: healthy")
+		testing.expect_value(t, eobj["status"].(json.String), "health_status: healthy")
+		testing.expect_value(t, eobj["Actor"].(json.Object)["Attributes"].(json.Object)["svc"].(json.String), "api")
+
+		// Verify event filter matching both "health_status" and exact "health_status: healthy"
+		fs_prefix, ok1 := parse_filters_json(`{"event":["health_status"]}`)
+		defer destroy_filter_set(&fs_prefix)
+		testing.expect(t, ok1, "parse prefix health_status filter")
+		testing.expect(t, event_matches_filters(evs[0], fs_prefix), "matches health_status prefix")
+		testing.expect(t, event_matches_filters(evs[1], fs_prefix), "matches health_status prefix for unhealthy")
+
+		fs_exact, ok2 := parse_filters_json(`{"event":["health_status: healthy"]}`)
+		defer destroy_filter_set(&fs_exact)
+		testing.expect(t, ok2, "parse exact health_status filter")
+		testing.expect(t, event_matches_filters(evs[0], fs_exact), "matches exact healthy")
+		testing.expect(t, !event_matches_filters(evs[1], fs_exact), "does not match unhealthy")
+	}
+}

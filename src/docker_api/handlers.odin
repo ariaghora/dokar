@@ -31,6 +31,7 @@ Container_Snap :: struct {
 	name:          string,
 	image:         string,
 	status:        string,
+	health_status: string,
 	exit_code:     int,
 	created_unix:  i64,
 	finished_unix: i64,
@@ -70,6 +71,7 @@ destroy_container_snaps :: proc(snaps: []Container_Snap, allocator := context.al
 		delete(s.name, allocator)
 		delete(s.image, allocator)
 		delete(s.status, allocator)
+		delete(s.health_status, allocator)
 		destroy_labels(s.labels, allocator)
 	}
 	delete(snaps, allocator)
@@ -277,6 +279,14 @@ format_status_human :: proc(c: Container_Info, now_unix: i64, allocator: mem.All
 	}
 	sp := span_str(now_unix - c.created_unix, allocator)
 	defer delete(sp, allocator)
+	switch c.health.status {
+	case "starting":
+		return fmt.aprintf("Up %s (health: starting)", sp, allocator = allocator)
+	case "healthy":
+		return fmt.aprintf("Up %s (healthy)", sp, allocator = allocator)
+	case "unhealthy":
+		return fmt.aprintf("Up %s (unhealthy)", sp, allocator = allocator)
+	}
 	return fmt.aprintf("Up %s", sp, allocator = allocator)
 }
 
@@ -427,6 +437,21 @@ container_matches_filters :: proc(c: Container_Info, fs: Filter_Set) -> bool {
 				return false
 			}
 		}
+	}
+	if vals, has := filter_values(fs, "health"); has && len(vals) > 0 {
+		matched := false
+		for v in vals {
+			if v == "none" {
+				if len(c.health.status) == 0 {
+					matched = true
+					break
+				}
+			} else if c.health.status == v {
+				matched = true
+				break
+			}
+		}
+		if !matched do return false
 	}
 	return true
 }
@@ -715,6 +740,22 @@ handle_container_inspect :: proc(cfg: Config, req: HTTP_Request, target_id: stri
 	write_json_str(&sb, started_iso)
 	strings.write_string(&sb, `,"FinishedAt":`)
 	write_json_str(&sb, finished_iso)
+	if len(c.health.status) > 0 {
+		strings.write_string(&sb, `,"Health":{"Status":`)
+		write_json_str(&sb, c.health.status)
+		fmt.sbprintf(&sb, `,"FailingStreak":%d,"Log":[`, c.health.failing_streak)
+		for entry, li in c.health.log {
+			if li > 0 do strings.write_byte(&sb, ',')
+			strings.write_string(&sb, `{"Start":`)
+			write_json_str(&sb, entry.start)
+			strings.write_string(&sb, `,"End":`)
+			write_json_str(&sb, entry.end)
+			fmt.sbprintf(&sb, `,"ExitCode":%d,"Output":`, entry.exit_code)
+			write_json_str(&sb, entry.output)
+			strings.write_byte(&sb, '}')
+		}
+		strings.write_string(&sb, `]}`)
+	}
 	strings.write_string(&sb, `},"Image":`)
 	write_json_str(&sb, c.image)
 	strings.write_string(&sb, `,"Name":`)
@@ -1058,6 +1099,7 @@ capture_container_snaps :: proc(cfg: Config, allocator := context.allocator) -> 
 			name          = strings.clone(c.name, allocator),
 			image         = strings.clone(c.image, allocator),
 			status        = strings.clone(c.status, allocator),
+			health_status = strings.clone(c.health.status, allocator),
 			exit_code     = c.exit_code,
 			created_unix  = c.created_unix,
 			finished_unix = c.finished_unix,
@@ -1096,6 +1138,17 @@ diff_container_snaps :: proc(
 					time_sec  = now_sec,
 					time_nano = now_nano,
 				})
+				if c.health_status == "healthy" || c.health_status == "unhealthy" {
+					append(&out, Docker_Event{
+						action    = fmt.aprintf("health_status: %s", c.health_status, allocator = allocator),
+						id        = strings.clone(c.id, allocator),
+						name      = strings.clone(c.name, allocator),
+						image     = strings.clone(c.image, allocator),
+						labels    = clone_labels(c.labels, allocator),
+						time_sec  = now_sec,
+						time_nano = now_nano,
+					})
+				}
 			}
 		} else {
 			p := prev[pi]
@@ -1109,6 +1162,30 @@ diff_container_snaps :: proc(
 					time_sec  = now_sec,
 					time_nano = now_nano,
 				})
+				if c.health_status == "healthy" || c.health_status == "unhealthy" {
+					append(&out, Docker_Event{
+						action    = fmt.aprintf("health_status: %s", c.health_status, allocator = allocator),
+						id        = strings.clone(c.id, allocator),
+						name      = strings.clone(c.name, allocator),
+						image     = strings.clone(c.image, allocator),
+						labels    = clone_labels(c.labels, allocator),
+						time_sec  = now_sec,
+						time_nano = now_nano,
+					})
+				}
+			} else if p.status == "running" && c.status == "running" {
+				if p.health_status != c.health_status &&
+				   (c.health_status == "healthy" || c.health_status == "unhealthy") {
+					append(&out, Docker_Event{
+						action    = fmt.aprintf("health_status: %s", c.health_status, allocator = allocator),
+						id        = strings.clone(c.id, allocator),
+						name      = strings.clone(c.name, allocator),
+						image     = strings.clone(c.image, allocator),
+						labels    = clone_labels(c.labels, allocator),
+						time_sec  = now_sec,
+						time_nano = now_nano,
+					})
+				}
 			} else if p.status == "running" && c.status == "exited" {
 				append(&out, Docker_Event{
 					action        = strings.clone("die", allocator),
@@ -1179,7 +1256,7 @@ event_matches_filters :: proc(ev: Docker_Event, fs: Filter_Set) -> bool {
 	if vals, has := filter_values(fs, "event"); has && len(vals) > 0 {
 		matched := false
 		for v in vals {
-			if ev.action == v {
+			if ev.action == v || (v == "health_status" && strings.has_prefix(ev.action, "health_status:")) {
 				matched = true
 				break
 			}
