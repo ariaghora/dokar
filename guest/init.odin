@@ -665,7 +665,73 @@ run_container :: proc "contextless" () -> ! {
 		_ = sys_mount("sysfs", p, "sysfs", 0, nil)
 	}
 
+	// Phase 1: Initialize empty named volumes from the unshadowed container image rootfs BEFORE
+	// any bind mounts are applied. Without this two-phase order, a parent bind mount (e.g.
+	// ./frontend:/app) shadows the image's /app/node_modules before the child named volume
+	// (frontend-node-modules:/app/node_modules) copies up, wrongly copying host files instead
+	// of image contents.
+	staged_vol: [MAX_BIND_MOUNTS]bool
 	for i := 0; i < g_cfg.mount_count; i += 1 {
+		m := &g_cfg.mounts[i]
+		if m.is_file || !m.is_volume || m.read_only {
+			continue
+		}
+		img_src: [1024]u8
+		rb := cstr_bytes(new_root)
+		gb := cstr_bytes(m.guest_path)
+		if len(rb) + len(gb) + 1 > len(img_src) {
+			continue
+		}
+		copy_bytes(img_src[:], rb)
+		copy_bytes(img_src[len(rb):], gb)
+		img_src[len(rb) + len(gb)] = 0
+		orig_st: Stat
+		if sys_stat(cstring(&img_src[0]), &orig_st) != 0 || !is_dir_mode(orig_st.st_mode) {
+			continue
+		}
+		_ = sys_mkdir("/dokar-vol", 0o755)
+		stage_dir: [64]u8
+		sp := append_str(stage_dir[:], 0, "/dokar-vol/")
+		sp = append_u64(stage_dir[:], sp, u64(i))
+		stage_dir[sp] = 0
+		_ = sys_mkdir(cstring(&stage_dir[0]), 0o755)
+		if r := mount_virtiofs_retry(m.tag, cstring(&stage_dir[0]), false); r != 0 {
+			log_fd := (app_fd >= 0) ? app_fd : ctrl_fd
+			if log_fd >= 0 {
+				emsg: [256]u8
+				ep := append_str(emsg[:], 0, "failed to mount virtiofs ")
+				ep = append_cstr(emsg[:], ep, m.tag)
+				ep = append_str(emsg[:], ep, " at ")
+				ep = append_cstr(emsg[:], ep, m.guest_path)
+				log_err_bytes_errno_fd(log_fd, emsg[:ep], -r)
+				tcdrain(log_fd)
+			}
+			report_exit_and_poweroff(ctrl_fd, 125)
+		}
+		if dir_is_empty(cstring(&stage_dir[0])) {
+			copy_dir_contents_to_volume(cstring(&img_src[0]), cstring(&stage_dir[0]), 0)
+			_ = sys_chown(cstring(&stage_dir[0]), orig_st.st_uid, orig_st.st_gid)
+			_ = sys_chmod(cstring(&stage_dir[0]), orig_st.st_mode & 0o7777)
+		}
+		staged_vol[i] = true
+	}
+
+	// Phase 2: Mount all bind/volume mounts sorted by guest_path length ascending (stable
+	// insertion sort) so parent mounts (e.g. /app) always mount before nested child mounts
+	// (e.g. /app/node_modules), matching Docker Engine mount ordering.
+	mount_order: [MAX_BIND_MOUNTS]int
+	for k := 0; k < g_cfg.mount_count; k += 1 {
+		key_len := cstr_len(g_cfg.mounts[k].guest_path)
+		j := k
+		for j > 0 && cstr_len(g_cfg.mounts[mount_order[j - 1]].guest_path) > key_len {
+			mount_order[j] = mount_order[j - 1]
+			j -= 1
+		}
+		mount_order[j] = k
+	}
+
+	for ord := 0; ord < g_cfg.mount_count; ord += 1 {
+		i := mount_order[ord]
 		m := &g_cfg.mounts[i]
 		target: [1024]u8
 		if m.is_file {
@@ -720,20 +786,6 @@ run_container :: proc "contextless" () -> ! {
 				_ = sys_mount(nil, cstring(&target[0]), nil, MS_BIND | MS_REMOUNT | MS_RDONLY, nil)
 			}
 		} else {
-			orig_st: Stat
-			has_orig_dir := false
-			if m.is_volume && !m.read_only {
-				rb := cstr_bytes(new_root)
-				gb := cstr_bytes(m.guest_path)
-				if len(rb) + len(gb) + 1 <= len(target) {
-					copy_bytes(target[:], rb)
-					copy_bytes(target[len(rb):], gb)
-					target[len(rb) + len(gb)] = 0
-					if sys_stat(cstring(&target[0]), &orig_st) == 0 && is_dir_mode(orig_st.st_mode) {
-						has_orig_dir = true
-					}
-				}
-			}
 			if r := ensure_mount_dir(new_root, m.guest_path, target[:]); r != 0 {
 				log_fd := (app_fd >= 0) ? app_fd : ctrl_fd
 				if log_fd >= 0 {
@@ -745,32 +797,11 @@ run_container :: proc "contextless" () -> ! {
 				}
 				report_exit_and_poweroff(ctrl_fd, 125)
 			}
-			if has_orig_dir {
-				// Docker volume initialization: stage mount, copy-up image dir contents + ownership/mode if volume is empty.
-				_ = sys_mkdir("/dokar-vol", 0o755)
+			if staged_vol[i] {
 				stage_dir: [64]u8
 				sp := append_str(stage_dir[:], 0, "/dokar-vol/")
 				sp = append_u64(stage_dir[:], sp, u64(i))
 				stage_dir[sp] = 0
-				_ = sys_mkdir(cstring(&stage_dir[0]), 0o755)
-				if r := mount_virtiofs_retry(m.tag, cstring(&stage_dir[0]), false); r != 0 {
-					log_fd := (app_fd >= 0) ? app_fd : ctrl_fd
-					if log_fd >= 0 {
-						emsg: [256]u8
-						ep := append_str(emsg[:], 0, "failed to mount virtiofs ")
-						ep = append_cstr(emsg[:], ep, m.tag)
-						ep = append_str(emsg[:], ep, " at ")
-						ep = append_cstr(emsg[:], ep, m.guest_path)
-						log_err_bytes_errno_fd(log_fd, emsg[:ep], -r)
-						tcdrain(log_fd)
-					}
-					report_exit_and_poweroff(ctrl_fd, 125)
-				}
-				if dir_is_empty(cstring(&stage_dir[0])) {
-					copy_dir_contents_to_volume(cstring(&target[0]), cstring(&stage_dir[0]), 0)
-					_ = sys_chown(cstring(&stage_dir[0]), orig_st.st_uid, orig_st.st_gid)
-					_ = sys_chmod(cstring(&stage_dir[0]), orig_st.st_mode & 0o7777)
-				}
 				if sys_mount(cstring(&stage_dir[0]), cstring(&target[0]), nil, MS_MOVE, nil) != 0 {
 					_ = sys_umount2(cstring(&stage_dir[0]), 0)
 					if r := mount_virtiofs_retry(m.tag, cstring(&target[0]), m.read_only); r != 0 {
