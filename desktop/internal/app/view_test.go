@@ -2286,3 +2286,312 @@ func TestSparklineScalingAndPathHelpers(t *testing.T) {
 		buildSparklinePaths(pts, 38, lp, ap)
 	}
 }
+
+func TestComposeStacksGroupingCollapseMultiSelectAndStackActions(t *testing.T) {
+	dataDir := t.TempDir()
+	binDir := filepath.Join(dataDir, "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	argsLog := filepath.Join(dataDir, "cli.log")
+	fakeBin := filepath.Join(binDir, "dokar")
+	script := "#!/bin/sh\necho \"$*\" >> " + dokar.ShellQuote(argsLog) + "\n"
+	if err := os.WriteFile(fakeBin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Write real Compose project state for "shop" so stack actions invoke `dokar compose -p shop ...`.
+	// Leave "analytics" without project.json to verify graceful per-container fallback.
+	shopState := dokar.ComposeProjectStatePath(dataDir, "shop")
+	if err := os.MkdirAll(filepath.Dir(shopState), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(shopState, []byte(`{"name":"shop"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	doneCh := make(chan struct{}, 8)
+	a := New(dokar.EnvPaths{DokarHome: dataDir, Home: t.TempDir()})
+	defer a.Stop()
+	a.client.SetBinary(fakeBin)
+	a.dispatchFn = func(fn func()) {
+		fn()
+		select {
+		case doneCh <- struct{}{}:
+		default:
+		}
+	}
+
+	a.containers = []dokar.ContainerRecord{
+		{
+			ID:     "shop-web-id",
+			Name:   "shop-web-1",
+			PID:    os.Getpid(),
+			Image:  "nginx:alpine",
+			Status: "running",
+			Labels: map[string]string{
+				dokar.LabelComposeProject: "shop",
+				dokar.LabelComposeService: "web",
+			},
+			Health: &dokar.HealthState{Status: "healthy"},
+		},
+		{
+			ID:       "shop-worker-id",
+			Name:     "shop-worker-1",
+			Image:    "python:3.12-alpine",
+			Status:   "exited",
+			ExitCode: 1,
+			Labels: map[string]string{
+				dokar.LabelComposeProject: "shop",
+				dokar.LabelComposeService: "worker",
+			},
+			Health: &dokar.HealthState{Status: "unhealthy", FailingStreak: 2},
+		},
+		{
+			ID:     "analytics-etl-id",
+			Name:   "analytics-etl-1",
+			Image:  "alpine:3.21",
+			Status: "exited",
+			Labels: map[string]string{
+				dokar.LabelComposeProject: "analytics",
+				dokar.LabelComposeService: "etl",
+			},
+		},
+		{
+			ID:     "solo-redis-id",
+			Name:   "solo-redis",
+			PID:    os.Getpid(),
+			Image:  "redis:7-alpine",
+			Status: "running",
+			Health: &dokar.HealthState{Status: "starting"},
+		},
+		{
+			ID:     "solo-job-id",
+			Name:   "solo-job",
+			Image:  "busybox:1.37",
+			Status: "exited",
+		},
+	}
+	a.selectContainer("shop-web-id")
+
+	tt := ui.NewTester(a.ViewMain, 1280, 800)
+	tt.Frame()
+	tt.Advance(20 * time.Millisecond)
+
+	// 1. Both Compose stacks, counts, standalone sections, and row health badges are rendered.
+	for _, want := range []string{"shop", "1/2", "analytics", "0/1", "Running", "Stopped", "shop-web-1", "shop-worker-1", "analytics-etl-1", "solo-redis", "solo-job", "healthy", "unhealthy", "starting"} {
+		if !tt.HasText(want) {
+			t.Fatalf("expected %q in Compose-grouped container list; got texts: %v", want, tt.Texts())
+		}
+	}
+
+	// 2. Collapse "shop" stack via header toggle button: child rows hide and visibleContainers() updates.
+	if err := tt.Click("Toggle stack shop"); err != nil {
+		t.Fatalf("click Toggle stack shop: %v", err)
+	}
+	tt.Frame()
+	if !a.isStackCollapsed("shop") {
+		t.Fatalf("expected shop stack to be collapsed")
+	}
+	if tt.HasText("shop-worker-1") {
+		t.Fatalf("expected collapsed shop child row shop-worker-1 to be hidden")
+	}
+	// Visible list omits collapsed shop's 2 children -> 3 visible (analytics-etl-1, solo-redis, solo-job).
+	if vis := a.visibleContainers(); len(vis) != 3 {
+		t.Fatalf("expected 3 visible containers when shop is collapsed, got %d", len(vis))
+	}
+
+	// Active filter temporarily expands collapsed stack matches without mutating collapse state.
+	a.filterOpen = true
+	a.filterQuery = "worker"
+	tt.Frame()
+	if !tt.HasText("shop-worker-1") || !a.isStackCollapsed("shop") {
+		t.Fatalf("expected search filter to reveal collapsed match while keeping collapsedStacks intact")
+	}
+	a.filterQuery = ""
+	a.filterOpen = false
+	tt.Frame()
+
+	// 3. Expand "shop" again and verify multi-select + gliding hover across stack & standalone rows.
+	if err := tt.Click("Toggle stack shop"); err != nil {
+		t.Fatalf("re-expand shop stack: %v", err)
+	}
+	tt.Frame()
+	if a.isStackCollapsed("shop") || !tt.HasText("shop-worker-1") {
+		t.Fatalf("expected shop stack to expand cleanly")
+	}
+
+	soloRect, ok := tt.Find("solo-redis")
+	if !ok {
+		t.Fatalf("missing solo-redis row")
+	}
+	tt.Move(soloRect.X+soloRect.W/2, soloRect.Y+soloRect.H/2)
+	tt.Advance(40 * time.Millisecond)
+	if !a.containersGlide.hover.shown {
+		t.Fatalf("expected gliding hover backdrop to track rows in Compose-grouped list")
+	}
+
+	if err := tt.ClickWith(ui.Cmd, "solo-redis"); err != nil {
+		t.Fatalf("cmd-click solo-redis: %v", err)
+	}
+	tt.Frame()
+	if !a.isContainerMultiSelect() || a.selectedContainerCount() != 2 {
+		t.Fatalf("expected 2-item multi-select across stack + standalone rows, got %d", a.selectedContainerCount())
+	}
+	a.exitContainerMultiSelect()
+	tt.Frame()
+
+	// 4. Stack quick actions invoke real `dokar compose -p <project> ...` when project.json exists,
+	// and fall back to per-container bulk actions when no project.json exists.
+	waitDone := func() {
+		t.Helper()
+		select {
+		case <-doneCh:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("timed out waiting for async stack action")
+		}
+	}
+
+	if err := tt.Click("Start stack shop"); err != nil {
+		t.Fatalf("click Start stack shop: %v", err)
+	}
+	waitDone()
+	// Restore in-memory containers after fake CLI refresh so subsequent stack buttons render.
+	a.containers = []dokar.ContainerRecord{
+		{ID: "shop-web-id", Name: "shop-web-1", PID: os.Getpid(), Image: "nginx:alpine", Status: "running", Labels: map[string]string{dokar.LabelComposeProject: "shop", dokar.LabelComposeService: "web"}},
+		{ID: "analytics-etl-id", Name: "analytics-etl-1", Image: "alpine:3.21", Status: "exited", Labels: map[string]string{dokar.LabelComposeProject: "analytics", dokar.LabelComposeService: "etl"}},
+	}
+	tt.Frame()
+
+	if err := tt.Click("Stop stack shop"); err != nil {
+		t.Fatalf("click Stop stack shop: %v", err)
+	}
+	waitDone()
+	a.containers = []dokar.ContainerRecord{
+		{ID: "analytics-etl-id", Name: "analytics-etl-1", Image: "alpine:3.21", Status: "exited", Labels: map[string]string{dokar.LabelComposeProject: "analytics", dokar.LabelComposeService: "etl"}},
+	}
+	tt.Frame()
+
+	if err := tt.Click("Start stack analytics"); err != nil {
+		t.Fatalf("click Start stack analytics: %v", err)
+	}
+	// Bulk worker dispatches progress + completion; drain until busy clears.
+	deadline := time.Now().Add(3 * time.Second)
+	for a.isBusy() && time.Now().Before(deadline) {
+		waitDone()
+	}
+	if a.isBusy() {
+		t.Fatalf("expected fallback bulk stack start to complete")
+	}
+
+	rawLog, err := os.ReadFile(argsLog)
+	if err != nil {
+		t.Fatalf("read fake CLI args log: %v", err)
+	}
+	logText := string(rawLog)
+	for _, wantCmd := range []string{"compose -p shop start", "compose -p shop stop", "start analytics-etl-id"} {
+		if !strings.Contains(logText, wantCmd) {
+			t.Fatalf("expected CLI invocation %q in log:\n%s", wantCmd, logText)
+		}
+	}
+}
+
+func TestContainerInspectorHealthcheckRestartPolicyAndLabels(t *testing.T) {
+	a := New(dokar.EnvPaths{DokarHome: t.TempDir(), Home: t.TempDir()})
+	defer a.Stop()
+
+	probeTS := time.Now().Add(-15 * time.Second).UTC().Format(time.RFC3339)
+	a.containers = []dokar.ContainerRecord{
+		{
+			ID:                "hc-1",
+			Name:              "shop-api-1",
+			PID:               os.Getpid(),
+			Image:             "nginx:alpine",
+			Command:           "nginx -g 'daemon off;'",
+			CreatedUnix:       time.Now().Add(-10 * time.Minute).Unix(),
+			MemMiB:            512,
+			VCPUs:             2,
+			Status:            "running",
+			RestartPolicy:     "on-failure",
+			RestartMaxRetries: 5,
+			RestartCount:      2,
+			Labels: map[string]string{
+				dokar.LabelComposeProject: "shop",
+				dokar.LabelComposeService: "api",
+				"app.tier":                "backend",
+			},
+			Healthcheck: &dokar.HealthcheckConfig{
+				Test:       []string{"CMD-SHELL", "curl -fsS http://127.0.0.1:8080/health"},
+				IntervalNS: int64(15 * time.Second),
+				TimeoutNS:  int64(5 * time.Second),
+				Retries:    3,
+			},
+			Health: &dokar.HealthState{
+				Status:        "unhealthy",
+				FailingStreak: 3,
+				Log: []dokar.HealthLogEntry{
+					{Start: probeTS, End: probeTS, ExitCode: 1, Output: "connection refused\n"},
+				},
+			},
+		},
+		{
+			ID:     "plain-1",
+			Name:   "plain-box",
+			PID:    os.Getpid(),
+			Image:  "alpine:3.21",
+			Status: "running",
+		},
+	}
+	a.selectContainer("hc-1")
+
+	tt := ui.NewTester(a.ViewMain, 1280, 1200)
+	tt.Frame()
+
+	for _, want := range []string{
+		"Unhealthy",
+		"Compose",
+		"shop / api",
+		"Restart Policy",
+		"on-failure:5",
+		"· 2 restarts",
+		"Healthcheck",
+		"3 consecutive failures",
+		"curl -fsS http://127.0.0.1:8080/health",
+		"Latest Probe",
+		"exit 1",
+		"connection refused",
+		"Labels",
+		dokar.LabelComposeProject,
+		dokar.LabelComposeService,
+		"app.tier",
+		"backend",
+	} {
+		if !tt.HasText(want) {
+			t.Fatalf("expected %q in container inspector; got texts: %v", want, tt.Texts())
+		}
+	}
+
+	// Clicking a label value triggers copy-with-feedback for that label.
+	if err := tt.Click("Copy label app.tier"); err != nil {
+		t.Fatalf("click Copy label app.tier: %v", err)
+	}
+	tt.Frame()
+	if !a.isCopied("label-hc-1-app.tier") {
+		t.Fatalf("expected click-to-copy feedback for app.tier label")
+	}
+
+	// Offscreen Retina render smoke check.
+	if img := ui.Render(a.ViewMain, 1280, 900, 1); img == nil {
+		t.Fatalf("expected clean offscreen render with Compose/health/labels UI")
+	}
+
+	// Plain container without healthcheck or labels omits Healthcheck and Labels sections cleanly.
+	a.selectContainer("plain-1")
+	tt.Frame()
+	if !tt.HasText("Restart Policy") || !tt.HasText("no") {
+		t.Fatalf("expected default Restart Policy 'no' for plain container; got texts: %v", tt.Texts())
+	}
+	if tt.HasText("Healthcheck") || tt.HasText("Labels") {
+		t.Fatalf("expected Healthcheck and Labels sections omitted for plain container; got texts: %v", tt.Texts())
+	}
+}

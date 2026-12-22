@@ -768,3 +768,183 @@ func TestPreferencesHostAwareDefaultsAndMigration(t *testing.T) {
 		t.Fatalf("explicit v2 small-VM prefs were clobbered: %+v", loaded3)
 	}
 }
+
+func TestContainerMetadataLabelsHealthAndRestartDecoding(t *testing.T) {
+	dir := t.TempDir()
+
+	writeJSON := func(name, content string) string {
+		t.Helper()
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+
+	fullPath := writeJSON("full111222333.json", `{
+  "id": "full111222333",
+  "name": "shop-api-1",
+  "pid": 2001,
+  "image": "nginx:alpine",
+  "command": "nginx -g 'daemon off;'",
+  "created_unix": 1700001000,
+  "mem_mib": 512,
+  "vcpus": 2,
+  "network_mode": "shop_default",
+  "network_ip": "172.20.0.4",
+  "status": "running",
+  "restart_policy": "on-failure",
+  "restart_max_retries": 5,
+  "restart_count": 2,
+  "manually_stopped": false,
+  "labels": {
+    "z.owner": "platform",
+    "com.docker.compose.project": "shop",
+    "com.docker.compose.service": "api",
+    "a.tier": "backend"
+  },
+  "healthcheck": {
+    "test": ["CMD-SHELL", "curl -fsS http://127.0.0.1:8080/health || exit 1"],
+    "interval_ns": 15000000000,
+    "timeout_ns": 5000000000,
+    "start_period_ns": 10000000000,
+    "retries": 3
+  },
+  "health": {
+    "status": "unhealthy",
+    "failing_streak": 3,
+    "log": [
+      {"start": "2026-01-01T10:00:00Z", "end": "2026-01-01T10:00:01Z", "exit_code": 0, "output": "ok\n"},
+      {"start": "2026-01-01T10:00:15Z", "end": "2026-01-01T10:00:16Z", "exit_code": 1, "output": "connection refused\n"}
+    ]
+  }
+}`)
+
+	rec, err := LoadContainerRecord(fullPath)
+	if err != nil {
+		t.Fatalf("LoadContainerRecord(full): %v", err)
+	}
+	if rec.ComposeProject() != "shop" || rec.ComposeService() != "api" || !rec.IsComposeContainer() {
+		t.Fatalf("unexpected compose helpers: proj=%q svc=%q isCompose=%v", rec.ComposeProject(), rec.ComposeService(), rec.IsComposeContainer())
+	}
+	if rec.RestartPolicyLabel() != "on-failure:5" || !rec.HasRestartPolicy() || rec.RestartCount != 2 {
+		t.Fatalf("unexpected restart policy: label=%q has=%v count=%d", rec.RestartPolicyLabel(), rec.HasRestartPolicy(), rec.RestartCount)
+	}
+	if !rec.HasHealthcheck() || rec.HealthStatus() != "unhealthy" || rec.HealthFailingStreak() != 3 {
+		t.Fatalf("unexpected health state: has=%v status=%q streak=%d", rec.HasHealthcheck(), rec.HealthStatus(), rec.HealthFailingStreak())
+	}
+	if got := rec.Healthcheck.CommandSummary(); got != "curl -fsS http://127.0.0.1:8080/health || exit 1" {
+		t.Fatalf("unexpected command summary: %q", got)
+	}
+	if got := rec.Healthcheck.ScheduleSummary(); !strings.Contains(got, "Every 15s") || !strings.Contains(got, "timeout 5s") || !strings.Contains(got, "start 10s") || !strings.Contains(got, "3 retries") {
+		t.Fatalf("unexpected schedule summary: %q", got)
+	}
+	latest := rec.LatestHealthLog()
+	if latest == nil || latest.ExitCode != 1 || strings.TrimSpace(latest.Output) != "connection refused" {
+		t.Fatalf("unexpected latest health log: %+v", latest)
+	}
+	if ts, ok := latest.Timestamp(); !ok || ts.UTC().Format(time.RFC3339) != "2026-01-01T10:00:16Z" {
+		t.Fatalf("unexpected latest health timestamp: ok=%v ts=%v", ok, ts)
+	}
+	sorted := rec.SortedLabels()
+	wantKeys := []string{"a.tier", "com.docker.compose.project", "com.docker.compose.service", "z.owner"}
+	if len(sorted) != len(wantKeys) {
+		t.Fatalf("expected %d sorted labels, got %+v", len(wantKeys), sorted)
+	}
+	for i, wk := range wantKeys {
+		if sorted[i].Key != wk {
+			t.Fatalf("sorted label[%d] = %q, want %q", i, sorted[i].Key, wk)
+		}
+	}
+
+	// Backward-compatible legacy state.json (no labels, no healthcheck/health, no restart policy).
+	legacyPath := writeJSON("legacy123456.json", `{
+  "id": "legacy123456",
+  "name": "legacy-box",
+  "pid": 2002,
+  "image": "alpine:3.21",
+  "status": "running"
+}`)
+	legacy, err := LoadContainerRecord(legacyPath)
+	if err != nil {
+		t.Fatalf("LoadContainerRecord(legacy): %v", err)
+	}
+	if legacy.IsComposeContainer() || legacy.HasHealthcheck() || legacy.HealthStatus() != "" || legacy.RestartPolicyLabel() != "no" || legacy.HasRestartPolicy() || legacy.SortedLabels() != nil {
+		t.Fatalf("unexpected defaults for legacy record: %+v", legacy)
+	}
+
+	// Configured healthcheck on a running container without health status yet defaults to "starting".
+	startingRec := ContainerRecord{
+		ID:          "start1234567",
+		Status:      "running",
+		Healthcheck: &HealthcheckConfig{Test: []string{"CMD", "/bin/check"}},
+	}
+	if !startingRec.HasHealthcheck() || startingRec.HealthStatus() != "starting" || startingRec.Healthcheck.CommandSummary() != "/bin/check" {
+		t.Fatalf("expected running container with configured healthcheck to report starting: %+v", startingRec)
+	}
+
+	// Disabled healthcheck reports no active healthcheck.
+	disabledRec := ContainerRecord{
+		ID:          "dis123456789",
+		Status:      "running",
+		Healthcheck: &HealthcheckConfig{Test: []string{"NONE"}, Disabled: true},
+	}
+	if disabledRec.HasHealthcheck() || disabledRec.HealthStatus() != "" {
+		t.Fatalf("disabled healthcheck should report inactive: has=%v status=%q", disabledRec.HasHealthcheck(), disabledRec.HealthStatus())
+	}
+
+	// Compose project state detection on disk.
+	dataDir := t.TempDir()
+	if HasComposeProjectState(dataDir, "shop") {
+		t.Fatalf("expected HasComposeProjectState=false before writing project.json")
+	}
+	statePath := ComposeProjectStatePath(dataDir, "shop")
+	if err := os.MkdirAll(filepath.Dir(statePath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(statePath, []byte(`{"name":"shop"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if !HasComposeProjectState(dataDir, "shop") {
+		t.Fatalf("expected HasComposeProjectState=true after writing project.json")
+	}
+}
+
+func TestClientComposeStackCommands(t *testing.T) {
+	dir := t.TempDir()
+	logFile := filepath.Join(dir, "args.log")
+	fakeBin := filepath.Join(dir, "dokar")
+	script := "#!/bin/sh\necho \"$*\" >> " + ShellQuote(logFile) + "\n"
+	if err := os.WriteFile(fakeBin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	cli := &Client{Binary: fakeBin, DataDir: dir}
+	ctx := context.Background()
+	if err := cli.ComposeStart(ctx, ""); err == nil {
+		t.Fatalf("expected error on empty compose project")
+	}
+	if err := cli.ComposeStart(ctx, "shop"); err != nil {
+		t.Fatalf("ComposeStart: %v", err)
+	}
+	if err := cli.ComposeRestart(ctx, "shop"); err != nil {
+		t.Fatalf("ComposeRestart: %v", err)
+	}
+	if err := cli.ComposeStop(ctx, "shop"); err != nil {
+		t.Fatalf("ComposeStop: %v", err)
+	}
+
+	gotBytes, err := os.ReadFile(logFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotLines := strings.Split(strings.TrimSpace(string(gotBytes)), "\n")
+	wantLines := []string{
+		"compose -p shop start",
+		"compose -p shop restart",
+		"compose -p shop stop",
+	}
+	if !reflect.DeepEqual(gotLines, wantLines) {
+		t.Fatalf("unexpected compose CLI invocations:\n got: %v\nwant: %v", gotLines, wantLines)
+	}
+}
