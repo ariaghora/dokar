@@ -59,6 +59,7 @@ OCI_Run_Target :: struct {
 	pulled_now:      bool,
 	rootfs_hit:      bool,
 	resolved_exec:   oci.Resolved_Exec,
+	image_labels:    []Container_Label,
 	user_spec:       string,
 	has_uid:         bool,
 	uid:             u32,
@@ -82,6 +83,7 @@ destroy_images_cli_options :: proc(opts: ^Images_CLI_Options) {
 destroy_oci_run_target :: proc(target: ^OCI_Run_Target, allocator := context.allocator) {
 	delete(target.rootfs_path, allocator)
 	oci.resolved_exec_destroy(&target.resolved_exec, allocator)
+	destroy_container_labels(target.image_labels, allocator)
 	delete(target.user_spec, allocator)
 	delete(target.err_msg, allocator)
 	delete(target.err_hint, allocator)
@@ -1022,6 +1024,17 @@ resolve_oci_run_target :: proc(
 		return target, false
 	}
 	target.resolved_exec = resolved
+
+	if len(img.config.labels) > 0 {
+		ilabels := make([]Container_Label, len(img.config.labels), allocator)
+		for l, i in img.config.labels {
+			ilabels[i] = Container_Label{
+				key   = strings.clone(l.key, allocator),
+				value = strings.clone(l.value, allocator),
+			}
+		}
+		target.image_labels = ilabels
+	}
 
 	// 6. Apply user/uid/gid: CLI -u always wins; otherwise propagate image Config.User (ignoring default root).
 	if len(opts.user_spec) > 0 {

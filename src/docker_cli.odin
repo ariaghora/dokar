@@ -480,7 +480,7 @@ parse_ps_args :: proc(args: []string, allocator := context.allocator) -> (opts: 
 					return opts, false
 				}
 				switch kv.key {
-				case "id", "ancestor", "volume", "network":
+				case "id", "ancestor", "volume", "network", "label":
 					// accepted
 				case "name":
 					_, rx_ok := regex_search(kv.val, "", allocator)
@@ -504,7 +504,7 @@ parse_ps_args :: proc(args: []string, allocator := context.allocator) -> (opts: 
 					}
 				case:
 					destroy_ps_cli_options(&opts)
-					opts.err_msg = "unsupported ps filter key (supported: id, name, status, ancestor, exited, volume, network)"
+					opts.err_msg = "unsupported ps filter key (supported: id, name, status, ancestor, exited, volume, network, label)"
 					return opts, false
 				}
 				append(&opts.filters, kv)
@@ -861,6 +861,23 @@ container_matches_filter_kv :: proc(rec: Container_Record, kv: Filter_KV, alloca
 			return true
 		}
 		return false
+	case "label":
+		if eq := strings.index_byte(kv.val, '='); eq >= 0 {
+			lkey := kv.val[:eq]
+			lval := kv.val[eq + 1:]
+			for l in rec.labels {
+				if l.key == lkey && l.value == lval {
+					return true
+				}
+			}
+			return false
+		}
+		for l in rec.labels {
+			if l.key == kv.val {
+				return true
+			}
+		}
+		return false
 	}
 	return false
 }
@@ -883,6 +900,12 @@ container_matches_filters :: proc(rec: Container_Record, filters: []Filter_KV, a
 			}
 		}
 		if present && !matched {
+			return false
+		}
+	}
+	// Per Docker CLI semantics, multiple `label` filters are ANDed together.
+	for f in filters {
+		if f.key == "label" && !container_matches_filter_kv(rec, f, allocator) {
 			return false
 		}
 	}
@@ -926,6 +949,7 @@ ps_table_headers :: proc(alloc: mem.Allocator) -> map[string]string {
 	m["Mounts"] = "MOUNTS"
 	m["Size"] = "SIZE"
 	m["Labels"] = "LABELS"
+	m["Label"] = "LABEL"
 	m["LocalVolumes"] = "LOCAL VOLUMES"
 	return m
 }
@@ -988,7 +1012,14 @@ build_ps_row_json :: proc(
 	obj["Networks"] = json.String(net_s)
 	obj["Mounts"] = json.String(mounts_s)
 	obj["Size"] = json.String("0B")
-	obj["Labels"] = json.String("")
+	labels_sb := strings.builder_make(alloc)
+	for l, li in r.labels {
+		if li > 0 do strings.write_byte(&labels_sb, ',')
+		strings.write_string(&labels_sb, l.key)
+		strings.write_byte(&labels_sb, '=')
+		strings.write_string(&labels_sb, l.value)
+	}
+	obj["Labels"] = json.String(strings.to_string(labels_sb))
 	obj["LocalVolumes"] = json.String(local_vols_s)
 	return obj
 }
@@ -1021,10 +1052,18 @@ format_ps_output_checked :: proc(
 
 		headers := ps_table_headers(a)
 		items := make([]json.Value, len(filtered), a)
+		label_maps := make([]map[string]string, len(filtered), a)
 		for r, i in filtered {
 			items[i] = build_ps_row_json(r, opts.no_trunc, now_unix, a)
+			if len(r.labels) > 0 {
+				lm := make(map[string]string, len(r.labels), a)
+				for l in r.labels {
+					lm[l.key] = l.value
+				}
+				label_maps[i] = lm
+			}
 		}
-		return template_render_items(&tmpl, items, headers, true, allocator)
+		return template_render_items(&tmpl, items, headers, true, allocator, label_maps)
 	}
 
 	sb := strings.builder_make(allocator)
@@ -1425,7 +1464,21 @@ append_container_inspect_json :: proc(sb: ^strings.Builder, rec: Container_Recor
 	write_json_escaped_string(sb, rec.user)
 	strings.write_string(sb, ",\n      \"Image\": ")
 	write_json_escaped_string(sb, rec.image)
-	strings.write_string(sb, "\n    },\n")
+	if len(rec.labels) == 0 {
+		strings.write_string(sb, ",\n      \"Labels\": {}\n    },\n")
+	} else {
+		strings.write_string(sb, ",\n      \"Labels\": {\n")
+		for l, li in rec.labels {
+			if li > 0 {
+				strings.write_string(sb, ",\n")
+			}
+			strings.write_string(sb, "        ")
+			write_json_escaped_string(sb, l.key)
+			strings.write_string(sb, ": ")
+			write_json_escaped_string(sb, l.value)
+		}
+		strings.write_string(sb, "\n      }\n    },\n")
+	}
 	strings.write_string(sb, "    \"HostConfig\": {\n")
 	fmt.sbprintf(sb, "      \"Memory\": %d,\n", rec.mem_mib * 1024 * 1024)
 	fmt.sbprintf(sb, "      \"NanoCpus\": %d,\n", u64(eff_vcpus) * 1_000_000_000)

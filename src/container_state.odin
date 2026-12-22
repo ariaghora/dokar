@@ -45,6 +45,11 @@ when ODIN_OS == .Darwin {
 	}
 }
 
+Container_Label :: struct {
+	key:   string,
+	value: string,
+}
+
 Container_Replay_Config :: struct {
 	rootfs_path:      string,
 	rootfs_owned:     bool,
@@ -72,6 +77,7 @@ Container_Replay_Config :: struct {
 	network_gateway:  string,
 	network_mac:      string,
 	network_aliases:  []string,
+	labels:           []Container_Label,
 }
 
 Container_Record :: struct {
@@ -124,6 +130,7 @@ Container_Record :: struct {
 	network_gateway:  string,
 	network_mac:      string,
 	network_aliases:  []string,
+	labels:           []Container_Label,
 }
 
 Container_State_Handle :: struct {
@@ -152,6 +159,152 @@ Container_Register_Error :: enum {
 }
 
 PID_Alive_Fn :: #type proc(pid: i32) -> bool
+
+destroy_container_labels :: proc(labels: []Container_Label, allocator := context.allocator) {
+	for l in labels {
+		delete(l.key, allocator)
+		delete(l.value, allocator)
+	}
+	delete(labels, allocator)
+}
+
+upsert_container_label :: proc(
+	labels: ^[dynamic]Container_Label,
+	key: string,
+	value: string,
+	allocator := context.allocator,
+) {
+	for &existing in labels^ {
+		if existing.key == key {
+			delete(existing.value, allocator)
+			existing.value = strings.clone(value, allocator)
+			return
+		}
+	}
+	append(labels, Container_Label{
+		key   = strings.clone(key, allocator),
+		value = strings.clone(value, allocator),
+	})
+}
+
+// Parses a Docker CLI `-l`/`--label KEY[=VALUE]` specification.
+// When `=VALUE` is omitted, looks up `KEY` in host env (or defaults to "" per Docker CLI).
+append_label_flag :: proc(
+	labels: ^[dynamic]Container_Label,
+	spec: string,
+	lookup_env: Env_Lookup_Fn,
+	allocator := context.allocator,
+) -> bool {
+	if len(spec) == 0 {
+		return false
+	}
+	if eq_idx := strings.index_byte(spec, '='); eq_idx >= 0 {
+		if eq_idx == 0 {
+			return false
+		}
+		upsert_container_label(labels, spec[:eq_idx], spec[eq_idx + 1:], allocator)
+		return true
+	}
+	val := ""
+	owns_val := false
+	if lookup_env != nil {
+		if env_val, found := lookup_env(spec, allocator); found {
+			val = env_val
+			owns_val = true
+		}
+	}
+	defer if owns_val do delete(val, allocator)
+	upsert_container_label(labels, spec, val, allocator)
+	return true
+}
+
+parse_label_file_contents :: proc(
+	contents: string,
+	lookup_env: Env_Lookup_Fn,
+	out: ^[dynamic]Container_Label,
+	allocator := context.allocator,
+) -> (
+	err_msg: string,
+	ok: bool,
+) {
+	rem := contents
+	line_no := 0
+	for {
+		line_no += 1
+		nl := strings.index_byte(rem, '\n')
+		line := rem if nl < 0 else rem[:nl]
+		if len(line) > 0 && line[len(line) - 1] == '\r' {
+			line = line[:len(line) - 1]
+		}
+		trimmed := strings.trim_space(line)
+		if len(trimmed) > 0 && trimmed[0] != '#' {
+			left_trimmed := strings.trim_left(line, " \t")
+			if eq := strings.index_byte(left_trimmed, '='); eq >= 0 {
+				key := strings.trim_space(left_trimmed[:eq])
+				if len(key) == 0 {
+					return fmt.aprintf("invalid label-file line %d: empty label key", line_no, allocator = allocator), false
+				}
+				val := left_trimmed[eq + 1:]
+				upsert_container_label(out, key, val, allocator)
+			} else {
+				_ = append_label_flag(out, trimmed, lookup_env, allocator)
+			}
+		}
+		if nl < 0 {
+			break
+		}
+		rem = rem[nl + 1:]
+	}
+	return "", true
+}
+
+load_label_file_into :: proc(
+	path: string,
+	lookup_env: Env_Lookup_Fn,
+	out: ^[dynamic]Container_Label,
+	allocator := context.allocator,
+) -> (
+	err_msg: string,
+	ok: bool,
+) {
+	if len(path) == 0 {
+		return strings.clone("--label-file requires a non-empty file path", allocator), false
+	}
+	data, rerr := os.read_entire_file(path, allocator)
+	if rerr != nil {
+		return fmt.aprintf("failed to read --label-file '%s': %v", path, rerr, allocator = allocator), false
+	}
+	defer delete(data, allocator)
+
+	perr, pok := parse_label_file_contents(string(data), lookup_env, out, allocator)
+	if !pok {
+		full := fmt.aprintf("invalid --label-file '%s': %s", path, perr, allocator = allocator)
+		delete(perr, allocator)
+		return full, false
+	}
+	return "", true
+}
+
+merge_container_labels :: proc(
+	base: []Container_Label,
+	overrides: []Container_Label,
+	allocator := context.allocator,
+) -> []Container_Label {
+	if len(base) == 0 && len(overrides) == 0 {
+		return nil
+	}
+	out := make([dynamic]Container_Label, 0, len(base) + len(overrides), allocator)
+	for l in base {
+		upsert_container_label(&out, l.key, l.value, allocator)
+	}
+	for l in overrides {
+		upsert_container_label(&out, l.key, l.value, allocator)
+	}
+	slice.sort_by(out[:], proc(a, b: Container_Label) -> bool {
+		return a.key < b.key
+	})
+	return out[:]
+}
 
 destroy_container_record :: proc(rec: ^Container_Record, allocator := context.allocator) {
 	delete(rec.id, allocator)
@@ -190,6 +343,7 @@ destroy_container_record :: proc(rec: ^Container_Record, allocator := context.al
 	delete(rec.network_mac, allocator)
 	for na in rec.network_aliases do delete(na, allocator)
 	delete(rec.network_aliases, allocator)
+	destroy_container_labels(rec.labels, allocator)
 	rec^ = {}
 }
 
@@ -664,6 +818,16 @@ marshal_container_record_json :: proc(rec: Container_Record, allocator := contex
 		}
 		strings.write_byte(&sb, ']')
 	}
+	if len(rec.labels) > 0 {
+		strings.write_string(&sb, ",\n  \"labels\": {")
+		for l, i in rec.labels {
+			if i > 0 do strings.write_string(&sb, ", ")
+			write_json_escaped_string(&sb, l.key)
+			strings.write_string(&sb, ": ")
+			write_json_escaped_string(&sb, l.value)
+		}
+		strings.write_byte(&sb, '}')
+	}
 	strings.write_string(&sb, "\n}\n")
 	return strings.to_string(sb)
 }
@@ -901,6 +1065,24 @@ load_container_record :: proc(path: string, allocator := context.allocator) -> (
 				}
 			}
 			rec.network_aliases = nlist[:]
+		}
+	}
+
+	if labels_val, has_labels := obj["labels"]; has_labels {
+		if lobj, is_lobj := labels_val.(json.Object); is_lobj && len(lobj) > 0 {
+			llist := make([dynamic]Container_Label, 0, len(lobj), allocator)
+			for k, v in lobj {
+				if vs, is_vs := v.(json.String); is_vs {
+					append(&llist, Container_Label{
+						key   = strings.clone(k, allocator),
+						value = strings.clone(vs, allocator),
+					})
+				}
+			}
+			slice.sort_by(llist[:], proc(a, b: Container_Label) -> bool {
+				return a.key < b.key
+			})
+			rec.labels = llist[:]
 		}
 	}
 
@@ -1408,6 +1590,7 @@ register_container_state :: proc(
 		network_gateway  = replay.network_gateway,
 		network_mac      = replay.network_mac,
 		network_aliases  = replay.network_aliases,
+		labels           = replay.labels,
 	}
 
 	state_path, sok := save_container_record(containers_dir, rec, allocator)

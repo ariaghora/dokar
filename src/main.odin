@@ -90,6 +90,8 @@ Run options:
   --mem, --memory, -m <size> Guest RAM in MiB, or with m/g suffix (default: 128)
   -e, --env <K[=V]>   Set container env var (repeatable; -e KEY inherits from host if set)
   --env-file <path>   Read env vars from a Docker .env file (repeatable; -e overrides)
+  -l, --label <K[=V]> Set container metadata label (repeatable; -l KEY inherits from host or "")
+  --label-file <path> Read container labels from a file (repeatable; -l overrides)
   -v, --volume <spec> Bind-mount host dir/file or named/anonymous volume: [<src>:]<guest>[:ro|rw]
   --mount <csv>       Mount bind or volume: type=bind|volume[,src=<src>],dst=<guest>[,readonly]
   -w, --workdir <dir> Working directory inside the container
@@ -557,6 +559,7 @@ Run_CLI_Options :: struct {
 	gid:                 u32,
 	has_gid:             bool,
 	envs:                [dynamic]string,
+	labels:              [dynamic]Container_Label,
 	command:             []string,
 	err_msg:             string,
 	err_msg_owned:       bool,
@@ -569,6 +572,12 @@ destroy_run_cli_options :: proc(opts: ^Run_CLI_Options, allocator := context.all
 	}
 	delete(opts.envs)
 	opts.envs = nil
+	for l in opts.labels {
+		delete(l.key, allocator)
+		delete(l.value, allocator)
+	}
+	delete(opts.labels)
+	opts.labels = nil
 	delete(opts.network_aliases)
 	opts.network_aliases = nil
 	delete(opts.port_forwards)
@@ -951,6 +960,7 @@ split_flag_eq :: proc(arg: string) -> (flag: string, val: string, has_eq: bool) 
 finalize_run_opts :: proc(
 	opts: ^Run_CLI_Options,
 	env_files: []string,
+	label_files: []string,
 	lookup_env: Env_Lookup_Fn,
 	allocator := context.allocator,
 ) -> bool {
@@ -1092,6 +1102,33 @@ finalize_run_opts :: proc(
 		delete(opts.envs)
 		opts.envs = merged
 	}
+	if len(label_files) > 0 {
+		merged_labels := make([dynamic]Container_Label, 0, len(opts.labels), allocator)
+		for path in label_files {
+			lmsg, lok := load_label_file_into(path, lookup_env, &merged_labels, allocator)
+			if !lok {
+				for l in merged_labels {
+					delete(l.key, allocator)
+					delete(l.value, allocator)
+				}
+				delete(merged_labels)
+				destroy_run_cli_options(opts, allocator)
+				opts.err_msg = lmsg
+				opts.err_msg_owned = true
+				opts.err_exit_code = 125
+				return false
+			}
+		}
+		for l in opts.labels {
+			upsert_container_label(&merged_labels, l.key, l.value, allocator)
+		}
+		for l in opts.labels {
+			delete(l.key, allocator)
+			delete(l.value, allocator)
+		}
+		delete(opts.labels)
+		opts.labels = merged_labels
+	}
 	return true
 }
 
@@ -1118,19 +1155,22 @@ parse_run_args_with_context_impl :: proc(
 	opts.cpus = 1
 	opts.enable_net = true
 	opts.envs = make([dynamic]string, 0, 0, allocator)
+	opts.labels = make([dynamic]Container_Label, 0, 0, allocator)
 	opts.port_forwards = make([dynamic]vmm.Port_Forward, 0, 0, allocator)
 	opts.mounts = make([dynamic]vmm.Bind_Mount, 0, 0, allocator)
 	opts.network_aliases = make([dynamic]string, 0, 0, allocator)
 
 	env_files := make([dynamic]string, 0, 0, allocator)
 	defer delete(env_files)
+	label_files := make([dynamic]string, 0, 0, allocator)
+	defer delete(label_files)
 
 	i := 0
 	for i < len(args) {
 		arg := args[i]
 		if arg == "--" {
 			opts.command = args[i + 1:]
-			if !finalize_run_opts(&opts, env_files[:], lookup_env, allocator) {
+			if !finalize_run_opts(&opts, env_files[:], label_files[:], lookup_env, allocator) {
 				return opts, false
 			}
 			return opts, true
@@ -1138,7 +1178,7 @@ parse_run_args_with_context_impl :: proc(
 		if !strings.has_prefix(arg, "-") {
 			if opts.has_from_snapshot {
 				opts.command = args[i:]
-				if !finalize_run_opts(&opts, env_files[:], lookup_env, allocator) {
+				if !finalize_run_opts(&opts, env_files[:], label_files[:], lookup_env, allocator) {
 					return opts, false
 				}
 				return opts, true
@@ -1152,14 +1192,14 @@ parse_run_args_with_context_impl :: proc(
 						rest = rest[1:]
 					}
 					opts.command = rest
-					if !finalize_run_opts(&opts, env_files[:], lookup_env, allocator) {
+					if !finalize_run_opts(&opts, env_files[:], label_files[:], lookup_env, allocator) {
 						return opts, false
 					}
 					return opts, true
 				}
 				if strings.has_prefix(arg, "/") {
 					opts.command = args[i:]
-					if !finalize_run_opts(&opts, env_files[:], lookup_env, allocator) {
+					if !finalize_run_opts(&opts, env_files[:], label_files[:], lookup_env, allocator) {
 						return opts, false
 					}
 					return opts, true
@@ -1171,13 +1211,13 @@ parse_run_args_with_context_impl :: proc(
 					rest = rest[1:]
 				}
 				opts.command = rest
-				if !finalize_run_opts(&opts, env_files[:], lookup_env, allocator) {
+				if !finalize_run_opts(&opts, env_files[:], label_files[:], lookup_env, allocator) {
 					return opts, false
 				}
 				return opts, true
 			}
 			opts.command = args[i:]
-			if !finalize_run_opts(&opts, env_files[:], lookup_env, allocator) {
+			if !finalize_run_opts(&opts, env_files[:], label_files[:], lookup_env, allocator) {
 				return opts, false
 			}
 			return opts, true
@@ -1313,6 +1353,43 @@ parse_run_args_with_context_impl :: proc(
 				return opts, false
 			}
 			append(&env_files, val)
+		case "-l", "--label":
+			val := inline_val
+			if !has_eq {
+				if i + 1 >= len(args) {
+					destroy_run_cli_options(&opts, allocator)
+					opts.err_msg = "--label (-l) requires KEY=VALUE or KEY"
+					opts.err_exit_code = 125
+					return opts, false
+				}
+				i += 1
+				val = args[i]
+			}
+			if !append_label_flag(&opts.labels, val, lookup_env, allocator) {
+				destroy_run_cli_options(&opts, allocator)
+				opts.err_msg = "invalid --label specification (expected KEY=VALUE or KEY)"
+				opts.err_exit_code = 125
+				return opts, false
+			}
+		case "--label-file":
+			val := inline_val
+			if !has_eq {
+				if i + 1 >= len(args) {
+					destroy_run_cli_options(&opts, allocator)
+					opts.err_msg = "--label-file requires a file path"
+					opts.err_exit_code = 125
+					return opts, false
+				}
+				i += 1
+				val = args[i]
+			}
+			if len(val) == 0 {
+				destroy_run_cli_options(&opts, allocator)
+				opts.err_msg = "--label-file requires a non-empty file path"
+				opts.err_exit_code = 125
+				return opts, false
+			}
+			append(&label_files, val)
 		case "-v", "--volume":
 			val := inline_val
 			if !has_eq {
@@ -1712,7 +1789,7 @@ parse_run_args_with_context_impl :: proc(
 		i += 1
 	}
 
-	if !finalize_run_opts(&opts, env_files[:], lookup_env, allocator) {
+	if !finalize_run_opts(&opts, env_files[:], label_files[:], lookup_env, allocator) {
 		return opts, false
 	}
 	return opts, true
@@ -2250,6 +2327,10 @@ cmd_run_internal :: proc(args: []string, detached_ctx: Detached_Run_Ctx) -> int 
 		}
 	}
 
+	image_labels := oci_target.image_labels if (has_oci_target && !oci_target.used_local_fast) else nil
+	merged_labels := merge_container_labels(image_labels, opts.labels[:], context.allocator)
+	defer destroy_container_labels(merged_labels, context.allocator)
+
 	replay_cfg := Container_Replay_Config{
 		rootfs_path      = effective_rootfs,
 		rootfs_owned     = rootfs_owned,
@@ -2277,6 +2358,7 @@ cmd_run_internal :: proc(args: []string, detached_ctx: Detached_Run_Ctx) -> int 
 		network_gateway  = net_gw_str,
 		network_mac      = net_mac_str,
 		network_aliases  = opts.network_aliases[:],
+		labels           = merged_labels,
 	}
 
 	final_exit_code := 1

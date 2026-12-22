@@ -1935,6 +1935,17 @@ build_service_run_args :: proc(
 			append(&argv, strings.clone("-e", allocator), strings.clone(kv.key, allocator))
 		}
 	}
+	append(&argv, strings.clone("-l", allocator), fmt.aprintf("com.docker.compose.project=%s", proj.name, allocator = allocator))
+	append(&argv, strings.clone("-l", allocator), fmt.aprintf("com.docker.compose.service=%s", svc.name, allocator = allocator))
+	append(&argv, strings.clone("-l", allocator), strings.clone("com.docker.compose.container-number=1", allocator))
+	append(&argv, strings.clone("-l", allocator), strings.clone("com.docker.compose.oneoff=False", allocator))
+	for kv in svc.labels {
+		if kv.has_value {
+			append(&argv, strings.clone("-l", allocator), fmt.aprintf("%s=%s", kv.key, kv.value, allocator = allocator))
+		} else {
+			append(&argv, strings.clone("-l", allocator), strings.clone(kv.key, allocator))
+		}
+	}
 	for p in svc.ports {
 		append(&argv, strings.clone("-p", allocator), format_compose_port_spec(p, allocator))
 	}

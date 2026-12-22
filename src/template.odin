@@ -1256,7 +1256,9 @@ act_parse_command :: proc(p: ^Act_Parser) -> (cmd: Tmpl_Command, err_msg: string
 	if len(args) == 0 {
 		return {}, "empty command in template pipeline", false
 	}
-	if len(args) > 1 && args[0].kind != .Ident {
+	is_method_call := (args[0].kind == .Field || args[0].kind == .Root || args[0].kind == .Var) &&
+		len(args[0].fields) > 0 && args[0].fields[len(args[0].fields) - 1] == "Label"
+	if len(args) > 1 && args[0].kind != .Ident && !is_method_call {
 		return {}, "unexpected extra argument after non-function expression in template", false
 	}
 	return Tmpl_Command{args = args[:]}, "", true
@@ -1610,7 +1612,9 @@ validate_pipeline :: proc(
 		if len(cmd.args) == 0 {
 			return strings.clone("empty command in template pipeline", alloc), false
 		}
-		if ci > 0 && cmd.args[0].kind != .Ident {
+		is_method_call := (cmd.args[0].kind == .Field || cmd.args[0].kind == .Root || cmd.args[0].kind == .Var) &&
+			len(cmd.args[0].fields) > 0 && cmd.args[0].fields[len(cmd.args[0].fields) - 1] == "Label"
+		if ci > 0 && cmd.args[0].kind != .Ident && !is_method_call {
 			return strings.clone("cannot pipe value into non-function expression", alloc), false
 		}
 		for arg, ai in cmd.args {
@@ -1627,6 +1631,9 @@ validate_pipeline :: proc(
 				}
 			case .Field:
 				if check_dot_fields && known_fields != nil && len(arg.fields) > 0 {
+					if ai == 0 && arg.fields[0] == "Label" && (len(cmd.args) == 2 || ci > 0) {
+						continue
+					}
 					if _, exists := known_fields[arg.fields[0]]; !exists {
 						return fmt.aprintf("unknown field '.%s'", arg.fields[0], allocator = alloc), false
 					}
@@ -1705,6 +1712,7 @@ Tmpl_Eval_Ctx :: struct {
 	header_mode:    bool,
 	headers:        map[string]string,
 	strict_headers: bool,
+	labels_map:     map[string]string,
 }
 
 @(private = "file")
@@ -2250,6 +2258,71 @@ tmpl_eval_expr :: proc(
 }
 
 @(private = "file")
+tmpl_eval_label_method :: proc(
+	ctx: ^Tmpl_Eval_Ctx,
+	target_expr: Tmpl_Expr,
+	args: []json.Value,
+	dot: json.Value,
+) -> (val: json.Value, err_msg: string, ok: bool) {
+	a := ctx.alloc
+	if len(args) != 1 {
+		return nil, fmt.aprintf("wrong number of args for Label: want 1 got %d", len(args), allocator = a), false
+	}
+	key := tmpl_value_to_string(args[0], a)
+	if ctx.header_mode {
+		if len(key) == 0 {
+			return json.String("LABEL"), "", true
+		}
+		return json.String(strings.to_upper(key, a)), "", true
+	}
+
+	// Direct root `.Label "k"` uses the side-channel labels_map when provided (avoids comma ambiguity and keeps {{json .}} clean).
+	if target_expr.kind == .Field && len(target_expr.fields) == 1 && ctx.labels_map != nil {
+		if v, exists := ctx.labels_map[key]; exists {
+			return json.String(v), "", true
+		}
+		return json.String(""), "", true
+	}
+
+	// Fallback: resolve receiver object and look up in its `Labels` object or comma-separated `Labels` string.
+	recv: json.Value = dot
+	if target_expr.kind == .Root {
+		recv = ctx.root
+	} else if target_expr.kind == .Var {
+		v, exists := ctx.vars[target_expr.text]
+		if !exists {
+			return nil, fmt.aprintf("undefined template variable '$%s'", target_expr.text, allocator = a), false
+		}
+		recv = v
+	}
+	if len(target_expr.fields) > 1 {
+		sub, serr, sok := tmpl_eval_field_chain(ctx, recv, target_expr.fields[:len(target_expr.fields) - 1])
+		if !sok {
+			return nil, serr, false
+		}
+		recv = sub
+	}
+	if obj, is_obj := recv.(json.Object); is_obj {
+		if lval, has_l := obj["Labels"]; has_l {
+			if lobj, is_lobj := lval.(json.Object); is_lobj {
+				if v, exists := lobj[key]; exists {
+					return json.String(tmpl_value_to_string(v, a)), "", true
+				}
+				return json.String(""), "", true
+			}
+			if lstr, is_lstr := lval.(json.String); is_lstr && len(lstr) > 0 {
+				for part in strings.split(lstr, ",", a) {
+					if eq := strings.index_byte(part, '='); eq >= 0 && part[:eq] == key {
+						return json.String(part[eq + 1:]), "", true
+					}
+				}
+			}
+		}
+	}
+	return json.String(""), "", true
+}
+
+@(private = "file")
 tmpl_eval_pipeline :: proc(
 	ctx: ^Tmpl_Eval_Ctx,
 	pipe: ^Tmpl_Pipeline,
@@ -2280,6 +2353,27 @@ tmpl_eval_pipeline :: proc(
 				eval_args[len(eval_args) - 1] = cur
 			}
 			res, ferr, fok := tmpl_call_func(ctx, fname, eval_args)
+			if !fok {
+				return nil, ferr, false
+			}
+			cur = res
+			has_pipe_val = true
+		} else if (cmd.args[0].kind == .Field || cmd.args[0].kind == .Root || cmd.args[0].kind == .Var) &&
+			len(cmd.args[0].fields) > 0 && cmd.args[0].fields[len(cmd.args[0].fields) - 1] == "Label" &&
+			(len(cmd.args) > 1 || has_pipe_val) {
+			extra := 1 if has_pipe_val else 0
+			eval_args := make([]json.Value, len(cmd.args) - 1 + extra, ctx.alloc)
+			for i := 1; i < len(cmd.args); i += 1 {
+				av, aerr, aok := tmpl_eval_expr(ctx, cmd.args[i], dot)
+				if !aok {
+					return nil, aerr, false
+				}
+				eval_args[i - 1] = av
+			}
+			if has_pipe_val {
+				eval_args[len(eval_args) - 1] = cur
+			}
+			res, ferr, fok := tmpl_eval_label_method(ctx, cmd.args[0], eval_args, dot)
 			if !fok {
 				return nil, ferr, false
 			}
@@ -2501,6 +2595,7 @@ template_render_items :: proc(
 	headers: map[string]string = nil,
 	strict_headers := false,
 	allocator := context.allocator,
+	label_maps: []map[string]string = nil,
 ) -> (out: string, err_msg: string, ok: bool) {
 	if err, vok := template_validate(tmpl, headers, strict_headers, allocator); !vok {
 		return "", err, false
@@ -2522,12 +2617,13 @@ template_render_items :: proc(
 
 	case .Normal:
 		sb := strings.builder_make(allocator)
-		for item in items {
+		for item, idx in items {
 			row_sb := strings.builder_make(sa)
 			ctx := Tmpl_Eval_Ctx{
-				root  = item,
-				vars  = make(map[string]json.Value, 8, sa),
-				alloc = sa,
+				root       = item,
+				vars       = make(map[string]json.Value, 8, sa),
+				alloc      = sa,
+				labels_map = label_maps[idx] if idx < len(label_maps) else nil,
 			}
 			err, eok := tmpl_eval_nodes(&ctx, tmpl.root, item, &row_sb)
 			if !eok {
@@ -2553,12 +2649,13 @@ template_render_items :: proc(
 		hdr_cells := strings.split(hdr_line, "\t", sa)
 		append(&rows, hdr_cells)
 
-		for item in items {
+		for item, idx in items {
 			row_sb := strings.builder_make(sa)
 			ctx := Tmpl_Eval_Ctx{
-				root  = item,
-				vars  = make(map[string]json.Value, 8, sa),
-				alloc = sa,
+				root       = item,
+				vars       = make(map[string]json.Value, 8, sa),
+				alloc      = sa,
+				labels_map = label_maps[idx] if idx < len(label_maps) else nil,
 			}
 			err, eok := tmpl_eval_nodes(&ctx, tmpl.root, item, &row_sb)
 			if !eok {
