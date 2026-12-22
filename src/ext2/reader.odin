@@ -310,10 +310,7 @@ reader_walk_dir :: proc(
 		if existing_vid, seen := ino_map[ent_ino]; seen {
 			if tree.nodes[existing_vid].kind != .Dir {
 				tree.nodes[existing_vid].ref_count += 1
-				append(&tree.nodes[dir_vnode_id].children, VChild{
-					name    = strings.clone(name, tree.allocator),
-					node_id = existing_vid,
-				})
+				vfs_append_child(tree, dir_vnode_id, name, existing_vid)
 				continue
 			}
 		}
@@ -339,10 +336,7 @@ reader_walk_dir :: proc(
 				children  = make([dynamic]VChild, 0, 8, tree.allocator),
 			})
 			ino_map[ent_ino] = vid
-			append(&tree.nodes[dir_vnode_id].children, VChild{
-				name    = strings.clone(name, tree.allocator),
-				node_id = vid,
-			})
+			vfs_append_child(tree, dir_vnode_id, name, vid)
 			if !reader_walk_dir(r, tree, ent_ino, vid, ino_map, depth + 1) {
 				return false
 			}
@@ -362,10 +356,7 @@ reader_walk_dir :: proc(
 				data      = fdata,
 			})
 			ino_map[ent_ino] = vid
-			append(&tree.nodes[dir_vnode_id].children, VChild{
-				name    = strings.clone(name, tree.allocator),
-				node_id = vid,
-			})
+			vfs_append_child(tree, dir_vnode_id, name, vid)
 
 		case S_IFLNK:
 			target_str: string
@@ -388,10 +379,7 @@ reader_walk_dir :: proc(
 				target    = target_str,
 			})
 			ino_map[ent_ino] = vid
-			append(&tree.nodes[dir_vnode_id].children, VChild{
-				name    = strings.clone(name, tree.allocator),
-				node_id = vid,
-			})
+			vfs_append_child(tree, dir_vnode_id, name, vid)
 
 		case:
 			// Ignore character/block devices, sockets, FIFOs (matches ext2 builder scope).

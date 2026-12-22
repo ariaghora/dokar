@@ -209,17 +209,21 @@ VChild :: struct {
 	node_id: u32,
 }
 
+// Threshold at which a directory lazily allocates its O(1) child name hash index.
+VFS_CHILD_INDEX_THRESHOLD :: 32
+
 VNode :: struct {
-	kind:      VNode_Kind,
-	mode:      u16,
-	uid:       u16,
-	gid:       u16,
-	mtime:     u32,
-	ref_count: u32,
-	data:      []u8,
-	target:    string,
-	children:  [dynamic]VChild,
-	ext2_ino:  u32,
+	kind:        VNode_Kind,
+	mode:        u16,
+	uid:         u16,
+	gid:         u16,
+	mtime:       u32,
+	ref_count:   u32,
+	data:        []u8,
+	target:      string,
+	children:    [dynamic]VChild,
+	child_index: map[string]int, // Lazily built when len(children) >= VFS_CHILD_INDEX_THRESHOLD; keys borrow children[i].name
+	ext2_ino:    u32,
 }
 
 VFS_Tree :: struct {
@@ -248,6 +252,7 @@ vfs_destroy :: proc(tree: ^VFS_Tree) {
 			continue
 		}
 		if n.kind == .Dir {
+			delete(n.child_index)
 			for ch in n.children {
 				delete(ch.name, tree.allocator)
 			}
@@ -286,7 +291,10 @@ vfs_release_node :: proc(tree: ^VFS_Tree, node_id: u32) {
 	switch n.kind {
 	case .Dir:
 		children := n.children
+		cindex := n.child_index
 		n.children = nil
+		n.child_index = nil
+		delete(cindex)
 		n.kind = .Free
 		for ch in children {
 			delete(ch.name, tree.allocator)
@@ -315,6 +323,7 @@ vfs_clear_dir_children :: proc(tree: ^VFS_Tree, dir_id: u32) {
 	if d.kind != .Dir {
 		return
 	}
+	clear(&d.child_index)
 	for ch in d.children {
 		delete(ch.name, tree.allocator)
 		vfs_release_node(tree, ch.node_id)
@@ -322,9 +331,44 @@ vfs_clear_dir_children :: proc(tree: ^VFS_Tree, dir_id: u32) {
 	clear(&d.children)
 }
 
+@(private)
+vfs_ensure_child_index :: proc(tree: ^VFS_Tree, d: ^VNode) {
+	if d.child_index != nil || len(d.children) < VFS_CHILD_INDEX_THRESHOLD {
+		return
+	}
+	d.child_index = make(map[string]int, len(d.children) * 2, tree.allocator)
+	for ch, i in d.children {
+		d.child_index[ch.name] = i
+	}
+}
+
+// Appends a new unique child entry to `dir_id` and keeps its lazy O(1) child_index in sync.
+@(private)
+vfs_append_child :: proc(tree: ^VFS_Tree, dir_id: u32, name: string, child_id: u32) {
+	d := &tree.nodes[dir_id]
+	cloned := strings.clone(name, tree.allocator)
+	idx := len(d.children)
+	append(&d.children, VChild{
+		name    = cloned,
+		node_id = child_id,
+	})
+	if d.child_index != nil {
+		d.child_index[cloned] = idx
+	} else if len(d.children) >= VFS_CHILD_INDEX_THRESHOLD {
+		vfs_ensure_child_index(tree, d)
+	}
+}
+
 vfs_find_child_index :: proc(tree: ^VFS_Tree, dir_id: u32, name: string) -> int {
 	d := &tree.nodes[dir_id]
 	if d.kind != .Dir {
+		return -1
+	}
+	if len(d.children) >= VFS_CHILD_INDEX_THRESHOLD {
+		vfs_ensure_child_index(tree, d)
+		if idx, found := d.child_index[name]; found {
+			return idx
+		}
 		return -1
 	}
 	for ch, idx in d.children {
@@ -342,7 +386,15 @@ vfs_unlink_child :: proc(tree: ^VFS_Tree, dir_id: u32, name: string) -> bool {
 	}
 	d := &tree.nodes[dir_id]
 	ch := d.children[idx]
-	ordered_remove(&d.children, idx)
+	if d.child_index != nil {
+		delete_key(&d.child_index, ch.name)
+	}
+	last_idx := len(d.children) - 1
+	unordered_remove(&d.children, idx)
+	if idx < last_idx && d.child_index != nil {
+		// Update the moved last element's slot index in O(1).
+		d.child_index[d.children[idx].name] = idx
+	}
 	delete(ch.name, tree.allocator)
 	vfs_release_node(tree, ch.node_id)
 	return true
@@ -651,10 +703,7 @@ vfs_ensure_dir_parts_checked :: proc(tree: ^VFS_Tree, parts: []string) -> (dir_i
 			ref_count = 1,
 			children  = make([dynamic]VChild, 0, 8, tree.allocator),
 		})
-		append(&tree.nodes[cur].children, VChild{
-			name    = strings.clone(seg, tree.allocator),
-			node_id = new_id,
-		})
+		vfs_append_child(tree, cur, seg, new_id)
 		append(&dir_stack, new_id)
 	}
 	return dir_stack[len(dir_stack) - 1], true
@@ -705,10 +754,7 @@ vfs_set_file :: proc(tree: ^VFS_Tree, parts: []string, payload: []u8, mode: u16,
 		ref_count = 1,
 		data      = data_copy,
 	})
-	append(&tree.nodes[parent_id].children, VChild{
-		name    = strings.clone(name, tree.allocator),
-		node_id = new_id,
-	})
+	vfs_append_child(tree, parent_id, name, new_id)
 }
 
 vfs_set_symlink :: proc(tree: ^VFS_Tree, parts: []string, target: string, uid: u16, gid: u16, mtime: u32) {
@@ -731,10 +777,7 @@ vfs_set_symlink :: proc(tree: ^VFS_Tree, parts: []string, target: string, uid: u
 		ref_count = 1,
 		target    = strings.clone(target, tree.allocator),
 	})
-	append(&tree.nodes[parent_id].children, VChild{
-		name    = strings.clone(name, tree.allocator),
-		node_id = new_id,
-	})
+	vfs_append_child(tree, parent_id, name, new_id)
 }
 
 vfs_set_hardlink :: proc(tree: ^VFS_Tree, parts: []string, target_parts: []string) -> bool {
@@ -757,10 +800,7 @@ vfs_set_hardlink :: proc(tree: ^VFS_Tree, parts: []string, target_parts: []strin
 		vfs_unlink_child(tree, parent_id, name)
 	}
 	tree.nodes[target_id].ref_count += 1
-	append(&tree.nodes[parent_id].children, VChild{
-		name    = strings.clone(name, tree.allocator),
-		node_id = target_id,
-	})
+	vfs_append_child(tree, parent_id, name, target_id)
 	return true
 }
 
@@ -1467,10 +1507,7 @@ vfs_clone_subtree :: proc(src: ^VFS_Tree, dst: ^VFS_Tree, src_id: u32, id_map: ^
 		id_map[src_id] = new_id
 		for ch in sn.children {
 			child_dst := vfs_clone_subtree(src, dst, ch.node_id, id_map)
-			append(&dst.nodes[new_id].children, VChild{
-				name    = strings.clone(ch.name, dst.allocator),
-				node_id = child_dst,
-			})
+			vfs_append_child(dst, new_id, ch.name, child_dst)
 		}
 		return new_id
 	case .File:

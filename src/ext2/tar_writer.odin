@@ -224,25 +224,16 @@ Diff_Stats :: struct {
 DEFAULT_GUEST_RESOLV_CONF :: "nameserver 10.0.2.3\n"
 
 @(private = "file")
-sorted_child_indices :: proc(children: []VChild, allocator: mem.Allocator) -> []int {
+sorted_children_copy :: proc(children: []VChild, allocator: mem.Allocator) -> []VChild {
 	if len(children) == 0 {
 		return nil
 	}
-	idxs := make([]int, len(children), allocator)
-	for i in 0 ..< len(children) {
-		idxs[i] = i
-	}
-	for i := 1; i < len(idxs); i += 1 {
-		key := idxs[i]
-		key_name := children[key].name
-		j := i - 1
-		for j >= 0 && children[idxs[j]].name > key_name {
-			idxs[j + 1] = idxs[j]
-			j -= 1
-		}
-		idxs[j + 1] = key
-	}
-	return idxs
+	out := make([]VChild, len(children), allocator)
+	copy(out, children)
+	slice.sort_by(out, proc(a, b: VChild) -> bool {
+		return a.name < b.name
+	})
+	return out
 }
 
 @(private = "file")
@@ -267,10 +258,9 @@ emit_entire_subtree :: proc(
 	case .Dir:
 		tar_writer_add_dir(w, rel_path, n.mode, n.uid, n.gid, n.mtime)
 		stats.added += 1
-		order := sorted_child_indices(n.children[:], allocator)
+		order := sorted_children_copy(n.children[:], allocator)
 		defer delete(order, allocator)
-		for idx in order {
-			ch := n.children[idx]
+		for ch in order {
 			child_path := fmt.aprintf("%s/%s", rel_path, ch.name, allocator = allocator) if len(rel_path) > 0 else strings.clone(ch.name, allocator)
 			emit_entire_subtree(w, tree, ch.node_id, child_path, stats, allocator)
 			delete(child_path, allocator)
@@ -288,7 +278,10 @@ vnodes_equal_shallow :: proc(a, b: ^VNode) -> bool {
 	}
 	switch a.kind {
 	case .File:
-		return slice.equal(a.data, b.data)
+		if len(a.data) != len(b.data) {
+			return false
+		}
+		return bytes_equal_simd(a.data, b.data)
 	case .Symlink:
 		return a.target == b.target
 	case .Dir, .Free:
@@ -312,48 +305,62 @@ diff_dirs_recursive :: proc(
 	bdir := &before.nodes[before_dir_id]
 	adir := &after.nodes[after_dir_id]
 
-	// 1. Deleted children: present in before, absent in after -> emit .wh.<name>.
-	b_order := sorted_child_indices(bdir.children[:], allocator)
-	defer delete(b_order, allocator)
-	for b_idx in b_order {
-		bch := bdir.children[b_idx]
-		if vfs_find_child_index(after, after_dir_id, bch.name) < 0 {
+	// Single-pass O(N log N) sort + O(N) two-pointer merge-join over sorted child lists.
+	b_sorted := sorted_children_copy(bdir.children[:], allocator)
+	defer delete(b_sorted, allocator)
+	a_sorted := sorted_children_copy(adir.children[:], allocator)
+	defer delete(a_sorted, allocator)
+
+	bi := 0
+	ai := 0
+	for bi < len(b_sorted) || ai < len(a_sorted) {
+		if ai >= len(a_sorted) || (bi < len(b_sorted) && b_sorted[bi].name < a_sorted[ai].name) {
+			// Deleted child: present in before, absent in after -> emit .wh.<name>.
+			bch := b_sorted[bi]
+			bi += 1
 			tar_writer_add_whiteout(w, rel_dir, bch.name)
 			stats.deleted += 1
 			stats.whiteouts += 1
+			continue
 		}
-	}
 
-	// 2. Added or modified children in after.
-	a_order := sorted_child_indices(adir.children[:], allocator)
-	defer delete(a_order, allocator)
-	for a_idx in a_order {
-		ach := adir.children[a_idx]
+		if bi >= len(b_sorted) || a_sorted[ai].name < b_sorted[bi].name {
+			// Added child: absent in before, present in after.
+			ach := a_sorted[ai]
+			ai += 1
+			child_path := fmt.aprintf("%s/%s", rel_dir, ach.name, allocator = allocator) if len(rel_dir) > 0 else strings.clone(ach.name, allocator)
+			anode := &after.nodes[ach.node_id]
+			if !(opts.ignore_default_resolv_conf && child_path == "etc/resolv.conf" && anode.kind == .File && string(anode.data) == DEFAULT_GUEST_RESOLV_CONF) {
+				emit_entire_subtree(w, after, ach.node_id, child_path, stats, allocator)
+			}
+			delete(child_path, allocator)
+			continue
+		}
+
+		// Same name in both before and after.
+		bch := b_sorted[bi]
+		ach := a_sorted[ai]
+		bi += 1
+		ai += 1
+
 		child_path := fmt.aprintf("%s/%s", rel_dir, ach.name, allocator = allocator) if len(rel_dir) > 0 else strings.clone(ach.name, allocator)
-		defer delete(child_path, allocator)
-
 		anode := &after.nodes[ach.node_id]
 
 		// Ignore transient /etc/resolv.conf written by guest /init during RUN.
 		if opts.ignore_default_resolv_conf && child_path == "etc/resolv.conf" && anode.kind == .File {
 			if string(anode.data) == DEFAULT_GUEST_RESOLV_CONF {
+				delete(child_path, allocator)
 				continue
 			}
 		}
 
-		b_child_idx := vfs_find_child_index(before, before_dir_id, ach.name)
-		if b_child_idx < 0 {
-			emit_entire_subtree(w, after, ach.node_id, child_path, stats, allocator)
-			continue
-		}
-
-		bnode_id := bdir.children[b_child_idx].node_id
-		bnode := &before.nodes[bnode_id]
+		bnode := &before.nodes[bch.node_id]
 
 		if bnode.kind != anode.kind {
 			tar_writer_add_whiteout(w, rel_dir, ach.name)
 			stats.whiteouts += 1
 			emit_entire_subtree(w, after, ach.node_id, child_path, stats, allocator)
+			delete(child_path, allocator)
 			continue
 		}
 
@@ -363,7 +370,7 @@ diff_dirs_recursive :: proc(
 				tar_writer_add_dir(w, child_path, anode.mode, anode.uid, anode.gid, anode.mtime)
 				stats.modified += 1
 			}
-			diff_dirs_recursive(w, before, bnode_id, after, ach.node_id, child_path, opts, stats, allocator)
+			diff_dirs_recursive(w, before, bch.node_id, after, ach.node_id, child_path, opts, stats, allocator)
 		case .File:
 			if !vnodes_equal_shallow(bnode, anode) {
 				tar_writer_add_file(w, child_path, anode.data, anode.mode, anode.uid, anode.gid, anode.mtime)
@@ -376,6 +383,7 @@ diff_dirs_recursive :: proc(
 			}
 		case .Free:
 		}
+		delete(child_path, allocator)
 	}
 }
 
