@@ -318,6 +318,11 @@ run_saved_container :: proc(
 	exec_sock_path := strings.clone(rec.exec_sock_path) if len(rec.exec_sock_path) > 0 else container_exec_sock_path(exec_dir, rec.id)
 	defer delete(exec_sock_path)
 
+	stats_dir := resolve_stats_dir(env, context.allocator)
+	defer delete(stats_dir)
+	stats_path := container_stats_path(stats_dir, rec.id, context.allocator)
+	defer delete(stats_path)
+
 	eff_log_path := strings.clone(log_path) if len(log_path) > 0 else ""
 	defer delete(eff_log_path)
 	if attached && len(eff_log_path) == 0 {
@@ -395,6 +400,7 @@ run_saved_container :: proc(
 	defer {
 		_ = mark_container_exited(containers_dir, rec.id, final_exit_code, time.to_unix_seconds(time.now()), context.allocator)
 		_ = os.remove(exec_sock_path)
+		_ = os.remove(stats_path)
 	}
 
 	ports_ctx := Run_Ports_Bound_Ctx{
@@ -486,6 +492,7 @@ run_saved_container :: proc(
 		envs                = rec.env,
 		command             = cmd_argv,
 		exec_sock_path      = exec_sock_path,
+		stats_path          = stats_path,
 		on_ports_bound      = on_run_ports_bound,
 		on_ports_bound_data = &ports_ctx,
 		docker_sock_handler = docker_sock_handler,

@@ -190,6 +190,7 @@ Boot_Config :: struct {
 	envs:           []string,
 	command:        []string,
 	exec_sock_path: string,
+	stats_path:     string,
 	enable_uart2:   bool,
 	on_ports_bound:      Ports_Bound_Fn,
 	on_ports_bound_data: rawptr,
@@ -1657,6 +1658,12 @@ boot :: proc(cfg: Boot_Config) -> (res: Boot_Result) {
 		_ = balloon_pump_start(&balloon_pump, &balloon_dev, guest_mem, &balloon_mu, vcpu, &wake_requested)
 	}
 	defer balloon_pump_stop(&balloon_pump)
+
+	stats_pub: Stats_Publisher
+	if len(cfg.stats_path) > 0 {
+		_ = stats_publisher_start(&stats_pub, cfg.stats_path, has_blk, &blk_dev, extra_blk_count, extra_blk_devs, has_net, &net_dev)
+	}
+	defer stats_publisher_stop(&stats_pub)
 
 	if has_exec || has_docker_sock {
 		if exec_bridge_start(&exec_bridge, cfg.exec_sock_path, &uarts[2], &uart_mu, vcpu, &wake_requested, &guest_ready, true, cfg.docker_sock_handler) {

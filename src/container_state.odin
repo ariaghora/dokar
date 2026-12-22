@@ -422,6 +422,11 @@ cleanup_container_storage :: proc(containers_dir: string, rec: Container_Record,
 		_ = os.remove(sp)
 		delete(sp, allocator)
 	}
+	if len(containers_dir) > 0 && len(rec.id) > 0 {
+		stp := stats_path_from_containers_dir(containers_dir, rec.id, allocator)
+		_ = os.remove(stp)
+		delete(stp, allocator)
+	}
 	if rec.rootfs_owned && len(rec.rootfs_path) > 0 {
 		_ = os.remove(rec.rootfs_path)
 		if strings.has_suffix(rec.rootfs_path, "/rootfs.img") {
@@ -478,6 +483,31 @@ exec_sock_path_from_containers_dir :: proc(containers_dir: string, id: string, a
 	exec_dir := join_dir_file(run_dir, "exec", allocator)
 	defer delete(exec_dir, allocator)
 	return container_exec_sock_path(exec_dir, id, allocator)
+}
+
+// Returns <data_dir>/run/stats without creating any directories.
+resolve_stats_dir :: proc(env: Env_Paths, allocator := context.allocator) -> string {
+	data_dir := resolve_data_dir_from_env(env, allocator)
+	defer delete(data_dir, allocator)
+	run_dir := join_dir_file(data_dir, "run", allocator)
+	defer delete(run_dir, allocator)
+	return join_dir_file(run_dir, "stats", allocator)
+}
+
+container_stats_path :: proc(stats_dir: string, id: string, allocator := context.allocator) -> string {
+	fname := fmt.aprintf("%s.stats", id, allocator = allocator)
+	defer delete(fname, allocator)
+	return join_dir_file(stats_dir, fname, allocator)
+}
+
+// Derives sibling <run_dir>/stats/<id>.stats from <run_dir>/containers.
+stats_path_from_containers_dir :: proc(containers_dir: string, id: string, allocator := context.allocator) -> string {
+	trimmed := trim_trailing_slashes(containers_dir)
+	slash := strings.last_index_byte(trimmed, '/')
+	run_dir := trimmed[:slash] if slash > 0 else trimmed
+	stats_dir := join_dir_file(run_dir, "stats", allocator)
+	defer delete(stats_dir, allocator)
+	return container_stats_path(stats_dir, id, allocator)
 }
 
 // Validates Docker container names: [a-zA-Z0-9][a-zA-Z0-9_.-]*
@@ -1847,6 +1877,13 @@ finish_container_state :: proc(handle: ^Container_State_Handle, exit_code: int, 
 	if len(handle.exec_sock_path) > 0 {
 		_ = os.remove(handle.exec_sock_path)
 	}
+	if len(handle.state_path) > 0 && len(handle.id) > 0 {
+		if slash := strings.last_index_byte(handle.state_path, '/'); slash > 0 {
+			stp := stats_path_from_containers_dir(handle.state_path[:slash], handle.id, allocator)
+			_ = os.remove(stp)
+			delete(stp, allocator)
+		}
+	}
 	delete(handle.state_path, allocator)
 	delete(handle.log_path, allocator)
 	delete(handle.exec_sock_path, allocator)
@@ -1869,6 +1906,13 @@ unregister_container_state :: proc(handle: ^Container_State_Handle, allocator :=
 	}
 	if len(handle.exec_sock_path) > 0 {
 		_ = os.remove(handle.exec_sock_path)
+	}
+	if len(handle.state_path) > 0 && len(handle.id) > 0 {
+		if slash := strings.last_index_byte(handle.state_path, '/'); slash > 0 {
+			stp := stats_path_from_containers_dir(handle.state_path[:slash], handle.id, allocator)
+			_ = os.remove(stp)
+			delete(stp, allocator)
+		}
 	}
 	delete(handle.log_path, allocator)
 	delete(handle.exec_sock_path, allocator)

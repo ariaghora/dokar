@@ -983,6 +983,11 @@ run_from_snapshot_internal :: proc(
 		vmm_net_cfg.guest_mac = dm.net_mac
 	}
 
+	stats_dir := resolve_stats_dir(env, context.allocator)
+	defer delete(stats_dir)
+	stats_path := container_stats_path(stats_dir, container_handle.id, context.allocator)
+	defer delete(stats_path)
+
 	rcfg := vmm.Restore_Config{
 		snapshots_dir       = snapshots_dir,
 		snapshot_name       = opts.from_snapshot,
@@ -996,6 +1001,7 @@ run_from_snapshot_internal :: proc(
 		verbose_boot        = opts.verbose_boot,
 		disable_stdin       = detached_ctx.active,
 		exec_sock_path      = exec_sock_path,
+		stats_path          = stats_path,
 		on_ports_bound      = on_run_ports_bound,
 		on_ports_bound_data = &ports_ctx,
 		run_exec_cmd        = run_exec_cmd,

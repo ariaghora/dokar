@@ -101,6 +101,9 @@ restore_term_on_signal :: proc "c" (sig: posix.Signal) {
 	if sync.atomic_exchange(&g_exec_sock_cleanup_active, false) {
 		_ = posix.unlink(cstring(&g_exec_sock_cleanup_buf[0]))
 	}
+	if sync.atomic_exchange(&g_stats_cleanup_active, false) {
+		_ = posix.unlink(cstring(&g_stats_cleanup_buf[0]))
+	}
 	posix.signal(sig, cast(proc "c" (posix.Signal))posix.SIG_DFL)
 	_ = posix.raise(sig)
 }
@@ -111,6 +114,7 @@ sync_signal_handlers :: proc() {
 		sync.atomic_load(&g_cleanup_path_active) ||
 		sync.atomic_load(&g_extra_cleanup_path_active) ||
 		sync.atomic_load(&g_exec_sock_cleanup_active) ||
+		sync.atomic_load(&g_stats_cleanup_active) ||
 		sync.atomic_load(&g_graceful_sig_armed) ||
 		sync.atomic_load(&g_supervisor_sig_armed) {
 		posix.signal(.SIGINT, restore_term_on_signal)

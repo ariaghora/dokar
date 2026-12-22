@@ -1,6 +1,7 @@
 package virtio
 
 import "core:encoding/endian"
+import "core:sync"
 import "../net"
 
 VIRTIO_NET_F_MTU    :: u64(1) << 3
@@ -136,7 +137,7 @@ net_process_tx :: proc(d: ^Net_Device, gmem: Guest_Mem) -> int {
 			net.stack_push_tx_frame(d.stack, frame)
 		}
 		d.stats.tx_packets += 1
-		d.stats.tx_bytes += u64(len(frame))
+		sync.atomic_add_explicit(&d.stats.tx_bytes, u64(len(frame)), .Relaxed)
 		processed += 1
 
 		_ = queue_push_used(q, gmem, q.chain.head_idx, 0)
@@ -232,7 +233,7 @@ net_inject_rx_frame :: proc(d: ^Net_Device, gmem: Guest_Mem, frame: []u8) -> boo
 
 	_ = queue_push_used(q, gmem, q.chain.head_idx, written)
 	d.stats.rx_packets += 1
-	d.stats.rx_bytes += u64(len(frame))
+	sync.atomic_add_explicit(&d.stats.rx_bytes, u64(len(frame)), .Relaxed)
 
 	if queue_needs_irq(q, gmem, old_used, event_idx) {
 		d.stats.irqs += 1
@@ -279,7 +280,7 @@ net_flush_rx :: proc(d: ^Net_Device, gmem: Guest_Mem) -> int {
 		net.stack_consume_rx_frame(d.stack)
 		_ = queue_push_used(q, gmem, q.chain.head_idx, written)
 		d.stats.rx_packets += 1
-		d.stats.rx_bytes += u64(len(frame))
+		sync.atomic_add_explicit(&d.stats.rx_bytes, u64(len(frame)), .Relaxed)
 		delivered += 1
 	}
 

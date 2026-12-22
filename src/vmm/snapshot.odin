@@ -885,6 +885,7 @@ Restore_Config :: struct {
 	verbose_boot:        bool,
 	disable_stdin:       bool,
 	exec_sock_path:      string,
+	stats_path:          string,
 	on_ports_bound:      Ports_Bound_Fn,
 	on_ports_bound_data: rawptr,
 
@@ -1302,6 +1303,12 @@ restore_from_snapshot :: proc(cfg: Restore_Config) -> (res: Boot_Result) {
 		_ = balloon_pump_start(&balloon_pump, &balloon_dev, guest_mem, &balloon_mu, vcpu, &wake_requested)
 	}
 	defer balloon_pump_stop(&balloon_pump)
+
+	stats_pub: Stats_Publisher
+	if len(cfg.stats_path) > 0 {
+		_ = stats_publisher_start(&stats_pub, cfg.stats_path, has_blk, &blk_dev, 0, nil, has_net, &net_dev)
+	}
+	defer stats_publisher_stop(&stats_pub)
 
 	stdin_pump: Stdin_Pump
 	if cfg.run_exec_cmd {

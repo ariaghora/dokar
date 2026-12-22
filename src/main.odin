@@ -2554,6 +2554,11 @@ cmd_run_internal :: proc(args: []string, detached_ctx: Detached_Run_Ctx) -> int 
 	exec_sock_path := container_exec_sock_path(exec_dir, pre_id, context.allocator)
 	defer delete(exec_sock_path)
 
+	stats_dir := resolve_stats_dir(env, context.allocator)
+	defer delete(stats_dir)
+	stats_path := container_stats_path(stats_dir, pre_id, context.allocator)
+	defer delete(stats_path)
+
 	// Foreground containers capture console output to $DOKAR_HOME/containers/<id>/console.log
 	// alongside live terminal output; detached containers already redirect stdout/stderr to detached_ctx.log_path.
 	fg_log_path := ""
@@ -2730,6 +2735,7 @@ cmd_run_internal :: proc(args: []string, detached_ctx: Detached_Run_Ctx) -> int 
 		envs           = cfg_envs,
 		command        = cfg_command,
 		exec_sock_path = exec_sock_path,
+		stats_path     = stats_path,
 		on_ports_bound      = on_run_ports_bound,
 		on_ports_bound_data = &ports_ctx,
 		docker_sock_handler = docker_sock_handler,

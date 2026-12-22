@@ -48,6 +48,12 @@ g_exec_sock_cleanup_buf: [MAX_CLEANUP_PATH]u8
 g_exec_sock_cleanup_active: bool
 
 @(private)
+g_stats_cleanup_buf: [MAX_CLEANUP_PATH]u8
+
+@(private)
+g_stats_cleanup_active: bool
+
+@(private)
 g_ephemeral_tmp_seq: u64
 
 @(private)
@@ -97,6 +103,22 @@ register_exec_sock_signal_cleanup :: proc(path: string) {
 
 unregister_exec_sock_signal_cleanup :: proc() {
 	sync.atomic_store(&g_exec_sock_cleanup_active, false)
+	sync_signal_handlers()
+}
+
+register_stats_signal_cleanup :: proc(path: string) {
+	if len(path) == 0 || len(path) >= MAX_CLEANUP_PATH {
+		return
+	}
+	sync.atomic_store(&g_stats_cleanup_active, false)
+	copy(g_stats_cleanup_buf[:len(path)], transmute([]u8)path)
+	g_stats_cleanup_buf[len(path)] = 0
+	sync.atomic_store(&g_stats_cleanup_active, true)
+	sync_signal_handlers()
+}
+
+unregister_stats_signal_cleanup :: proc() {
+	sync.atomic_store(&g_stats_cleanup_active, false)
 	sync_signal_handlers()
 }
 

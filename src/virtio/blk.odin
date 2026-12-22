@@ -3,6 +3,7 @@ package virtio
 import "core:c"
 import "core:encoding/endian"
 import "core:strings"
+import "core:sync"
 import "core:sys/posix"
 
 foreign import libsystem "system:System.framework"
@@ -312,7 +313,7 @@ blk_process_queue :: proc(b: ^Blk_Device, gmem: Guest_Mem) {
 							}
 						}
 						b.stats.reads += 1
-						b.stats.bytes_read += total_bytes
+						sync.atomic_add_explicit(&b.stats.bytes_read, total_bytes, .Relaxed)
 						written = u32(total_bytes) + 1
 					} else {
 						status = VIRTIO_BLK_S_IOERR
@@ -321,7 +322,7 @@ blk_process_queue :: proc(b: ^Blk_Device, gmem: Guest_Mem) {
 				} else {
 					if do_pwritev_all(b.fd, b.iovecs[:iov_cnt], total_bytes, byte_off) {
 						b.stats.writes += 1
-						b.stats.bytes_written += total_bytes
+						sync.atomic_add_explicit(&b.stats.bytes_written, total_bytes, .Relaxed)
 					} else {
 						status = VIRTIO_BLK_S_IOERR
 						b.stats.io_errors += 1
