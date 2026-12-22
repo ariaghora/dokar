@@ -588,8 +588,11 @@ exec_bridge_proc :: proc(t: ^thread.Thread) {
 			continue
 		}
 
-		if .IN in pfds[wake_idx].revents {
+		wrev := pfds[wake_idx].revents
+		if .IN in wrev {
 			for posix.read(b.wake_pipe[0], &drain_buf[0], len(drain_buf)) > 0 {}
+		} else if (.HUP in wrev) || (.ERR in wrev) || (.NVAL in wrev) {
+			break
 		}
 
 		if listen_idx >= 0 && (.IN in pfds[listen_idx].revents) {
@@ -623,6 +626,10 @@ exec_bridge_proc :: proc(t: ^thread.Thread) {
 				continue
 			}
 			rev := pfds[pidx].revents
+			if .NVAL in rev {
+				exec_bridge_abort_slot(rt, i)
+				continue
+			}
 			if (.IN in rev) || (.HUP in rev) || (.ERR in rev) {
 				if !rt.slots[i].guest_exited && (EXEC_RX_RING_CAP - rt.rx_count) < EXEC_RX_READ_HEADROOM {
 					continue

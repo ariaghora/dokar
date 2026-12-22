@@ -171,8 +171,11 @@ Stdin_Pump :: struct {
 	uart1:          ^device.PL011,
 	uart_mu:        ^sync.Mutex,
 	vcpu:           hv.VCPU,
+	wake_vcpu:      bool,
 	wake_requested: ^bool,
 	guest_ready:    ^bool,
+	stdin_fd:       posix.FD,
+	poll_iters:     u64,
 	stop_pipe:      [2]posix.FD,
 	sig_pipe:       [2]posix.FD,
 	is_tty:         bool,
@@ -194,7 +197,8 @@ stdin_pump_proc :: proc(t: ^thread.Thread) {
 		}
 	}
 
-	stdin_eof := false
+	stdin_eof := p.stdin_fd < 0
+	sig_closed := p.sig_pipe[0] < 0
 	for {
 		pfds: [3]posix.pollfd
 		nfds := 0
@@ -203,7 +207,7 @@ stdin_pump_proc :: proc(t: ^thread.Thread) {
 		nfds += 1
 
 		sig_idx := -1
-		if p.sig_pipe[0] >= 0 {
+		if !sig_closed && p.sig_pipe[0] >= 0 {
 			sig_idx = nfds
 			pfds[nfds] = posix.pollfd{fd = p.sig_pipe[0], events = {.IN}}
 			nfds += 1
@@ -212,66 +216,97 @@ stdin_pump_proc :: proc(t: ^thread.Thread) {
 		stdin_idx := -1
 		if !stdin_eof {
 			stdin_idx = nfds
-			pfds[nfds] = posix.pollfd{fd = posix.STDIN_FILENO, events = {.IN}}
+			pfds[nfds] = posix.pollfd{fd = p.stdin_fd, events = {.IN}}
 			nfds += 1
 		}
 
 		r := posix.poll(&pfds[0], posix.nfds_t(nfds), -1)
+		_ = sync.atomic_add(&p.poll_iters, 1)
 		if r < 0 {
 			if posix.errno() == .EINTR {
 				continue
 			}
 			break
 		}
-		if (.IN in pfds[stop_idx].revents) || (.HUP in pfds[stop_idx].revents) {
+		stop_rev := pfds[stop_idx].revents
+		if (.IN in stop_rev) || (.HUP in stop_rev) || (.ERR in stop_rev) || (.NVAL in stop_rev) {
 			break
 		}
-		if sig_idx >= 0 && (.IN in pfds[sig_idx].revents) {
-			sb: [16]u8
-			sn := posix.read(p.sig_pipe[0], &sb[0], len(sb))
-			if sn > 0 && p.uart1 != nil {
-				sync.mutex_lock(p.uart_mu)
-				_ = device.pl011_push_rx(p.uart1, 'S')
-				sync.mutex_unlock(p.uart_mu)
-				sync.atomic_store(p.wake_requested, true)
-				v := p.vcpu
-				_ = hv.hv_vcpus_exit(&v, 1)
-			}
-		}
-		if stdin_idx >= 0 && ((.IN in pfds[stdin_idx].revents) || (.HUP in pfds[stdin_idx].revents)) {
-			sync.mutex_lock(p.uart_mu)
-			space := device.pl011_rx_space(p.uart0)
-			sync.mutex_unlock(p.uart_mu)
-			if space <= 0 {
-				time.sleep(1 * time.Millisecond)
-				continue
-			}
-
-			to_read := min(len(buf), space)
-			n := posix.read(posix.STDIN_FILENO, raw_data(buf[:]), c.size_t(to_read))
-			if n > 0 {
-				sync.mutex_lock(p.uart_mu)
-				_ = device.pl011_push_rx_slice(p.uart0, buf[:n])
-				sync.mutex_unlock(p.uart_mu)
-				sync.atomic_store(p.wake_requested, true)
-				v := p.vcpu
-				_ = hv.hv_vcpus_exit(&v, 1)
-			} else if n == 0 {
-				if !p.is_tty && p.uart1 != nil {
+		if sig_idx >= 0 {
+			sig_rev := pfds[sig_idx].revents
+			if .IN in sig_rev {
+				sb: [16]u8
+				sn := posix.read(p.sig_pipe[0], &sb[0], len(sb))
+				if sn > 0 && p.uart1 != nil {
 					sync.mutex_lock(p.uart_mu)
-					_ = device.pl011_push_rx(p.uart1, 'E')
+					_ = device.pl011_push_rx(p.uart1, 'S')
 					sync.mutex_unlock(p.uart_mu)
 					sync.atomic_store(p.wake_requested, true)
-					v := p.vcpu
-					_ = hv.hv_vcpus_exit(&v, 1)
+					if p.wake_vcpu {
+						v := p.vcpu
+						_ = hv.hv_vcpus_exit(&v, 1)
+					}
+				} else if sn == 0 {
+					sig_closed = true
 				}
-				stdin_eof = true
-			} else {
-				err := posix.errno()
-				if err == .EINTR || err == .EAGAIN {
+			} else if (.HUP in sig_rev) || (.ERR in sig_rev) || (.NVAL in sig_rev) {
+				sig_closed = true
+			}
+		}
+		if stdin_idx >= 0 {
+			// On macOS (Darwin/XNU), poll(2) returns POLLNVAL for /dev/null (default stdin
+			// of detached containers) and closed descriptors rather than POLLIN/POLLHUP.
+			// Handle .ERR and .NVAL here so stdin hits EOF cleanly instead of spinning in poll().
+			srev := pfds[stdin_idx].revents
+			if (.IN in srev) || (.HUP in srev) || (.ERR in srev) || (.NVAL in srev) {
+				sync.mutex_lock(p.uart_mu)
+				space := device.pl011_rx_space(p.uart0)
+				sync.mutex_unlock(p.uart_mu)
+				if space <= 0 {
+					time.sleep(1 * time.Millisecond)
 					continue
 				}
-				stdin_eof = true
+
+				to_read := min(len(buf), space)
+				n := posix.read(p.stdin_fd, raw_data(buf[:]), c.size_t(to_read))
+				if n > 0 {
+					sync.mutex_lock(p.uart_mu)
+					_ = device.pl011_push_rx_slice(p.uart0, buf[:n])
+					sync.mutex_unlock(p.uart_mu)
+					sync.atomic_store(p.wake_requested, true)
+					if p.wake_vcpu {
+						v := p.vcpu
+						_ = hv.hv_vcpus_exit(&v, 1)
+					}
+				} else if n == 0 {
+					if !p.is_tty && p.uart1 != nil {
+						sync.mutex_lock(p.uart_mu)
+						_ = device.pl011_push_rx(p.uart1, 'E')
+						sync.mutex_unlock(p.uart_mu)
+						sync.atomic_store(p.wake_requested, true)
+						if p.wake_vcpu {
+							v := p.vcpu
+							_ = hv.hv_vcpus_exit(&v, 1)
+						}
+					}
+					stdin_eof = true
+				} else {
+					err := posix.errno()
+					if !(.NVAL in srev) && (err == .EINTR || err == .EAGAIN || err == .EWOULDBLOCK) {
+						continue
+					}
+					if !p.is_tty && p.uart1 != nil {
+						sync.mutex_lock(p.uart_mu)
+						_ = device.pl011_push_rx(p.uart1, 'E')
+						sync.mutex_unlock(p.uart_mu)
+						sync.atomic_store(p.wake_requested, true)
+						if p.wake_vcpu {
+							v := p.vcpu
+							_ = hv.hv_vcpus_exit(&v, 1)
+						}
+					}
+					stdin_eof = true
+				}
 			}
 		}
 	}
@@ -286,14 +321,19 @@ stdin_pump_start :: proc(
 	wake_requested: ^bool,
 	guest_ready: ^bool,
 	is_tty: bool,
+	stdin_fd: posix.FD = posix.STDIN_FILENO,
+	wake_vcpu: bool = true,
+	arm_signals: bool = true,
 ) -> bool {
 	p^ = Stdin_Pump{
 		uart0          = uart0,
 		uart1          = uart1,
 		uart_mu        = uart_mu,
 		vcpu           = vcpu,
+		wake_vcpu      = wake_vcpu,
 		wake_requested = wake_requested,
 		guest_ready    = guest_ready,
+		stdin_fd       = stdin_fd,
 		is_tty         = is_tty,
 		stop_pipe      = {-1, -1},
 		sig_pipe       = {-1, -1},
@@ -301,7 +341,7 @@ stdin_pump_start :: proc(
 	if posix.pipe(&p.stop_pipe) != .OK {
 		return false
 	}
-	if posix.pipe(&p.sig_pipe) == .OK {
+	if arm_signals && posix.pipe(&p.sig_pipe) == .OK {
 		sync.atomic_store(&g_graceful_sig_fd, p.sig_pipe[1])
 		sync.atomic_store(&g_graceful_sig_armed, true)
 		sync.atomic_store(&g_graceful_sigint_armed, !is_tty)
@@ -333,11 +373,13 @@ stdin_pump_stop :: proc(p: ^Stdin_Pump) {
 	if !p.started {
 		return
 	}
-	sync.atomic_store(&g_graceful_sig_armed, false)
-	sync.atomic_store(&g_graceful_sigint_armed, false)
-	sync.atomic_store(&g_vm_sig_active, false)
-	sync.atomic_store(&g_graceful_sig_fd, -1)
-	sync_signal_handlers()
+	if p.sig_pipe[0] >= 0 {
+		sync.atomic_store(&g_graceful_sig_armed, false)
+		sync.atomic_store(&g_graceful_sigint_armed, false)
+		sync.atomic_store(&g_vm_sig_active, false)
+		sync.atomic_store(&g_graceful_sig_fd, -1)
+		sync_signal_handlers()
+	}
 	b: u8 = 'S'
 	_ = posix.write(p.stop_pipe[1], &b, 1)
 	thread.join(p.th)

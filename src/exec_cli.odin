@@ -501,46 +501,57 @@ run_exec_session :: proc(opts: Exec_CLI_Options, target: Exec_Target_Info) -> in
 			break
 		}
 
-		if sig_idx >= 0 && (.IN in pfds[sig_idx].revents) {
-			sb: [16]u8
-			sn := posix.read(sig_pipe[0], &sb[0], len(sb))
-			for k := 0; k < int(sn); k += 1 {
-				sig := posix.Signal(sb[k])
-				clear(&tx_frame)
-				if sig == posix.Signal(posix.SIGWINCH) {
-					nr, nc := vmm.get_terminal_size()
-					_ = vmm.exec_encode_winch(&tx_frame, u16(clamp(nr, 1, 65535)), u16(clamp(nc, 1, 65535)))
-					_ = exec_write_all_fd(sfd, tx_frame[:])
-				} else if sig == .SIGINT || sig == .SIGTERM {
-					sig_count += 1
-					_ = vmm.exec_encode_signal(&tx_frame, u32(sig))
-					_ = exec_write_all_fd(sfd, tx_frame[:])
-					if sig_count >= 2 {
-						return 128 + int(sig)
+		if sig_idx >= 0 {
+			sig_rev := pfds[sig_idx].revents
+			if .IN in sig_rev {
+				sb: [16]u8
+				sn := posix.read(sig_pipe[0], &sb[0], len(sb))
+				for k := 0; k < int(sn); k += 1 {
+					sig := posix.Signal(sb[k])
+					clear(&tx_frame)
+					if sig == posix.Signal(posix.SIGWINCH) {
+						nr, nc := vmm.get_terminal_size()
+						_ = vmm.exec_encode_winch(&tx_frame, u16(clamp(nr, 1, 65535)), u16(clamp(nc, 1, 65535)))
+						_ = exec_write_all_fd(sfd, tx_frame[:])
+					} else if sig == .SIGINT || sig == .SIGTERM {
+						sig_count += 1
+						_ = vmm.exec_encode_signal(&tx_frame, u32(sig))
+						_ = exec_write_all_fd(sfd, tx_frame[:])
+						if sig_count >= 2 {
+							return 128 + int(sig)
+						}
 					}
 				}
+			} else if (.HUP in sig_rev) || (.ERR in sig_rev) || (.NVAL in sig_rev) {
+				has_sig_pipe = false
 			}
 		}
 
-		if stdin_idx >= 0 && ((.IN in pfds[stdin_idx].revents) || (.HUP in pfds[stdin_idx].revents)) {
-			nr := posix.read(posix.STDIN_FILENO, &in_buf[0], len(in_buf))
-			if nr > 0 {
-				clear(&tx_frame)
-				_ = vmm.exec_encode_frame(&tx_frame, .Stdin, in_buf[:nr])
-				if !exec_write_all_fd(sfd, tx_frame[:]) {
+		if stdin_idx >= 0 {
+			srev := pfds[stdin_idx].revents
+			if (.IN in srev) || (.HUP in srev) || (.ERR in srev) || (.NVAL in srev) {
+				nr := posix.read(posix.STDIN_FILENO, &in_buf[0], len(in_buf))
+				if nr > 0 {
+					clear(&tx_frame)
+					_ = vmm.exec_encode_frame(&tx_frame, .Stdin, in_buf[:nr])
+					if !exec_write_all_fd(sfd, tx_frame[:]) {
+						stdin_active = false
+					}
+				} else if nr == 0 {
 					stdin_active = false
+					clear(&tx_frame)
+					_ = vmm.exec_encode_frame(&tx_frame, .Stdin_EOF, nil)
+					_ = exec_write_all_fd(sfd, tx_frame[:])
+				} else if (.NVAL in srev) || (posix.errno() != .EINTR && posix.errno() != .EAGAIN && posix.errno() != .EWOULDBLOCK) {
+					stdin_active = false
+					clear(&tx_frame)
+					_ = vmm.exec_encode_frame(&tx_frame, .Stdin_EOF, nil)
+					_ = exec_write_all_fd(sfd, tx_frame[:])
 				}
-			} else if nr == 0 {
-				stdin_active = false
-				clear(&tx_frame)
-				_ = vmm.exec_encode_frame(&tx_frame, .Stdin_EOF, nil)
-				_ = exec_write_all_fd(sfd, tx_frame[:])
-			} else if posix.errno() != .EINTR && posix.errno() != .EAGAIN {
-				stdin_active = false
 			}
 		}
 
-		if (.IN in pfds[sock_idx].revents) || (.HUP in pfds[sock_idx].revents) || (.ERR in pfds[sock_idx].revents) {
+		if (.IN in pfds[sock_idx].revents) || (.HUP in pfds[sock_idx].revents) || (.ERR in pfds[sock_idx].revents) || (.NVAL in pfds[sock_idx].revents) {
 			nr := posix.read(sfd, &sock_buf[0], len(sock_buf))
 			if nr < 0 {
 				if posix.errno() == .EINTR || posix.errno() == .EAGAIN {

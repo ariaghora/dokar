@@ -496,6 +496,7 @@ direct_exec_pump_proc :: proc(t: ^thread.Thread) {
 	drain_buf: [64]u8
 	stdin_buf: [4096]u8
 	stdin_eof := !r.stdin_open || r.disable_stdin
+	sig_closed := r.sig_pipe[0] < 0
 
 	for !sync.atomic_load(&r.stop) {
 		// 1. Drain guest TX bytes from UART2.
@@ -617,7 +618,7 @@ direct_exec_pump_proc :: proc(t: ^thread.Thread) {
 		nfds += 1
 
 		sig_idx := -1
-		if r.sig_pipe[0] >= 0 {
+		if !sig_closed && r.sig_pipe[0] >= 0 {
 			sig_idx = nfds
 			pfds[nfds] = posix.pollfd{fd = r.sig_pipe[0], events = {.IN}}
 			nfds += 1
@@ -636,32 +637,45 @@ direct_exec_pump_proc :: proc(t: ^thread.Thread) {
 			continue
 		}
 
-		if .IN in pfds[wake_idx].revents {
+		wrev := pfds[wake_idx].revents
+		if .IN in wrev {
 			for posix.read(r.wake_pipe[0], &drain_buf[0], len(drain_buf)) > 0 {}
+		} else if (.HUP in wrev) || (.ERR in wrev) || (.NVAL in wrev) {
+			break
 		}
 
-		if sig_idx >= 0 && (.IN in pfds[sig_idx].revents) {
-			sb: [16]u8
-			sn := posix.read(r.sig_pipe[0], &sb[0], len(sb))
-			if sn > 0 {
-				sig_pl: [4]u8
-				endian.put_u32(sig_pl[:], .Little, u32(posix.Signal.SIGTERM))
-				_ = exec_ring_push_frame(r.rx_buf, &r.rx_head, &r.rx_count, .Signal, sig_pl[:], r.session_id)
+		if sig_idx >= 0 {
+			sig_rev := pfds[sig_idx].revents
+			if .IN in sig_rev {
+				sb: [16]u8
+				sn := posix.read(r.sig_pipe[0], &sb[0], len(sb))
+				if sn > 0 {
+					sig_pl: [4]u8
+					endian.put_u32(sig_pl[:], .Little, u32(posix.Signal.SIGTERM))
+					_ = exec_ring_push_frame(r.rx_buf, &r.rx_head, &r.rx_count, .Signal, sig_pl[:], r.session_id)
+				} else if sn == 0 {
+					sig_closed = true
+				}
+			} else if (.HUP in sig_rev) || (.ERR in sig_rev) || (.NVAL in sig_rev) {
+				sig_closed = true
 			}
 		}
 
-		if stdin_idx >= 0 && ((.IN in pfds[stdin_idx].revents) || (.HUP in pfds[stdin_idx].revents)) {
-			n := posix.read(posix.STDIN_FILENO, &stdin_buf[0], len(stdin_buf))
-			if n > 0 {
-				_ = exec_ring_push_frame(r.rx_buf, &r.rx_head, &r.rx_count, .Stdin, stdin_buf[:n], r.session_id)
-			} else if n == 0 {
-				_ = exec_ring_push_frame(r.rx_buf, &r.rx_head, &r.rx_count, .Stdin_EOF, nil, r.session_id)
-				stdin_eof = true
-			} else {
-				err := posix.errno()
-				if err != .EINTR && err != .EAGAIN && err != .EWOULDBLOCK {
+		if stdin_idx >= 0 {
+			srev := pfds[stdin_idx].revents
+			if (.IN in srev) || (.HUP in srev) || (.ERR in srev) || (.NVAL in srev) {
+				n := posix.read(posix.STDIN_FILENO, &stdin_buf[0], len(stdin_buf))
+				if n > 0 {
+					_ = exec_ring_push_frame(r.rx_buf, &r.rx_head, &r.rx_count, .Stdin, stdin_buf[:n], r.session_id)
+				} else if n == 0 {
 					_ = exec_ring_push_frame(r.rx_buf, &r.rx_head, &r.rx_count, .Stdin_EOF, nil, r.session_id)
 					stdin_eof = true
+				} else {
+					err := posix.errno()
+					if (.NVAL in srev) || (err != .EINTR && err != .EAGAIN && err != .EWOULDBLOCK) {
+						_ = exec_ring_push_frame(r.rx_buf, &r.rx_head, &r.rx_count, .Stdin_EOF, nil, r.session_id)
+						stdin_eof = true
+					}
 				}
 			}
 		}

@@ -6,6 +6,7 @@ import "core:mem"
 import "core:os"
 import "core:strconv"
 import "core:strings"
+import "core:sync"
 import "core:sys/posix"
 import "core:testing"
 import "core:time"
@@ -745,4 +746,106 @@ test_build_run_cfg_payload_wall_clock_seeding_and_64bit_range :: proc(t: ^testin
 	}
 	testing.expect(t, has_sec64, "64-bit post-2038 TIME_SEC serializes without 32-bit overflow")
 	testing.expect(t, has_nsec0, "out-of-range wall_nsec clamps to 0")
+}
+
+@(test)
+test_stdin_pump_dev_null_and_closed_fd_do_not_spin :: proc(t: ^testing.T) {
+	// Regression test for macOS (Darwin/XNU) poll(2) returning POLLNVAL on /dev/null
+	// and closed fds: stdin_pump_proc must treat POLLNVAL/POLLERR as EOF, deliver 'E'
+	// to uart1, and stop polling stdin rather than spinning at 100% CPU.
+	{
+		null_fd := posix.open("/dev/null", {})
+		testing.expect(t, null_fd >= 0, "open /dev/null")
+		defer if null_fd >= 0 { posix.close(null_fd) }
+
+		uart0, uart1: device.PL011
+		device.pl011_init(&uart0)
+		device.pl011_init(&uart1)
+		uart_mu: sync.Mutex
+		wake_req := false
+		guest_ready := true
+
+		pump: Stdin_Pump
+		ok := stdin_pump_start(&pump, &uart0, &uart1, &uart_mu, 0, &wake_req, &guest_ready, false, null_fd, false, false)
+		testing.expect(t, ok, "stdin_pump_start(/dev/null)")
+		if ok {
+			time.sleep(40 * time.Millisecond)
+			iters := sync.atomic_load(&pump.poll_iters)
+			stdin_pump_stop(&pump)
+
+			testing.expect(t, iters <= 4, "stdin_pump must not spin on /dev/null POLLNVAL")
+			testing.expect_value(t, uart1.rx_count, 1)
+			if uart1.rx_count == 1 {
+				testing.expect_value(t, u8(device.pl011_read(&uart1, device.PL011_DR)), u8('E'))
+			}
+		}
+	}
+
+	// Closed fd also produces POLLNVAL on macOS and must not spin.
+	{
+		tmp_pipe: [2]posix.FD
+		testing.expect(t, posix.pipe(&tmp_pipe) == .OK, "create temp pipe")
+		closed_fd := tmp_pipe[0]
+		posix.close(tmp_pipe[0])
+		posix.close(tmp_pipe[1])
+
+		uart0, uart1: device.PL011
+		device.pl011_init(&uart0)
+		device.pl011_init(&uart1)
+		uart_mu: sync.Mutex
+		wake_req := false
+		guest_ready := true
+
+		pump: Stdin_Pump
+		ok := stdin_pump_start(&pump, &uart0, &uart1, &uart_mu, 0, &wake_req, &guest_ready, false, closed_fd, false, false)
+		testing.expect(t, ok, "stdin_pump_start(closed fd)")
+		if ok {
+			time.sleep(40 * time.Millisecond)
+			iters := sync.atomic_load(&pump.poll_iters)
+			stdin_pump_stop(&pump)
+
+			testing.expect(t, iters <= 4, "stdin_pump must not spin on closed fd POLLNVAL")
+			testing.expect_value(t, uart1.rx_count, 1)
+			if uart1.rx_count == 1 {
+				testing.expect_value(t, u8(device.pl011_read(&uart1, device.PL011_DR)), u8('E'))
+			}
+		}
+	}
+
+	// Pipe stdin still forwards bytes and delivers 'E' on writer EOF without spinning.
+	{
+		pfd: [2]posix.FD
+		testing.expect(t, posix.pipe(&pfd) == .OK, "create stdin pipe")
+		defer posix.close(pfd[0])
+
+		uart0, uart1: device.PL011
+		device.pl011_init(&uart0)
+		device.pl011_init(&uart1)
+		uart_mu: sync.Mutex
+		wake_req := false
+		guest_ready := true
+
+		pump: Stdin_Pump
+		ok := stdin_pump_start(&pump, &uart0, &uart1, &uart_mu, 0, &wake_req, &guest_ready, false, pfd[0], false, false)
+		testing.expect(t, ok, "stdin_pump_start(pipe)")
+		msg := "hi"
+		_ = posix.write(pfd[1], raw_data(transmute([]u8)msg), len(msg))
+		posix.close(pfd[1])
+		if ok {
+			time.sleep(40 * time.Millisecond)
+			iters := sync.atomic_load(&pump.poll_iters)
+			stdin_pump_stop(&pump)
+
+			testing.expect(t, iters <= 6, "pipe stdin_pump must sleep cleanly after EOF")
+			testing.expect_value(t, uart0.rx_count, 2)
+			testing.expect_value(t, uart1.rx_count, 1)
+			if uart0.rx_count == 2 {
+				testing.expect_value(t, u8(device.pl011_read(&uart0, device.PL011_DR)), u8('h'))
+				testing.expect_value(t, u8(device.pl011_read(&uart0, device.PL011_DR)), u8('i'))
+			}
+			if uart1.rx_count == 1 {
+				testing.expect_value(t, u8(device.pl011_read(&uart1, device.PL011_DR)), u8('E'))
+			}
+		}
+	}
 }
