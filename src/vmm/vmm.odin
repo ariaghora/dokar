@@ -1291,13 +1291,14 @@ boot :: proc(cfg: Boot_Config) -> (res: Boot_Result) {
 	}
 	defer if has_blk { virtio.blk_destroy(&blk_dev) }
 
-	extra_blk_devs: [MAX_EXTRA_BLK_DISKS]virtio.Blk_Device
+	extra_blk_devs := new([MAX_EXTRA_BLK_DISKS]virtio.Blk_Device)
 	extra_blk_irq_ctxs: [MAX_EXTRA_BLK_DISKS]UART_IRQ_Ctx
 	extra_blk_count := 0
 	defer {
 		for bi in 0 ..< extra_blk_count {
 			virtio.blk_destroy(&extra_blk_devs[bi])
 		}
+		free(extra_blk_devs)
 	}
 	if has_blk1 {
 		for k in 0 ..< n_extra_lowers {
@@ -1679,7 +1680,7 @@ boot :: proc(cfg: Boot_Config) -> (res: Boot_Result) {
 	rt.has_blk = has_blk
 	rt.blk_dev = &blk_dev
 	rt.extra_blk_count = extra_blk_count
-	rt.extra_blk_devs = &extra_blk_devs
+	rt.extra_blk_devs = extra_blk_devs
 	rt.has_net = has_net
 	rt.net_dev = &net_dev
 	rt.net_mu = &net_mu
