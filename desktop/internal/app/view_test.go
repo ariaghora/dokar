@@ -2310,16 +2310,12 @@ func TestComposeStacksGroupingCollapseMultiSelectAndStackActions(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	doneCh := make(chan struct{}, 8)
+	dispatchCh := make(chan func(), 32)
 	a := New(dokar.EnvPaths{DokarHome: dataDir, DokarBinDir: binDir, Home: t.TempDir()})
 	defer a.Stop()
 	a.client.SetBinary(fakeBin)
 	a.dispatchFn = func(fn func()) {
-		fn()
-		select {
-		case doneCh <- struct{}{}:
-		default:
-		}
+		dispatchCh <- fn
 	}
 
 	a.containers = []dokar.ContainerRecord{
@@ -2443,19 +2439,23 @@ func TestComposeStacksGroupingCollapseMultiSelectAndStackActions(t *testing.T) {
 
 	// 4. Stack quick actions invoke real `dokar compose -p <project> ...` when project.json exists,
 	// and fall back to per-container bulk actions when no project.json exists.
-	waitDone := func() {
+	drainUntilIdle := func() {
 		t.Helper()
-		select {
-		case <-doneCh:
-		case <-time.After(3 * time.Second):
-			t.Fatalf("timed out waiting for async stack action")
+		deadline := time.After(3 * time.Second)
+		for a.isBusy() {
+			select {
+			case fn := <-dispatchCh:
+				fn()
+			case <-deadline:
+				t.Fatalf("timed out waiting for async stack action (busyAction=%q bulk=%+v)", a.busyAction, a.bulk)
+			}
 		}
 	}
 
 	if err := tt.Click("Start stack shop"); err != nil {
 		t.Fatalf("click Start stack shop: %v", err)
 	}
-	waitDone()
+	drainUntilIdle()
 	if a.errorBanner != "" {
 		t.Fatalf("unexpected error after Start stack shop: %q", a.errorBanner)
 	}
@@ -2469,7 +2469,7 @@ func TestComposeStacksGroupingCollapseMultiSelectAndStackActions(t *testing.T) {
 	if err := tt.Click("Stop stack shop"); err != nil {
 		t.Fatalf("click Stop stack shop: %v", err)
 	}
-	waitDone()
+	drainUntilIdle()
 	if a.errorBanner != "" {
 		t.Fatalf("unexpected error after Stop stack shop: %q", a.errorBanner)
 	}
@@ -2481,13 +2481,9 @@ func TestComposeStacksGroupingCollapseMultiSelectAndStackActions(t *testing.T) {
 	if err := tt.Click("Start stack analytics"); err != nil {
 		t.Fatalf("click Start stack analytics: %v", err)
 	}
-	// Bulk worker dispatches progress + completion; drain until busy clears.
-	deadline := time.Now().Add(3 * time.Second)
-	for a.isBusy() && time.Now().Before(deadline) {
-		waitDone()
-	}
-	if a.isBusy() {
-		t.Fatalf("expected fallback bulk stack start to complete")
+	drainUntilIdle()
+	if a.errorBanner != "" {
+		t.Fatalf("unexpected error after fallback Start stack analytics: %q", a.errorBanner)
 	}
 
 	rawLog, err := os.ReadFile(argsLog)
