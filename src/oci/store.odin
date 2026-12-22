@@ -90,18 +90,22 @@ Store :: struct {
 	tmp_seq:         u64,
 }
 
+PID_Alive_Fn :: #type proc(pid: i32) -> bool
+
 Pull_Options :: struct {
-	client:                HTTP_Client,
-	target_os:             string,
-	target_arch:           string,
-	insecure_http:         bool,
-	force_refresh:         bool,
-	docker_config_path:    string,
-	disable_docker_config: bool,
-	timeout_seconds:       i64,
-	max_concurrency:       int,
-	progress_cb:           Progress_Proc,
-	progress_userdata:     rawptr,
+	client:                 HTTP_Client,
+	target_os:              string,
+	target_arch:            string,
+	insecure_http:          bool,
+	force_refresh:          bool,
+	docker_config_path:     string,
+	disable_docker_config:  bool,
+	timeout_seconds:        i64,
+	max_concurrency:        int,
+	progress_cb:            Progress_Proc,
+	progress_userdata:      rawptr,
+	protected_rootfs_paths: []string,
+	pid_alive_fn:           PID_Alive_Fn,
 }
 
 Pulled_Image :: struct {
@@ -133,10 +137,12 @@ Image_Summary :: struct {
 }
 
 Remove_Result :: struct {
-	removed_ref:    bool,
-	blobs_removed:  int,
-	bytes_freed:    u64,
-	rootfs_removed: bool,
+	removed_ref:          bool,
+	blobs_removed:        int,
+	bytes_freed:          u64,
+	rootfs_removed:       bool,
+	rootfs_removed_count: int,
+	tmp_removed:          int,
 }
 
 Sweep_Result :: struct {
@@ -144,6 +150,285 @@ Sweep_Result :: struct {
 	rootfs_removed: int,
 	tmp_removed:    int,
 	bytes_freed:    u64,
+}
+
+// Checks whether a host PID is still alive via POSIX kill(pid, 0) / EPERM.
+oci_is_pid_alive :: proc(pid: i32) -> bool {
+	if pid <= 0 {
+		return false
+	}
+	rc := posix.kill(posix.pid_t(pid), .NONE)
+	if rc == .OK {
+		return true
+	}
+	return posix.errno() == .EPERM
+}
+
+@(private)
+is_all_ascii_digits :: proc(s: string) -> bool {
+	if len(s) == 0 {
+		return false
+	}
+	for i := 0; i < len(s); i += 1 {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+@(private)
+is_all_ascii_hex :: proc(s: string) -> bool {
+	if len(s) == 0 {
+		return false
+	}
+	for i := 0; i < len(s); i += 1 {
+		ch := s[i]
+		if !((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
+@(private)
+parse_positive_i32 :: proc(s: string) -> (val: i32, ok: bool) {
+	if !is_all_ascii_digits(s) {
+		return 0, false
+	}
+	acc: i64 = 0
+	for i := 0; i < len(s); i += 1 {
+		acc = acc * 10 + i64(s[i] - '0')
+		if acc > i64(max(i32)) {
+			return 0, false
+		}
+	}
+	if acc <= 0 {
+		return 0, false
+	}
+	return i32(acc), true
+}
+
+// Parses the owning PID from a temporary file name in oci/tmp/:
+// `<prefix>-<pid>-<seq>.part` (e.g. `blob-12345-1.part`, `manifest-12345-2.part`).
+parse_tmp_part_pid :: proc(filename: string) -> (pid: i32, ok: bool) {
+	if !strings.has_suffix(filename, ".part") || len(filename) <= 5 {
+		return 0, false
+	}
+	stem := filename[:len(filename) - 5]
+	seq_dash := strings.last_index_byte(stem, '-')
+	if seq_dash <= 0 || !is_all_ascii_digits(stem[seq_dash + 1:]) {
+		return 0, false
+	}
+	before_seq := stem[:seq_dash]
+	pid_dash := strings.last_index_byte(before_seq, '-')
+	if pid_dash <= 0 {
+		return 0, false
+	}
+	return parse_positive_i32(before_seq[pid_dash + 1:])
+}
+
+// Parses the owning PID from a staging rootfs temp file name in oci/rootfs/:
+// `.tmp-<hex>-<pid>-<seq>-<ts>.img`.
+parse_rootfs_tmp_pid :: proc(filename: string) -> (pid: i32, ok: bool) {
+	if !strings.has_prefix(filename, ".tmp-") || !strings.has_suffix(filename, ".img") {
+		return 0, false
+	}
+	if len(filename) <= 9 {
+		return 0, false
+	}
+	body := filename[5 : len(filename) - 4]
+	ts_dash := strings.last_index_byte(body, '-')
+	if ts_dash <= 0 || !is_all_ascii_hex(body[ts_dash + 1:]) {
+		return 0, false
+	}
+	before_ts := body[:ts_dash]
+	seq_dash := strings.last_index_byte(before_ts, '-')
+	if seq_dash <= 0 || !is_all_ascii_digits(before_ts[seq_dash + 1:]) {
+		return 0, false
+	}
+	before_seq := before_ts[:seq_dash]
+	pid_dash := strings.last_index_byte(before_seq, '-')
+	if pid_dash <= 0 {
+		return 0, false
+	}
+	return parse_positive_i32(before_seq[pid_dash + 1:])
+}
+
+@(private)
+is_live_tmp_file :: proc(pid: i32, parsed: bool, alive_fn: PID_Alive_Fn) -> bool {
+	if !parsed {
+		return false
+	}
+	check: PID_Alive_Fn = alive_fn if alive_fn != nil else PID_Alive_Fn(oci_is_pid_alive)
+	return check(pid)
+}
+
+@(private)
+sweep_dead_tmp_dir :: proc(
+	tmp_dir: string,
+	alive_fn: PID_Alive_Fn,
+	a: mem.Allocator,
+) -> (removed: int, bytes_freed: u64) {
+	if len(tmp_dir) == 0 || !os.is_dir(tmp_dir) {
+		return 0, 0
+	}
+	if entries, derr := os.read_all_directory_by_path(tmp_dir, a); derr == nil {
+		for fi in entries {
+			if fi.type == .Directory do continue
+			if !strings.has_suffix(fi.name, ".part") do continue
+			pid, pok := parse_tmp_part_pid(fi.name)
+			if is_live_tmp_file(pid, pok, alive_fn) do continue
+			full := fmt.aprintf("%s/%s", tmp_dir, fi.name, allocator = a)
+			if os.remove(full) == nil {
+				removed += 1
+				if fi.size > 0 {
+					bytes_freed += u64(fi.size)
+				}
+			}
+		}
+	}
+	return removed, bytes_freed
+}
+
+// Sweeps dead-PID and unparseable stale temporary files in store.tmp_dir (*.part)
+// and store.rootfs_dir (.tmp-*.img and *.part), preserving any temp files owned by live PIDs.
+sweep_dead_tmp_files :: proc(
+	store: ^Store,
+	alive_fn: PID_Alive_Fn = oci_is_pid_alive,
+) -> (removed: int, bytes_freed: u64) {
+	if store == nil {
+		return 0, 0
+	}
+	arena: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&arena)
+	defer mem.dynamic_arena_destroy(&arena)
+	a := mem.dynamic_arena_allocator(&arena)
+
+	rm_tmp, bytes_tmp := sweep_dead_tmp_dir(store.tmp_dir, alive_fn, a)
+	removed += rm_tmp
+	bytes_freed += bytes_tmp
+
+	if os.is_dir(store.rootfs_dir) {
+		if entries, derr := os.read_all_directory_by_path(store.rootfs_dir, a); derr == nil {
+			for fi in entries {
+				if fi.type == .Directory do continue
+				if strings.has_prefix(fi.name, ".tmp-") && strings.has_suffix(fi.name, ".img") {
+					pid, pok := parse_rootfs_tmp_pid(fi.name)
+					if is_live_tmp_file(pid, pok, alive_fn) do continue
+					full := fmt.aprintf("%s/%s", store.rootfs_dir, fi.name, allocator = a)
+					if os.remove(full) == nil {
+						removed += 1
+						if fi.size > 0 {
+							bytes_freed += u64(fi.size)
+						}
+					}
+				} else if strings.has_suffix(fi.name, ".part") {
+					pid, pok := parse_tmp_part_pid(fi.name)
+					if is_live_tmp_file(pid, pok, alive_fn) do continue
+					full := fmt.aprintf("%s/%s", store.rootfs_dir, fi.name, allocator = a)
+					if os.remove(full) == nil {
+						removed += 1
+						if fi.size > 0 {
+							bytes_freed += u64(fi.size)
+						}
+					}
+				}
+			}
+		}
+	}
+
+	return removed, bytes_freed
+}
+
+@(private)
+Replaced_Entry_Info :: struct {
+	replaced:        bool,
+	manifest_digest: string,
+	config_digest:   string,
+	layer_digests:   []string,
+}
+
+// Collects artifacts left unreferenced after an existing tag was overwritten to a different
+// manifest_digest (caller must hold the exclusive store_index_lock and have saved index.dat).
+// Only deletes the overwritten entry's rootfs/blobs that are no longer referenced by any remaining
+// index entry (or protected_rootfs_paths) so concurrent in-flight builds/pulls and multi-stage
+// build-cache blobs are never disturbed.
+@(private)
+gc_replaced_entries_locked :: proc(
+	store: ^Store,
+	replaced: []Replaced_Entry_Info,
+	protected_rootfs_paths: []string,
+	alive_fn: PID_Alive_Fn,
+	a: mem.Allocator,
+) {
+	if store == nil || len(replaced) == 0 {
+		return
+	}
+
+	live_blobs := make(map[string]struct{}, max(len(store.index.layer_digests) + len(store.index.entries) * 2, 16), a)
+	live_rootfs := make(map[string]struct{}, max(len(store.index.entries) + len(protected_rootfs_paths) * 2, 16), a)
+
+	for i := 0; i < len(store.index.entries); i += 1 {
+		e := store.index.entries[i]
+		if _, mhex, ok := split_digest(e.manifest_digest); ok {
+			live_blobs[mhex] = {}
+			live_rootfs[fmt.aprintf("%s.img", mhex, allocator = a)] = {}
+		}
+		if _, chex, ok := split_digest(e.config_digest); ok {
+			live_blobs[chex] = {}
+		}
+	}
+	for d in store.index.layer_digests {
+		if _, lhex, ok := split_digest(d); ok {
+			live_blobs[lhex] = {}
+		}
+	}
+	for p in protected_rootfs_paths {
+		if len(p) == 0 do continue
+		live_rootfs[p] = {}
+		if slash := strings.last_index_byte(p, '/'); slash >= 0 && slash + 1 < len(p) {
+			live_rootfs[p[slash + 1:]] = {}
+		}
+	}
+
+	for rep in replaced {
+		if !rep.replaced do continue
+
+		if _, mhex, ok := split_digest(rep.manifest_digest); ok {
+			rname := fmt.aprintf("%s.img", mhex, allocator = a)
+			rpath := fmt.aprintf("%s/%s", store.rootfs_dir, rname, allocator = a)
+			if rname not_in live_rootfs && rpath not_in live_rootfs {
+				if os.is_file(rpath) {
+					_ = os.remove(rpath)
+				}
+			}
+			if mhex not_in live_blobs {
+				bpath := fmt.aprintf("%s/%s", store.blobs_dir, mhex, allocator = a)
+				if os.is_file(bpath) {
+					_ = os.remove(bpath)
+				}
+			}
+		}
+
+		if _, chex, ok := split_digest(rep.config_digest); ok && chex not_in live_blobs {
+			bpath := fmt.aprintf("%s/%s", store.blobs_dir, chex, allocator = a)
+			if os.is_file(bpath) {
+				_ = os.remove(bpath)
+			}
+		}
+
+		for ld in rep.layer_digests {
+			if _, lhex, ok := split_digest(ld); ok && lhex not_in live_blobs {
+				bpath := fmt.aprintf("%s/%s", store.blobs_dir, lhex, allocator = a)
+				if os.is_file(bpath) {
+					_ = os.remove(bpath)
+				}
+			}
+		}
+	}
+
+	_, _ = sweep_dead_tmp_files(store, alive_fn)
 }
 
 // =============================================================================
@@ -472,10 +757,27 @@ index_upsert :: proc(
 	layer_digests: []string,
 	total_size: u64,
 	pulled_at: i64,
-) {
+	scratch_alloc: mem.Allocator,
+) -> Replaced_Entry_Info {
 	a := store.allocator
 	existing := index_find(&store.index, ref.canonical)
 	if existing >= 0 {
+		old_entry := store.index.entries[existing]
+		info: Replaced_Entry_Info
+		if old_entry.manifest_digest != manifest_digest {
+			info.replaced = true
+			info.manifest_digest = strings.clone(old_entry.manifest_digest, scratch_alloc)
+			info.config_digest = strings.clone(old_entry.config_digest, scratch_alloc)
+			old_start := int(old_entry.layer_start)
+			old_cnt := int(old_entry.layer_count)
+			if old_cnt > 0 {
+				info.layer_digests = make([]string, old_cnt, scratch_alloc)
+				for j := 0; j < old_cnt; j += 1 {
+					info.layer_digests[j] = strings.clone(store.index.layer_digests[old_start + j], scratch_alloc)
+				}
+			}
+		}
+
 		delete(store.index.entries[existing].manifest_digest, a)
 		delete(store.index.entries[existing].config_digest, a)
 		store.index.entries[existing].manifest_digest = strings.clone(manifest_digest, a)
@@ -489,7 +791,7 @@ index_upsert :: proc(
 		store.index.entries[existing].layer_start = new_start
 		store.index.entries[existing].layer_count = u32(len(layer_digests))
 		index_compact_layers(&store.index, a)
-		return
+		return info
 	}
 
 	lstart := u32(len(store.index.layer_digests))
@@ -508,6 +810,7 @@ index_upsert :: proc(
 		layer_start     = lstart,
 		layer_count     = u32(len(layer_digests)),
 	})
+	return {}
 }
 
 // =============================================================================
@@ -668,6 +971,8 @@ store_commit_local_image :: proc(
 	history: []History_Entry = nil,
 	created_at: i64 = 0,
 	allocator := context.allocator,
+	protected_rootfs_paths: []string = nil,
+	alive_fn: PID_Alive_Fn = oci_is_pid_alive,
 ) -> (manifest_digest: string, config_digest: string, err: OCI_Error) {
 	if store == nil || len(layer_digests) != len(layer_sizes) {
 		return "", "", .Store_IO_Failed
@@ -740,6 +1045,7 @@ store_commit_local_image :: proc(
 		if rlerr := index_reload_locked(store); rlerr != .None {
 			return "", "", rlerr
 		}
+		replaced := make([dynamic]Replaced_Entry_Info, 0, max(len(parsed_refs), 1), a)
 		if len(parsed_refs) == 0 {
 			untagged := Image_Ref{
 				registry   = "",
@@ -747,14 +1053,19 @@ store_commit_local_image :: proc(
 				tag        = "<none>",
 				canonical  = man_dig,
 			}
-			index_upsert(store, untagged, man_dig, cfg_dig, layer_digests, total_size, ts)
+			rep := index_upsert(store, untagged, man_dig, cfg_dig, layer_digests, total_size, ts, a)
+			if rep.replaced do append(&replaced, rep)
 		} else {
 			for pr in parsed_refs {
-				index_upsert(store, pr, man_dig, cfg_dig, layer_digests, total_size, ts)
+				rep := index_upsert(store, pr, man_dig, cfg_dig, layer_digests, total_size, ts, a)
+				if rep.replaced do append(&replaced, rep)
 			}
 		}
 		if serr := index_save(store); serr != .None {
 			return "", "", serr
+		}
+		if len(replaced) > 0 {
+			gc_replaced_entries_locked(store, replaced[:], protected_rootfs_paths, alive_fn, a)
 		}
 	}
 	return man_dig, cfg_dig, .None
@@ -825,7 +1136,13 @@ find_index_by_ref_or_id :: proc(store: ^Store, query: string) -> (idx: int, err:
 
 // Tags an existing local OCI image (by ref or ID prefix) under a new repository[:tag] reference
 // without duplicating any blobs.
-tag_image :: proc(store: ^Store, source_ref: string, target_ref: string) -> OCI_Error {
+tag_image :: proc(
+	store: ^Store,
+	source_ref: string,
+	target_ref: string,
+	protected_rootfs_paths: []string = nil,
+	alive_fn: PID_Alive_Fn = oci_is_pid_alive,
+) -> OCI_Error {
 	if store == nil {
 		return .Store_IO_Failed
 	}
@@ -866,8 +1183,15 @@ tag_image :: proc(store: ^Store, source_ref: string, target_ref: string) -> OCI_
 		layers_copy[i] = strings.clone(store.index.layer_digests[lstart + i], a)
 	}
 
-	index_upsert(store, dst_ref, manifest_dig, config_dig, layers_copy, total_sz, pulled_at)
-	return index_save(store)
+	rep := index_upsert(store, dst_ref, manifest_dig, config_dig, layers_copy, total_sz, pulled_at, a)
+	if save_err := index_save(store); save_err != .None {
+		return save_err
+	}
+	if rep.replaced {
+		reps := [1]Replaced_Entry_Info{rep}
+		gc_replaced_entries_locked(store, reps[:], protected_rootfs_paths, alive_fn, a)
+	}
+	return .None
 }
 
 // Looks up a locally cached image by image ref OR by digest/ID prefix (including untagged images).
@@ -1530,6 +1854,10 @@ pull_image :: proc(
 	defer mem.dynamic_arena_destroy(&arena)
 	a := mem.dynamic_arena_allocator(&arena)
 
+	alive_fn: PID_Alive_Fn = opts.pid_alive_fn if opts.pid_alive_fn != nil else PID_Alive_Fn(oci_is_pid_alive)
+	// Self-heal dead-PID temp files from aborted pulls while preserving live concurrent pulls.
+	_, _ = sweep_dead_tmp_files(store, alive_fn)
+
 	client := opts.client
 	if client.request == nil || client.download_to_file == nil {
 		client = default_http_client()
@@ -1953,6 +2281,7 @@ pull_image :: proc(
 
 	// 6. Record in flat #soa Image_Index and persist atomically to index.dat.
 	pulled_at := time.to_unix_seconds(time.now())
+	replaced_old := false
 	{
 		lock_fd, lok := store_index_lock(store, true)
 		if !lok {
@@ -1962,10 +2291,18 @@ pull_image :: proc(
 		if rlerr := index_reload_locked(store); rlerr != .None {
 			return {}, rlerr
 		}
-		index_upsert(store, ref, manifest_digest, platform_manifest.config.digest, layer_digests, total_size, pulled_at)
+		rep := index_upsert(store, ref, manifest_digest, platform_manifest.config.digest, layer_digests, total_size, pulled_at, a)
 		if serr := index_save(store); serr != .None {
 			return {}, serr
 		}
+		if rep.replaced {
+			replaced_old = true
+			reps := [1]Replaced_Entry_Info{rep}
+			gc_replaced_entries_locked(store, reps[:], opts.protected_rootfs_paths, alive_fn, a)
+		}
+	}
+	if !replaced_old {
+		_, _ = sweep_dead_tmp_files(store, alive_fn)
 	}
 
 	return Pulled_Image{
@@ -2132,7 +2469,12 @@ list_images :: proc(store: ^Store, allocator := context.allocator) -> []Image_Su
 	return out
 }
 
-remove_image :: proc(store: ^Store, ref_str: string) -> (res: Remove_Result, err: OCI_Error) {
+remove_image :: proc(
+	store: ^Store,
+	ref_str: string,
+	protected_rootfs_paths: []string = nil,
+	alive_fn: PID_Alive_Fn = oci_is_pid_alive,
+) -> (res: Remove_Result, err: OCI_Error) {
 	if store == nil {
 		return {}, .Store_IO_Failed
 	}
@@ -2160,8 +2502,6 @@ remove_image :: proc(store: ^Store, ref_str: string) -> (res: Remove_Result, err
 		return {}, .Image_Not_Cached
 	}
 
-	removed_manifest_digest := strings.clone(store.index.entries[idx].manifest_digest, a)
-
 	// Free strings owned by removed entry and remove from #soa table.
 	sa := store.allocator
 	delete(store.index.entries[idx].canonical_ref, sa)
@@ -2177,81 +2517,27 @@ remove_image :: proc(store: ^Store, ref_str: string) -> (res: Remove_Result, err
 		return {}, serr
 	}
 
-	// Mark all blobs still referenced by remaining index entries.
-	live := make(map[string]struct{}, 32, a)
-	manifest_still_referenced := false
-	for i := 0; i < len(store.index.entries); i += 1 {
-		e := store.index.entries[i]
-		if e.manifest_digest == removed_manifest_digest {
-			manifest_still_referenced = true
-		}
-		if _, mhex, ok := split_digest(e.manifest_digest); ok {
-			live[mhex] = {}
-		}
-		if _, chex, ok := split_digest(e.config_digest); ok {
-			live[chex] = {}
-		}
-	}
-	for d in store.index.layer_digests {
-		if _, lhex, ok := split_digest(d); ok {
-			live[lhex] = {}
-		}
-	}
-
-	// Sweep unreferenced blobs from blobs/sha256/.
-	blobs_removed := 0
-	bytes_freed: u64 = 0
-
-	entries, derr := os.read_all_directory_by_path(store.blobs_dir, a)
-	if derr == nil {
-		for fi in entries {
-			if fi.type == .Directory {
-				continue
-			}
-			if _, is_live := live[fi.name]; is_live {
-				continue
-			}
-			full := fmt.aprintf("%s/%s", store.blobs_dir, fi.name, allocator = a)
-			if os.remove(full) == nil {
-				blobs_removed += 1
-				if fi.size > 0 {
-					bytes_freed += u64(fi.size)
-				}
-			}
-		}
-	}
-
-	// Prune cached rootfs/<manifest-hex>.img only if no remaining tag references this manifest digest.
-	rootfs_removed := false
-	if !manifest_still_referenced {
-		if rpath, rok := rootfs_image_path(store, removed_manifest_digest, a); rok && os.is_file(rpath) {
-			rsize: i64 = 0
-			if rfi, rserr := os.stat(rpath, a); rserr == nil {
-				rsize = rfi.size
-				os.file_info_delete(rfi, a)
-			}
-			if os.remove(rpath) == nil {
-				rootfs_removed = true
-				if rsize > 0 {
-					bytes_freed += u64(rsize)
-				}
-			}
-		}
-	}
+	// Sweep all unreferenced blobs, all unreferenced rootfs/*.img (respecting
+	// protected_rootfs_paths), and all dead-PID tmp/*.part + rootfs/.tmp-*.img files.
+	sw := sweep_unreferenced_artifacts_locked(store, protected_rootfs_paths, alive_fn, a)
 
 	return Remove_Result{
-		removed_ref    = true,
-		blobs_removed  = blobs_removed,
-		bytes_freed    = bytes_freed,
-		rootfs_removed = rootfs_removed,
+		removed_ref          = true,
+		blobs_removed        = sw.blobs_removed,
+		bytes_freed          = sw.bytes_freed,
+		rootfs_removed       = sw.rootfs_removed > 0,
+		rootfs_removed_count = sw.rootfs_removed,
+		tmp_removed          = sw.tmp_removed,
 	}, .None
 }
 
 // Sweeps orphaned blobs (blobs/sha256/*), unreferenced cached rootfs images (rootfs/*.img),
-// and stale temporary download parts (tmp/*.part) not referenced by index.dat or protected_rootfs_paths.
+// and dead-PID / stale temporary download parts (tmp/*.part, rootfs/.tmp-*.img) not referenced
+// by index.dat, protected_rootfs_paths, or a live owning PID.
 sweep_unreferenced_artifacts :: proc(
 	store: ^Store,
 	protected_rootfs_paths: []string = nil,
+	alive_fn: PID_Alive_Fn = oci_is_pid_alive,
 ) -> Sweep_Result {
 	if store == nil {
 		return {}
@@ -2268,6 +2554,16 @@ sweep_unreferenced_artifacts :: proc(
 	defer mem.dynamic_arena_destroy(&arena)
 	a := mem.dynamic_arena_allocator(&arena)
 
+	return sweep_unreferenced_artifacts_locked(store, protected_rootfs_paths, alive_fn, a)
+}
+
+@(private)
+sweep_unreferenced_artifacts_locked :: proc(
+	store: ^Store,
+	protected_rootfs_paths: []string,
+	alive_fn: PID_Alive_Fn,
+	a: mem.Allocator,
+) -> Sweep_Result {
 	live_blobs := make(map[string]struct{}, 32, a)
 	live_rootfs := make(map[string]struct{}, 16, a)
 	for i := 0; i < len(store.index.entries); i += 1 {
@@ -2315,39 +2611,44 @@ sweep_unreferenced_artifacts :: proc(
 		if entries, derr := os.read_all_directory_by_path(store.rootfs_dir, a); derr == nil {
 			for fi in entries {
 				if fi.type == .Directory do continue
-				if !strings.has_suffix(fi.name, ".img") && !strings.has_suffix(fi.name, ".part") do continue
-				full := fmt.aprintf("%s/%s", store.rootfs_dir, fi.name, allocator = a)
-				if _, is_live_name := live_rootfs[fi.name]; is_live_name do continue
-				if _, is_live_path := live_rootfs[full]; is_live_path do continue
-				if os.remove(full) == nil {
-					if strings.has_suffix(fi.name, ".img") {
-						res.rootfs_removed += 1
-					} else {
+				if strings.has_prefix(fi.name, ".tmp-") && strings.has_suffix(fi.name, ".img") {
+					pid, pok := parse_rootfs_tmp_pid(fi.name)
+					if is_live_tmp_file(pid, pok, alive_fn) do continue
+					full := fmt.aprintf("%s/%s", store.rootfs_dir, fi.name, allocator = a)
+					if os.remove(full) == nil {
 						res.tmp_removed += 1
+						if fi.size > 0 {
+							res.bytes_freed += u64(fi.size)
+						}
 					}
-					if fi.size > 0 {
-						res.bytes_freed += u64(fi.size)
+				} else if strings.has_suffix(fi.name, ".part") {
+					pid, pok := parse_tmp_part_pid(fi.name)
+					if is_live_tmp_file(pid, pok, alive_fn) do continue
+					full := fmt.aprintf("%s/%s", store.rootfs_dir, fi.name, allocator = a)
+					if os.remove(full) == nil {
+						res.tmp_removed += 1
+						if fi.size > 0 {
+							res.bytes_freed += u64(fi.size)
+						}
+					}
+				} else if strings.has_suffix(fi.name, ".img") {
+					full := fmt.aprintf("%s/%s", store.rootfs_dir, fi.name, allocator = a)
+					if _, is_live_name := live_rootfs[fi.name]; is_live_name do continue
+					if _, is_live_path := live_rootfs[full]; is_live_path do continue
+					if os.remove(full) == nil {
+						res.rootfs_removed += 1
+						if fi.size > 0 {
+							res.bytes_freed += u64(fi.size)
+						}
 					}
 				}
 			}
 		}
 	}
 
-	if os.is_dir(store.tmp_dir) {
-		if entries, derr := os.read_all_directory_by_path(store.tmp_dir, a); derr == nil {
-			for fi in entries {
-				if fi.type == .Directory do continue
-				if !strings.has_suffix(fi.name, ".part") do continue
-				full := fmt.aprintf("%s/%s", store.tmp_dir, fi.name, allocator = a)
-				if os.remove(full) == nil {
-					res.tmp_removed += 1
-					if fi.size > 0 {
-						res.bytes_freed += u64(fi.size)
-					}
-				}
-			}
-		}
-	}
+	tmp_rm, tmp_bytes := sweep_dead_tmp_dir(store.tmp_dir, alive_fn, a)
+	res.tmp_removed += tmp_rm
+	res.bytes_freed += tmp_bytes
 
 	return res
 }
