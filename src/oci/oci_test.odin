@@ -4,6 +4,7 @@ import "core:c"
 import "core:crypto/hash"
 import "core:encoding/hex"
 import "core:fmt"
+import "core:mem"
 import "core:os"
 import "core:strings"
 import "core:sync"
@@ -1473,5 +1474,127 @@ test_pull_image_max_concurrency_one_sequential :: proc(t: ^testing.T) {
 		testing.expect_value(t, mock.download_order[i], layer_digs[i])
 		testing.expect_value(t, mock.download_tids[i], caller_tid)
 		testing.expect_value(t, pulled.layer_digests[i], layer_digs[i])
+	}
+}
+
+@(private = "file")
+Concurrent_Index_Writer_Ctx :: struct {
+	store_dir:   string,
+	shared:      ^Store, // nil -> open independent Store (simulates separate process)
+	worker_id:   int,
+	commits:     int,
+	failures:    ^i64,
+	allocator:   mem.Allocator,
+}
+
+@(private = "file")
+concurrent_index_writer_proc :: proc(th: ^thread.Thread) {
+	defer free_all(context.temp_allocator)
+	w := (^Concurrent_Index_Writer_Ctx)(th.data)
+	a := w.allocator
+
+	local_store: Store
+	target := w.shared
+	if target == nil {
+		s, serr := store_open(w.store_dir, a)
+		if serr != .None {
+			sync.atomic_add(w.failures, 1)
+			return
+		}
+		local_store = s
+		target = &local_store
+	}
+	defer if w.shared == nil {
+		store_close(&local_store)
+	}
+
+	for j in 0 ..< w.commits {
+		payload := fmt.aprintf("layer-data-worker-%d-iter-%d", w.worker_id, j, allocator = a)
+		defer delete(payload, a)
+		dig, sz, berr := store_put_blob(target, transmute([]u8)payload, a)
+		if berr != .None {
+			sync.atomic_add(w.failures, 1)
+			return
+		}
+		defer delete(dig, a)
+
+		tag := fmt.aprintf("parallel-svc-%d:v%d", w.worker_id, j, allocator = a)
+		defer delete(tag, a)
+
+		cfg := Image_Config{
+			architecture = "arm64",
+			os           = "linux",
+			cmd          = []string{"/bin/sh"},
+			diff_ids     = []string{dig},
+		}
+		mdig, cdig, cerr := store_commit_local_image(target, []string{tag}, cfg, []string{dig}, []i64{sz}, nil, 0, a)
+		if cerr != .None {
+			sync.atomic_add(w.failures, 1)
+			return
+		}
+		delete(mdig, a)
+		delete(cdig, a)
+	}
+}
+
+@(test)
+test_oci_store_concurrent_index_commits_no_lost_updates :: proc(t: ^testing.T) {
+	store_dir := fmt.aprintf("/tmp/dokar_oci_concurrent_idx_%d_%x", os.get_pid(), u64(time.now()._nsec))
+	defer {
+		_ = os.remove_all(store_dir)
+		delete(store_dir)
+	}
+
+	// Initialize store directory once before spawning concurrent writers.
+	shared, serr := store_open(store_dir)
+	testing.expect_value(t, serr, OCI_Error.None)
+	defer store_close(&shared)
+
+	NUM_WORKERS :: 8
+	COMMITS_PER_WORKER :: 5
+	failures: i64 = 0
+	ctxs: [NUM_WORKERS]Concurrent_Index_Writer_Ctx
+	threads: [NUM_WORKERS]^thread.Thread
+
+	// Half share one ^Store (multi-stage threads); half open independent Store handles (multi-process compose builds).
+	for i in 0 ..< NUM_WORKERS {
+		ctxs[i] = Concurrent_Index_Writer_Ctx{
+			store_dir = store_dir,
+			shared    = &shared if (i % 2 == 0) else nil,
+			worker_id = i,
+			commits   = COMMITS_PER_WORKER,
+			failures  = &failures,
+			allocator = context.allocator,
+		}
+		th := thread.create(concurrent_index_writer_proc)
+		testing.expect(t, th != nil, "thread.create failed")
+		th.data = &ctxs[i]
+		threads[i] = th
+		thread.start(th)
+	}
+	for th in threads {
+		thread.join(th)
+		thread.destroy(th)
+	}
+	testing.expect_value(t, failures, i64(0))
+
+	// Verify on-disk index has every single committed tag with zero lost updates or corruption!
+	verify_store, verr := store_open(store_dir)
+	testing.expect_value(t, verr, OCI_Error.None)
+	defer store_close(&verify_store)
+
+	imgs := list_images(&verify_store)
+	defer image_summaries_destroy(imgs)
+	testing.expect_value(t, len(imgs), NUM_WORKERS * COMMITS_PER_WORKER)
+
+	for i in 0 ..< NUM_WORKERS {
+		for j in 0 ..< COMMITS_PER_WORKER {
+			tag := fmt.aprintf("parallel-svc-%d:v%d", i, j, allocator = context.temp_allocator)
+			img, lerr := lookup_image(&verify_store, tag)
+			testing.expectf(t, lerr == .None, "lost image tag '%s': %v", tag, lerr)
+			if lerr == .None {
+				pulled_image_destroy(&img)
+			}
+		}
 	}
 }

@@ -1,5 +1,6 @@
 package oci
 
+import "core:c"
 import "core:crypto/hash"
 import "core:encoding/endian"
 import "core:encoding/hex"
@@ -8,8 +9,23 @@ import "core:mem"
 import "core:os"
 import "core:strings"
 import "core:sync"
+import "core:sys/posix"
 import "core:thread"
 import "core:time"
+
+foreign import libsystem_oci "system:System.framework"
+
+@(default_calling_convention = "c")
+foreign libsystem_oci {
+	flock :: proc(fd: c.int, operation: c.int) -> c.int ---
+}
+
+@(private)
+FLOCK_SH :: c.int(1)
+@(private)
+FLOCK_EX :: c.int(2)
+@(private)
+FLOCK_UN :: c.int(8)
 
 INDEX_MAGIC   :: "DOKAROCI"
 INDEX_VERSION :: u32(1)
@@ -59,14 +75,16 @@ Image_Index :: struct {
 OCI_Store :: Store
 
 Store :: struct {
-	root_dir:   string,
-	blobs_dir:  string,
-	rootfs_dir: string,
-	tmp_dir:    string,
-	index_path: string,
-	index:      Image_Index,
-	allocator:  mem.Allocator,
-	tmp_seq:    u64,
+	root_dir:        string,
+	blobs_dir:       string,
+	rootfs_dir:      string,
+	tmp_dir:         string,
+	index_path:      string,
+	index_lock_path: string,
+	index_mu:        sync.Mutex,
+	index:           Image_Index,
+	allocator:       mem.Allocator,
+	tmp_seq:         u64,
 }
 
 Pull_Options :: struct {
@@ -201,8 +219,60 @@ index_destroy :: proc(idx: ^Image_Index, allocator: mem.Allocator) {
 }
 
 @(private)
-index_load :: proc(store: ^Store) -> OCI_Error {
-	if !os.is_file(store.index_path) {
+flock_acquire :: proc(lock_path: string, exclusive: bool) -> (fd: posix.FD, ok: bool) {
+	if len(lock_path) == 0 {
+		return -1, false
+	}
+	cpath := strings.clone_to_cstring(lock_path, context.temp_allocator)
+	defer delete(cpath, context.temp_allocator)
+	fd = posix.open(cpath, {.RDWR, .CREAT, .CLOEXEC}, {.IRUSR, .IWUSR, .IRGRP, .IROTH})
+	if fd < 0 {
+		return -1, false
+	}
+	op := FLOCK_EX if exclusive else FLOCK_SH
+	for {
+		if flock(c.int(fd), op) == 0 {
+			return fd, true
+		}
+		if posix.errno() != .EINTR {
+			posix.close(fd)
+			return -1, false
+		}
+	}
+}
+
+@(private)
+flock_release :: proc(fd: posix.FD) {
+	if fd < 0 {
+		return
+	}
+	_ = flock(c.int(fd), FLOCK_UN)
+	posix.close(fd)
+}
+
+@(private)
+store_index_lock :: proc(store: ^Store, exclusive: bool) -> (fd: posix.FD, ok: bool) {
+	sync.mutex_lock(&store.index_mu)
+	if len(store.index_lock_path) == 0 {
+		return -1, true
+	}
+	fd, ok = flock_acquire(store.index_lock_path, exclusive)
+	if !ok {
+		sync.mutex_unlock(&store.index_mu)
+		return -1, false
+	}
+	return fd, true
+}
+
+@(private)
+store_index_unlock :: proc(store: ^Store, fd: posix.FD) {
+	flock_release(fd)
+	sync.mutex_unlock(&store.index_mu)
+}
+
+@(private)
+index_load_into :: proc(index_path: string, idx: ^Image_Index, allocator: mem.Allocator) -> OCI_Error {
+	if !os.is_file(index_path) {
 		return .None
 	}
 
@@ -211,7 +281,7 @@ index_load :: proc(store: ^Store) -> OCI_Error {
 	defer mem.dynamic_arena_destroy(&arena)
 	a := mem.dynamic_arena_allocator(&arena)
 
-	raw, rerr := os.read_entire_file(store.index_path, a)
+	raw, rerr := os.read_entire_file(index_path, a)
 	if rerr != nil {
 		return .Store_IO_Failed
 	}
@@ -230,40 +300,38 @@ index_load :: proc(store: ^Store) -> OCI_Error {
 		return .Corrupt_Index
 	}
 
-	// Read flat layer digest pool first.
 	for _ in 0 ..< layer_count {
-		d, dok := read_str(raw, &pos, store.allocator)
+		d, dok := read_str(raw, &pos, allocator)
 		if !dok {
 			return .Corrupt_Index
 		}
-		append(&store.index.layer_digests, d)
+		append(&idx.layer_digests, d)
 	}
 
-	// Read flat SoA entries.
 	for _ in 0 ..< entry_count {
-		canon, ok1 := read_str(raw, &pos, store.allocator)
-		reg, ok2 := read_str(raw, &pos, store.allocator)
-		repo, ok3 := read_str(raw, &pos, store.allocator)
-		tag, ok4 := read_str(raw, &pos, store.allocator)
-		mdig, ok5 := read_str(raw, &pos, store.allocator)
-		cdig, ok6 := read_str(raw, &pos, store.allocator)
+		canon, ok1 := read_str(raw, &pos, allocator)
+		reg, ok2 := read_str(raw, &pos, allocator)
+		repo, ok3 := read_str(raw, &pos, allocator)
+		tag, ok4 := read_str(raw, &pos, allocator)
+		mdig, ok5 := read_str(raw, &pos, allocator)
+		cdig, ok6 := read_str(raw, &pos, allocator)
 		tsize, ok7 := read_u64le(raw, &pos)
 		pulled, ok8 := read_u64le(raw, &pos)
 		lstart, ok9 := read_u32le(raw, &pos)
 		lcnt, ok10 := read_u32le(raw, &pos)
 
 		if !(ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7 && ok8 && ok9 && ok10) ||
-			u64(lstart) + u64(lcnt) > u64(len(store.index.layer_digests)) {
-			delete(canon, store.allocator)
-			delete(reg, store.allocator)
-			delete(repo, store.allocator)
-			delete(tag, store.allocator)
-			delete(mdig, store.allocator)
-			delete(cdig, store.allocator)
+			u64(lstart) + u64(lcnt) > u64(len(idx.layer_digests)) {
+			delete(canon, allocator)
+			delete(reg, allocator)
+			delete(repo, allocator)
+			delete(tag, allocator)
+			delete(mdig, allocator)
+			delete(cdig, allocator)
 			return .Corrupt_Index
 		}
 
-		append_soa(&store.index.entries, Image_Index_Entry{
+		append_soa(&idx.entries, Image_Index_Entry{
 			canonical_ref   = canon,
 			registry        = reg,
 			repository      = repo,
@@ -278,6 +346,27 @@ index_load :: proc(store: ^Store) -> OCI_Error {
 	}
 
 	return .None
+}
+
+// Re-reads the latest on-disk index.dat under an already-held index lock (mutex + flock)
+// so concurrent processes or threads never clobber each other's updates.
+@(private)
+index_reload_locked :: proc(store: ^Store) -> OCI_Error {
+	fresh: Image_Index
+	fresh.entries = make(#soa[dynamic]Image_Index_Entry, 0, max(len(store.index.entries), 16), store.allocator)
+	fresh.layer_digests = make([dynamic]string, 0, max(len(store.index.layer_digests), 32), store.allocator)
+	if err := index_load_into(store.index_path, &fresh, store.allocator); err != .None {
+		index_destroy(&fresh, store.allocator)
+		return err
+	}
+	index_destroy(&store.index, store.allocator)
+	store.index = fresh
+	return .None
+}
+
+@(private)
+index_load :: proc(store: ^Store) -> OCI_Error {
+	return index_load_into(store.index_path, &store.index, store.allocator)
 }
 
 @(private)
@@ -317,7 +406,8 @@ index_save :: proc(store: ^Store) -> OCI_Error {
 		append_u32le(&buf, e.layer_count)
 	}
 
-	tmp := next_tmp_path(store, "index", a)
+	seq := sync.atomic_add(&store.tmp_seq, 1) + 1
+	tmp := fmt.aprintf("%s/index.dat.%d.%d.tmp", store.root_dir, os.get_pid(), seq, allocator = a)
 	if werr := os.write_entire_file(tmp, buf[:]); werr != nil {
 		_ = os.remove(tmp)
 		return .Store_IO_Failed
@@ -331,6 +421,11 @@ index_save :: proc(store: ^Store) -> OCI_Error {
 
 // Persists the in-memory OCI image index to disk atomically.
 store_save_index :: proc(store: ^Store) -> OCI_Error {
+	lock_fd, lok := store_index_lock(store, true)
+	if !lok {
+		return .Store_IO_Failed
+	}
+	defer store_index_unlock(store, lock_fd)
 	return index_save(store)
 }
 
@@ -432,12 +527,13 @@ store_open :: proc(root_dir: string, allocator := context.allocator) -> (store: 
 	}
 
 	s := Store{
-		root_dir   = strings.clone(trimmed, allocator),
-		blobs_dir  = fmt.aprintf("%s/blobs/sha256", trimmed, allocator = allocator),
-		rootfs_dir = fmt.aprintf("%s/rootfs", trimmed, allocator = allocator),
-		tmp_dir    = fmt.aprintf("%s/tmp", trimmed, allocator = allocator),
-		index_path = fmt.aprintf("%s/index.dat", trimmed, allocator = allocator),
-		allocator  = allocator,
+		root_dir        = strings.clone(trimmed, allocator),
+		blobs_dir       = fmt.aprintf("%s/blobs/sha256", trimmed, allocator = allocator),
+		rootfs_dir      = fmt.aprintf("%s/rootfs", trimmed, allocator = allocator),
+		tmp_dir         = fmt.aprintf("%s/tmp", trimmed, allocator = allocator),
+		index_path      = fmt.aprintf("%s/index.dat", trimmed, allocator = allocator),
+		index_lock_path = fmt.aprintf("%s/index.lock", trimmed, allocator = allocator),
+		allocator       = allocator,
 	}
 	s.index.entries = make(#soa[dynamic]Image_Index_Entry, 0, 16, allocator)
 	s.index.layer_digests = make([dynamic]string, 0, 32, allocator)
@@ -447,7 +543,12 @@ store_open :: proc(root_dir: string, allocator := context.allocator) -> (store: 
 		return {}, .Store_IO_Failed
 	}
 
-	if lerr := index_load(&s); lerr != .None {
+	lock_fd, lok := flock_acquire(s.index_lock_path, false)
+	lerr := index_load(&s)
+	if lok {
+		flock_release(lock_fd)
+	}
+	if lerr != .None {
 		store_close(&s)
 		return {}, lerr
 	}
@@ -463,6 +564,7 @@ store_close :: proc(store: ^Store) {
 	delete(store.rootfs_dir, a)
 	delete(store.tmp_dir, a)
 	delete(store.index_path, a)
+	delete(store.index_lock_path, a)
 	store^ = {}
 }
 
@@ -536,7 +638,9 @@ store_put_blob :: proc(
 		return "", 0, .Store_IO_Failed
 	}
 	if rerr := os.rename(tmp, bpath); rerr != nil {
-		return "", 0, .Store_IO_Failed
+		if !os.is_file(bpath) {
+			return "", 0, .Store_IO_Failed
+		}
 	}
 	return dig, i64(len(data)), .None
 }
@@ -623,22 +727,32 @@ store_commit_local_image :: proc(
 
 	total_size := layers_total + u64(max(cfg_sz, 0)) + u64(max(man_sz, 0))
 
-	if len(parsed_refs) == 0 {
-		untagged := Image_Ref{
-			registry   = "",
-			repository = "<none>",
-			tag        = "<none>",
-			canonical  = man_dig,
+	{
+		lock_fd, lok := store_index_lock(store, true)
+		if !lok {
+			return "", "", .Store_IO_Failed
 		}
-		index_upsert(store, untagged, man_dig, cfg_dig, layer_digests, total_size, ts)
-	} else {
-		for pr in parsed_refs {
-			index_upsert(store, pr, man_dig, cfg_dig, layer_digests, total_size, ts)
-		}
-	}
+		defer store_index_unlock(store, lock_fd)
 
-	if serr := index_save(store); serr != .None {
-		return "", "", serr
+		if rlerr := index_reload_locked(store); rlerr != .None {
+			return "", "", rlerr
+		}
+		if len(parsed_refs) == 0 {
+			untagged := Image_Ref{
+				registry   = "",
+				repository = "<none>",
+				tag        = "<none>",
+				canonical  = man_dig,
+			}
+			index_upsert(store, untagged, man_dig, cfg_dig, layer_digests, total_size, ts)
+		} else {
+			for pr in parsed_refs {
+				index_upsert(store, pr, man_dig, cfg_dig, layer_digests, total_size, ts)
+			}
+		}
+		if serr := index_save(store); serr != .None {
+			return "", "", serr
+		}
 	}
 	return man_dig, cfg_dig, .None
 }
@@ -722,6 +836,15 @@ tag_image :: proc(store: ^Store, source_ref: string, target_ref: string) -> OCI_
 		return .Invalid_Reference
 	}
 
+	lock_fd, lok := store_index_lock(store, true)
+	if !lok {
+		return .Store_IO_Failed
+	}
+	defer store_index_unlock(store, lock_fd)
+	if rlerr := index_reload_locked(store); rlerr != .None {
+		return rlerr
+	}
+
 	src_idx, serr := find_index_by_ref_or_id(store, source_ref)
 	if serr != .None {
 		return serr
@@ -750,18 +873,56 @@ lookup_image_by_ref_or_id :: proc(
 	query: string,
 	allocator := context.allocator,
 ) -> (img: Pulled_Image, err: OCI_Error) {
-	idx, ferr := find_index_by_ref_or_id(store, query)
-	if ferr != .None {
-		return {}, ferr
+	if store == nil {
+		return {}, .Store_IO_Failed
 	}
-	entry := store.index.entries[idx]
 
 	arena: mem.Dynamic_Arena
 	mem.dynamic_arena_init(&arena)
 	defer mem.dynamic_arena_destroy(&arena)
 	a := mem.dynamic_arena_allocator(&arena)
 
-	cfg_path, cfg_pok := store_blob_path(store, entry.config_digest, a)
+	reg: string
+	repo: string
+	tag: string
+	canon: string
+	man_dig: string
+	cfg_dig: string
+	total_sz: u64
+	pulled_at: i64
+	snap_layers: []string
+
+	{
+		lock_fd, lok := store_index_lock(store, false)
+		if !lok {
+			return {}, .Store_IO_Failed
+		}
+		defer store_index_unlock(store, lock_fd)
+		if rlerr := index_reload_locked(store); rlerr != .None {
+			return {}, rlerr
+		}
+		idx, ferr := find_index_by_ref_or_id(store, query)
+		if ferr != .None {
+			return {}, ferr
+		}
+		entry := store.index.entries[idx]
+		reg = strings.clone(entry.registry, a)
+		repo = strings.clone(entry.repository, a)
+		tag = strings.clone(entry.tag, a)
+		canon = strings.clone(entry.canonical_ref, a)
+		man_dig = strings.clone(entry.manifest_digest, a)
+		cfg_dig = strings.clone(entry.config_digest, a)
+		total_sz = entry.total_size
+		pulled_at = entry.pulled_at
+		n_l := int(entry.layer_count)
+		lstart := int(entry.layer_start)
+		snap_layers = make([]string, n_l, a)
+		for i := 0; i < n_l; i += 1 {
+			snap_layers[i] = strings.clone(store.index.layer_digests[lstart + i], a)
+		}
+	}
+
+	cfg_path, cfg_pok := store_blob_path(store, cfg_dig, a)
 	if !cfg_pok || !os.is_file(cfg_path) {
 		return {}, .Missing_Blob
 	}
@@ -777,8 +938,7 @@ lookup_image_by_ref_or_id :: proc(
 		image_config_destroy(&img_cfg, allocator)
 	}
 
-	n_layers := int(entry.layer_count)
-	lstart := int(entry.layer_start)
+	n_layers := len(snap_layers)
 	layer_paths := make([]string, n_layers, allocator)
 	layer_digests := make([]string, n_layers, allocator)
 	defer if err != .None {
@@ -789,7 +949,7 @@ lookup_image_by_ref_or_id :: proc(
 	}
 
 	for i := 0; i < n_layers; i += 1 {
-		dig := store.index.layer_digests[lstart + i]
+		dig := snap_layers[i]
 		lpath, pok := store_blob_path(store, dig, allocator)
 		if !pok || !os.is_file(lpath) {
 			delete(lpath, allocator)
@@ -800,21 +960,21 @@ lookup_image_by_ref_or_id :: proc(
 	}
 
 	ref := Image_Ref{
-		registry   = strings.clone(entry.registry, allocator),
-		repository = strings.clone(entry.repository, allocator),
-		tag        = strings.clone(entry.tag, allocator),
-		canonical  = strings.clone(entry.canonical_ref, allocator),
+		registry   = strings.clone(reg, allocator),
+		repository = strings.clone(repo, allocator),
+		tag        = strings.clone(tag, allocator),
+		canonical  = strings.clone(canon, allocator),
 	}
 
 	return Pulled_Image{
 		ref              = ref,
-		manifest_digest  = strings.clone(entry.manifest_digest, allocator),
-		config_digest    = strings.clone(entry.config_digest, allocator),
+		manifest_digest  = strings.clone(man_dig, allocator),
+		config_digest    = strings.clone(cfg_dig, allocator),
 		config           = img_cfg,
 		layer_paths      = layer_paths,
 		layer_digests    = layer_digests,
-		total_size       = entry.total_size,
-		pulled_at        = entry.pulled_at,
+		total_size       = total_sz,
+		pulled_at        = pulled_at,
 		from_cache       = true,
 		bytes_downloaded = 0,
 		blobs_downloaded = 0,
@@ -1790,9 +1950,19 @@ pull_image :: proc(
 
 	// 6. Record in flat #soa Image_Index and persist atomically to index.dat.
 	pulled_at := time.to_unix_seconds(time.now())
-	index_upsert(store, ref, manifest_digest, platform_manifest.config.digest, layer_digests, total_size, pulled_at)
-	if serr := index_save(store); serr != .None {
-		return {}, serr
+	{
+		lock_fd, lok := store_index_lock(store, true)
+		if !lok {
+			return {}, .Store_IO_Failed
+		}
+		defer store_index_unlock(store, lock_fd)
+		if rlerr := index_reload_locked(store); rlerr != .None {
+			return {}, rlerr
+		}
+		index_upsert(store, ref, manifest_digest, platform_manifest.config.digest, layer_digests, total_size, pulled_at)
+		if serr := index_save(store); serr != .None {
+			return {}, serr
+		}
 	}
 
 	return Pulled_Image{
@@ -1819,6 +1989,9 @@ lookup_image :: proc(
 	img: Pulled_Image,
 	err: OCI_Error,
 ) {
+	if store == nil {
+		return {}, .Store_IO_Failed
+	}
 	ref, ref_err := parse_image_ref(ref_str, allocator)
 	if ref_err != .None {
 		return {}, .Invalid_Reference
@@ -1827,18 +2000,44 @@ lookup_image :: proc(
 		destroy_image_ref(&ref, allocator)
 	}
 
-	idx := index_find(&store.index, ref.canonical)
-	if idx < 0 {
-		return {}, .Image_Not_Cached
-	}
-	entry := store.index.entries[idx]
-
 	arena: mem.Dynamic_Arena
 	mem.dynamic_arena_init(&arena)
 	defer mem.dynamic_arena_destroy(&arena)
 	a := mem.dynamic_arena_allocator(&arena)
 
-	cfg_path, cfg_pok := store_blob_path(store, entry.config_digest, a)
+	man_dig: string
+	cfg_dig: string
+	total_sz: u64
+	pulled_at: i64
+	snap_layers: []string
+
+	{
+		lock_fd, lok := store_index_lock(store, false)
+		if !lok {
+			return {}, .Store_IO_Failed
+		}
+		defer store_index_unlock(store, lock_fd)
+		if rlerr := index_reload_locked(store); rlerr != .None {
+			return {}, rlerr
+		}
+		idx := index_find(&store.index, ref.canonical)
+		if idx < 0 {
+			return {}, .Image_Not_Cached
+		}
+		entry := store.index.entries[idx]
+		man_dig = strings.clone(entry.manifest_digest, a)
+		cfg_dig = strings.clone(entry.config_digest, a)
+		total_sz = entry.total_size
+		pulled_at = entry.pulled_at
+		n_l := int(entry.layer_count)
+		lstart := int(entry.layer_start)
+		snap_layers = make([]string, n_l, a)
+		for i := 0; i < n_l; i += 1 {
+			snap_layers[i] = strings.clone(store.index.layer_digests[lstart + i], a)
+		}
+	}
+
+	cfg_path, cfg_pok := store_blob_path(store, cfg_dig, a)
 	if !cfg_pok || !os.is_file(cfg_path) {
 		return {}, .Missing_Blob
 	}
@@ -1854,8 +2053,7 @@ lookup_image :: proc(
 		image_config_destroy(&img_cfg, allocator)
 	}
 
-	n_layers := int(entry.layer_count)
-	lstart := int(entry.layer_start)
+	n_layers := len(snap_layers)
 	layer_paths := make([]string, n_layers, allocator)
 	layer_digests := make([]string, n_layers, allocator)
 	defer if err != .None {
@@ -1866,7 +2064,7 @@ lookup_image :: proc(
 	}
 
 	for i := 0; i < n_layers; i += 1 {
-		dig := store.index.layer_digests[lstart + i]
+		dig := snap_layers[i]
 		lpath, pok := store_blob_path(store, dig, allocator)
 		if !pok || !os.is_file(lpath) {
 			delete(lpath, allocator)
@@ -1878,13 +2076,13 @@ lookup_image :: proc(
 
 	return Pulled_Image{
 		ref              = ref,
-		manifest_digest  = strings.clone(entry.manifest_digest, allocator),
-		config_digest    = strings.clone(entry.config_digest, allocator),
+		manifest_digest  = strings.clone(man_dig, allocator),
+		config_digest    = strings.clone(cfg_dig, allocator),
 		config           = img_cfg,
 		layer_paths      = layer_paths,
 		layer_digests    = layer_digests,
-		total_size       = entry.total_size,
-		pulled_at        = entry.pulled_at,
+		total_size       = total_sz,
+		pulled_at        = pulled_at,
 		from_cache       = true,
 		bytes_downloaded = 0,
 		blobs_downloaded = 0,
@@ -1893,6 +2091,16 @@ lookup_image :: proc(
 }
 
 list_images :: proc(store: ^Store, allocator := context.allocator) -> []Image_Summary {
+	if store == nil {
+		return nil
+	}
+	lock_fd, lok := store_index_lock(store, false)
+	if !lok {
+		return nil
+	}
+	defer store_index_unlock(store, lock_fd)
+	_ = index_reload_locked(store)
+
 	n := len(store.index.entries)
 	if n == 0 {
 		return nil
@@ -1922,6 +2130,9 @@ list_images :: proc(store: ^Store, allocator := context.allocator) -> []Image_Su
 }
 
 remove_image :: proc(store: ^Store, ref_str: string) -> (res: Remove_Result, err: OCI_Error) {
+	if store == nil {
+		return {}, .Store_IO_Failed
+	}
 	arena: mem.Dynamic_Arena
 	mem.dynamic_arena_init(&arena)
 	defer mem.dynamic_arena_destroy(&arena)
@@ -1930,6 +2141,15 @@ remove_image :: proc(store: ^Store, ref_str: string) -> (res: Remove_Result, err
 	ref, ref_err := parse_image_ref(ref_str, a)
 	if ref_err != .None {
 		return {}, .Invalid_Reference
+	}
+
+	lock_fd, lok := store_index_lock(store, true)
+	if !lok {
+		return {}, .Store_IO_Failed
+	}
+	defer store_index_unlock(store, lock_fd)
+	if rlerr := index_reload_locked(store); rlerr != .None {
+		return {}, rlerr
 	}
 
 	idx := index_find(&store.index, ref.canonical)
@@ -2033,6 +2253,13 @@ sweep_unreferenced_artifacts :: proc(
 	if store == nil {
 		return {}
 	}
+	lock_fd, lok := store_index_lock(store, true)
+	if !lok {
+		return {}
+	}
+	defer store_index_unlock(store, lock_fd)
+	_ = index_reload_locked(store)
+
 	arena: mem.Dynamic_Arena
 	mem.dynamic_arena_init(&arena)
 	defer mem.dynamic_arena_destroy(&arena)

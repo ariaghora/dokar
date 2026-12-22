@@ -234,7 +234,16 @@ ensure_image_rootfs :: proc(
 		return {}, .Store_IO_Failed
 	}
 	if rerr := os.rename(tmp_path, final_path); rerr != nil {
-		return {}, .Store_IO_Failed
+		existing_ok := false
+		if os.is_file(final_path) {
+			if fi, serr := os.stat(final_path, a); serr == nil {
+				existing_ok = fi.size > 0
+				os.file_info_delete(fi, a)
+			}
+		}
+		if !existing_ok {
+			return {}, .Store_IO_Failed
+		}
 	}
 
 	emit_progress(progress_cb, progress_userdata, Progress_Event{
@@ -290,14 +299,31 @@ ensure_ref_rootfs :: proc(
 	if ref_err != .None {
 		return {}, .Invalid_Reference
 	}
-	idx := index_find(&store.index, ref.canonical)
-	if idx < 0 {
-		return {}, .Image_Not_Cached
+	man_dig: string
+	layers_snap: []string
+	{
+		lock_fd, lok := store_index_lock(store, false)
+		if !lok {
+			return {}, .Store_IO_Failed
+		}
+		defer store_index_unlock(store, lock_fd)
+		if rlerr := index_reload_locked(store); rlerr != .None {
+			return {}, rlerr
+		}
+		idx := index_find(&store.index, ref.canonical)
+		if idx < 0 {
+			return {}, .Image_Not_Cached
+		}
+		entry := store.index.entries[idx]
+		man_dig = strings.clone(entry.manifest_digest, a)
+		start := int(entry.layer_start)
+		cnt := int(entry.layer_count)
+		layers_snap = make([]string, cnt, a)
+		for i in 0 ..< cnt {
+			layers_snap[i] = strings.clone(store.index.layer_digests[start + i], a)
+		}
 	}
-	entry := store.index.entries[idx]
-	start := int(entry.layer_start)
-	end := start + int(entry.layer_count)
-	return ensure_image_rootfs(store, entry.manifest_digest, store.index.layer_digests[start:end], opts, allocator)
+	return ensure_image_rootfs(store, man_dig, layers_snap, opts, allocator)
 }
 
 // =============================================================================

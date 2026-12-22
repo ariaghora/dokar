@@ -48,6 +48,9 @@ g_exec_sock_cleanup_buf: [MAX_CLEANUP_PATH]u8
 g_exec_sock_cleanup_active: bool
 
 @(private)
+g_ephemeral_tmp_seq: u64
+
+@(private)
 ephemeral_register_signal_cleanup :: proc(path: string) {
 	if len(path) == 0 || len(path) >= MAX_CLEANUP_PATH {
 		return
@@ -145,13 +148,14 @@ ephemeral_prepare_with :: proc(
 		}
 
 		for _ in 0 ..< 4 {
+			seq := sync.atomic_add(&g_ephemeral_tmp_seq, 1) + 1
 			r1 := arc4random()
 			r2 := arc4random()
 			dst_path: string
 			if trimmed_dir == "/" {
-				dst_path = fmt.aprintf("/ephemeral-%d-%08x%08x.img", pid, r1, r2, allocator = allocator)
+				dst_path = fmt.aprintf("/ephemeral-%d-%d-%08x%08x.img", pid, seq, r1, r2, allocator = allocator)
 			} else {
-				dst_path = fmt.aprintf("%s/ephemeral-%d-%08x%08x.img", trimmed_dir, pid, r1, r2, allocator = allocator)
+				dst_path = fmt.aprintf("%s/ephemeral-%d-%d-%08x%08x.img", trimmed_dir, pid, seq, r1, r2, allocator = allocator)
 			}
 			dst_cstr := strings.clone_to_cstring(dst_path, context.temp_allocator)
 			rc := clone_fn(src_cstr, dst_cstr, 0)
