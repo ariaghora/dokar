@@ -1831,10 +1831,13 @@ test_oci_pull_image_sweeps_dead_tmp_and_overwritten_tag :: proc(t: ^testing.T) {
 		res.headers = make([dynamic]HTTP_Header, 0, 1, allocator)
 		res.final_url = strings.clone(req.url, allocator)
 		data: []u8
+		dig: string
 		if strings.has_suffix(req.url, mr.config_dig) {
 			data = mr.config_bytes
+			dig = mr.config_dig
 		} else if strings.has_suffix(req.url, mr.layer_dig) {
 			data = mr.layer_bytes
+			dig = mr.layer_dig
 		} else {
 			res.status_code = 404
 			return res, .None
@@ -1842,6 +1845,8 @@ test_oci_pull_image_sweeps_dead_tmp_and_overwritten_tag :: proc(t: ^testing.T) {
 		if os.write_entire_file(dest_path, data) != nil {
 			return res, .Init_Failed
 		}
+		_, h, _ := split_digest(dig)
+		res.sha256_hex = strings.clone(h, allocator)
 		res.status_code = 200
 		res.bytes_written = u64(len(data))
 		return res, .None
