@@ -11,9 +11,9 @@
 
 ## What is Dokar?
 
-<!-- dowel:claim key=readme-highlights-architecture kind=derived_fact supports=entity-425e6b973f5fe660,entity-1f99d61648b9e4be,entity-c7517b8bedc1e42d,entity-8ed910fc5f07cb1a,entity-bbdff5ce8d57140e,entity-fafa509f976262cf,entity-74f0fa2c30ca917f,entity-382d62a870611837,entity-bfa0164a7e699201,entity-2fed6a4cfe743961,entity-1efa81ced2f7d64a,entity-7a5cc9b590723bb5 relies=behavior tests=entity-151a32242a33da82,entity-42e11b002655b77c,entity-a45e04afb6687258 -->
 Dokar runs each Linux container on Apple Silicon macOS as a standalone ARM64 microVM process directly on Apple's `Hypervisor.framework`, instead of using a shared, always-on Linux VM and background daemon.
 
+<!-- dowel:claim key=readme-highlights-architecture kind=derived_fact supports=entity-425e6b973f5fe660,entity-1f99d61648b9e4be,entity-c7517b8bedc1e42d,entity-8ed910fc5f07cb1a,entity-bbdff5ce8d57140e,entity-fafa509f976262cf,entity-74f0fa2c30ca917f,entity-382d62a870611837,entity-bfa0164a7e699201,entity-2fed6a4cfe743961,entity-1efa81ced2f7d64a,entity-7a5cc9b590723bb5 relies=behavior tests=entity-151a32242a33da82,entity-42e11b002655b77c,entity-a45e04afb6687258 -->
 What sets Dokar apart is the combination: zero background daemon (no `system start`, and `0 B` idle RAM when nothing is running), a custom pure-Odin VMM directly on `Hypervisor.framework` with full control over memory and devices for Firecracker-style millisecond warm VM snapshots and ~32 ms custom-kernel cold boots, and drop-in Docker CLI and Compose workflows paired with a native macOS app.
 
 ## Why Dokar?
