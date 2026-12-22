@@ -5,6 +5,8 @@ import (
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
+
+	"github.com/dokar/desktop/internal/dokar"
 )
 
 // ViewPopover builds the compact menu bar companion popover matching 03 — Menu Bar in design/dokar-desktop.design.json.
@@ -37,14 +39,24 @@ func (a *App) ViewPopover(c *ui.Context) {
 				FillWidth().
 				Height(28).
 				Padding(0, 8).
+				Gap(8).
 				Justify(ui.SpaceBetween).
 				AlignItems(ui.Center).
 				Children(func() {
-					ui.Text(c, "Containers").FontSize(13).FontWeight(600).TextColor(colText)
+					ui.Text(c, "Containers").FontSize(13).FontWeight(600).TextColor(colText).SingleLine().Shrink(0)
 					if len(running) > 0 {
-						ui.Textf(c, "%d MiB", totalMemMiB).FontSize(11).FontWeight(400).TextColor(colMuted).FontFeatures("tnum")
+						if a.metrics.Aggregate.SampledCount > 0 {
+							ui.Textf(c, "%d running · %s · %s CPU",
+								len(running),
+								dokar.FormatMemBytes(a.metrics.Aggregate.TotalMemBytes),
+								dokar.FormatCPUPercent(a.metrics.Aggregate.TotalCPUPct),
+							).Shrink(1).MinWidth(0).FontSize(11).FontWeight(400).TextColor(colMuted).FontFeatures("tnum").SingleLine()
+						} else {
+							ui.Textf(c, "%d running · %s", len(running), dokar.FormatMemLimitMiB(totalMemMiB)).
+								Shrink(1).MinWidth(0).FontSize(11).FontWeight(400).TextColor(colMuted).FontFeatures("tnum").SingleLine()
+						}
 					} else {
-						ui.Text(c, "0 running").FontSize(11).FontWeight(400).TextColor(colMuted).FontFeatures("tnum")
+						ui.Text(c, "0 running").FontSize(11).FontWeight(400).TextColor(colMuted).FontFeatures("tnum").SingleLine()
 					}
 				})
 
@@ -72,6 +84,8 @@ func (a *App) ViewPopover(c *ui.Context) {
 							hovered := row.Hovered()
 
 							var subAction bool
+							m, hasMetrics := a.metrics.ForContainer(r.ID)
+							hasSample := hasMetrics && m.HasSample
 							row.Children(func() {
 								ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Gap(0).Children(func() {
 									ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
@@ -83,7 +97,7 @@ func (a *App) ViewPopover(c *ui.Context) {
 										img = "alpine"
 									}
 									sub := img
-									if hovered && len(ports) > 0 && ports[0].HostPort > 0 {
+									if (hovered || hasSample) && len(ports) > 0 && ports[0].HostPort > 0 {
 										sub = fmt.Sprintf("%s · %s", img, ports[0].ShortLabel())
 									}
 									ui.Text(c, sub).FontSize(11).FontWeight(400).TextColor(colMuted).SingleLine()
@@ -109,6 +123,13 @@ func (a *App) ViewPopover(c *ui.Context) {
 											subAction = true
 											a.stopContainer(r.ID)
 										}
+									})
+								} else if hasSample {
+									ui.Column(c.Key("pop-metrics-"+r.ID)).Shrink(0).AlignItems(ui.End).Gap(1).Children(func() {
+										ui.Text(c, dokar.FormatCPUPercent(m.CPUPercent)).
+											FontSize(11.5).FontWeight(500).TextColor(colSecondary).FontFeatures("tnum").SingleLine()
+										ui.Text(c, dokar.FormatMemBytes(m.MemBytes)).
+											FontSize(11).FontWeight(400).TextColor(colMuted).FontFeatures("tnum").SingleLine()
 									})
 								} else if len(ports) > 0 && ports[0].HostPort > 0 {
 									pm := ports[0]

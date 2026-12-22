@@ -48,6 +48,8 @@ var (
 	colLayerCached   = ui.Hex("#484854") // Cached layer bar & indeterminate pulse
 	colLayerDone     = ui.Hex("#6E6E7C") // Completed layer bar
 	colLayerVerify   = ui.Hex("#9494A2") // Verifying layer bar
+	colMetricCPU     = ui.Hex("#9EA3B4") // Cool silver-slate (Live CPU % bar & sparkline)
+	colMetricMem     = ui.Hex("#6B939B") // Muted slate-teal (Live Physical RAM bar & sparkline)
 )
 
 const (

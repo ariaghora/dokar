@@ -311,9 +311,13 @@ func (a *App) viewContainerInspectorIsland(c *ui.Context) {
 							img = "alpine"
 						}
 						sub := fmt.Sprintf("%s · %d MiB", img, rec.EffectiveMemMiB())
-						if !running && rec.ExitCode != 0 {
+						if running {
+							if m, ok := a.metrics.ForContainer(rec.ID); ok && m.HasSample {
+								sub = fmt.Sprintf("%s · %s · %s CPU", img, dokar.FormatMemBytes(m.MemBytes), dokar.FormatCPUPercent(m.CPUPercent))
+							}
+						} else if rec.ExitCode != 0 {
 							sub = fmt.Sprintf("%s · exit %d", img, rec.ExitCode)
-						} else if !running {
+						} else {
 							sub = fmt.Sprintf("%s · exited", img)
 						}
 						ui.Text(c, sub).FontSize(11).FontWeight(400).TextColor(colMuted).FontFeatures("tnum").SingleLine()
@@ -396,6 +400,11 @@ func (a *App) viewContainerInfo(c *ui.Context, rec dokar.ContainerRecord) {
 	}
 
 	ui.Scroll(c.Key("info-"+rec.ID)).Grow(1).Padding(20, 24, 24, 24).Gap(16).Children(func() {
+		// 0. Live Resources Card (running containers only)
+		if rec.IsRunning() {
+			a.viewContainerLiveResources(c, rec)
+		}
+
 		// 1. Runtime Info Group
 		groupCard(c, func() {
 			groupKVRow(c, "Image", img, false, false)

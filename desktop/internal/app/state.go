@@ -113,6 +113,8 @@ type App struct {
 	volumes            []dokar.VolumeRecord
 	networks           []dokar.NetworkRecord
 	snapshots          []dokar.SnapshotRecord
+	metricsCollector   *dokar.MetricsCollector
+	metrics            dokar.MetricsSnapshot
 	resourceRefreshSeq int
 	lastFingerprint    string
 
@@ -232,6 +234,7 @@ func New(env dokar.EnvPaths) *App {
 		client:            dokar.NewClient(env),
 		prefs:             prefs,
 		envStatus:         dokar.CheckEnvironment(env),
+		metricsCollector:  dokar.NewMetricsCollector(),
 		logFollow:         true,
 		settingsVCPUsText: strconv.Itoa(prefs.DefaultVCPUs),
 		settingsMemText:   strconv.Itoa(prefs.DefaultMemoryMiB),
@@ -278,6 +281,7 @@ type snapshot struct {
 	volumes     []dokar.VolumeRecord
 	networks    []dokar.NetworkRecord
 	snapshots   []dokar.SnapshotRecord
+	metrics     dokar.MetricsSnapshot
 	envStatus   dokar.EnvironmentStatus
 	fingerprint string
 }
@@ -289,6 +293,10 @@ func (a *App) readSnapshot() snapshot {
 	networks, _ := dokar.LoadNetworks(a.dataDir, containers)
 	snapshots, _ := dokar.LoadSnapshots(a.dataDir)
 	envStatus := dokar.CheckEnvironment(a.env)
+	var metrics dokar.MetricsSnapshot
+	if a.metricsCollector != nil {
+		metrics = a.metricsCollector.Sample(containers)
+	}
 
 	var fp strings.Builder
 	for _, c := range containers {
@@ -314,6 +322,7 @@ func (a *App) readSnapshot() snapshot {
 		volumes:     volumes,
 		networks:    networks,
 		snapshots:   snapshots,
+		metrics:     metrics,
 		envStatus:   envStatus,
 		fingerprint: fp.String(),
 	}
@@ -330,6 +339,7 @@ func (a *App) applySnapshot(snap snapshot) {
 	a.volumes = snap.volumes
 	a.networks = snap.networks
 	a.snapshots = snap.snapshots
+	a.metrics = snap.metrics
 	a.envStatus = snap.envStatus
 	a.lastFingerprint = snap.fingerprint
 	a.client.SetBinary(snap.envStatus.BinaryPath)
@@ -592,6 +602,19 @@ func (a *App) StartPoller() {
 					changed := snap.fingerprint != a.lastFingerprint
 					if changed {
 						a.applySnapshot(snap)
+					} else if snap.metrics.Aggregate.RunningCount > 0 || a.metrics.Aggregate.RunningCount > 0 {
+						hadRunning := a.metrics.Aggregate.RunningCount > 0
+						a.metrics = snap.metrics
+						if hadRunning != (snap.metrics.Aggregate.RunningCount > 0) {
+							changed = true
+						} else if snap.metrics.Aggregate.RunningCount > 0 {
+							if a.page == PageContainers && a.selectedContainer() != nil {
+								changed = true
+							}
+							if a.popoverWin != nil && a.popoverWin.IsVisible() {
+								changed = true
+							}
+						}
 					}
 					if a.tailer != nil {
 						if lch, _ := a.tailer.Poll(); lch {
