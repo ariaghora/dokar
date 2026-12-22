@@ -73,6 +73,9 @@ Group_Info :: struct {
 	next_inode_bit:   u32,
 }
 
+// Cross-file 1 MiB contiguous block write-coalescing buffer for sparse file-backed images.
+WRITE_BUF_BLOCKS :: u32(256)
+
 Builder :: struct {
 	img:              []u8, // non-nil in in-memory mode; nil in sparse file-backed mode
 	fd:               posix.FD,
@@ -90,6 +93,9 @@ Builder :: struct {
 	raw_inodes:       [dynamic][128]u8,    // indexed by ino - 1 (flushed once in finish)
 	path_to_ino:      map[string]u32,
 	next_alloc_group: u32,
+	write_buf:        []u8, // WRITE_BUF_BLOCKS * BLOCK_SIZE when is_file_backed
+	write_buf_start:  u32,
+	write_buf_count:  u32,
 	allocator:        mem.Allocator,
 }
 
@@ -146,11 +152,25 @@ pwrite_all :: proc(fd: posix.FD, data: []u8, offset: i64) -> bool {
 }
 
 @(private)
+sink_flush_write_buf :: proc(b: ^Builder) -> bool {
+	if !b.is_file_backed || b.write_buf_count == 0 {
+		return true
+	}
+	byte_len := int(b.write_buf_count) * int(BLOCK_SIZE)
+	ok := pwrite_all(b.fd, b.write_buf[:byte_len], i64(b.write_buf_start) * i64(BLOCK_SIZE))
+	b.write_buf_count = 0
+	return ok
+}
+
+@(private)
 sink_write_at :: proc(b: ^Builder, offset: i64, data: []u8) -> bool {
 	if len(data) == 0 {
 		return true
 	}
 	if b.is_file_backed {
+		if !sink_flush_write_buf(b) {
+			return false
+		}
 		return pwrite_all(b.fd, data, offset)
 	}
 	off := int(offset)
@@ -160,6 +180,7 @@ sink_write_at :: proc(b: ^Builder, offset: i64, data: []u8) -> bool {
 
 // Writes one block (or partial tail <= BLOCK_SIZE) to the backing sink.
 // In sparse file-backed mode, skips all-zero blocks via NEON SIMD so they stay 0-byte APFS holes.
+// Contiguous non-zero blocks are coalesced across files into 1 MiB sequential pwrite batches.
 @(private)
 sink_write_block_sparse :: proc(b: ^Builder, blk: u32, data: []u8) -> bool {
 	if len(data) == 0 {
@@ -169,7 +190,21 @@ sink_write_block_sparse :: proc(b: ^Builder, blk: u32, data: []u8) -> bool {
 		if block_is_all_zero(data) {
 			return true
 		}
-		return pwrite_all(b.fd, data, i64(blk) * i64(BLOCK_SIZE))
+		if b.write_buf_count > 0 && (blk != b.write_buf_start + b.write_buf_count || b.write_buf_count >= WRITE_BUF_BLOCKS) {
+			if !sink_flush_write_buf(b) {
+				return false
+			}
+		}
+		if b.write_buf_count == 0 {
+			b.write_buf_start = blk
+		}
+		dst_off := int(b.write_buf_count) * int(BLOCK_SIZE)
+		copy(b.write_buf[dst_off : dst_off + len(data)], data)
+		if len(data) < int(BLOCK_SIZE) {
+			mem.zero(&b.write_buf[dst_off + len(data)], int(BLOCK_SIZE) - len(data))
+		}
+		b.write_buf_count += 1
+		return true
 	}
 	off := int(blk) * int(BLOCK_SIZE)
 	copy(b.img[off : off + len(data)], data)
@@ -230,10 +265,12 @@ builder_init_internal :: proc(
 	itbl_blocks := (inodes_per_group * INODE_SIZE) / BLOCK_SIZE
 
 	img_buf: []u8
+	wbuf: []u8
 	if is_file_backed {
 		if posix.ftruncate(fd, posix.off_t(total_bytes)) != .OK {
 			return false
 		}
+		wbuf = make([]u8, int(WRITE_BUF_BLOCKS) * int(BLOCK_SIZE), allocator)
 	} else {
 		img_buf = make([]u8, int(total_bytes), allocator)
 	}
@@ -254,6 +291,7 @@ builder_init_internal :: proc(
 		inodes           = make([dynamic]Inode_Meta, 0, 1024, allocator),
 		raw_inodes       = make([dynamic][128]u8, 0, 1024, allocator),
 		path_to_ino      = make(map[string]u32, 1024, allocator),
+		write_buf        = wbuf,
 		allocator        = allocator,
 	}
 
@@ -343,6 +381,7 @@ builder_destroy :: proc(b: ^Builder) {
 	delete(b.groups)
 	delete(b.block_bitmaps, b.allocator)
 	delete(b.inode_bitmaps, b.allocator)
+	delete(b.write_buf, b.allocator)
 	delete(b.img, b.allocator)
 	b^ = Builder{}
 }
@@ -502,8 +541,10 @@ write_inode_data :: proc(b: ^Builder, ino: u32, data: []u8) -> (sector_blocks: u
 	has_d_ind := false
 	has_d_l2 := false
 
-	// Pending contiguous full-block write run for file-backed pwrite coalescing (up to 256 KiB).
-	MAX_COALESCE_BLOCKS :: u32(64)
+	// Large payloads (>= 64 KiB) stream zero-copy via direct 1 MiB contiguous pwrite runs;
+	// smaller payloads (< 64 KiB, including tiny files and dir blocks) coalesce across files in b.write_buf.
+	use_direct_runs := b.is_file_backed && len(data) >= 64 * 1024
+	MAX_COALESCE_BLOCKS :: u32(256)
 	run_start_blk: u32 = 0
 	run_data_off := 0
 	run_blocks: u32 = 0
@@ -511,6 +552,9 @@ write_inode_data :: proc(b: ^Builder, ino: u32, data: []u8) -> (sector_blocks: u
 	flush_run :: proc(b: ^Builder, data: []u8, start_blk: u32, data_off: int, blocks: u32) -> bool {
 		if blocks == 0 {
 			return true
+		}
+		if !sink_flush_write_buf(b) {
+			return false
 		}
 		byte_len := int(blocks) * int(BLOCK_SIZE)
 		return pwrite_all(b.fd, data[data_off : data_off + byte_len], i64(start_blk) * i64(BLOCK_SIZE))
@@ -527,7 +571,7 @@ write_inode_data :: proc(b: ^Builder, ino: u32, data: []u8) -> (sector_blocks: u
 		src_end := min(src_off + int(BLOCK_SIZE), len(data))
 		blk_src := data[src_off:src_end]
 
-		if b.is_file_backed {
+		if use_direct_runs {
 			if block_is_all_zero(blk_src) {
 				if !flush_run(b, data, run_start_blk, run_data_off, run_blocks) {
 					return 0, false
@@ -549,9 +593,13 @@ write_inode_data :: proc(b: ^Builder, ino: u32, data: []u8) -> (sector_blocks: u
 					return 0, false
 				}
 				run_blocks = 0
-				if !pwrite_all(b.fd, blk_src, i64(dblk) * i64(BLOCK_SIZE)) {
+				if !sink_write_block_sparse(b, dblk, blk_src) {
 					return 0, false
 				}
+			}
+		} else if b.is_file_backed {
+			if !sink_write_block_sparse(b, dblk, blk_src) {
+				return 0, false
 			}
 		} else {
 			off := int(dblk) * int(BLOCK_SIZE)
@@ -606,7 +654,7 @@ write_inode_data :: proc(b: ^Builder, ino: u32, data: []u8) -> (sector_blocks: u
 		}
 	}
 
-	if b.is_file_backed {
+	if use_direct_runs {
 		if !flush_run(b, data, run_start_blk, run_data_off, run_blocks) {
 			return 0, false
 		}
@@ -1033,6 +1081,9 @@ finish_common :: proc(b: ^Builder) -> bool {
 		if !sink_write_block_sparse(b, gi.inode_bitmap_blk, b.inode_bitmaps[bm_off : bm_off + int(BLOCK_SIZE)]) {
 			return false
 		}
+	}
+	if !sink_flush_write_buf(b) {
+		return false
 	}
 
 	// Flush only populated inode table slices per group (unallocated trailing inode blocks stay sparse holes).
