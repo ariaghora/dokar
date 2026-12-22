@@ -1,8 +1,10 @@
 package ext2
 
+import "core:c"
 import "core:encoding/endian"
 import "core:mem"
 import "core:strings"
+import "core:sys/posix"
 
 BLOCK_SIZE       :: u32(4096)
 INODE_SIZE       :: u32(128)
@@ -24,6 +26,7 @@ S_IFMT  :: u16(0o170000)
 S_IFLNK :: u16(0o120000)
 S_IFREG :: u16(0o100000)
 S_IFDIR :: u16(0o040000)
+S_IFCHR :: u16(0o020000)
 
 // Directory entry file_type values (EXT2_FT_*)
 FT_UNKNOWN :: u8(0)
@@ -66,10 +69,14 @@ Group_Info :: struct {
 	used_dirs:        u16,
 	first_data_blk:   u32,
 	blocks_in_group:  u32,
+	next_block_bit:   u32,
+	next_inode_bit:   u32,
 }
 
 Builder :: struct {
-	img:              []u8,
+	img:              []u8, // non-nil in in-memory mode; nil in sparse file-backed mode
+	fd:               posix.FD,
+	is_file_backed:   bool,
 	total_blocks:     u32,
 	total_inodes:     u32,
 	inodes_per_group: u32,
@@ -77,7 +84,10 @@ Builder :: struct {
 	num_groups:       u32,
 	gdt_blocks:       u32,
 	groups:           [dynamic]Group_Info,
+	block_bitmaps:    []u8, // num_groups * BLOCK_SIZE
+	inode_bitmaps:    []u8, // num_groups * BLOCK_SIZE
 	inodes:           [dynamic]Inode_Meta, // indexed by ino - 1
+	raw_inodes:       [dynamic][128]u8,    // indexed by ino - 1 (flushed once in finish)
 	path_to_ino:      map[string]u32,
 	next_alloc_group: u32,
 	allocator:        mem.Allocator,
@@ -104,15 +114,66 @@ has_super_backup :: proc(g: u32) -> bool {
 }
 
 @(private)
-bitmap_set :: proc(img: []u8, bitmap_blk: u32, bit_idx: u32) {
-	byte_off := int(bitmap_blk) * int(BLOCK_SIZE) + int(bit_idx >> 3)
-	img[byte_off] |= u8(1) << (bit_idx & 7)
+group_bitmap_set :: proc(bitmaps: []u8, g: u32, bit_idx: u32) {
+	byte_off := int(g) * int(BLOCK_SIZE) + int(bit_idx >> 3)
+	bitmaps[byte_off] |= u8(1) << (bit_idx & 7)
 }
 
 @(private)
-bitmap_is_set :: proc(img: []u8, bitmap_blk: u32, bit_idx: u32) -> bool {
-	byte_off := int(bitmap_blk) * int(BLOCK_SIZE) + int(bit_idx >> 3)
-	return (img[byte_off] & (u8(1) << (bit_idx & 7))) != 0
+group_bitmap_is_set :: proc(bitmaps: []u8, g: u32, bit_idx: u32) -> bool {
+	byte_off := int(g) * int(BLOCK_SIZE) + int(bit_idx >> 3)
+	return (bitmaps[byte_off] & (u8(1) << (bit_idx & 7))) != 0
+}
+
+@(private)
+pwrite_all :: proc(fd: posix.FD, data: []u8, offset: i64) -> bool {
+	written := 0
+	for written < len(data) {
+		rem := len(data) - written
+		n := posix.pwrite(fd, raw_data(data[written:]), c.size_t(rem), posix.off_t(offset + i64(written)))
+		if n < 0 {
+			if posix.errno() == .EINTR {
+				continue
+			}
+			return false
+		}
+		if n == 0 {
+			return false
+		}
+		written += int(n)
+	}
+	return true
+}
+
+@(private)
+sink_write_at :: proc(b: ^Builder, offset: i64, data: []u8) -> bool {
+	if len(data) == 0 {
+		return true
+	}
+	if b.is_file_backed {
+		return pwrite_all(b.fd, data, offset)
+	}
+	off := int(offset)
+	copy(b.img[off : off + len(data)], data)
+	return true
+}
+
+// Writes one block (or partial tail <= BLOCK_SIZE) to the backing sink.
+// In sparse file-backed mode, skips all-zero blocks via NEON SIMD so they stay 0-byte APFS holes.
+@(private)
+sink_write_block_sparse :: proc(b: ^Builder, blk: u32, data: []u8) -> bool {
+	if len(data) == 0 {
+		return true
+	}
+	if b.is_file_backed {
+		if block_is_all_zero(data) {
+			return true
+		}
+		return pwrite_all(b.fd, data, i64(blk) * i64(BLOCK_SIZE))
+	}
+	off := int(blk) * int(BLOCK_SIZE)
+	copy(b.img[off : off + len(data)], data)
+	return true
 }
 
 // Initializes a new ext2 image builder with the requested size in MiB (minimum 4 MiB).
@@ -128,6 +189,34 @@ builder_init_with_geometry :: proc(
 	inodes_per_group := INODES_PER_GROUP,
 	allocator := context.allocator,
 ) -> bool {
+	return builder_init_internal(b, size_mib, inodes_per_group, -1, false, allocator)
+}
+
+// Initializes a sparse file-backed ext2 builder that writes non-zero metadata and data blocks
+// directly to `fd` via `ftruncate` + `pwrite`, avoiding multi-GiB in-memory image buffers.
+// Caller retains ownership of `fd` and must close it after `finish_to_file` / `builder_destroy`.
+builder_init_file_with_geometry :: proc(
+	b: ^Builder,
+	fd: posix.FD,
+	size_mib: u32,
+	inodes_per_group := INODES_PER_GROUP,
+	allocator := context.allocator,
+) -> bool {
+	if fd < 0 {
+		return false
+	}
+	return builder_init_internal(b, size_mib, inodes_per_group, fd, true, allocator)
+}
+
+@(private)
+builder_init_internal :: proc(
+	b: ^Builder,
+	size_mib: u32,
+	inodes_per_group: u32,
+	fd: posix.FD,
+	is_file_backed: bool,
+	allocator: mem.Allocator,
+) -> bool {
 	if size_mib < 4 {
 		return false
 	}
@@ -140,8 +229,19 @@ builder_init_with_geometry :: proc(
 	gdt_blocks := (num_groups * 32 + BLOCK_SIZE - 1) / BLOCK_SIZE
 	itbl_blocks := (inodes_per_group * INODE_SIZE) / BLOCK_SIZE
 
+	img_buf: []u8
+	if is_file_backed {
+		if posix.ftruncate(fd, posix.off_t(total_bytes)) != .OK {
+			return false
+		}
+	} else {
+		img_buf = make([]u8, int(total_bytes), allocator)
+	}
+
 	b^ = Builder{
-		img              = make([]u8, int(total_bytes), allocator),
+		img              = img_buf,
+		fd               = fd,
+		is_file_backed   = is_file_backed,
 		total_blocks     = total_blocks,
 		total_inodes     = num_groups * inodes_per_group,
 		inodes_per_group = inodes_per_group,
@@ -149,7 +249,10 @@ builder_init_with_geometry :: proc(
 		num_groups       = num_groups,
 		gdt_blocks       = gdt_blocks,
 		groups           = make([dynamic]Group_Info, num_groups, allocator),
+		block_bitmaps    = make([]u8, int(num_groups) * int(BLOCK_SIZE), allocator),
+		inode_bitmaps    = make([]u8, int(num_groups) * int(BLOCK_SIZE), allocator),
 		inodes           = make([dynamic]Inode_Meta, 0, 1024, allocator),
+		raw_inodes       = make([dynamic][128]u8, 0, 1024, allocator),
 		path_to_ino      = make(map[string]u32, 1024, allocator),
 		allocator        = allocator,
 	}
@@ -183,26 +286,29 @@ builder_init_with_geometry :: proc(
 			used_dirs        = 0,
 			first_data_blk   = first_data,
 			blocks_in_group  = g_blocks,
+			next_block_bit   = meta_count,
+			next_inode_bit   = u32(EXT2_FIRST_INO - 1) if g == 0 else u32(0),
 		}
 
 		for blk := u32(0); blk < meta_count; blk += 1 {
-			bitmap_set(b.img, bbmp, blk)
+			group_bitmap_set(b.block_bitmaps, g, blk)
 		}
 		// Mark unused tail bits past g_blocks in the last group as allocated.
 		for blk := g_blocks; blk < BLOCKS_PER_GROUP; blk += 1 {
-			bitmap_set(b.img, bbmp, blk)
+			group_bitmap_set(b.block_bitmaps, g, blk)
 		}
 		// Mark unused tail bits past inodes_per_group in inode bitmap as allocated (e2fsck clean).
 		for bit := inodes_per_group; bit < BLOCK_SIZE * 8; bit += 1 {
-			bitmap_set(b.img, ibmp, bit)
+			group_bitmap_set(b.inode_bitmaps, g, bit)
 		}
 	}
 
 	// Reserve inodes 1..10 in group 0 (inode 2 is root "/").
 	for ino in u32(1) ..= (EXT2_FIRST_INO - 1) {
-		bitmap_set(b.img, b.groups[0].inode_bitmap_blk, ino - 1)
+		group_bitmap_set(b.inode_bitmaps, 0, ino - 1)
 		b.groups[0].free_inodes -= 1
 		append(&b.inodes, Inode_Meta{ino = ino})
+		append(&b.raw_inodes, [128]u8{})
 	}
 
 	// Initialize root directory at inode 2.
@@ -227,6 +333,7 @@ builder_destroy :: proc(b: ^Builder) {
 		delete(inod.children)
 	}
 	delete(b.inodes)
+	delete(b.raw_inodes)
 	for k in b.path_to_ino {
 		if len(k) > 0 {
 			delete(k, b.allocator)
@@ -234,6 +341,8 @@ builder_destroy :: proc(b: ^Builder) {
 	}
 	delete(b.path_to_ino)
 	delete(b.groups)
+	delete(b.block_bitmaps, b.allocator)
+	delete(b.inode_bitmaps, b.allocator)
 	delete(b.img, b.allocator)
 	b^ = Builder{}
 }
@@ -247,11 +356,12 @@ alloc_block :: proc(b: ^Builder) -> (u32, bool) {
 			continue
 		}
 		g_start := g * BLOCKS_PER_GROUP
-		start_bit := gi.first_data_blk - g_start
+		start_bit := gi.next_block_bit
 		for bit := start_bit; bit < gi.blocks_in_group; bit += 1 {
-			if !bitmap_is_set(b.img, gi.block_bitmap_blk, bit) {
-				bitmap_set(b.img, gi.block_bitmap_blk, bit)
+			if !group_bitmap_is_set(b.block_bitmaps, g, bit) {
+				group_bitmap_set(b.block_bitmaps, g, bit)
 				gi.free_blocks -= 1
+				gi.next_block_bit = bit + 1
 				b.next_alloc_group = g
 				return g_start + bit, true
 			}
@@ -267,17 +377,19 @@ alloc_inode :: proc(b: ^Builder, is_dir: bool) -> (u32, bool) {
 		if gi.free_inodes == 0 {
 			continue
 		}
-		start_bit := u32(EXT2_FIRST_INO - 1) if g == 0 else u32(0)
+		start_bit := gi.next_inode_bit
 		for bit := start_bit; bit < b.inodes_per_group; bit += 1 {
-			if !bitmap_is_set(b.img, gi.inode_bitmap_blk, bit) {
-				bitmap_set(b.img, gi.inode_bitmap_blk, bit)
+			if !group_bitmap_is_set(b.inode_bitmaps, g, bit) {
+				group_bitmap_set(b.inode_bitmaps, g, bit)
 				gi.free_inodes -= 1
+				gi.next_inode_bit = bit + 1
 				if is_dir {
 					gi.used_dirs += 1
 				}
 				ino := g * b.inodes_per_group + bit + 1
 				for u32(len(b.inodes)) < ino {
 					append(&b.inodes, Inode_Meta{ino = u32(len(b.inodes) + 1)})
+					append(&b.raw_inodes, [128]u8{})
 				}
 				return ino, true
 			}
@@ -288,16 +400,7 @@ alloc_inode :: proc(b: ^Builder, is_dir: bool) -> (u32, bool) {
 
 @(private)
 inode_slice :: proc(b: ^Builder, ino: u32) -> []u8 {
-	g := (ino - 1) / b.inodes_per_group
-	idx := (ino - 1) % b.inodes_per_group
-	off := int(b.groups[g].inode_table_blk) * int(BLOCK_SIZE) + int(idx) * int(INODE_SIZE)
-	return b.img[off : off + int(INODE_SIZE)]
-}
-
-@(private)
-block_slice :: proc(b: ^Builder, blk: u32) -> []u8 {
-	off := int(blk) * int(BLOCK_SIZE)
-	return b.img[off : off + int(BLOCK_SIZE)]
+	return b.raw_inodes[ino - 1][:]
 }
 
 @(private)
@@ -345,6 +448,17 @@ add_child_unique :: proc(b: ^Builder, parent_ino: u32, name: string, child_ino: 
 	})
 }
 
+// Fast unchecked child append used when emitting from VFS_Tree (which already guarantees unique names).
+@(private)
+add_child_direct :: proc(b: ^Builder, parent_ino: u32, name: string, child_ino: u32, file_type: u8) {
+	p := &b.inodes[parent_ino - 1]
+	append(&p.children, Dir_Child{
+		name      = strings.clone(name, b.allocator),
+		ino       = child_ino,
+		file_type = file_type,
+	})
+}
+
 @(private)
 write_inode_common :: proc(raw: []u8, m: ^Inode_Meta, sector_blocks: u32) {
 	endian.put_u16(raw[0:2], .Little, m.mode)
@@ -361,6 +475,7 @@ write_inode_common :: proc(raw: []u8, m: ^Inode_Meta, sector_blocks: u32) {
 }
 
 // Writes payload bytes to newly allocated direct, single-indirect, and double-indirect blocks.
+// Coalesces contiguous non-zero blocks into batched pwrite calls and skips all-zero blocks via NEON.
 @(private)
 write_inode_data :: proc(b: ^Builder, ino: u32, data: []u8) -> (sector_blocks: u32, ok: bool) {
 	raw := inode_slice(b, ino)
@@ -380,6 +495,27 @@ write_inode_data :: proc(b: ^Builder, ino: u32, data: []u8) -> (sector_blocks: u
 	cur_d_l1: u32 = max(u32)
 	cur_d_l2_blk: u32 = 0
 
+	s_ind_buf: [BLOCK_SIZE]u8
+	d_ind_buf: [BLOCK_SIZE]u8
+	d_l2_buf: [BLOCK_SIZE]u8
+	has_s_ind := false
+	has_d_ind := false
+	has_d_l2 := false
+
+	// Pending contiguous full-block write run for file-backed pwrite coalescing (up to 256 KiB).
+	MAX_COALESCE_BLOCKS :: u32(64)
+	run_start_blk: u32 = 0
+	run_data_off := 0
+	run_blocks: u32 = 0
+
+	flush_run :: proc(b: ^Builder, data: []u8, start_blk: u32, data_off: int, blocks: u32) -> bool {
+		if blocks == 0 {
+			return true
+		}
+		byte_len := int(blocks) * int(BLOCK_SIZE)
+		return pwrite_all(b.fd, data[data_off : data_off + byte_len], i64(start_blk) * i64(BLOCK_SIZE))
+	}
+
 	for idx := u32(0); idx < num_data_blks; idx += 1 {
 		dblk, bok := alloc_block(b)
 		if !bok {
@@ -389,7 +525,38 @@ write_inode_data :: proc(b: ^Builder, ino: u32, data: []u8) -> (sector_blocks: u
 
 		src_off := int(idx) * int(BLOCK_SIZE)
 		src_end := min(src_off + int(BLOCK_SIZE), len(data))
-		copy(block_slice(b, dblk), data[src_off:src_end])
+		blk_src := data[src_off:src_end]
+
+		if b.is_file_backed {
+			if block_is_all_zero(blk_src) {
+				if !flush_run(b, data, run_start_blk, run_data_off, run_blocks) {
+					return 0, false
+				}
+				run_blocks = 0
+			} else if len(blk_src) == int(BLOCK_SIZE) {
+				if run_blocks > 0 && dblk == run_start_blk + run_blocks && run_blocks < MAX_COALESCE_BLOCKS {
+					run_blocks += 1
+				} else {
+					if !flush_run(b, data, run_start_blk, run_data_off, run_blocks) {
+						return 0, false
+					}
+					run_start_blk = dblk
+					run_data_off = src_off
+					run_blocks = 1
+				}
+			} else {
+				if !flush_run(b, data, run_start_blk, run_data_off, run_blocks) {
+					return 0, false
+				}
+				run_blocks = 0
+				if !pwrite_all(b.fd, blk_src, i64(dblk) * i64(BLOCK_SIZE)) {
+					return 0, false
+				}
+			}
+		} else {
+			off := int(dblk) * int(BLOCK_SIZE)
+			copy(b.img[off : off + len(blk_src)], blk_src)
+		}
 
 		if idx < DIRECT_BLOCKS {
 			p_off := 40 + int(idx) * 4
@@ -401,11 +568,11 @@ write_inode_data :: proc(b: ^Builder, ino: u32, data: []u8) -> (sector_blocks: u
 					return 0, false
 				}
 				total_4k_blks += 1
+				has_s_ind = true
 				endian.put_u32(raw[40 + 12 * 4 : 40 + 13 * 4], .Little, s_ind_blk)
 			}
 			slot := idx - DIRECT_BLOCKS
-			s_slice := block_slice(b, s_ind_blk)
-			endian.put_u32(s_slice[int(slot) * 4 : int(slot) * 4 + 4], .Little, dblk)
+			endian.put_u32(s_ind_buf[int(slot) * 4 : int(slot) * 4 + 4], .Little, dblk)
 		} else {
 			if d_ind_blk == 0 {
 				d_ind_blk, bok = alloc_block(b)
@@ -413,23 +580,50 @@ write_inode_data :: proc(b: ^Builder, ino: u32, data: []u8) -> (sector_blocks: u
 					return 0, false
 				}
 				total_4k_blks += 1
+				has_d_ind = true
 				endian.put_u32(raw[40 + 13 * 4 : 40 + 14 * 4], .Little, d_ind_blk)
 			}
 			rem := idx - (DIRECT_BLOCKS + PTRS_PER_BLOCK)
 			l1 := rem / PTRS_PER_BLOCK
 			l2 := rem % PTRS_PER_BLOCK
 			if l1 != cur_d_l1 {
+				if has_d_l2 {
+					if !sink_write_block_sparse(b, cur_d_l2_blk, d_l2_buf[:]) {
+						return 0, false
+					}
+					mem.zero(&d_l2_buf[0], int(BLOCK_SIZE))
+				}
 				cur_d_l2_blk, bok = alloc_block(b)
 				if !bok {
 					return 0, false
 				}
 				total_4k_blks += 1
-				d1_slice := block_slice(b, d_ind_blk)
-				endian.put_u32(d1_slice[int(l1) * 4 : int(l1) * 4 + 4], .Little, cur_d_l2_blk)
+				has_d_l2 = true
+				endian.put_u32(d_ind_buf[int(l1) * 4 : int(l1) * 4 + 4], .Little, cur_d_l2_blk)
 				cur_d_l1 = l1
 			}
-			d2_slice := block_slice(b, cur_d_l2_blk)
-			endian.put_u32(d2_slice[int(l2) * 4 : int(l2) * 4 + 4], .Little, dblk)
+			endian.put_u32(d_l2_buf[int(l2) * 4 : int(l2) * 4 + 4], .Little, dblk)
+		}
+	}
+
+	if b.is_file_backed {
+		if !flush_run(b, data, run_start_blk, run_data_off, run_blocks) {
+			return 0, false
+		}
+	}
+	if has_s_ind {
+		if !sink_write_block_sparse(b, s_ind_blk, s_ind_buf[:]) {
+			return 0, false
+		}
+	}
+	if has_d_l2 {
+		if !sink_write_block_sparse(b, cur_d_l2_blk, d_l2_buf[:]) {
+			return 0, false
+		}
+	}
+	if has_d_ind {
+		if !sink_write_block_sparse(b, d_ind_blk, d_ind_buf[:]) {
+			return 0, false
 		}
 	}
 
@@ -631,7 +825,7 @@ add_dir_under :: proc(b: ^Builder, parent_ino: u32, name: string, perm: u16, uid
 	m.children = make([dynamic]Dir_Child, 0, 8, b.allocator)
 
 	b.inodes[parent_ino - 1].links_count += 1
-	add_child_unique(b, parent_ino, name, ino, FT_DIR)
+	add_child_direct(b, parent_ino, name, ino, FT_DIR)
 	return ino, true
 }
 
@@ -656,7 +850,7 @@ add_file_under :: proc(b: ^Builder, parent_ino: u32, name: string, data: []u8, p
 		return 0, false
 	}
 	write_inode_common(inode_slice(b, ino), m, sec_blks)
-	add_child_unique(b, parent_ino, name, ino, FT_REG)
+	add_child_direct(b, parent_ino, name, ino, FT_REG)
 	return ino, true
 }
 
@@ -689,7 +883,7 @@ add_symlink_under :: proc(b: ^Builder, parent_ino: u32, name: string, target: st
 		}
 	}
 	write_inode_common(raw, m, sec_blks)
-	add_child_unique(b, parent_ino, name, ino, FT_SYMLINK)
+	add_child_direct(b, parent_ino, name, ino, FT_SYMLINK)
 	return ino, true
 }
 
@@ -705,7 +899,7 @@ add_hardlink_under :: proc(b: ^Builder, parent_ino: u32, name: string, target_in
 	} else if m.is_dir {
 		ft = FT_DIR
 	}
-	add_child_unique(b, parent_ino, name, target_ino, ft)
+	add_child_direct(b, parent_ino, name, target_ino, ft)
 }
 
 @(private)
@@ -810,14 +1004,14 @@ write_superblock :: proc(dst: []u8, b: ^Builder, free_blocks, free_inodes: u32, 
 	copy(dst[120 : 120 + len(vol)], transmute([]u8)vol)
 }
 
-// Finalizes all directories, superblock(s), and group descriptor tables.
-// Returns a slice referencing b.img (valid until builder_destroy).
-finish :: proc(b: ^Builder) -> ([]u8, bool) {
+// Flushes all directories, bitmaps, populated inode tables, superblock(s), and GDTs to the sink.
+@(private)
+finish_common :: proc(b: ^Builder) -> bool {
 	// Flush every directory inode.
 	for &m in b.inodes {
 		if m.is_dir {
 			if !flush_directory(b, &m) {
-				return nil, false
+				return false
 			}
 		}
 	}
@@ -829,28 +1023,110 @@ finish :: proc(b: ^Builder) -> ([]u8, bool) {
 		total_free_inodes += u32(g.free_inodes)
 	}
 
+	// Flush per-group block and inode bitmaps.
+	for g in u32(0) ..< b.num_groups {
+		gi := b.groups[g]
+		bm_off := int(g) * int(BLOCK_SIZE)
+		if !sink_write_block_sparse(b, gi.block_bitmap_blk, b.block_bitmaps[bm_off : bm_off + int(BLOCK_SIZE)]) {
+			return false
+		}
+		if !sink_write_block_sparse(b, gi.inode_bitmap_blk, b.inode_bitmaps[bm_off : bm_off + int(BLOCK_SIZE)]) {
+			return false
+		}
+	}
+
+	// Flush only populated inode table slices per group (unallocated trailing inode blocks stay sparse holes).
+	num_alloc_inodes := u32(len(b.raw_inodes))
+	for g in u32(0) ..< b.num_groups {
+		g_first_ino := g * b.inodes_per_group
+		if g_first_ino >= num_alloc_inodes {
+			break
+		}
+		count := min(b.inodes_per_group, num_alloc_inodes - g_first_ino)
+		if count == 0 {
+			continue
+		}
+		raw_bytes := mem.slice_to_bytes(b.raw_inodes[g_first_ino : g_first_ino + count])
+		itbl_off := i64(b.groups[g].inode_table_blk) * i64(BLOCK_SIZE)
+		if !sink_write_at(b, itbl_off, raw_bytes) {
+			return false
+		}
+	}
+
+	// Build GDT table once (num_groups * 32 bytes) and write to primary + backup groups.
+	gdt_buf := make([]u8, int(b.num_groups) * 32, b.allocator)
+	defer delete(gdt_buf, b.allocator)
+	for dg in u32(0) ..< b.num_groups {
+		gi := b.groups[dg]
+		off := int(dg) * 32
+		endian.put_u32(gdt_buf[off + 0 : off + 4], .Little, gi.block_bitmap_blk)
+		endian.put_u32(gdt_buf[off + 4 : off + 8], .Little, gi.inode_bitmap_blk)
+		endian.put_u32(gdt_buf[off + 8 : off + 12], .Little, gi.inode_table_blk)
+		endian.put_u16(gdt_buf[off + 12 : off + 14], .Little, gi.free_blocks)
+		endian.put_u16(gdt_buf[off + 14 : off + 16], .Little, gi.free_inodes)
+		endian.put_u16(gdt_buf[off + 16 : off + 18], .Little, gi.used_dirs)
+	}
+
 	// Write primary superblock at byte 1024 and primary GDT at block 1,
 	// plus sparse backups in qualifying groups.
+	sb_buf: [1024]u8
 	for g in u32(0) ..< b.num_groups {
 		if !has_super_backup(g) {
 			continue
 		}
-		sb_off := 1024 if g == 0 else int(g * BLOCKS_PER_GROUP) * int(BLOCK_SIZE)
-		write_superblock(b.img[sb_off : sb_off + 1024], b, total_free_blocks, total_free_inodes, u16(g))
+		mem.zero(&sb_buf[0], len(sb_buf))
+		write_superblock(sb_buf[:], b, total_free_blocks, total_free_inodes, u16(g))
+		sb_off := i64(1024) if g == 0 else i64(g * BLOCKS_PER_GROUP) * i64(BLOCK_SIZE)
+		if !sink_write_at(b, sb_off, sb_buf[:]) {
+			return false
+		}
 
 		gdt_blk := u32(1) if g == 0 else g * BLOCKS_PER_GROUP + 1
-		gdt_off := int(gdt_blk) * int(BLOCK_SIZE)
-		for dg in u32(0) ..< b.num_groups {
-			gi := b.groups[dg]
-			off := gdt_off + int(dg) * 32
-			endian.put_u32(b.img[off + 0 : off + 4], .Little, gi.block_bitmap_blk)
-			endian.put_u32(b.img[off + 4 : off + 8], .Little, gi.inode_bitmap_blk)
-			endian.put_u32(b.img[off + 8 : off + 12], .Little, gi.inode_table_blk)
-			endian.put_u16(b.img[off + 12 : off + 14], .Little, gi.free_blocks)
-			endian.put_u16(b.img[off + 14 : off + 16], .Little, gi.free_inodes)
-			endian.put_u16(b.img[off + 16 : off + 18], .Little, gi.used_dirs)
+		gdt_off := i64(gdt_blk) * i64(BLOCK_SIZE)
+		if !sink_write_at(b, gdt_off, gdt_buf) {
+			return false
 		}
 	}
+	return true
+}
 
+// Finalizes an in-memory ext2 Builder and returns a slice referencing b.img (valid until builder_destroy).
+finish :: proc(b: ^Builder) -> ([]u8, bool) {
+	if b.is_file_backed {
+		return nil, false
+	}
+	if !finish_common(b) {
+		return nil, false
+	}
 	return b.img, true
+}
+
+// Finalizes a sparse file-backed ext2 Builder directly to b.fd.
+finish_to_file :: proc(b: ^Builder) -> bool {
+	if !b.is_file_backed {
+		return false
+	}
+	return finish_common(b)
+}
+
+// Creates a fresh sparse ext2 disk image pre-populated with `/upper` and `/work` directories
+// for Linux OverlayFS writable upperdir mounts (< 1 MiB actual APFS blocks, < 1 ms creation).
+create_sparse_overlay_upper_disk :: proc(path: string, size_mib: u32 = 4096, allocator := context.allocator) -> bool {
+	cpath := strings.clone_to_cstring(path, allocator)
+	defer delete(cpath, allocator)
+	fd := posix.open(cpath, {.RDWR, .CREAT, .TRUNC, .CLOEXEC}, {.IRUSR, .IWUSR, .IRGRP, .IROTH})
+	if fd < 0 {
+		return false
+	}
+	defer posix.close(fd)
+
+	b: Builder
+	if !builder_init_file_with_geometry(&b, fd, size_mib, INODES_PER_GROUP, allocator) {
+		return false
+	}
+	defer builder_destroy(&b)
+
+	if _, ok := add_dir(&b, "/upper", 0o755); !ok do return false
+	if _, ok := add_dir(&b, "/work", 0o755); !ok do return false
+	return finish_to_file(&b)
 }

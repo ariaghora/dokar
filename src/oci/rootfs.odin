@@ -202,14 +202,8 @@ ensure_image_rootfs :: proc(
 		build_opts.progress_userdata = rawptr(&bridge)
 	}
 
-	img, stats, build_ok := ext2.build_ext2_from_oci_layers(sources, build_opts, allocator)
-	if !build_ok || len(img) == 0 {
-		delete(img, allocator)
-		return {}, .Rootfs_Build_Failed
-	}
-	defer delete(img, allocator)
-
-	// 5. Publish atomically via same-directory temp file + rename so concurrent processes
+	// 4. Materialize multi-layer OCI tree directly into a sparse rev-1 ext2 temp file
+	// via ftruncate + pwrite (zero multi-GiB RAM buffer), then publish atomically via rename.
 	// never observe a half-written image.
 	_, mhex, _ := split_digest(manifest_digest)
 	seq := sync.atomic_add(&g_store_tmp_seq, 1) + 1
@@ -224,15 +218,23 @@ ensure_image_rootfs :: proc(
 	)
 	defer _ = os.remove(tmp_path) // no-op after successful atomic rename
 
+	stats, build_ok := ext2.build_oci_rootfs_to_file(sources, tmp_path, build_opts, allocator)
+	if !build_ok {
+		return {}, .Rootfs_Build_Failed
+	}
+
+	written_size := i64(u64(stats.image_size_mib) * 1024 * 1024)
+	if fi, serr := os.stat(tmp_path, a); serr == nil {
+		written_size = fi.size
+		os.file_info_delete(fi, a)
+	}
+
 	emit_progress(progress_cb, progress_userdata, Progress_Event{
 		phase       = .Rootfs_Write_Start,
 		digest      = manifest_digest,
-		bytes_total = u64(len(img)),
+		bytes_total = u64(written_size),
 	})
 
-	if werr := os.write_entire_file(tmp_path, img); werr != nil {
-		return {}, .Store_IO_Failed
-	}
 	if rerr := os.rename(tmp_path, final_path); rerr != nil {
 		existing_ok := false
 		if os.is_file(final_path) {
@@ -249,17 +251,63 @@ ensure_image_rootfs :: proc(
 	emit_progress(progress_cb, progress_userdata, Progress_Event{
 		phase       = .Rootfs_Write_Done,
 		digest      = manifest_digest,
-		bytes_done  = u64(len(img)),
-		bytes_total = u64(len(img)),
+		bytes_done  = u64(written_size),
+		bytes_total = u64(written_size),
 		done        = true,
 	})
 
 	return Rootfs_Result{
 		path       = final_path,
 		cache_hit  = false,
-		size_bytes = i64(len(img)),
+		size_bytes = written_size,
 		stats      = stats,
 	}, .None
+}
+
+// Allocates a unique same-filesystem temporary path inside <store.root_dir>/tmp for streaming blob writes.
+store_temp_blob_path :: proc(store: ^Store, allocator := context.allocator) -> (path: string, ok: bool) {
+	if store == nil {
+		return "", false
+	}
+	tdir := fmt.aprintf("%s/tmp", store.root_dir, allocator = context.temp_allocator)
+	if !ensure_dir(tdir) {
+		return "", false
+	}
+	seq := sync.atomic_add(&g_store_tmp_seq, 1) + 1
+	return fmt.aprintf("%s/stream-%d-%d-%x.tmp", tdir, os.get_pid(), seq, u64(time.now()._nsec), allocator = allocator), true
+}
+
+// Atomically commits a finished streamed temp blob into blobs/sha256/<hex> with deduplication.
+store_commit_temp_blob :: proc(store: ^Store, tmp_path: string, digest: string, size: i64) -> OCI_Error {
+	if store == nil {
+		return .Store_IO_Failed
+	}
+	arena: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&arena)
+	defer mem.dynamic_arena_destroy(&arena)
+	a := mem.dynamic_arena_allocator(&arena)
+
+	bpath, pok := store_blob_path(store, digest, a)
+	if !pok {
+		return .Store_IO_Failed
+	}
+	if os.is_file(bpath) {
+		if fi, serr := os.stat(bpath, a); serr == nil {
+			existing_sz := fi.size
+			os.file_info_delete(fi, a)
+			if existing_sz == size {
+				_ = os.remove(tmp_path)
+				return .None
+			}
+		}
+	}
+	if rerr := os.rename(tmp_path, bpath); rerr != nil {
+		if !os.is_file(bpath) {
+			return .Store_IO_Failed
+		}
+		_ = os.remove(tmp_path)
+	}
+	return .None
 }
 
 // Convenience wrapper to ensure the cached ext2 rootfs for an already-pulled or looked-up image.

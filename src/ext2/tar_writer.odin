@@ -247,7 +247,7 @@ emit_entire_subtree :: proc(
 ) {
 	n := &tree.nodes[node_id]
 	switch n.kind {
-	case .Free:
+	case .Whiteout, .Free:
 		return
 	case .File:
 		tar_writer_add_file(w, rel_path, n.data, n.mode, n.uid, n.gid, n.mtime)
@@ -284,7 +284,7 @@ vnodes_equal_shallow :: proc(a, b: ^VNode) -> bool {
 		return bytes_equal_simd(a.data, b.data)
 	case .Symlink:
 		return a.target == b.target
-	case .Dir, .Free:
+	case .Dir, .Whiteout, .Free:
 		return true
 	}
 	return false
@@ -381,7 +381,7 @@ diff_dirs_recursive :: proc(
 				tar_writer_add_symlink(w, child_path, anode.target, anode.uid, anode.gid, anode.mtime)
 				stats.modified += 1
 			}
-		case .Free:
+		case .Whiteout, .Free:
 		}
 		delete(child_path, allocator)
 	}

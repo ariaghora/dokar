@@ -3,6 +3,7 @@ package ext2
 import "core:mem"
 import "core:os"
 import "core:strings"
+import "core:sys/posix"
 
 DEFAULT_OCI_MIN_SIZE_MIB     :: u32(32)
 DEFAULT_OCI_HEADROOM_PERCENT :: u32(25)
@@ -202,6 +203,7 @@ VNode_Kind :: enum u8 {
 	Dir,
 	File,
 	Symlink,
+	Whiteout, // OverlayFS S_IFCHR(0,0) whiteout marker in upperdir VFS trees
 }
 
 VChild :: struct {
@@ -224,6 +226,7 @@ VNode :: struct {
 	children:    [dynamic]VChild,
 	child_index: map[string]int, // Lazily built when len(children) >= VFS_CHILD_INDEX_THRESHOLD; keys borrow children[i].name
 	ext2_ino:    u32,
+	is_opaque:   bool,           // OverlayFS trusted.overlay.opaque="y" directory marker
 }
 
 VFS_Tree :: struct {
@@ -313,7 +316,8 @@ vfs_release_node :: proc(tree: ^VFS_Tree, node_id: u32) {
 			n.target = ""
 		}
 		n.kind = .Free
-	case .Free:
+	case .Whiteout, .Free:
+		n.kind = .Free
 	}
 }
 
@@ -544,7 +548,7 @@ vfs_lookup_from_stack :: proc(
 				return child_id, true, false
 			}
 			return 0, false, false
-		case .Free:
+		case .Whiteout, .Free:
 			return 0, false, false
 		}
 	}
@@ -617,7 +621,7 @@ vfs_lookup_parts :: proc(tree: ^VFS_Tree, parts: []string, follow_final := false
 				return child_id, true
 			}
 			return 0, false
-		case .Free:
+		case .Whiteout, .Free:
 			return 0, false
 		}
 	}
@@ -692,7 +696,7 @@ vfs_ensure_dir_parts_checked :: proc(tree: ^VFS_Tree, parts: []string) -> (dir_i
 						continue
 					}
 				}
-			case .File, .Free:
+			case .File, .Whiteout, .Free:
 				// Replace existing non-directory with a new directory.
 				vfs_unlink_child(tree, cur, seg)
 			}
@@ -1168,7 +1172,7 @@ vfs_account_resources :: proc(tree: ^VFS_Tree, stats: ^OCI_Build_Stats) -> (data
 			if len(n.target) > FAST_SYMLINK_MAX {
 				data_blocks += calc_payload_blocks(len(n.target))
 			}
-		case .Free:
+		case .Whiteout, .Free:
 		}
 	}
 	return data_blocks, used_inodes
@@ -1237,10 +1241,141 @@ vfs_emit_dir_to_ext2 :: proc(b: ^Builder, tree: ^VFS_Tree, dir_id: u32, dir_ino:
 				cn.ext2_ino = ino
 			}
 			emit_progress_tick(pctx)
-		case .Free:
+		case .Whiteout, .Free:
 		}
 	}
 	return true
+}
+
+@(private)
+vfs_has_all_default_mountpoints :: proc(tree: ^VFS_Tree) -> bool {
+	req_dirs := [6]string{"dev", "proc", "sys", "etc", "root", "tmp"}
+	for req in req_dirs {
+		if _, found := vfs_lookup_parts(tree, []string{req}); !found {
+			return false
+		}
+	}
+	return true
+}
+
+@(private)
+vfs_ensure_default_mountpoints :: proc(tree: ^VFS_Tree) {
+	req_dirs := [5]string{"dev", "proc", "sys", "etc", "root"}
+	for req in req_dirs {
+		if _, found := vfs_lookup_parts(tree, []string{req}); !found {
+			vfs_set_dir(tree, []string{req}, 0o755, 0, 0, 0)
+		}
+	}
+	if _, found := vfs_lookup_parts(tree, []string{"tmp"}); !found {
+		vfs_set_dir(tree, []string{"tmp"}, 0o1777, 0, 0, 0)
+	}
+}
+
+// Materializes ordered OCI layers directly to a sparse ext2 image file at `out_path`
+// via ftruncate + pwrite, avoiding multi-GiB in-memory image buffers and zero-block disk writes.
+build_oci_rootfs_to_file :: proc(
+	layers: []Layer_Source,
+	out_path: string,
+	opts := OCI_Build_Options{},
+	allocator := context.allocator,
+) -> (stats: OCI_Build_Stats, ok: bool) {
+	tree: VFS_Tree
+	vfs_init(&tree, allocator)
+	defer vfs_destroy(&tree)
+
+	for layer, layer_idx in layers {
+		label := opts.layer_labels[layer_idx] if layer_idx < len(opts.layer_labels) else ""
+		if opts.progress_cb != nil {
+			opts.progress_cb(opts.progress_userdata, OCI_Build_Progress{
+				phase       = .Decompress_Layer,
+				layer_index = layer_idx,
+				layer_count = len(layers),
+				layer_label = label,
+			})
+		}
+
+		raw_blob: []u8
+		raw_owned := false
+		switch src in layer {
+		case string:
+			file_bytes, r_err := os.read_entire_file(src, allocator)
+			if r_err != nil {
+				return stats, false
+			}
+			raw_blob = file_bytes
+			raw_owned = true
+		case []u8:
+			raw_blob = src
+		}
+
+		tar_data, _, dec_owned, dec_ok := decompress_layer_bytes(raw_blob, allocator)
+		if raw_owned && dec_owned {
+			delete(raw_blob, allocator)
+			raw_owned = false
+		}
+		if !dec_ok {
+			if raw_owned {
+				delete(raw_blob, allocator)
+			}
+			return stats, false
+		}
+
+		if opts.progress_cb != nil {
+			opts.progress_cb(opts.progress_userdata, OCI_Build_Progress{
+				phase       = .Extract_Layer,
+				layer_index = layer_idx,
+				layer_count = len(layers),
+				layer_label = label,
+				bytes_done  = 0,
+				bytes_total = u64(len(tar_data)),
+			})
+		}
+
+		layer_ok := apply_oci_tar_layer(
+			&tree,
+			tar_data,
+			&stats,
+			allocator,
+			layer_idx,
+			len(layers),
+			label,
+			opts.progress_cb,
+			opts.progress_userdata,
+		)
+		if dec_owned {
+			delete(tar_data, allocator)
+		}
+		if raw_owned {
+			delete(raw_blob, allocator)
+		}
+		if !layer_ok {
+			return stats, false
+		}
+		stats.layers_applied += 1
+	}
+
+	if !opts.skip_default_mountpoints {
+		vfs_ensure_default_mountpoints(&tree)
+	}
+
+	file_opts := opts
+	file_opts.skip_default_mountpoints = true
+	sub_stats, fok := vfs_build_ext2_to_file(&tree, out_path, file_opts, allocator)
+	if !fok {
+		return stats, false
+	}
+	stats.dirs = sub_stats.dirs
+	stats.files = sub_stats.files
+	stats.symlinks = sub_stats.symlinks
+	stats.hardlinks = sub_stats.hardlinks
+	stats.image_size_mib = sub_stats.image_size_mib
+	stats.inodes_per_group = sub_stats.inodes_per_group
+	stats.num_groups = sub_stats.num_groups
+	stats.total_blocks = sub_stats.total_blocks
+	stats.total_inodes = sub_stats.total_inodes
+	stats.used_blocks = sub_stats.used_blocks
+	stats.used_inodes = sub_stats.used_inodes
+	return stats, true
 }
 
 // Materializes ordered OCI layers (base index 0 .. top index len-1) into an in-memory
@@ -1501,6 +1636,7 @@ vfs_clone_subtree :: proc(src: ^VFS_Tree, dst: ^VFS_Tree, src_id: u32, id_map: ^
 			uid       = sn.uid,
 			gid       = sn.gid,
 			mtime     = sn.mtime,
+			is_opaque = sn.is_opaque,
 			ref_count = 1,
 			children  = make([dynamic]VChild, 0, len(sn.children), dst.allocator),
 		})
@@ -1539,6 +1675,12 @@ vfs_clone_subtree :: proc(src: ^VFS_Tree, dst: ^VFS_Tree, src_id: u32, id_map: ^
 		})
 		id_map[src_id] = new_id
 		return new_id
+	case .Whiteout:
+		new_id := vfs_alloc_node(dst, VNode{
+			kind      = .Whiteout,
+			ref_count = 1,
+		})
+		return new_id
 	}
 	return 0
 }
@@ -1563,26 +1705,15 @@ vfs_build_ext2 :: proc(
 	allocator := context.allocator,
 ) -> (img: []u8, stats: OCI_Build_Stats, ok: bool) {
 	work_tree: VFS_Tree
-	use_clone := !opts.skip_default_mountpoints
+	use_clone := !opts.skip_default_mountpoints && !vfs_has_all_default_mountpoints(tree)
 	target_tree := tree
 	if use_clone {
 		work_tree = vfs_clone(tree, allocator)
 		target_tree = &work_tree
+		vfs_ensure_default_mountpoints(target_tree)
 	}
 	defer if use_clone {
 		vfs_destroy(&work_tree)
-	}
-
-	if !opts.skip_default_mountpoints {
-		req_dirs := [5]string{"dev", "proc", "sys", "etc", "root"}
-		for req in req_dirs {
-			if _, found := vfs_lookup_parts(target_tree, []string{req}); !found {
-				vfs_set_dir(target_tree, []string{req}, 0o755, 0, 0, 0)
-			}
-		}
-		if _, found := vfs_lookup_parts(target_tree, []string{"tmp"}); !found {
-			vfs_set_dir(target_tree, []string{"tmp"}, 0o1777, 0, 0, 0)
-		}
 	}
 
 	// Reset ext2_ino markers so the tree can be materialized repeatedly.
@@ -1631,6 +1762,106 @@ vfs_build_ext2 :: proc(
 	img = b.img
 	b.img = nil
 	return img, stats, true
+}
+
+// Materializes an existing VFS_Tree directly into a sparse ext2 image file at `out_path`
+// via ftruncate + pwrite (skipping all-zero data blocks via NEON SIMD). Never allocates the
+// full ext2 disk image in RAM and never structurally mutates `tree`.
+vfs_build_ext2_to_file :: proc(
+	tree: ^VFS_Tree,
+	out_path: string,
+	opts := OCI_Build_Options{},
+	allocator := context.allocator,
+) -> (stats: OCI_Build_Stats, ok: bool) {
+	work_tree: VFS_Tree
+	use_clone := !opts.skip_default_mountpoints && !vfs_has_all_default_mountpoints(tree)
+	target_tree := tree
+	if use_clone {
+		work_tree = vfs_clone(tree, allocator)
+		target_tree = &work_tree
+		vfs_ensure_default_mountpoints(target_tree)
+	}
+	defer if use_clone {
+		vfs_destroy(&work_tree)
+	}
+
+	for &n in target_tree.nodes {
+		n.ext2_ino = 0
+	}
+
+	used_data_blocks, used_inodes := vfs_account_resources(target_tree, &stats)
+	size_mib, ipg := compute_ext2_geometry(used_data_blocks, used_inodes, opts.min_size_mib, opts.headroom_percent)
+
+	cpath := strings.clone_to_cstring(out_path, allocator)
+	defer delete(cpath, allocator)
+	fd := posix.open(cpath, {.RDWR, .CREAT, .TRUNC, .CLOEXEC}, {.IRUSR, .IWUSR, .IRGRP, .IROTH})
+	if fd < 0 {
+		return stats, false
+	}
+	defer posix.close(fd)
+
+	b: Builder
+	if !builder_init_file_with_geometry(&b, fd, size_mib, ipg, allocator) {
+		return stats, false
+	}
+	defer builder_destroy(&b)
+
+	root_vnode := &target_tree.nodes[target_tree.root_id]
+	root_ext2 := &b.inodes[EXT2_ROOT_INO - 1]
+	root_ext2.mode = S_IFDIR | (root_vnode.mode & 0o7777)
+	root_ext2.uid = root_vnode.uid
+	root_ext2.gid = root_vnode.gid
+	root_ext2.mtime = root_vnode.mtime
+	root_vnode.ext2_ino = EXT2_ROOT_INO
+
+	total_entries := u64(stats.dirs + stats.files + stats.symlinks + stats.hardlinks)
+	if opts.progress_cb != nil {
+		opts.progress_cb(opts.progress_userdata, OCI_Build_Progress{
+			phase          = .Build_Ext2,
+			entries_done   = 0,
+			entries_total  = total_entries,
+			image_size_mib = size_mib,
+		})
+	}
+	emit_pctx := Emit_Progress_Ctx{
+		cb       = opts.progress_cb,
+		userdata = opts.progress_userdata,
+		total    = total_entries,
+		size_mib = size_mib,
+	}
+	pctx_ptr: ^Emit_Progress_Ctx = &emit_pctx if opts.progress_cb != nil else nil
+
+	if !vfs_emit_dir_to_ext2(&b, target_tree, target_tree.root_id, EXT2_ROOT_INO, pctx_ptr) {
+		return stats, false
+	}
+	if !finish_to_file(&b) {
+		return stats, false
+	}
+
+	if opts.progress_cb != nil {
+		opts.progress_cb(opts.progress_userdata, OCI_Build_Progress{
+			phase          = .Build_Ext2,
+			entries_done   = total_entries,
+			entries_total  = total_entries,
+			image_size_mib = size_mib,
+			done           = true,
+		})
+	}
+
+	total_free_blocks: u32 = 0
+	total_free_inodes: u32 = 0
+	for g in b.groups {
+		total_free_blocks += u32(g.free_blocks)
+		total_free_inodes += u32(g.free_inodes)
+	}
+	stats.image_size_mib = size_mib
+	stats.inodes_per_group = b.inodes_per_group
+	stats.num_groups = b.num_groups
+	stats.total_blocks = b.total_blocks
+	stats.total_inodes = b.total_inodes
+	stats.used_blocks = b.total_blocks - total_free_blocks
+	stats.used_inodes = b.total_inodes - total_free_inodes
+	return stats, true
 }
 
 // Detects whether `data` is a raw, gzip-compressed, or zstd-compressed tar archive.
