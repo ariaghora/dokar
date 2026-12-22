@@ -643,11 +643,12 @@ prune_overlay_upper_dir :: proc(
 	rel_dir: string,
 	opts: Diff_Options,
 	allocator: mem.Allocator,
-) {
+) -> (pruned_transient: bool) {
 	udir := &upper.nodes[upper_dir_id]
 	if udir.kind != .Dir {
-		return
+		return false
 	}
+	had_entries := len(udir.children) > 0
 	i := 0
 	for i < len(udir.children) {
 		ch := udir.children[i]
@@ -659,6 +660,7 @@ prune_overlay_upper_dir :: proc(
 				delete(child_path, allocator)
 				vfs_unlink_child(upper, upper_dir_id, ch.name)
 				udir = &upper.nodes[upper_dir_id]
+				pruned_transient = true
 				continue
 			}
 		}
@@ -673,12 +675,17 @@ prune_overlay_upper_dir :: proc(
 					}
 				}
 			}
-			prune_overlay_upper_dir(base, b_child_id, upper, ch.node_id, child_path, opts, allocator)
+			child_pruned_transient := prune_overlay_upper_dir(base, b_child_id, upper, ch.node_id, child_path, opts, allocator)
 			unode = &upper.nodes[ch.node_id]
-			// Prune empty non-opaque copy-up directory whose metadata matches base exactly.
-			if !unode.is_opaque && len(unode.children) == 0 && b_child_id >= 0 {
-				bnode := &base.nodes[u32(b_child_id)]
-				if (bnode.mode & 0o7777) == (unode.mode & 0o7777) && bnode.uid == unode.uid && bnode.gid == unode.gid {
+			// Prune empty non-opaque copy-up directory if its metadata matches base,
+			// OR if it became empty solely because a transient guest /init file (e.g. /etc/resolv.conf) was stripped.
+			if !unode.is_opaque && len(unode.children) == 0 {
+				matches_base := false
+				if b_child_id >= 0 {
+					bnode := &base.nodes[u32(b_child_id)]
+					matches_base = (bnode.mode & 0o7777) == (unode.mode & 0o7777) && bnode.uid == unode.uid && bnode.gid == unode.gid
+				}
+				if matches_base || child_pruned_transient {
 					delete(child_path, allocator)
 					vfs_unlink_child(upper, upper_dir_id, ch.name)
 					udir = &upper.nodes[upper_dir_id]
@@ -689,6 +696,7 @@ prune_overlay_upper_dir :: proc(
 		delete(child_path, allocator)
 		i += 1
 	}
+	return pruned_transient && had_entries && len(udir.children) == 0
 }
 
 @(private = "file")
