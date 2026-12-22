@@ -1127,3 +1127,81 @@ test_virtio_fs_single_file_rw_ro_and_sibling_isolation :: proc(t: ^testing.T) {
 	testing.expect_value(t, e_ro_rd, i32(0))
 	testing.expect_value(t, string(ro_rd), "worker 4;\n")
 }
+
+@(test)
+test_virtio_fs_virtual_ugid_persistence_and_dynamic_inode_growth :: proc(t: ^testing.T) {
+	dir := fs_make_tmp_dir("ugid_grow")
+	defer os.remove_all(dir)
+
+	// 1. Virtual guest UID/GID remaps host owner -> 0:0, persists chown via xattr across restart.
+	{
+		rig := new(FS_Test_Rig)
+		defer free(rig)
+		testing.expect(t, fs_rig_init(t, rig, dir), "fs_rig_init ugid 1")
+		defer fs_rig_destroy(rig)
+		_, _, _, _ = fs_do_init(t, rig)
+
+		// Root dir starts remapped to 0:0 (guest root).
+		ga_in: [16]u8
+		gerr, gbody, _ := fs_call(t, rig, FUSE_GETATTR, FUSE_ROOT_ID, ga_in[:], 256)
+		testing.expect_value(t, gerr, i32(0))
+		root_uid, _ := endian.get_u32(gbody[16 + 68 : 16 + 72], .Little)
+		root_gid, _ := endian.get_u32(gbody[16 + 72 : 16 + 76], .Little)
+		testing.expect_value(t, root_uid, u32(0))
+		testing.expect_value(t, root_gid, u32(0))
+
+		// Chown root dir to 10001:10001 (e.g. rustfs) via FUSE_SETATTR.
+		sa_in: [88]u8
+		endian.put_u32(sa_in[0:4], .Little, FATTR_UID | FATTR_GID)
+		endian.put_u32(sa_in[76:80], .Little, 10001)
+		endian.put_u32(sa_in[80:84], .Little, 10001)
+		serr, sbody, _ := fs_call(t, rig, FUSE_SETATTR, FUSE_ROOT_ID, sa_in[:], 256)
+		testing.expect_value(t, serr, i32(0))
+		new_uid, _ := endian.get_u32(sbody[16 + 68 : 16 + 72], .Little)
+		new_gid, _ := endian.get_u32(sbody[16 + 72 : 16 + 76], .Little)
+		testing.expect_value(t, new_uid, u32(10001))
+		testing.expect_value(t, new_gid, u32(10001))
+	}
+
+	// Re-mount same host directory and verify 10001:10001 persisted via xattr.
+	{
+		rig := new(FS_Test_Rig)
+		defer free(rig)
+		testing.expect(t, fs_rig_init(t, rig, dir), "fs_rig_init ugid 2")
+		defer fs_rig_destroy(rig)
+		_, _, _, _ = fs_do_init(t, rig)
+
+		ga_in: [16]u8
+		gerr, gbody, _ := fs_call(t, rig, FUSE_GETATTR, FUSE_ROOT_ID, ga_in[:], 256)
+		testing.expect_value(t, gerr, i32(0))
+		persisted_uid, _ := endian.get_u32(gbody[16 + 68 : 16 + 72], .Little)
+		persisted_gid, _ := endian.get_u32(gbody[16 + 72 : 16 + 76], .Little)
+		testing.expect_value(t, persisted_uid, u32(10001))
+		testing.expect_value(t, persisted_gid, u32(10001))
+	}
+
+	// 2. Dynamic inode table growth: start with tiny cap=8 and look up 40 files without ENOMEM.
+	grow_dir := fs_make_tmp_dir("inode_grow")
+	defer os.remove_all(grow_dir)
+	for i in 0 ..< 40 {
+		p := fmt.aprintf("%s/g_%02d.txt", grow_dir, i)
+		werr := os.write_entire_file(p, transmute([]u8)string("hi"))
+		delete(p)
+		testing.expect(t, werr == nil, "write grow file")
+	}
+
+	dev: FS_Device
+	testing.expect(t, fs_init(&dev, grow_dir, "grow", false, nil, nil, 8, 16), "fs_init small cap=8")
+	defer fs_destroy(&dev)
+	testing.expect_value(t, len(dev.inodes), 8)
+
+	for i in 0 ..< 40 {
+		name := fmt.aprintf("g_%02d.txt", i)
+		slot, _, lerr := fs_lookup_child(&dev, 0, transmute([]u8)name, true)
+		delete(name)
+		testing.expect_value(t, lerr, i32(0))
+		testing.expect(t, slot > 0, "valid grown inode slot")
+	}
+	testing.expect_value(t, fs_active_inodes(&dev), 41)
+	testing.expect(t, len(dev.inodes) >= 64, "inode table grew dynamically past initial cap")
+}

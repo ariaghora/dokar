@@ -11,6 +11,10 @@ foreign import libsystem_fs "system:System"
 foreign libsystem_fs {
 	@(link_name = "renameatx_np")
 	fs_renameatx_np :: proc(fromfd: posix.FD, from: cstring, tofd: posix.FD, to: cstring, flags: c.uint) -> c.int ---
+	@(link_name = "fgetxattr")
+	fs_fgetxattr :: proc(fd: posix.FD, name: cstring, value: rawptr, size: c.size_t, position: u32, options: c.int) -> c.ssize_t ---
+	@(link_name = "fsetxattr")
+	fs_fsetxattr :: proc(fd: posix.FD, name: cstring, value: rawptr, size: c.size_t, position: u32, options: c.int) -> c.int ---
 }
 
 VIRTIO_ID_FS :: u32(26)
@@ -20,13 +24,15 @@ FS_QUEUE_REQUEST :: 1
 FS_QUEUE_SIZE    :: u16(128)
 FS_TAG_MAX_LEN   :: 36
 
-MAX_FS_INODES    :: 32768
+MAX_FS_INODES      :: 4096
+MAX_FS_INODES_HARD :: 262144
 MAX_FS_HANDLES   :: 2048
 FS_MAX_WRITE     :: u32(64 * 1024)
 FS_MAX_PAGES     :: u16(16)
 FS_REQ_BUF_SIZE  :: 64 * 1024
 FS_RESP_BUF_SIZE :: 64 * 1024 + 256
 FS_SINGLE_FILE_ENTRY :: "file"
+FS_UGID_XATTR_NAME   :: "com.dokar.ugid"
 
 FUSE_KERNEL_VERSION       :: u32(7)
 FUSE_KERNEL_MINOR_VERSION :: u32(31)
@@ -184,6 +190,10 @@ FS_Inode :: struct {
 	dev:        posix.dev_t,
 	ino:        posix.ino_t,
 	host_fd:    posix.FD,
+	virt_uid:     u32,
+	virt_gid:     u32,
+	has_virt_uid: bool,
+	has_virt_gid: bool,
 	is_dir:     bool,
 	is_symlink: bool,
 	used:       bool,
@@ -214,6 +224,8 @@ FS_Stats :: struct {
 FS_Device :: struct {
 	transport:            MMIO_Transport,
 	allocator:            mem.Allocator,
+	host_uid:             u32,
+	host_gid:             u32,
 	read_only:            bool,
 	single_file:          bool,
 	single_file_name_len: u16,
@@ -355,7 +367,7 @@ fs_raise_nofile_rlimit :: proc() {
 	if posix.getrlimit(.NOFILE, &rl) != .OK {
 		return
 	}
-	targets := [?]posix.rlim_t{65536, 32768, 24576, 16384, 10240, 8192, 4096}
+	targets := [?]posix.rlim_t{92160, 65536, 32768, 24576, 16384, 10240, 8192, 4096}
 	for target in targets {
 		cand := target
 		if rl.rlim_max != posix.RLIM_INFINITY && cand > rl.rlim_max {
@@ -629,6 +641,8 @@ fs_init :: proc(
 		return false
 	}
 
+	d.host_uid = u32(posix.getuid())
+	d.host_gid = u32(posix.getgid())
 	d.read_only = read_only
 	d.next_node_id = 2
 	d.next_fh = 1
@@ -647,6 +661,7 @@ fs_init :: proc(
 	d.inodes.used[0] = true
 	d.inodes.name_len[0] = 0
 	d.active_inodes = 1
+	fs_load_virt_ugid(d, 0, root_fd)
 	fs_dev_ino_hash_insert(d, st.st_dev, st.st_ino, 0)
 
 	features := VIRTIO_F_VERSION_1 | VIRTIO_RING_F_INDIRECT_DESC | VIRTIO_RING_F_EVENT_IDX
@@ -713,6 +728,8 @@ fs_init_file :: proc(
 		return false
 	}
 
+	d.host_uid = u32(posix.getuid())
+	d.host_gid = u32(posix.getgid())
 	d.read_only = read_only
 	d.single_file = true
 	d.single_file_name_len = u16(len(base_name))
@@ -769,6 +786,10 @@ fs_close_non_root_state :: proc(d: ^FS_Device) {
 			d.inodes.used[i] = false
 			d.inodes.node_id[i] = 0
 			d.inodes.refcount[i] = 0
+			d.inodes.virt_uid[i] = 0
+			d.inodes.virt_gid[i] = 0
+			d.inodes.has_virt_uid[i] = false
+			d.inodes.has_virt_gid[i] = false
 		}
 	}
 	d.active_inodes = 1 if (len(d.inodes) > 0 && d.inodes.used[0]) else 0
@@ -941,7 +962,9 @@ fs_lookup_child :: proc(
 	}
 
 	if d.inode_free_head < 0 {
-		return -1, {}, LINUX_ENOMEM
+		if !fs_grow_inodes(d) {
+			return -1, {}, LINUX_ENOMEM
+		}
 	}
 	free_slot := int(d.inode_free_head)
 	d.inode_free_head = d.inode_free_next[free_slot]
@@ -961,12 +984,17 @@ fs_lookup_child :: proc(
 	d.inodes.dev[free_slot] = st.st_dev
 	d.inodes.ino[free_slot] = st.st_ino
 	d.inodes.host_fd[free_slot] = fd
+	d.inodes.virt_uid[free_slot] = 0
+	d.inodes.virt_gid[free_slot] = 0
+	d.inodes.has_virt_uid[free_slot] = false
+	d.inodes.has_virt_gid[free_slot] = false
 	d.inodes.is_dir[free_slot] = posix.S_ISDIR(st.st_mode)
 	d.inodes.is_symlink[free_slot] = posix.S_ISLNK(st.st_mode)
 	d.inodes.used[free_slot] = true
 	d.inodes.name_len[free_slot] = u16(len(name))
 	copy(d.inodes.name[free_slot][:len(name)], name)
 	d.inodes.name[free_slot][len(name)] = 0
+	fs_load_virt_ugid(d, free_slot, fd)
 	d.active_inodes += 1
 	fs_node_hash_insert(d, nid, free_slot)
 	fs_dev_ino_hash_insert(d, st.st_dev, st.st_ino, free_slot)
@@ -998,10 +1026,127 @@ fs_forget_inode :: proc(d: ^FS_Device, node_id: u64, nlookup: u64) {
 		d.inodes.node_id[slot] = 0
 		d.inodes.dev[slot] = 0
 		d.inodes.ino[slot] = 0
+		d.inodes.virt_uid[slot] = 0
+		d.inodes.virt_gid[slot] = 0
+		d.inodes.has_virt_uid[slot] = false
+		d.inodes.has_virt_gid[slot] = false
 		d.inode_free_next[slot] = d.inode_free_head
 		d.inode_free_head = i32(slot)
 		d.active_inodes -= 1
 	}
+}
+
+@(private)
+fs_grow_inodes :: proc(d: ^FS_Device) -> bool {
+	old_cap := len(d.inodes)
+	if old_cap <= 0 || old_cap >= MAX_FS_INODES_HARD || d.allocator.procedure == nil {
+		return false
+	}
+	new_cap := min(old_cap * 2, MAX_FS_INODES_HARD)
+	new_hash_cap := fs_next_pow2(new_cap * 2)
+
+	new_inodes := make(#soa[]FS_Inode, new_cap, d.allocator)
+	new_free_next := make([]i32, new_cap, d.allocator)
+	new_node_hash := make([]i32, new_hash_cap, d.allocator)
+	new_dev_hash := make([]i32, new_hash_cap, d.allocator)
+
+	for i in 0 ..< old_cap {
+		new_inodes[i] = d.inodes[i]
+	}
+	for i in old_cap ..< new_cap {
+		new_inodes.host_fd[i] = -1
+	}
+	for i in 0 ..< new_hash_cap {
+		new_node_hash[i] = -1
+		new_dev_hash[i] = -1
+	}
+
+	delete(d.inodes, d.allocator)
+	delete(d.inode_free_next, d.allocator)
+	delete(d.node_id_hash, d.allocator)
+	delete(d.dev_ino_hash, d.allocator)
+
+	d.inodes = new_inodes
+	d.inode_free_next = new_free_next
+	d.node_id_hash = new_node_hash
+	d.dev_ino_hash = new_dev_hash
+
+	for i in 0 ..< old_cap {
+		if d.inodes.used[i] {
+			if i > 0 {
+				fs_node_hash_insert(d, d.inodes.node_id[i], i)
+			}
+			if !d.single_file || i > 0 {
+				fs_dev_ino_hash_insert(d, d.inodes.dev[i], d.inodes.ino[i], i)
+			}
+		}
+	}
+
+	for i in old_cap ..< new_cap - 1 {
+		d.inode_free_next[i] = i32(i + 1)
+	}
+	d.inode_free_next[new_cap - 1] = d.inode_free_head
+	d.inode_free_head = i32(old_cap)
+	return true
+}
+
+@(private)
+fs_load_virt_ugid :: proc(d: ^FS_Device, slot: int, fd: posix.FD) {
+	if fd < 0 || d.inodes.is_symlink[slot] {
+		return
+	}
+	buf: [8]u8
+	n := fs_fgetxattr(fd, FS_UGID_XATTR_NAME, &buf[0], len(buf), 0, 0)
+	if n == 8 {
+		uid, _ := endian.get_u32(buf[0:4], .Little)
+		gid, _ := endian.get_u32(buf[4:8], .Little)
+		d.inodes.virt_uid[slot] = uid
+		d.inodes.virt_gid[slot] = gid
+		d.inodes.has_virt_uid[slot] = true
+		d.inodes.has_virt_gid[slot] = true
+	}
+}
+
+@(private)
+fs_save_virt_ugid :: proc(d: ^FS_Device, slot: int, fd: posix.FD) {
+	if d.read_only || fd < 0 || d.inodes.is_symlink[slot] {
+		return
+	}
+	buf: [8]u8
+	endian.put_u32(buf[0:4], .Little, d.inodes.virt_uid[slot])
+	endian.put_u32(buf[4:8], .Little, d.inodes.virt_gid[slot])
+	_ = fs_fsetxattr(fd, FS_UGID_XATTR_NAME, &buf[0], len(buf), 0, 0)
+}
+
+@(private)
+fs_set_created_ugid :: proc(d: ^FS_Device, slot: int, req_uid, req_gid: u32) {
+	if req_uid == 0 && req_gid == 0 {
+		return
+	}
+	d.inodes.virt_uid[slot] = req_uid
+	d.inodes.virt_gid[slot] = req_gid
+	d.inodes.has_virt_uid[slot] = true
+	d.inodes.has_virt_gid[slot] = true
+	fs_save_virt_ugid(d, slot, d.inodes.host_fd[slot])
+}
+
+@(private)
+fs_effective_ugid :: proc(d: ^FS_Device, slot: int, st: ^posix.stat_t) -> (uid: u32, gid: u32) {
+	if slot >= 0 && slot < len(d.inodes) && d.inodes.has_virt_uid[slot] {
+		uid = d.inodes.virt_uid[slot]
+	} else if u32(st.st_uid) == d.host_uid {
+		uid = 0
+	} else {
+		uid = u32(st.st_uid)
+	}
+	if slot >= 0 && slot < len(d.inodes) && d.inodes.has_virt_gid[slot] {
+		gid = d.inodes.virt_gid[slot]
+	} else if u32(st.st_gid) == d.host_gid {
+		gid = 0
+	} else {
+		gid = u32(st.st_gid)
+	}
+	return uid, gid
 }
 
 @(private)
@@ -1071,7 +1216,7 @@ fs_release_handle :: proc(d: ^FS_Device, fh: u64) {
 // =============================================================================
 
 @(private)
-fs_encode_attr :: proc(dst: []u8, node_id: u64, st: ^posix.stat_t) {
+fs_encode_attr :: proc(dst: []u8, node_id: u64, st: ^posix.stat_t, uid, gid: u32) {
 	for i in 0 ..< FUSE_ATTR_SIZE {
 		dst[i] = 0
 	}
@@ -1086,8 +1231,8 @@ fs_encode_attr :: proc(dst: []u8, node_id: u64, st: ^posix.stat_t) {
 	endian.put_u32(dst[56:60], .Little, u32(max(st.st_ctim.tv_nsec, 0)))
 	endian.put_u32(dst[60:64], .Little, u32(transmute(u16)st.st_mode))
 	endian.put_u32(dst[64:68], .Little, u32(st.st_nlink))
-	endian.put_u32(dst[68:72], .Little, u32(st.st_uid))
-	endian.put_u32(dst[72:76], .Little, u32(st.st_gid))
+	endian.put_u32(dst[68:72], .Little, uid)
+	endian.put_u32(dst[72:76], .Little, gid)
 	endian.put_u32(dst[76:80], .Little, u32(st.st_rdev))
 	blksize := u32(st.st_blksize) if st.st_blksize > 0 else u32(4096)
 	endian.put_u32(dst[80:84], .Little, blksize)
@@ -1095,7 +1240,9 @@ fs_encode_attr :: proc(dst: []u8, node_id: u64, st: ^posix.stat_t) {
 }
 
 @(private)
-fs_encode_entry_out :: proc(dst: []u8, node_id: u64, st: ^posix.stat_t) {
+fs_encode_entry_out :: proc(d: ^FS_Device, dst: []u8, slot: int, st: ^posix.stat_t) {
+	node_id := d.inodes.node_id[slot]
+	uid, gid := fs_effective_ugid(d, slot, st)
 	for i in 0 ..< 40 {
 		dst[i] = 0
 	}
@@ -1103,16 +1250,17 @@ fs_encode_entry_out :: proc(dst: []u8, node_id: u64, st: ^posix.stat_t) {
 	endian.put_u64(dst[8:16], .Little, 0)   // generation
 	endian.put_u64(dst[16:24], .Little, 1)  // entry_valid = 1s
 	endian.put_u64(dst[24:32], .Little, 1)  // attr_valid = 1s
-	fs_encode_attr(dst[40:128], node_id, st)
+	fs_encode_attr(dst[40:128], node_id, st, uid, gid)
 }
 
 @(private)
-fs_encode_attr_out :: proc(dst: []u8, node_id: u64, st: ^posix.stat_t) {
+fs_encode_attr_out :: proc(d: ^FS_Device, dst: []u8, slot: int, node_id: u64, st: ^posix.stat_t) {
+	uid, gid := fs_effective_ugid(d, slot, st)
 	for i in 0 ..< 16 {
 		dst[i] = 0
 	}
 	endian.put_u64(dst[0:8], .Little, 1) // attr_valid = 1s
-	fs_encode_attr(dst[16:104], node_id, st)
+	fs_encode_attr(dst[16:104], node_id, st, uid, gid)
 }
 
 @(private)
@@ -1339,14 +1487,14 @@ fs_handle_lookup :: proc(d: ^FS_Device, parent_id: u64, body: []u8) -> (resp_len
 			fs_forget_inode(d, d.inodes.node_id[slot], 1)
 			return 0, -LINUX_ELOOP
 		}
-		fs_encode_entry_out(d.resp_buf[:FUSE_ENTRY_OUT_SIZE], d.inodes.node_id[slot], &st)
+		fs_encode_entry_out(d, d.resp_buf[:FUSE_ENTRY_OUT_SIZE], slot, &st)
 		return FUSE_ENTRY_OUT_SIZE, 0
 	}
 	slot, st, lerr := fs_lookup_child(d, parent_slot, name, true)
 	if lerr != 0 {
 		return 0, -lerr
 	}
-	fs_encode_entry_out(d.resp_buf[:FUSE_ENTRY_OUT_SIZE], d.inodes.node_id[slot], &st)
+	fs_encode_entry_out(d, d.resp_buf[:FUSE_ENTRY_OUT_SIZE], slot, &st)
 	return FUSE_ENTRY_OUT_SIZE, 0
 }
 
@@ -1354,9 +1502,10 @@ fs_handle_lookup :: proc(d: ^FS_Device, parent_id: u64, body: []u8) -> (resp_len
 fs_handle_getattr :: proc(d: ^FS_Device, node_id: u64, body: []u8) -> (resp_len: int, err: i32) {
 	if d.single_file && node_id == FUSE_ROOT_ID {
 		st := fs_single_file_root_stat(d)
-		fs_encode_attr_out(d.resp_buf[:FUSE_ATTR_OUT_SIZE], FUSE_ROOT_ID, &st)
+		fs_encode_attr_out(d, d.resp_buf[:FUSE_ATTR_OUT_SIZE], -1, FUSE_ROOT_ID, &st)
 		return FUSE_ATTR_OUT_SIZE, 0
 	}
+	slot := fs_find_inode(d, node_id)
 	fd := posix.FD(-1)
 	if len(body) >= 16 {
 		gflags, _ := endian.get_u32(body[0:4], .Little)
@@ -1369,7 +1518,6 @@ fs_handle_getattr :: proc(d: ^FS_Device, node_id: u64, body: []u8) -> (resp_len:
 		}
 	}
 	if fd < 0 {
-		slot := fs_find_inode(d, node_id)
 		if slot < 0 {
 			return 0, -LINUX_ENOENT
 		}
@@ -1379,7 +1527,7 @@ fs_handle_getattr :: proc(d: ^FS_Device, node_id: u64, body: []u8) -> (resp_len:
 	if posix.fstat(fd, &st) != .OK {
 		return 0, -darwin_errno_to_linux(posix.errno())
 	}
-	fs_encode_attr_out(d.resp_buf[:FUSE_ATTR_OUT_SIZE], node_id, &st)
+	fs_encode_attr_out(d, d.resp_buf[:FUSE_ATTR_OUT_SIZE], slot, node_id, &st)
 	return FUSE_ATTR_OUT_SIZE, 0
 }
 
@@ -1478,6 +1626,23 @@ fs_handle_setattr :: proc(d: ^FS_Device, node_id: u64, body: []u8) -> (resp_len:
 				return 0, -darwin_errno_to_linux(ce)
 			}
 		}
+		// Persist virtual guest ownership in inode table + xattr so guest VFS honors chown.
+		cur_st: posix.stat_t
+		cur_uid, cur_gid: u32
+		if posix.fstat(target_fd, &cur_st) == .OK {
+			cur_uid, cur_gid = fs_effective_ugid(d, slot, &cur_st)
+		}
+		if (valid & FATTR_UID) != 0 {
+			cur_uid = new_uid
+		}
+		if (valid & FATTR_GID) != 0 {
+			cur_gid = new_gid
+		}
+		d.inodes.virt_uid[slot] = cur_uid
+		d.inodes.virt_gid[slot] = cur_gid
+		d.inodes.has_virt_uid[slot] = true
+		d.inodes.has_virt_gid[slot] = true
+		fs_save_virt_ugid(d, slot, target_fd)
 	}
 
 	if (valid & (FATTR_ATIME | FATTR_MTIME | FATTR_ATIME_NOW | FATTR_MTIME_NOW)) != 0 {
@@ -1506,7 +1671,7 @@ fs_handle_setattr :: proc(d: ^FS_Device, node_id: u64, body: []u8) -> (resp_len:
 	if posix.fstat(target_fd, &st) != .OK {
 		return 0, -darwin_errno_to_linux(posix.errno())
 	}
-	fs_encode_attr_out(d.resp_buf[:FUSE_ATTR_OUT_SIZE], node_id, &st)
+	fs_encode_attr_out(d, d.resp_buf[:FUSE_ATTR_OUT_SIZE], slot, node_id, &st)
 	return FUSE_ATTR_OUT_SIZE, 0
 }
 
@@ -1574,7 +1739,7 @@ fs_handle_open :: proc(d: ^FS_Device, node_id: u64, body: []u8) -> (resp_len: in
 }
 
 @(private)
-fs_handle_create :: proc(d: ^FS_Device, parent_id: u64, body: []u8) -> (resp_len: int, err: i32) {
+fs_handle_create :: proc(d: ^FS_Device, parent_id: u64, req_uid, req_gid: u32, body: []u8) -> (resp_len: int, err: i32) {
 	if d.read_only || d.single_file {
 		return 0, -LINUX_EROFS
 	}
@@ -1613,6 +1778,9 @@ fs_handle_create :: proc(d: ^FS_Device, parent_id: u64, body: []u8) -> (resp_len
 		_ = posix.close(fd)
 		return 0, -lerr
 	}
+	if !existed {
+		fs_set_created_ugid(d, slot, req_uid, req_gid)
+	}
 	fh, hok := fs_alloc_handle(d, d.inodes.node_id[slot], fd, nil, false)
 	if !hok {
 		_ = posix.close(fd)
@@ -1620,7 +1788,7 @@ fs_handle_create :: proc(d: ^FS_Device, parent_id: u64, body: []u8) -> (resp_len
 		return 0, -LINUX_EMFILE
 	}
 
-	fs_encode_entry_out(d.resp_buf[0:FUSE_ENTRY_OUT_SIZE], d.inodes.node_id[slot], &st)
+	fs_encode_entry_out(d, d.resp_buf[0:FUSE_ENTRY_OUT_SIZE], slot, &st)
 	fs_encode_open_out(d.resp_buf[FUSE_ENTRY_OUT_SIZE : FUSE_ENTRY_OUT_SIZE + FUSE_OPEN_OUT_SIZE], fh, 0)
 	return FUSE_ENTRY_OUT_SIZE + FUSE_OPEN_OUT_SIZE, 0
 }
@@ -1788,7 +1956,7 @@ fs_handle_write :: proc(d: ^FS_Device, q: ^Queue, gmem: Guest_Mem, unique: u64, 
 }
 
 @(private)
-fs_handle_mkdir :: proc(d: ^FS_Device, parent_id: u64, body: []u8) -> (resp_len: int, err: i32) {
+fs_handle_mkdir :: proc(d: ^FS_Device, parent_id: u64, req_uid, req_gid: u32, body: []u8) -> (resp_len: int, err: i32) {
 	if d.read_only || d.single_file {
 		return 0, -LINUX_EROFS
 	}
@@ -1816,7 +1984,8 @@ fs_handle_mkdir :: proc(d: ^FS_Device, parent_id: u64, body: []u8) -> (resp_len:
 	}
 	_ = posix.fchmod(d.inodes.host_fd[slot], perm)
 	_ = posix.fstat(d.inodes.host_fd[slot], &st)
-	fs_encode_entry_out(d.resp_buf[:FUSE_ENTRY_OUT_SIZE], d.inodes.node_id[slot], &st)
+	fs_set_created_ugid(d, slot, req_uid, req_gid)
+	fs_encode_entry_out(d, d.resp_buf[:FUSE_ENTRY_OUT_SIZE], slot, &st)
 	return FUSE_ENTRY_OUT_SIZE, 0
 }
 
@@ -1918,7 +2087,7 @@ fs_handle_rename :: proc(d: ^FS_Device, old_dir_id: u64, body: []u8, is_v2: bool
 }
 
 @(private)
-fs_handle_symlink :: proc(d: ^FS_Device, parent_id: u64, body: []u8) -> (resp_len: int, err: i32) {
+fs_handle_symlink :: proc(d: ^FS_Device, parent_id: u64, req_uid, req_gid: u32, body: []u8) -> (resp_len: int, err: i32) {
 	if d.read_only || d.single_file {
 		return 0, -LINUX_EROFS
 	}
@@ -1947,7 +2116,8 @@ fs_handle_symlink :: proc(d: ^FS_Device, parent_id: u64, body: []u8) -> (resp_le
 	if lerr != 0 {
 		return 0, -lerr
 	}
-	fs_encode_entry_out(d.resp_buf[:FUSE_ENTRY_OUT_SIZE], d.inodes.node_id[slot], &st)
+	fs_set_created_ugid(d, slot, req_uid, req_gid)
+	fs_encode_entry_out(d, d.resp_buf[:FUSE_ENTRY_OUT_SIZE], slot, &st)
 	return FUSE_ENTRY_OUT_SIZE, 0
 }
 
@@ -1983,7 +2153,7 @@ fs_handle_link :: proc(d: ^FS_Device, new_dir_id: u64, body: []u8) -> (resp_len:
 	if lerr != 0 {
 		return 0, -lerr
 	}
-	fs_encode_entry_out(d.resp_buf[:FUSE_ENTRY_OUT_SIZE], d.inodes.node_id[slot], &st)
+	fs_encode_entry_out(d, d.resp_buf[:FUSE_ENTRY_OUT_SIZE], slot, &st)
 	return FUSE_ENTRY_OUT_SIZE, 0
 }
 
@@ -2064,7 +2234,7 @@ fs_handle_readdir :: proc(d: ^FS_Device, dir_node_id: u64, body: []u8, plus: boo
 					cslot, cst, lerr := fs_lookup_child(d, 0, real_name, true)
 					if lerr == 0 && posix.S_ISREG(cst.st_mode) {
 						ent_ino = u64(cst.st_ino) if cst.st_ino != 0 else d.inodes.node_id[cslot]
-						fs_encode_entry_out(d.resp_buf[pos : pos + FUSE_ENTRY_OUT_SIZE], d.inodes.node_id[cslot], &cst)
+						fs_encode_entry_out(d, d.resp_buf[pos : pos + FUSE_ENTRY_OUT_SIZE], cslot, &cst)
 					} else if lerr == 0 {
 						fs_forget_inode(d, d.inodes.node_id[cslot], 1)
 						continue
@@ -2163,7 +2333,7 @@ fs_handle_readdir :: proc(d: ^FS_Device, dir_node_id: u64, body: []u8, plus: boo
 			if !is_dot {
 				cslot, cst, lerr := fs_lookup_child(d, dir_slot, name_bytes, true)
 				if lerr == 0 {
-					fs_encode_entry_out(d.resp_buf[pos : pos + FUSE_ENTRY_OUT_SIZE], d.inodes.node_id[cslot], &cst)
+					fs_encode_entry_out(d, d.resp_buf[pos : pos + FUSE_ENTRY_OUT_SIZE], cslot, &cst)
 				}
 			}
 			doff := pos + FUSE_ENTRY_OUT_SIZE
@@ -2335,6 +2505,8 @@ fs_dispatch_request :: proc(d: ^FS_Device, q: ^Queue, gmem: Guest_Mem, is_hiprio
 	opcode, _ := endian.get_u32(in_hdr[4:8], .Little)
 	unique, _ := endian.get_u64(in_hdr[8:16], .Little)
 	nodeid, _ := endian.get_u64(in_hdr[16:24], .Little)
+	req_uid, _ := endian.get_u32(in_hdr[24:28], .Little)
+	req_gid, _ := endian.get_u32(in_hdr[28:32], .Little)
 
 	if in_len < FUSE_IN_HEADER_SIZE {
 		return 0, false
@@ -2424,7 +2596,7 @@ fs_dispatch_request :: proc(d: ^FS_Device, q: ^Queue, gmem: Guest_Mem, is_hiprio
 	case FUSE_OPEN:
 		resp_len, err = fs_handle_open(d, nodeid, body)
 	case FUSE_CREATE:
-		resp_len, err = fs_handle_create(d, nodeid, body)
+		resp_len, err = fs_handle_create(d, nodeid, req_uid, req_gid, body)
 	case FUSE_FLUSH:
 		if len(body) >= 8 {
 			fh, _ := endian.get_u64(body[0:8], .Little)
@@ -2465,7 +2637,7 @@ fs_dispatch_request :: proc(d: ^FS_Device, q: ^Queue, gmem: Guest_Mem, is_hiprio
 			fs_release_handle(d, fh)
 		}
 	case FUSE_MKDIR:
-		resp_len, err = fs_handle_mkdir(d, nodeid, body)
+		resp_len, err = fs_handle_mkdir(d, nodeid, req_uid, req_gid, body)
 	case FUSE_UNLINK:
 		resp_len, err = fs_handle_unlink(d, nodeid, body, false)
 	case FUSE_RMDIR:
@@ -2475,7 +2647,7 @@ fs_dispatch_request :: proc(d: ^FS_Device, q: ^Queue, gmem: Guest_Mem, is_hiprio
 	case FUSE_RENAME2:
 		resp_len, err = fs_handle_rename(d, nodeid, body, true)
 	case FUSE_SYMLINK:
-		resp_len, err = fs_handle_symlink(d, nodeid, body)
+		resp_len, err = fs_handle_symlink(d, nodeid, req_uid, req_gid, body)
 	case FUSE_LINK:
 		resp_len, err = fs_handle_link(d, nodeid, body)
 	case FUSE_STATFS:
