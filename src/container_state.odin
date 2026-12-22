@@ -6,6 +6,7 @@ import "core:fmt"
 import "core:os"
 import "core:slice"
 import "core:strings"
+import "core:sync"
 import "core:sys/posix"
 import "core:time"
 
@@ -45,6 +46,12 @@ when ODIN_OS == .Darwin {
 	}
 }
 
+@(private)
+g_container_state_mu: sync.Mutex
+
+@(private)
+g_save_tmp_seq: u64
+
 Container_Label :: struct {
 	key:   string,
 	value: string,
@@ -78,6 +85,7 @@ Container_Replay_Config :: struct {
 	network_mac:      string,
 	network_aliases:  []string,
 	labels:           []Container_Label,
+	healthcheck:      Healthcheck_Config,
 }
 
 Container_Record :: struct {
@@ -131,6 +139,8 @@ Container_Record :: struct {
 	network_mac:      string,
 	network_aliases:  []string,
 	labels:           []Container_Label,
+	healthcheck:      Healthcheck_Config,
+	health:           Health_State,
 }
 
 Container_State_Handle :: struct {
@@ -344,6 +354,8 @@ destroy_container_record :: proc(rec: ^Container_Record, allocator := context.al
 	for na in rec.network_aliases do delete(na, allocator)
 	delete(rec.network_aliases, allocator)
 	destroy_container_labels(rec.labels, allocator)
+	destroy_healthcheck_config(&rec.healthcheck, allocator)
+	destroy_health_state(&rec.health, allocator)
 	rec^ = {}
 }
 
@@ -828,6 +840,65 @@ marshal_container_record_json :: proc(rec: Container_Record, allocator := contex
 		}
 		strings.write_byte(&sb, '}')
 	}
+	if healthcheck_has_config(rec.healthcheck) {
+		strings.write_string(&sb, ",\n  \"healthcheck\": {")
+		hc_comma := false
+		if len(rec.healthcheck.test) > 0 {
+			strings.write_string(&sb, `"test": [`)
+			for t, ti in rec.healthcheck.test {
+				if ti > 0 do strings.write_string(&sb, ", ")
+				write_json_escaped_string(&sb, t)
+			}
+			strings.write_byte(&sb, ']')
+			hc_comma = true
+		}
+		if rec.healthcheck.interval_ns > 0 {
+			if hc_comma do strings.write_string(&sb, ", ")
+			fmt.sbprintf(&sb, `"interval_ns": %d`, rec.healthcheck.interval_ns)
+			hc_comma = true
+		}
+		if rec.healthcheck.timeout_ns > 0 {
+			if hc_comma do strings.write_string(&sb, ", ")
+			fmt.sbprintf(&sb, `"timeout_ns": %d`, rec.healthcheck.timeout_ns)
+			hc_comma = true
+		}
+		if rec.healthcheck.start_period_ns > 0 {
+			if hc_comma do strings.write_string(&sb, ", ")
+			fmt.sbprintf(&sb, `"start_period_ns": %d`, rec.healthcheck.start_period_ns)
+			hc_comma = true
+		}
+		if rec.healthcheck.start_interval_ns > 0 {
+			if hc_comma do strings.write_string(&sb, ", ")
+			fmt.sbprintf(&sb, `"start_interval_ns": %d`, rec.healthcheck.start_interval_ns)
+			hc_comma = true
+		}
+		if rec.healthcheck.retries > 0 {
+			if hc_comma do strings.write_string(&sb, ", ")
+			fmt.sbprintf(&sb, `"retries": %d`, rec.healthcheck.retries)
+			hc_comma = true
+		}
+		if rec.healthcheck.disabled {
+			if hc_comma do strings.write_string(&sb, ", ")
+			strings.write_string(&sb, `"disabled": true`)
+		}
+		strings.write_byte(&sb, '}')
+	}
+	if len(rec.health.status) > 0 {
+		strings.write_string(&sb, ",\n  \"health\": {\n    \"status\": ")
+		write_json_escaped_string(&sb, rec.health.status)
+		fmt.sbprintf(&sb, ",\n    \"failing_streak\": %d,\n    \"log\": [", rec.health.failing_streak)
+		for entry, li in rec.health.log {
+			if li > 0 do strings.write_string(&sb, ", ")
+			strings.write_string(&sb, `{"start": `)
+			write_json_escaped_string(&sb, entry.start)
+			strings.write_string(&sb, `, "end": `)
+			write_json_escaped_string(&sb, entry.end)
+			fmt.sbprintf(&sb, `, "exit_code": %d, "output": `, entry.exit_code)
+			write_json_escaped_string(&sb, entry.output)
+			strings.write_byte(&sb, '}')
+		}
+		strings.write_string(&sb, "]\n  }")
+	}
 	strings.write_string(&sb, "\n}\n")
 	return strings.to_string(sb)
 }
@@ -890,7 +961,8 @@ save_container_record :: proc(
 	defer delete(final_name, allocator)
 	final_path := join_dir_file(containers_dir, final_name, allocator)
 
-	tmp_name := fmt.aprintf(".tmp-%s-%d.json", rec.id, posix.getpid(), allocator = allocator)
+	tmp_seq := sync.atomic_add(&g_save_tmp_seq, 1)
+	tmp_name := fmt.aprintf(".tmp-%s-%d-%d.json", rec.id, posix.getpid(), tmp_seq, allocator = allocator)
 	defer delete(tmp_name, allocator)
 	tmp_path := join_dir_file(containers_dir, tmp_name, allocator)
 	defer delete(tmp_path, allocator)
@@ -1121,6 +1193,51 @@ load_container_record :: proc(path: string, allocator := context.allocator) -> (
 		}
 	}
 
+	if hc_val, has_hc := obj["healthcheck"]; has_hc {
+		if hobj, is_hobj := hc_val.(json.Object); is_hobj {
+			rec.healthcheck.interval_ns = max(json_obj_i64(hobj, "interval_ns"), 0)
+			rec.healthcheck.timeout_ns = max(json_obj_i64(hobj, "timeout_ns"), 0)
+			rec.healthcheck.start_period_ns = max(json_obj_i64(hobj, "start_period_ns"), 0)
+			rec.healthcheck.start_interval_ns = max(json_obj_i64(hobj, "start_interval_ns"), 0)
+			rec.healthcheck.retries = int(max(json_obj_i64(hobj, "retries"), 0))
+			rec.healthcheck.disabled = json_obj_bool(hobj, "disabled")
+			if t_val, has_t := hobj["test"]; has_t {
+				if tarr, is_arr := t_val.(json.Array); is_arr && len(tarr) > 0 {
+					tlist := make([dynamic]string, 0, len(tarr), allocator)
+					for elem in tarr {
+						if s, is_s := elem.(json.String); is_s {
+							append(&tlist, strings.clone(s, allocator))
+						}
+					}
+					rec.healthcheck.test = tlist[:]
+				}
+			}
+		}
+	}
+
+	if h_val, has_h := obj["health"]; has_h {
+		if hobj, is_hobj := h_val.(json.Object); is_hobj {
+			rec.health.status = json_obj_string(hobj, "status", allocator)
+			rec.health.failing_streak = int(max(json_obj_i64(hobj, "failing_streak"), 0))
+			if l_val, has_l := hobj["log"]; has_l {
+				if larr, is_arr := l_val.(json.Array); is_arr && len(larr) > 0 {
+					llist := make([dynamic]Health_Log_Entry, 0, len(larr), allocator)
+					for elem in larr {
+						if eobj, is_eobj := elem.(json.Object); is_eobj {
+							append(&llist, Health_Log_Entry{
+								start     = json_obj_string(eobj, "start", allocator),
+								end       = json_obj_string(eobj, "end", allocator),
+								exit_code = int(json_obj_i64(eobj, "exit_code")),
+								output    = json_obj_string(eobj, "output", allocator),
+							})
+						}
+					}
+					rec.health.log = llist[:]
+				}
+			}
+		}
+	}
+
 	if len(rec.id) == 0 || (rec.status != "exited" && rec.pid <= 0) {
 		destroy_container_record(&rec, allocator)
 		return {}, false
@@ -1230,6 +1347,8 @@ mark_container_exited :: proc(
 	finished_unix: i64,
 	allocator := context.allocator,
 ) -> bool {
+	sync.mutex_lock(&g_container_state_mu)
+	defer sync.mutex_unlock(&g_container_state_mu)
 	fname := fmt.aprintf("%s.json", id, allocator = allocator)
 	defer delete(fname, allocator)
 	fpath := join_dir_file(containers_dir, fname, allocator)
@@ -1296,6 +1415,8 @@ mark_container_manually_stopped :: proc(
 	stopped: bool,
 	allocator := context.allocator,
 ) -> bool {
+	sync.mutex_lock(&g_container_state_mu)
+	defer sync.mutex_unlock(&g_container_state_mu)
 	fname := fmt.aprintf("%s.json", id, allocator = allocator)
 	defer delete(fname, allocator)
 	fpath := join_dir_file(containers_dir, fname, allocator)
@@ -1318,6 +1439,8 @@ update_container_restart_count :: proc(
 	restart_count: int,
 	allocator := context.allocator,
 ) -> bool {
+	sync.mutex_lock(&g_container_state_mu)
+	defer sync.mutex_unlock(&g_container_state_mu)
 	fname := fmt.aprintf("%s.json", id, allocator = allocator)
 	defer delete(fname, allocator)
 	fpath := join_dir_file(containers_dir, fname, allocator)
@@ -1340,6 +1463,8 @@ update_container_ports :: proc(
 	ports: []string,
 	allocator := context.allocator,
 ) -> bool {
+	sync.mutex_lock(&g_container_state_mu)
+	defer sync.mutex_unlock(&g_container_state_mu)
 	fname := fmt.aprintf("%s.json", id, allocator = allocator)
 	defer delete(fname, allocator)
 	fpath := join_dir_file(containers_dir, fname, allocator)
@@ -1371,6 +1496,50 @@ update_container_ports :: proc(
 	return true
 }
 
+// Atomically updates only the container's live Health_State in state.json without
+// clobbering concurrent updates to ports, restart_count, or lifecycle status.
+update_container_health :: proc(
+	containers_dir: string,
+	id: string,
+	health: Health_State,
+	allocator := context.allocator,
+) -> bool {
+	if len(containers_dir) == 0 || len(id) == 0 {
+		return false
+	}
+	sync.mutex_lock(&g_container_state_mu)
+	defer sync.mutex_unlock(&g_container_state_mu)
+
+	fname := fmt.aprintf("%s.json", id, allocator = allocator)
+	defer delete(fname, allocator)
+	fpath := join_dir_file(containers_dir, fname, allocator)
+	defer delete(fpath, allocator)
+
+	rec, ok := load_container_record(fpath, allocator)
+	if !ok {
+		return false
+	}
+	defer destroy_container_record(&rec, allocator)
+
+	destroy_health_state(&rec.health, allocator)
+	rec.health = clone_health_state(health, allocator)
+
+	saved_path, sok := save_container_record(containers_dir, rec, allocator)
+	if !sok {
+		return false
+	}
+	delete(saved_path, allocator)
+	return true
+}
+
+reset_container_health_starting :: proc(
+	containers_dir: string,
+	id: string,
+	allocator := context.allocator,
+) -> bool {
+	return update_container_health(containers_dir, id, Health_State{status = "starting"}, allocator)
+}
+
 update_container_running_state :: proc(
 	containers_dir: string,
 	id: string,
@@ -1385,6 +1554,8 @@ update_container_running_state :: proc(
 	network_gateway := "",
 	network_mac := "",
 ) -> bool {
+	sync.mutex_lock(&g_container_state_mu)
+	defer sync.mutex_unlock(&g_container_state_mu)
 	fname := fmt.aprintf("%s.json", id, allocator = allocator)
 	defer delete(fname, allocator)
 	fpath := join_dir_file(containers_dir, fname, allocator)
@@ -1438,6 +1609,10 @@ update_container_running_state :: proc(
 		rec.ports = new_ports
 	} else {
 		rec.ports = nil
+	}
+	destroy_health_state(&rec.health, allocator)
+	if healthcheck_is_active(rec.healthcheck) {
+		rec.health = Health_State{status = strings.clone("starting", allocator)}
 	}
 
 	saved_path, sok := save_container_record(containers_dir, rec, allocator)
@@ -1544,6 +1719,11 @@ register_container_state :: proc(
 		name = alloc_name
 	}
 
+	init_health: Health_State
+	if healthcheck_is_active(replay.healthcheck) {
+		init_health = Health_State{status = "starting"}
+	}
+
 	eff_vcpus := vcpus if vcpus > 0 else 1
 	rec := Container_Record{
 		id           = id,
@@ -1591,6 +1771,8 @@ register_container_state :: proc(
 		network_mac      = replay.network_mac,
 		network_aliases  = replay.network_aliases,
 		labels           = replay.labels,
+		healthcheck      = replay.healthcheck,
+		health           = init_health,
 	}
 
 	state_path, sok := save_container_record(containers_dir, rec, allocator)
