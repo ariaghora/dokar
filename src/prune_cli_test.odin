@@ -32,6 +32,15 @@ test_parse_prune_cli_args :: proc(t: ^testing.T) {
 	testing.expect(t, sok2 && s2.all && s2.force && !s2.volumes, "system prune -fa")
 	_, sbad := parse_system_prune_args([]string{"--unknown"})
 	testing.expect(t, !sbad, "system prune rejects unknown flag")
+
+	b1, bok1 := parse_builder_prune_args([]string{})
+	testing.expect(t, bok1 && !b1.all && !b1.force && !b1.show_help, "builder prune defaults")
+	b2, bok2 := parse_builder_prune_args([]string{"-af"})
+	testing.expect(t, bok2 && b2.all && b2.force, "builder prune -af")
+	b3, bok3 := parse_builder_prune_args([]string{"--all", "--force"})
+	testing.expect(t, bok3 && b3.all && b3.force, "builder prune --all --force")
+	_, bbad := parse_builder_prune_args([]string{"--volumes"})
+	testing.expect(t, !bbad, "builder prune rejects unknown flag")
 }
 
 @(test)
@@ -282,4 +291,85 @@ test_image_prune_all_protects_container_referenced_images :: proc(t: ^testing.T)
 	if len(s2.index.entries) == 1 {
 		testing.expect_value(t, s2.index.entries[0].canonical_ref, "registry-1.docker.io/library/alpine:3.21")
 	}
+}
+
+@(test)
+test_builder_prune_and_system_prune_build_cache_cleanup :: proc(t: ^testing.T) {
+	base := fmt.aprintf("/tmp/dokar_builder_prune_test_%d_%d", posix.getpid(), time.tick_now()._nsec)
+	defer {
+		_ = os.remove_all(base)
+		delete(base)
+	}
+	env := Env_Paths{dokar_home = base}
+	cdir := resolve_containers_dir(env)
+	vdir := resolve_volumes_dir(env)
+	sdir := resolve_oci_store_dir(env)
+	bdir := resolve_build_cache_dir(env)
+	defer { delete(cdir); delete(vdir); delete(sdir); delete(bdir) }
+
+	mounts_dir := fmt.aprintf("%s/mounts/cache-id-1/sub", bdir)
+	defer delete(mounts_dir)
+	testing.expect(t, os.make_directory_all(mounts_dir) == nil, "create build-cache mounts dir")
+
+	entry1 := fmt.aprintf("%s/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.json", bdir)
+	entry2 := fmt.aprintf("%s/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.json", bdir)
+	stale_tmp := fmt.aprintf("%s/.tmp-cccc-99999-1.json", bdir)
+	mount_file := fmt.aprintf("%s/pkg.bin", mounts_dir)
+	defer { delete(entry1); delete(entry2); delete(stale_tmp); delete(mount_file) }
+
+	e1_data := `{"has_layer":true,"layer_digest":"sha256:1111","diff_id":"sha256:2222","layer_size":100}`
+	e2_data := `{"has_layer":false,"layer_digest":"","diff_id":"","layer_size":0}`
+	tmp_data := `{"partial":`
+	mount_data := "cached-package-download-payload-0123456789abcdef"
+
+	testing.expect(t, os.write_entire_file(entry1, transmute([]u8)e1_data) == nil, "write entry1")
+	testing.expect(t, os.write_entire_file(entry2, transmute([]u8)e2_data) == nil, "write entry2")
+	testing.expect(t, os.write_entire_file(stale_tmp, transmute([]u8)tmp_data) == nil, "write stale tmp")
+	testing.expect(t, os.write_entire_file(mount_file, transmute([]u8)mount_data) == nil, "write mount file")
+
+	// 1. Default `dokar builder prune` (without -a): removes step .json metadata & stale tmp,
+	//    preserves persistent RUN --mount=type=cache directories!
+	r1, code1 := prune_build_cache_in_dir(bdir, false)
+	testing.expect_value(t, code1, 0)
+	testing.expect_value(t, r1.entries_removed, 2)
+	testing.expect_value(t, r1.mounts_removed, 0)
+	testing.expect_value(t, r1.bytes_reclaimed, u64(len(e1_data) + len(e2_data) + len(tmp_data)))
+	testing.expect(t, !os.is_file(entry1), "entry1 removed")
+	testing.expect(t, !os.is_file(entry2), "entry2 removed")
+	testing.expect(t, !os.is_file(stale_tmp), "stale .tmp json removed")
+	testing.expect(t, os.is_file(mount_file), "cache mount preserved without -a")
+
+	// 2. `dokar builder prune -a`: removes both step .json entries AND mounts/* directories!
+	testing.expect(t, os.write_entire_file(entry1, transmute([]u8)e1_data) == nil, "rewrite entry1")
+	r2, code2 := prune_build_cache_in_dir(bdir, true)
+	testing.expect_value(t, code2, 0)
+	testing.expect_value(t, r2.entries_removed, 1)
+	testing.expect_value(t, r2.mounts_removed, 1)
+	testing.expect_value(t, r2.bytes_reclaimed, u64(len(e1_data) + len(mount_data)))
+	testing.expect(t, !os.is_file(entry1), "entry1 removed with -a")
+	testing.expect(t, !os.is_file(mount_file), "cache mount removed with -a")
+
+	// 3. `dokar system prune` (and `-a`) reclaims build-cache and includes bytes in total_bytes_reclaimed!
+	testing.expect(t, os.make_directory_all(mounts_dir) == nil, "recreate mounts dir")
+	testing.expect(t, os.write_entire_file(entry1, transmute([]u8)e1_data) == nil, "write entry1 for system prune")
+	testing.expect(t, os.write_entire_file(mount_file, transmute([]u8)mount_data) == nil, "write mount file for system prune")
+
+	sys1, scode1 := prune_system_in_dir(cdir, vdir, sdir, false, false, is_pid_alive, context.allocator, bdir)
+	defer destroy_system_prune_result(&sys1)
+	testing.expect_value(t, scode1, 0)
+	testing.expect_value(t, sys1.build_cache.entries_removed, 1)
+	testing.expect_value(t, sys1.build_cache.mounts_removed, 0)
+	testing.expect_value(t, sys1.build_cache.bytes_reclaimed, u64(len(e1_data)))
+	testing.expect_value(t, sys1.total_bytes_reclaimed, u64(len(e1_data)))
+	testing.expect(t, os.is_file(mount_file), "system prune without -a preserves cache mounts")
+
+	testing.expect(t, os.write_entire_file(entry2, transmute([]u8)e2_data) == nil, "write entry2 for system prune -a")
+	sys2, scode2 := prune_system_in_dir(cdir, vdir, sdir, true, false, is_pid_alive, context.allocator, bdir)
+	defer destroy_system_prune_result(&sys2)
+	testing.expect_value(t, scode2, 0)
+	testing.expect_value(t, sys2.build_cache.entries_removed, 1)
+	testing.expect_value(t, sys2.build_cache.mounts_removed, 1)
+	testing.expect_value(t, sys2.build_cache.bytes_reclaimed, u64(len(e2_data) + len(mount_data)))
+	testing.expect_value(t, sys2.total_bytes_reclaimed, u64(len(e2_data) + len(mount_data)))
+	testing.expect(t, !os.is_file(mount_file), "system prune -a removes cache mounts")
 }

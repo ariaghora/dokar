@@ -1195,3 +1195,66 @@ test_progress_concurrent_interleaved_layers_json_plain_and_tty :: proc(t: ^testi
 		testing.expect(t, !rep.has_open_tty_line, "TTY line cleanly closed after finish")
 	}
 }
+
+@(test)
+test_rmi_sweeps_orphans_and_respects_container_protected_rootfs :: proc(t: ^testing.T) {
+	base := fmt.aprintf("/tmp/dokar_rmi_prot_%d", posix.getpid())
+	defer {
+		_ = os.remove_all(base)
+		delete(base)
+	}
+	env := Env_Paths{dokar_home = base}
+	cdir := resolve_containers_dir(env)
+	sdir := resolve_oci_store_dir(env)
+	defer { delete(cdir); delete(sdir) }
+
+	store, serr := oci.store_open(sdir)
+	testing.expect_value(t, serr, oci.OCI_Error.None)
+	defer oci.store_close(&store)
+	_ = os.make_directory_all(store.rootfs_dir)
+
+	ldig, lsz, lerr := oci.store_put_blob(&store, transmute([]u8)string("rmi-cli-layer"))
+	defer delete(ldig)
+	testing.expect_value(t, lerr, oci.OCI_Error.None)
+	man, cfg_d, cerr := oci.store_commit_local_image(&store, []string{"demo:v1"}, oci.Image_Config{architecture = "arm64", os = "linux"}, []string{ldig}, []i64{lsz}, nil, 1700000020)
+	defer { delete(man); delete(cfg_d) }
+	testing.expect_value(t, cerr, oci.OCI_Error.None)
+
+	demo_rootfs, _ := oci.rootfs_image_path(&store, man)
+	orphan_rootfs := fmt.aprintf("%s/1111111111111111111111111111111111111111111111111111111111111111.img", store.rootfs_dir)
+	prot_rootfs := fmt.aprintf("%s/2222222222222222222222222222222222222222222222222222222222222222.img", store.rootfs_dir)
+	live_part := fmt.aprintf("%s/blob-80001-1.part", store.tmp_dir)
+	dead_part := fmt.aprintf("%s/blob-80002-1.part", store.tmp_dir)
+	defer { delete(demo_rootfs); delete(orphan_rootfs); delete(prot_rootfs); delete(live_part); delete(dead_part) }
+
+	_ = os.write_entire_file(demo_rootfs, transmute([]u8)string("demo-rootfs-bytes"))
+	_ = os.write_entire_file(orphan_rootfs, transmute([]u8)string("orphan-rootfs-bytes"))
+	_ = os.write_entire_file(prot_rootfs, transmute([]u8)string("container-protected-rootfs"))
+	_ = os.write_entire_file(live_part, transmute([]u8)string("live-part"))
+	_ = os.write_entire_file(dead_part, transmute([]u8)string("dead-part"))
+
+	rec := Container_Record{
+		id               = "aaaa00001111",
+		name             = "holding-rootfs",
+		pid              = 80001,
+		image            = "other:1",
+		status           = "running",
+		base_rootfs_path = prot_rootfs,
+	}
+	p_rec, ok_rec := save_container_record(cdir, rec)
+	defer delete(p_rec)
+	testing.expect(t, ok_rec, "save container referencing prot_rootfs")
+
+	alive_80001 :: proc(pid: i32) -> bool { return pid == 80001 }
+	protected := collect_protected_rootfs_paths(cdir, alive_80001)
+	defer destroy_protected_rootfs_paths(protected)
+
+	outcomes, code := remove_images_from_store(&store, []string{"demo:v1"}, false, context.allocator, protected, alive_80001)
+	defer destroy_rmi_outcomes(outcomes)
+	testing.expect_value(t, code, 0)
+	testing.expect(t, !os.is_file(demo_rootfs), "demo:v1 rootfs removed")
+	testing.expect(t, !os.is_file(orphan_rootfs), "orphaned rootfs swept during rmi")
+	testing.expect(t, os.is_file(prot_rootfs), "container-referenced rootfs protected during rmi")
+	testing.expect(t, !os.is_file(dead_part), "dead-PID .part swept during rmi")
+	testing.expect(t, os.is_file(live_part), "live-PID .part preserved during rmi")
+}

@@ -1598,3 +1598,331 @@ test_oci_store_concurrent_index_commits_no_lost_updates :: proc(t: ^testing.T) {
 		}
 	}
 }
+
+@(test)
+test_oci_tmp_pid_parsing_and_concurrency_safe_sweep :: proc(t: ^testing.T) {
+	// 1. Verify exact PID parsing for oci/tmp/*.part and oci/rootfs/.tmp-*.img.
+	pid1, ok1 := parse_tmp_part_pid("blob-50001-1.part")
+	testing.expect(t, ok1 && pid1 == 50001, "parse blob-<pid>-<seq>.part")
+	pid2, ok2 := parse_tmp_part_pid("manifest-42-99.part")
+	testing.expect(t, ok2 && pid2 == 42, "parse manifest-<pid>-<seq>.part")
+	_, bad1 := parse_tmp_part_pid("download-123.part")
+	testing.expect(t, !bad1, "reject single-dash .part without pid+seq")
+	_, bad2 := parse_tmp_part_pid("blob-0-1.part")
+	testing.expect(t, !bad2, "reject zero pid")
+	_, bad3 := parse_tmp_part_pid("blob-abc-1.part")
+	testing.expect(t, !bad3, "reject non-numeric pid")
+
+	rpid1, rok1 := parse_rootfs_tmp_pid(".tmp-deadbeef0123-50001-3-1a2b3c4d.img")
+	testing.expect(t, rok1 && rpid1 == 50001, "parse .tmp-<hex>-<pid>-<seq>-<ts>.img")
+	_, rbad1 := parse_rootfs_tmp_pid(".tmp-corrupt.img")
+	testing.expect(t, !rbad1, "reject unparseable .tmp-.img")
+	_, rbad2 := parse_rootfs_tmp_pid("deadbeef.img")
+	testing.expect(t, !rbad2, "reject regular rootfs .img")
+
+	// 2. Verify sweep_dead_tmp_files and sweep_unreferenced_artifacts preserve live-PID temp files
+	//    while sweeping dead-PID and unparseable stale temp files.
+	store_dir := fmt.aprintf("/tmp/dokar_oci_pid_sweep_%d_%x", os.get_pid(), u64(time.now()._nsec))
+	defer {
+		_ = os.remove_all(store_dir)
+		delete(store_dir)
+	}
+	store, serr := store_open(store_dir)
+	testing.expect_value(t, serr, OCI_Error.None)
+	defer store_close(&store)
+	_ = os.make_directory_all(store.rootfs_dir)
+
+	live_part := fmt.aprintf("%s/blob-50001-1.part", store.tmp_dir)
+	dead_part := fmt.aprintf("%s/blob-50002-1.part", store.tmp_dir)
+	unparseable_part := fmt.aprintf("%s/legacy-123.part", store.tmp_dir)
+	live_rtmp := fmt.aprintf("%s/.tmp-aaaa1111-50001-2-1234abcd.img", store.rootfs_dir)
+	dead_rtmp := fmt.aprintf("%s/.tmp-bbbb2222-50002-2-1234abcd.img", store.rootfs_dir)
+	unparseable_rtmp := fmt.aprintf("%s/.tmp-corrupt.img", store.rootfs_dir)
+	defer {
+		delete(live_part)
+		delete(dead_part)
+		delete(unparseable_part)
+		delete(live_rtmp)
+		delete(dead_rtmp)
+		delete(unparseable_rtmp)
+	}
+
+	testing.expect(t, os.write_entire_file(live_part, transmute([]u8)string("live-part")) == nil, "write live part")
+	testing.expect(t, os.write_entire_file(dead_part, transmute([]u8)string("dead-part-bytes")) == nil, "write dead part")
+	testing.expect(t, os.write_entire_file(unparseable_part, transmute([]u8)string("stale-part")) == nil, "write stale part")
+	testing.expect(t, os.write_entire_file(live_rtmp, transmute([]u8)string("live-rtmp")) == nil, "write live rootfs tmp")
+	testing.expect(t, os.write_entire_file(dead_rtmp, transmute([]u8)string("dead-rtmp-bytes")) == nil, "write dead rootfs tmp")
+	testing.expect(t, os.write_entire_file(unparseable_rtmp, transmute([]u8)string("corrupt-rtmp")) == nil, "write corrupt rootfs tmp")
+
+	alive_50001 :: proc(pid: i32) -> bool { return pid == 50001 }
+
+	sw := sweep_unreferenced_artifacts(&store, nil, alive_50001)
+	testing.expect_value(t, sw.tmp_removed, 4)
+	testing.expect_value(t, sw.rootfs_removed, 0)
+	testing.expect(t, sw.bytes_freed > 0, "bytes freed from dead/stale tmp files")
+	testing.expect(t, os.is_file(live_part), "live-PID tmp/*.part MUST be preserved")
+	testing.expect(t, os.is_file(live_rtmp), "live-PID rootfs/.tmp-*.img MUST be preserved")
+	testing.expect(t, !os.is_file(dead_part), "dead-PID tmp/*.part MUST be swept")
+	testing.expect(t, !os.is_file(unparseable_part), "unparseable tmp/*.part MUST be swept")
+	testing.expect(t, !os.is_file(dead_rtmp), "dead-PID rootfs/.tmp-*.img MUST be swept")
+	testing.expect(t, !os.is_file(unparseable_rtmp), "unparseable rootfs/.tmp-*.img MUST be swept")
+}
+
+@(test)
+test_oci_tag_overwrite_auto_gc_and_protected_rootfs :: proc(t: ^testing.T) {
+	store_dir := fmt.aprintf("/tmp/dokar_oci_overwrite_gc_%d_%x", os.get_pid(), u64(time.now()._nsec))
+	defer {
+		_ = os.remove_all(store_dir)
+		delete(store_dir)
+	}
+	store, serr := store_open(store_dir)
+	testing.expect_value(t, serr, OCI_Error.None)
+	defer store_close(&store)
+	_ = os.make_directory_all(store.rootfs_dir)
+
+	// Shared base layer + unique v1/v2/v3/v4 layers.
+	base_dig, base_sz, e0 := store_put_blob(&store, transmute([]u8)string("shared-base-layer"))
+	v1_dig, v1_sz, e1 := store_put_blob(&store, transmute([]u8)string("unique-layer-v1"))
+	v2_dig, v2_sz, e2 := store_put_blob(&store, transmute([]u8)string("unique-layer-v2"))
+	v3_dig, v3_sz, e3 := store_put_blob(&store, transmute([]u8)string("unique-layer-v3"))
+	v4_dig, v4_sz, e4 := store_put_blob(&store, transmute([]u8)string("unique-layer-v4"))
+	defer {
+		delete(base_dig); delete(v1_dig); delete(v2_dig); delete(v3_dig); delete(v4_dig)
+	}
+	testing.expect(t, e0 == .None && e1 == .None && e2 == .None && e3 == .None && e4 == .None, "put test blobs")
+
+	cfg := Image_Config{architecture = "arm64", os = "linux"}
+
+	// 1. Commit app:latest (v1) + sibling tag app:v1, materialize synthetic rootfs/<man1>.img.
+	man1, cfg1, c1 := store_commit_local_image(&store, []string{"app:latest", "app:v1"}, cfg, []string{base_dig, v1_dig}, []i64{base_sz, v1_sz}, nil, 1700000001)
+	defer { delete(man1); delete(cfg1) }
+	testing.expect_value(t, c1, OCI_Error.None)
+	r1_path, _ := rootfs_image_path(&store, man1)
+	defer delete(r1_path)
+	testing.expect(t, os.write_entire_file(r1_path, transmute([]u8)string("rootfs-v1-bytes")) == nil, "write rootfs v1")
+
+	// Overwrite app:latest -> v2 while app:v1 STILL references man1.
+	man2, cfg2, c2 := store_commit_local_image(&store, []string{"app:latest"}, cfg, []string{base_dig, v2_dig}, []i64{base_sz, v2_sz}, nil, 1700000002)
+	defer { delete(man2); delete(cfg2) }
+	testing.expect_value(t, c2, OCI_Error.None)
+	testing.expect(t, os.is_file(r1_path), "v1 rootfs MUST stay while sibling tag app:v1 still references man1")
+	v1_bpath, _ := store_blob_path(&store, v1_dig)
+	defer delete(v1_bpath)
+	testing.expect(t, os.is_file(v1_bpath), "v1 blob MUST stay while sibling tag app:v1 still references it")
+
+	// 2. Materialize rootfs/<man2>.img, then overwrite app:latest -> v3 (no other tag references man2).
+	r2_path, _ := rootfs_image_path(&store, man2)
+	defer delete(r2_path)
+	testing.expect(t, os.write_entire_file(r2_path, transmute([]u8)string("rootfs-v2-bytes")) == nil, "write rootfs v2")
+	v2_bpath, _ := store_blob_path(&store, v2_dig)
+	man2_bpath, _ := store_blob_path(&store, man2)
+	cfg2_bpath, _ := store_blob_path(&store, cfg2)
+	base_bpath, _ := store_blob_path(&store, base_dig)
+	defer { delete(v2_bpath); delete(man2_bpath); delete(cfg2_bpath); delete(base_bpath) }
+
+	man3, cfg3, c3 := store_commit_local_image(&store, []string{"app:latest"}, cfg, []string{base_dig, v3_dig}, []i64{base_sz, v3_sz}, nil, 1700000003)
+	defer { delete(man3); delete(cfg3) }
+	testing.expect_value(t, c3, OCI_Error.None)
+	testing.expect(t, !os.is_file(r2_path), "unreferenced overwritten rootfs v2 MUST be auto-removed")
+	testing.expect(t, !os.is_file(v2_bpath), "unreferenced overwritten layer v2 MUST be auto-removed")
+	testing.expect(t, !os.is_file(man2_bpath), "unreferenced overwritten manifest v2 MUST be auto-removed")
+	testing.expect(t, !os.is_file(cfg2_bpath), "unreferenced overwritten config v2 MUST be auto-removed")
+	testing.expect(t, os.is_file(base_bpath), "shared base layer MUST be preserved")
+
+	// 3. Materialize rootfs/<man3>.img, protect it as container-in-use, then overwrite app:latest -> v4.
+	r3_path, _ := rootfs_image_path(&store, man3)
+	defer delete(r3_path)
+	testing.expect(t, os.write_entire_file(r3_path, transmute([]u8)string("rootfs-v3-protected")) == nil, "write rootfs v3")
+	man4, cfg4, c4 := store_commit_local_image(&store, []string{"app:latest"}, cfg, []string{base_dig, v4_dig}, []i64{base_sz, v4_sz}, nil, 1700000004, context.allocator, []string{r3_path})
+	defer { delete(man4); delete(cfg4) }
+	testing.expect_value(t, c4, OCI_Error.None)
+	testing.expect(t, os.is_file(r3_path), "container-protected rootfs v3 MUST be preserved across tag overwrite")
+
+	// 4. Overwrite app:v1 via tag_image(app:latest -> app:v1): man1 becomes unreferenced and MUST be swept!
+	terr := tag_image(&store, "app:latest", "app:v1")
+	testing.expect_value(t, terr, OCI_Error.None)
+	testing.expect(t, !os.is_file(r1_path), "tag_image overwrite MUST auto-remove unreferenced old rootfs")
+	testing.expect(t, !os.is_file(v1_bpath), "tag_image overwrite MUST auto-remove unreferenced old layer blob")
+}
+
+@(test)
+test_oci_remove_image_sweeps_orphans_and_dead_tmp_safely :: proc(t: ^testing.T) {
+	store_dir := fmt.aprintf("/tmp/dokar_oci_rmi_sweep_%d_%x", os.get_pid(), u64(time.now()._nsec))
+	defer {
+		_ = os.remove_all(store_dir)
+		delete(store_dir)
+	}
+	store, serr := store_open(store_dir)
+	testing.expect_value(t, serr, OCI_Error.None)
+	defer store_close(&store)
+	_ = os.make_directory_all(store.rootfs_dir)
+
+	ldig, lsz, lerr := store_put_blob(&store, transmute([]u8)string("svc-layer-data"))
+	defer delete(ldig)
+	testing.expect_value(t, lerr, OCI_Error.None)
+	man, cfg_d, cerr := store_commit_local_image(&store, []string{"svc:1"}, Image_Config{architecture = "arm64", os = "linux"}, []string{ldig}, []i64{lsz}, nil, 1700000010)
+	defer { delete(man); delete(cfg_d) }
+	testing.expect_value(t, cerr, OCI_Error.None)
+
+	svc_rootfs, _ := rootfs_image_path(&store, man)
+	orphan_rootfs := fmt.aprintf("%s/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.img", store.rootfs_dir)
+	prot_rootfs := fmt.aprintf("%s/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.img", store.rootfs_dir)
+	live_part := fmt.aprintf("%s/blob-60001-1.part", store.tmp_dir)
+	dead_part := fmt.aprintf("%s/blob-60002-1.part", store.tmp_dir)
+	live_rtmp := fmt.aprintf("%s/.tmp-cccc-60001-1-ab.img", store.rootfs_dir)
+	dead_rtmp := fmt.aprintf("%s/.tmp-dddd-60002-1-ab.img", store.rootfs_dir)
+	defer {
+		delete(svc_rootfs); delete(orphan_rootfs); delete(prot_rootfs)
+		delete(live_part); delete(dead_part); delete(live_rtmp); delete(dead_rtmp)
+	}
+
+	_ = os.write_entire_file(svc_rootfs, transmute([]u8)string("svc-rootfs"))
+	_ = os.write_entire_file(orphan_rootfs, transmute([]u8)string("orphan-rootfs"))
+	_ = os.write_entire_file(prot_rootfs, transmute([]u8)string("protected-rootfs"))
+	_ = os.write_entire_file(live_part, transmute([]u8)string("live-part"))
+	_ = os.write_entire_file(dead_part, transmute([]u8)string("dead-part"))
+	_ = os.write_entire_file(live_rtmp, transmute([]u8)string("live-rtmp"))
+	_ = os.write_entire_file(dead_rtmp, transmute([]u8)string("dead-rtmp"))
+
+	alive_60001 :: proc(pid: i32) -> bool { return pid == 60001 }
+
+	rm, rerr := remove_image(&store, "svc:1", []string{prot_rootfs}, alive_60001)
+	testing.expect_value(t, rerr, OCI_Error.None)
+	testing.expect(t, rm.removed_ref, "svc:1 removed")
+	testing.expect(t, rm.rootfs_removed, "rootfs_removed true")
+	testing.expect_value(t, rm.rootfs_removed_count, 2)
+	testing.expect_value(t, rm.tmp_removed, 2)
+	testing.expect(t, !os.is_file(svc_rootfs), "removed image rootfs deleted")
+	testing.expect(t, !os.is_file(orphan_rootfs), "previously orphaned rootfs swept by remove_image")
+	testing.expect(t, os.is_file(prot_rootfs), "container-protected rootfs preserved by remove_image")
+	testing.expect(t, !os.is_file(dead_part), "dead-PID .part swept by remove_image")
+	testing.expect(t, !os.is_file(dead_rtmp), "dead-PID .tmp-*.img swept by remove_image")
+	testing.expect(t, os.is_file(live_part), "live-PID .part preserved by remove_image")
+	testing.expect(t, os.is_file(live_rtmp), "live-PID .tmp-*.img preserved by remove_image")
+}
+
+@(test)
+test_oci_pull_image_sweeps_dead_tmp_and_overwritten_tag :: proc(t: ^testing.T) {
+	Mock_Reg :: struct {
+		manifest_json: string,
+		config_bytes:  []u8,
+		config_dig:    string,
+		layer_bytes:   []u8,
+		layer_dig:     string,
+	}
+
+	mock_req :: proc(ud: rawptr, req: HTTP_Request, allocator := context.allocator) -> (resp: HTTP_Response, err: HTTP_Error) {
+		mr := (^Mock_Reg)(ud)
+		resp.headers = make([dynamic]HTTP_Header, 0, 2, allocator)
+		resp.body = make([dynamic]u8, 0, len(mr.manifest_json), allocator)
+		resp.final_url = strings.clone(req.url, allocator)
+		if strings.contains(req.url, "/manifests/") {
+			resp.status_code = 200
+			append(&resp.headers, HTTP_Header{name = strings.clone("Content-Type", allocator), value = strings.clone(MEDIA_TYPE_OCI_MANIFEST, allocator)})
+			append(&resp.body, ..transmute([]u8)mr.manifest_json)
+			return resp, .None
+		}
+		resp.status_code = 404
+		return resp, .None
+	}
+
+	mock_dl :: proc(ud: rawptr, req: HTTP_Request, dest_path: string, allocator := context.allocator) -> (res: HTTP_Download_Result, err: HTTP_Error) {
+		mr := (^Mock_Reg)(ud)
+		res.headers = make([dynamic]HTTP_Header, 0, 1, allocator)
+		res.final_url = strings.clone(req.url, allocator)
+		data: []u8
+		if strings.has_suffix(req.url, mr.config_dig) {
+			data = mr.config_bytes
+		} else if strings.has_suffix(req.url, mr.layer_dig) {
+			data = mr.layer_bytes
+		} else {
+			res.status_code = 404
+			return res, .None
+		}
+		if os.write_entire_file(dest_path, data) != nil {
+			return res, .Init_Failed
+		}
+		res.status_code = 200
+		res.bytes_written = u64(len(data))
+		return res, .None
+	}
+
+	store_dir := fmt.aprintf("/tmp/dokar_oci_pull_gc_%d_%x", os.get_pid(), u64(time.now()._nsec))
+	defer {
+		_ = os.remove_all(store_dir)
+		delete(store_dir)
+	}
+	store, serr := store_open(store_dir)
+	testing.expect_value(t, serr, OCI_Error.None)
+	defer store_close(&store)
+	_ = os.make_directory_all(store.rootfs_dir)
+
+	// Place dead-PID and live-PID .part files before pull_image runs.
+	live_part := fmt.aprintf("%s/blob-70001-1.part", store.tmp_dir)
+	dead_part := fmt.aprintf("%s/blob-70002-1.part", store.tmp_dir)
+	defer { delete(live_part); delete(dead_part) }
+	_ = os.write_entire_file(live_part, transmute([]u8)string("live-pull-part"))
+	_ = os.write_entire_file(dead_part, transmute([]u8)string("dead-pull-part"))
+
+	alive_70001 :: proc(pid: i32) -> bool { return pid == 70001 }
+
+	cfg1_bytes := transmute([]u8)string(`{"architecture":"arm64","os":"linux","config":{"Cmd":["/bin/v1"]}}`)
+	lay1_bytes := transmute([]u8)string("pull-layer-v1")
+	cfg1_dig := compute_sha256_digest(cfg1_bytes, context.allocator)
+	lay1_dig := compute_sha256_digest(lay1_bytes, context.allocator)
+	defer { delete(cfg1_dig); delete(lay1_dig) }
+	man1_json := fmt.aprintf(
+		`{{"schemaVersion":2,"mediaType":"%s","config":{{"mediaType":"%s","digest":"%s","size":%d}},"layers":[{{"mediaType":"%s","digest":"%s","size":%d}}]}}`,
+		MEDIA_TYPE_OCI_MANIFEST, MEDIA_TYPE_OCI_CONFIG, cfg1_dig, len(cfg1_bytes), MEDIA_TYPE_OCI_LAYER_GZIP, lay1_dig, len(lay1_bytes),
+	)
+	defer delete(man1_json)
+
+	mr := Mock_Reg{
+		manifest_json = man1_json,
+		config_bytes  = cfg1_bytes,
+		config_dig    = cfg1_dig,
+		layer_bytes   = lay1_bytes,
+		layer_dig     = lay1_dig,
+	}
+	popts := Pull_Options{
+		client                = HTTP_Client{user_data = &mr, request = mock_req, download_to_file = mock_dl},
+		insecure_http         = true,
+		disable_docker_config = true,
+		pid_alive_fn          = alive_70001,
+	}
+
+	img1, err1 := pull_image(&store, "127.0.0.1:5000/demo/app:latest", popts)
+	testing.expect_value(t, err1, OCI_Error.None)
+	defer pulled_image_destroy(&img1)
+	testing.expect(t, !os.is_file(dead_part), "pull_image MUST self-heal dead-PID .part files")
+	testing.expect(t, os.is_file(live_part), "pull_image MUST preserve live-PID .part files")
+
+	// Materialize synthetic rootfs for v1, then re-pull app:latest to v2.
+	r1_path, _ := rootfs_image_path(&store, img1.manifest_digest)
+	lay1_bpath, _ := store_blob_path(&store, lay1_dig)
+	defer { delete(r1_path); delete(lay1_bpath) }
+	_ = os.write_entire_file(r1_path, transmute([]u8)string("pulled-rootfs-v1"))
+
+	cfg2_bytes := transmute([]u8)string(`{"architecture":"arm64","os":"linux","config":{"Cmd":["/bin/v2"]}}`)
+	lay2_bytes := transmute([]u8)string("pull-layer-v2-updated")
+	cfg2_dig := compute_sha256_digest(cfg2_bytes, context.allocator)
+	lay2_dig := compute_sha256_digest(lay2_bytes, context.allocator)
+	defer { delete(cfg2_dig); delete(lay2_dig) }
+	man2_json := fmt.aprintf(
+		`{{"schemaVersion":2,"mediaType":"%s","config":{{"mediaType":"%s","digest":"%s","size":%d}},"layers":[{{"mediaType":"%s","digest":"%s","size":%d}}]}}`,
+		MEDIA_TYPE_OCI_MANIFEST, MEDIA_TYPE_OCI_CONFIG, cfg2_dig, len(cfg2_bytes), MEDIA_TYPE_OCI_LAYER_GZIP, lay2_dig, len(lay2_bytes),
+	)
+	defer delete(man2_json)
+	mr.manifest_json = man2_json
+	mr.config_bytes = cfg2_bytes
+	mr.config_dig = cfg2_dig
+	mr.layer_bytes = lay2_bytes
+	mr.layer_dig = lay2_dig
+
+	img2, err2 := pull_image(&store, "127.0.0.1:5000/demo/app:latest", popts)
+	testing.expect_value(t, err2, OCI_Error.None)
+	defer pulled_image_destroy(&img2)
+	testing.expect(t, !os.is_file(r1_path), "re-pulling tag to new digest MUST auto-remove old unreferenced rootfs")
+	testing.expect(t, !os.is_file(lay1_bpath), "re-pulling tag to new digest MUST auto-remove old unreferenced layer blob")
+	testing.expect(t, os.is_file(live_part), "live-PID .part STILL preserved after tag-overwrite GC")
+}
