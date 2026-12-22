@@ -1020,11 +1020,25 @@ finalize_run_opts :: proc(
 		opts.err_exit_code = 125
 		return false
 	}
-	if len(opts.mounts) > vmm.MAX_BIND_MOUNTS {
-		cnt := len(opts.mounts)
+	fs_mount_cnt := 0
+	docker_sock_cnt := 0
+	for m in opts.mounts {
+		if m.kind == .Docker_Sock {
+			docker_sock_cnt += 1
+		} else {
+			fs_mount_cnt += 1
+		}
+	}
+	if fs_mount_cnt > vmm.MAX_BIND_MOUNTS {
 		destroy_run_cli_options(opts, allocator)
-		opts.err_msg = fmt.aprintf("too many bind mounts (%d specified, maximum is %d)", cnt, vmm.MAX_BIND_MOUNTS, allocator = allocator)
+		opts.err_msg = fmt.aprintf("too many bind mounts (%d specified, maximum is %d)", fs_mount_cnt, vmm.MAX_BIND_MOUNTS, allocator = allocator)
 		opts.err_msg_owned = true
+		opts.err_exit_code = 125
+		return false
+	}
+	if docker_sock_cnt > 1 {
+		destroy_run_cli_options(opts, allocator)
+		opts.err_msg = "at most one Docker socket mount (/var/run/docker.sock) is supported per container"
 		opts.err_exit_code = 125
 		return false
 	}

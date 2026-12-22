@@ -63,6 +63,7 @@ Run_Config :: struct {
 	extra_hosts:      [MAX_EXTRA_HOSTS]Extra_Host,
 	tmpfs_count:      int,
 	tmpfs_mounts:     [MAX_TMPFS_MOUNTS]Tmpfs_Mount,
+	docker_sock:      cstring,
 	argc:        int,
 	argv:        [MAX_ARGS + 1]cstring,
 }
@@ -292,6 +293,10 @@ parse_run_config :: proc "contextless" (path: cstring, cfg: ^Run_Config) -> bool
 						}
 					}
 				}
+			}
+		} else if has_prefix(rec, "DOCKER_SOCK=") {
+			if rlen > 12 && rec[12] == '/' {
+				cfg.docker_sock = cstring(&cfg.raw[rec_start + 12])
 			}
 		} else if has_prefix(rec, "ARG=") {
 			if cfg.argc < MAX_ARGS {

@@ -528,7 +528,7 @@ direct_exec_pump_proc :: proc(t: ^thread.Thread) {
 					continue
 				}
 				if st == .Frame_Ready && (frame.session_id == 0 || frame.session_id == r.session_id) {
-					switch frame.msg_type {
+					#partial switch frame.msg_type {
 					case .Stdout:
 						if len(frame.payload) > 0 {
 							write_all_fd(posix.STDOUT_FILENO, frame.payload)

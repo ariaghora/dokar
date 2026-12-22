@@ -19,6 +19,10 @@ EXEC_MSG_SIGNAL    :: u8(7)
 EXEC_MSG_EXIT      :: u8(8)
 EXEC_MSG_ERROR     :: u8(9)
 EXEC_MSG_SET_TIME  :: u8(10)
+EXEC_MSG_DOCKER_OPEN  :: u8(11)
+EXEC_MSG_DOCKER_DATA  :: u8(12)
+EXEC_MSG_DOCKER_EOF   :: u8(13)
+EXEC_MSG_DOCKER_CLOSE :: u8(14)
 
 EXEC_FLAG_TTY        :: u8(1 << 0)
 EXEC_FLAG_STDIN_OPEN :: u8(1 << 1)
@@ -799,6 +803,8 @@ exec_dispatch_frame :: proc "contextless" (
 				_ = sys_clock_settime(CLOCK_REALTIME, &ts)
 			}
 		}
+	case EXEC_MSG_DOCKER_DATA, EXEC_MSG_DOCKER_EOF, EXEC_MSG_DOCKER_CLOSE:
+		docker_sock_handle_frame(&g_docker_sock_table, exec_fd, session_id, msg_type, pl)
 	}
 }
 

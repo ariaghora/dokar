@@ -31,6 +31,10 @@ Exec_Msg_Type :: enum u8 {
 	Exit            = 8,
 	Error           = 9,
 	Set_Time        = 10,
+	Docker_Open     = 11,
+	Docker_Data     = 12,
+	Docker_EOF      = 13,
+	Docker_Close    = 14,
 	Snapshot_Create = 0x80,
 	Snapshot_Result = 0x81,
 }
@@ -470,7 +474,7 @@ exec_parser_feed :: proc(p: ^Exec_Frame_Parser, data: []u8) -> (consumed: int, f
 			return pos, {}, .Protocol_Error
 		}
 		mtype := Exec_Msg_Type(p.hdr[2])
-		valid_mtype := (u8(mtype) >= u8(Exec_Msg_Type.Start) && u8(mtype) <= u8(Exec_Msg_Type.Set_Time)) ||
+		valid_mtype := (u8(mtype) >= u8(Exec_Msg_Type.Start) && u8(mtype) <= u8(Exec_Msg_Type.Docker_Close)) ||
 			mtype == .Snapshot_Create || mtype == .Snapshot_Result
 		if !valid_mtype {
 			exec_parser_reset(p)
@@ -532,7 +536,7 @@ exec_fixed_parser_feed :: proc(p: ^Exec_Fixed_Parser, data: []u8) -> (consumed: 
 			return pos, {}, .Protocol_Error
 		}
 		mtype := Exec_Msg_Type(p.hdr[2])
-		valid_mtype := (u8(mtype) >= u8(Exec_Msg_Type.Start) && u8(mtype) <= u8(Exec_Msg_Type.Set_Time)) ||
+		valid_mtype := (u8(mtype) >= u8(Exec_Msg_Type.Start) && u8(mtype) <= u8(Exec_Msg_Type.Docker_Close)) ||
 			mtype == .Snapshot_Create || mtype == .Snapshot_Result
 		if !valid_mtype {
 			exec_fixed_parser_reset(p)

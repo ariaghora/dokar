@@ -35,6 +35,10 @@ is_bind_mount_host_path :: proc(s: string) -> bool {
 	return strings.contains_rune(s, '/')
 }
 
+is_docker_sock_host_path :: proc(path: string) -> bool {
+	return path == "/var/run/docker.sock" || path == "/run/docker.sock" || path == "/private/var/run/docker.sock"
+}
+
 @(private)
 resolve_host_bind_path :: proc(
 	host_raw: string,
@@ -216,8 +220,9 @@ parse_volume_spec :: proc(
 		delete(cleaned_guest, allocator)
 		return {}, rerr, false
 	}
+	mkind := vmm.Mount_Kind.Docker_Sock if is_docker_sock_host_path(resolved_host) else vmm.Mount_Kind.Bind
 	return vmm.Bind_Mount{
-		kind       = .Bind,
+		kind       = mkind,
 		host_path  = resolved_host,
 		guest_path = cleaned_guest,
 		read_only  = read_only,
@@ -460,8 +465,9 @@ parse_mount_spec :: proc(
 		delete(cleaned_target, allocator)
 		return {}, rerr, false
 	}
+	mkind := vmm.Mount_Kind.Docker_Sock if is_docker_sock_host_path(resolved_host) else vmm.Mount_Kind.Bind
 	return vmm.Bind_Mount{
-		kind       = .Bind,
+		kind       = mkind,
 		host_path  = resolved_host,
 		guest_path = cleaned_target,
 		read_only  = read_only,
@@ -478,13 +484,25 @@ validate_and_canonicalize_bind_mounts :: proc(
 	err_msg: string,
 	ok: bool,
 ) {
-	if len(mounts) > vmm.MAX_BIND_MOUNTS {
+	fs_count := 0
+	docker_sock_count := 0
+	for m in mounts {
+		if m.kind == .Docker_Sock || (m.kind == .Bind && is_docker_sock_host_path(m.host_path)) {
+			docker_sock_count += 1
+		} else {
+			fs_count += 1
+		}
+	}
+	if fs_count > vmm.MAX_BIND_MOUNTS {
 		return nil, fmt.aprintf(
 			"too many bind mounts (%d specified, maximum is %d)",
-			len(mounts),
+			fs_count,
 			vmm.MAX_BIND_MOUNTS,
 			allocator = allocator,
 		), false
+	}
+	if docker_sock_count > 1 {
+		return nil, strings.clone("at most one Docker socket mount (/var/run/docker.sock) is supported per container", allocator), false
 	}
 	for i := 0; i < len(mounts); i += 1 {
 		for j := i + 1; j < len(mounts); j += 1 {
@@ -503,7 +521,14 @@ validate_and_canonicalize_bind_mounts :: proc(
 
 	out := make([dynamic]vmm.Bind_Mount, 0, len(mounts), allocator)
 	for m in mounts {
-		if m.kind == .Volume {
+		if m.kind == .Docker_Sock || (m.kind == .Bind && is_docker_sock_host_path(m.host_path)) {
+			append(&out, vmm.Bind_Mount{
+				kind       = .Docker_Sock,
+				host_path  = strings.clone(m.host_path, allocator),
+				guest_path = strings.clone(m.guest_path, allocator),
+				read_only  = m.read_only,
+			})
+		} else if m.kind == .Volume {
 			vol_name: string
 			if m.is_anonymous || len(m.volume_name) == 0 {
 				vol_name = generate_anonymous_volume_name(allocator) if materialize_volumes else strings.clone("", allocator)

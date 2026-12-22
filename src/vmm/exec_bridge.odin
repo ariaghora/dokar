@@ -7,6 +7,7 @@ import "core:strings"
 import "core:sync"
 import "core:sys/posix"
 import "core:thread"
+import "core:time"
 
 import "../device"
 import "../hv"
@@ -48,6 +49,17 @@ Exec_Bridge_Runtime :: struct {
 
 Snapshot_Req_Fn :: #type proc(ctx: rawptr, req_payload: []u8, resp_payload: ^[dynamic]u8)
 
+// Optional callback interface for multiplexing in-VM /var/run/docker.sock frames
+// over UART2 without coupling src/vmm to HTTP or Docker API logic.
+// Zero resources are allocated when `on_frame == nil`.
+Docker_Sock_Send_Fn :: #type proc(bridge_ctx: rawptr, msg_type: Exec_Msg_Type, conn_id: u32, payload: []u8) -> bool
+
+Docker_Sock_Handler :: struct {
+	ctx:      rawptr,
+	on_frame: proc(ctx: rawptr, msg_type: Exec_Msg_Type, conn_id: u32, payload: []u8, send_fn: Docker_Sock_Send_Fn, send_ctx: rawptr),
+	on_close: proc(ctx: rawptr),
+}
+
 Exec_Bridge :: struct {
 	sock_path:      string,
 	listen_fd:      posix.FD,
@@ -62,6 +74,11 @@ Exec_Bridge :: struct {
 	on_snapshot_req: Snapshot_Req_Fn,
 	snapshot_ctx:    rawptr,
 
+	docker_handler:  Docker_Sock_Handler,
+	docker_rx_mu:    sync.Mutex,
+	docker_rx_buf:   [dynamic]u8,
+	docker_rx_off:   int,
+
 	tx_mu:          sync.Mutex,
 	tx_ring:        []u8,
 	tx_head:        int,
@@ -70,6 +87,66 @@ Exec_Bridge :: struct {
 	stop:           bool,
 	started:        bool,
 	th:             ^thread.Thread,
+}
+
+DOCKER_BRIDGE_CHUNK_SIZE :: 16384
+DOCKER_BRIDGE_MAX_QUEUED :: 512 * 1024
+
+// Thread-safe host->guest frame sender passed to `Docker_Sock_Handler.on_frame`.
+// Automatically splits payloads larger than DOCKER_BRIDGE_CHUNK_SIZE into framed chunks.
+exec_bridge_docker_send :: proc(
+	bridge_ctx: rawptr,
+	msg_type: Exec_Msg_Type,
+	conn_id: u32,
+	payload: []u8,
+) -> bool {
+	b := (^Exec_Bridge)(bridge_ctx)
+	if b == nil || !b.started || sync.atomic_load(&b.stop) {
+		return false
+	}
+
+	off := 0
+	for {
+		if sync.atomic_load(&b.stop) {
+			return false
+		}
+		rem := len(payload) - off
+		chunk_len := min(rem, DOCKER_BRIDGE_CHUNK_SIZE)
+		chunk := payload[off : off + chunk_len] if chunk_len > 0 else nil
+
+		// Backpressure wait if outbound queue is temporarily full.
+		for !sync.atomic_load(&b.stop) {
+			sync.mutex_lock(&b.docker_rx_mu)
+			queued := len(b.docker_rx_buf) - b.docker_rx_off
+			if queued < DOCKER_BRIDGE_MAX_QUEUED {
+				hdr: [EXEC_HEADER_SIZE]u8
+				ok := exec_encode_header(&hdr, msg_type, len(chunk), conn_id)
+				if ok {
+					append(&b.docker_rx_buf, ..hdr[:])
+					if len(chunk) > 0 {
+						append(&b.docker_rx_buf, ..chunk)
+					}
+				}
+				sync.mutex_unlock(&b.docker_rx_mu)
+				if !ok {
+					return false
+				}
+				if b.wake_pipe[1] >= 0 {
+					w: u8 = 'D'
+					_ = posix.write(b.wake_pipe[1], &w, 1)
+				}
+				break
+			}
+			sync.mutex_unlock(&b.docker_rx_mu)
+			time.sleep(2 * time.Millisecond)
+		}
+
+		off += chunk_len
+		if off >= len(payload) {
+			break
+		}
+	}
+	return !sync.atomic_load(&b.stop)
 }
 
 // Called from vCPU thread under uart_mu whenever guest writes a byte to ttyAMA2.
@@ -331,6 +408,15 @@ exec_bridge_proc :: proc(t: ^thread.Thread) {
 				if st != .Frame_Ready {
 					continue
 				}
+				if frame.msg_type == .Docker_Open ||
+				   frame.msg_type == .Docker_Data ||
+				   frame.msg_type == .Docker_EOF ||
+				   frame.msg_type == .Docker_Close {
+					if b.docker_handler.on_frame != nil {
+						b.docker_handler.on_frame(b.docker_handler.ctx, frame.msg_type, frame.session_id, frame.payload, exec_bridge_docker_send, b)
+					}
+					continue
+				}
 
 				slot_idx := exec_bridge_find_slot_by_session(rt, frame.session_id)
 				if slot_idx < 0 {
@@ -388,8 +474,35 @@ exec_bridge_proc :: proc(t: ^thread.Thread) {
 			}
 		}
 
-		// 3. Push queued host->guest bytes into UART2 RX FIFO once guest_ready is true.
+		// 2b. Drain any queued Docker API host->guest frames into rt.rx_buf.
 		rx_backpressure := false
+		if b.docker_handler.on_frame != nil {
+			sync.mutex_lock(&b.docker_rx_mu)
+			avail := len(b.docker_rx_buf) - b.docker_rx_off
+			if avail > 0 {
+				room := EXEC_RX_RING_CAP - rt.rx_count
+				take := min(avail, room)
+				if take > 0 {
+					_ = exec_ring_push_slice(rt.rx_buf[:], &rt.rx_head, &rt.rx_count, b.docker_rx_buf[b.docker_rx_off : b.docker_rx_off + take])
+					b.docker_rx_off += take
+				}
+				if b.docker_rx_off >= len(b.docker_rx_buf) {
+					clear(&b.docker_rx_buf)
+					b.docker_rx_off = 0
+				} else {
+					if b.docker_rx_off > 65536 {
+						rem := len(b.docker_rx_buf) - b.docker_rx_off
+						copy(b.docker_rx_buf[:rem], b.docker_rx_buf[b.docker_rx_off:])
+						resize(&b.docker_rx_buf, rem)
+						b.docker_rx_off = 0
+					}
+					rx_backpressure = true
+				}
+			}
+			sync.mutex_unlock(&b.docker_rx_mu)
+		}
+
+		// 3. Push queued host->guest bytes into UART2 RX FIFO once guest_ready is true.
 		if rt.rx_count > 0 {
 			if sync.atomic_load(b.guest_ready) {
 				total_pushed := 0
@@ -603,6 +716,7 @@ exec_bridge_start :: proc(
 	wake_requested: ^bool,
 	guest_ready: ^bool,
 	register_signal := true,
+	docker_handler: Docker_Sock_Handler = {},
 ) -> bool {
 	b^ = Exec_Bridge{
 		listen_fd      = -1,
@@ -612,75 +726,85 @@ exec_bridge_start :: proc(
 		vcpu           = vcpu,
 		wake_requested = wake_requested,
 		guest_ready    = guest_ready,
+		docker_handler = docker_handler,
 	}
-	if len(sock_path) == 0 {
+	has_exec_sock := len(sock_path) > 0
+	has_docker := docker_handler.on_frame != nil
+	if !has_exec_sock && !has_docker {
 		return false
 	}
 
-	addr: posix.sockaddr_un
-	if len(sock_path) >= len(addr.sun_path) {
-		return false
-	}
-
-	if slash := strings.last_index_byte(sock_path, '/'); slash > 0 {
-		if !ensure_dir_all(sock_path[:slash]) {
+	lfd := posix.FD(-1)
+	if has_exec_sock {
+		addr: posix.sockaddr_un
+		if len(sock_path) >= len(addr.sun_path) {
 			return false
 		}
-	}
-	_ = os.remove(sock_path)
 
-	lfd := posix.socket(.UNIX, .STREAM)
-	if lfd < 0 {
-		return false
-	}
-
-	addr.sun_family = .UNIX
-	when ODIN_OS == .Darwin || ODIN_OS == .FreeBSD || ODIN_OS == .NetBSD || ODIN_OS == .OpenBSD {
-		addr.sun_len = c.uchar(size_of(posix.sockaddr_un))
-	}
-	for i in 0 ..< len(sock_path) {
-		addr.sun_path[i] = c.char(sock_path[i])
-	}
-	addr.sun_path[len(sock_path)] = 0
-
-	if posix.bind(lfd, (^posix.sockaddr)(&addr), posix.socklen_t(size_of(addr))) != .OK {
-		posix.close(lfd)
-		return false
-	}
-	if posix.listen(lfd, 32) != .OK {
-		posix.close(lfd)
+		if slash := strings.last_index_byte(sock_path, '/'); slash > 0 {
+			if !ensure_dir_all(sock_path[:slash]) {
+				return false
+			}
+		}
 		_ = os.remove(sock_path)
-		return false
+
+		lfd = posix.socket(.UNIX, .STREAM)
+		if lfd < 0 {
+			return false
+		}
+
+		addr.sun_family = .UNIX
+		when ODIN_OS == .Darwin || ODIN_OS == .FreeBSD || ODIN_OS == .NetBSD || ODIN_OS == .OpenBSD {
+			addr.sun_len = c.uchar(size_of(posix.sockaddr_un))
+		}
+		for i in 0 ..< len(sock_path) {
+			addr.sun_path[i] = c.char(sock_path[i])
+		}
+		addr.sun_path[len(sock_path)] = 0
+
+		if posix.bind(lfd, (^posix.sockaddr)(&addr), posix.socklen_t(size_of(addr))) != .OK {
+			posix.close(lfd)
+			return false
+		}
+		if posix.listen(lfd, 32) != .OK {
+			posix.close(lfd)
+			_ = os.remove(sock_path)
+			return false
+		}
+		set_fd_nonblock(lfd)
 	}
-	set_fd_nonblock(lfd)
 
 	if posix.pipe(&b.wake_pipe) != .OK {
-		posix.close(lfd)
-		_ = os.remove(sock_path)
+		if lfd >= 0 {
+			posix.close(lfd)
+			_ = os.remove(sock_path)
+		}
 		return false
 	}
 	set_fd_nonblock(b.wake_pipe[0])
 	set_fd_nonblock(b.wake_pipe[1])
 
 	b.listen_fd = lfd
-	b.sock_path = strings.clone(sock_path)
+	b.sock_path = strings.clone(sock_path) if has_exec_sock else ""
 	b.tx_ring = make([]u8, EXEC_TX_RING_CAP)
 
-	if register_signal {
+	if register_signal && has_exec_sock {
 		register_exec_sock_signal_cleanup(b.sock_path)
 	}
 
 	b.th = thread.create(exec_bridge_proc)
 	if b.th == nil {
-		if register_signal {
+		if register_signal && has_exec_sock {
 			unregister_exec_sock_signal_cleanup()
 		}
 		delete(b.tx_ring)
 		delete(b.sock_path)
 		posix.close(b.wake_pipe[0])
 		posix.close(b.wake_pipe[1])
-		posix.close(b.listen_fd)
-		_ = os.remove(sock_path)
+		if b.listen_fd >= 0 {
+			posix.close(b.listen_fd)
+			_ = os.remove(sock_path)
+		}
 		b^ = Exec_Bridge{listen_fd = -1, wake_pipe = {-1, -1}}
 		return false
 	}
@@ -699,6 +823,9 @@ exec_bridge_stop :: proc(b: ^Exec_Bridge) {
 		w: u8 = 'S'
 		_ = posix.write(b.wake_pipe[1], &w, 1)
 	}
+	if b.docker_handler.on_close != nil {
+		b.docker_handler.on_close(b.docker_handler.ctx)
+	}
 	thread.join(b.th)
 	thread.destroy(b.th)
 	if b.listen_fd >= 0 {
@@ -714,6 +841,9 @@ exec_bridge_stop :: proc(b: ^Exec_Bridge) {
 		delete(b.sock_path)
 		b.sock_path = ""
 	}
+	delete(b.docker_rx_buf)
+	b.docker_rx_buf = nil
+	b.docker_rx_off = 0
 	delete(b.tx_ring)
 	b.tx_ring = nil
 	b.tx_head = 0

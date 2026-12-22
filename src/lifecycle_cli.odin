@@ -163,7 +163,14 @@ prepare_saved_mounts :: proc(
 	}
 	res := make([dynamic]vmm.Bind_Mount, 0, len(mounts), allocator)
 	for m in mounts {
-		if m.kind == .Volume {
+		if m.kind == .Docker_Sock || (m.kind == .Bind && is_docker_sock_host_path(m.host_path)) {
+			append(&res, vmm.Bind_Mount{
+				kind       = .Docker_Sock,
+				host_path  = strings.clone(m.host_path, allocator),
+				guest_path = strings.clone(m.guest_path, allocator),
+				read_only  = m.read_only,
+			})
+		} else if m.kind == .Volume {
 			host_mp := ""
 			if len(m.volume_name) > 0 {
 				mp, verr, vok := ensure_named_volume(volumes_dir, m.volume_name, allocator)

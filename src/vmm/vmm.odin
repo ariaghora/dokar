@@ -110,6 +110,7 @@ port_forward_bind_ip :: proc(pf: Port_Forward) -> [4]u8 {
 Mount_Kind :: enum {
 	Bind,
 	Volume,
+	Docker_Sock,
 }
 
 Bind_Mount :: struct {
@@ -176,6 +177,7 @@ Boot_Config :: struct {
 	disable_stdin:       bool,
 	serial_write_fn:     Serial_Write_Fn,
 	serial_write_data:   rawptr,
+	docker_sock_handler: Docker_Sock_Handler,
 
 	// Snapshot capture-on-ready configuration (used by `dokar snapshot create <image> <name>`).
 	snapshot_on_ready:   bool,
@@ -516,12 +518,20 @@ build_run_cfg_payload :: proc(
 	for env_kv in cfg.envs {
 		append_kv(&buf, "ENV=", env_kv)
 	}
-	for m, i in cfg.mounts {
-		if i >= MAX_BIND_MOUNTS {
+	fs_idx := 0
+	for m in cfg.mounts {
+		if m.kind == .Docker_Sock {
+			if len(m.guest_path) > 0 {
+				append_kv(&buf, "DOCKER_SOCK=", m.guest_path)
+			}
+			continue
+		}
+		if fs_idx >= MAX_BIND_MOUNTS {
 			break
 		}
 		tag_buf: [16]u8
-		tag := virtio_fs_tag(tag_buf[:], i)
+		tag := virtio_fs_tag(tag_buf[:], fs_idx)
+		fs_idx += 1
 		mode := "ro" if m.read_only else "rw"
 		append(&buf, ..transmute([]u8)string("MOUNT="))
 		append(&buf, ..transmute([]u8)tag)
@@ -941,7 +951,15 @@ boot :: proc(cfg: Boot_Config) -> (res: Boot_Result) {
 		res.err_msg = fmt.tprintf("requested %d vCPUs exceeds host Hypervisor.framework limit (%d)", vcpu_count, max_host_vcpus)
 		return
 	}
-	mount_count := len(cfg.mounts)
+	mount_count := 0
+	has_docker_sock_mount := false
+	for m in cfg.mounts {
+		if m.kind == .Docker_Sock {
+			has_docker_sock_mount = true
+		} else {
+			mount_count += 1
+		}
+	}
 	if mount_count > MAX_BIND_MOUNTS {
 		res.stop_reason = .Error
 		res.err_msg = fmt.tprintf("too many bind mounts (%d, maximum is %d)", mount_count, MAX_BIND_MOUNTS)
@@ -1168,8 +1186,13 @@ boot :: proc(cfg: Boot_Config) -> (res: Boot_Result) {
 	if mount_count > 0 {
 		raise_nofile_rlimit()
 	}
-	for i in 0 ..< mount_count {
-		m := cfg.mounts[i]
+	fs_slot := 0
+	for m in cfg.mounts {
+		if m.kind == .Docker_Sock {
+			continue
+		}
+		i := fs_slot
+		fs_slot += 1
 		fs_irq_ctxs[i] = UART_IRQ_Ctx{intid = spi_base + virtio_fs_spi_irq(i)}
 		tag_buf: [16]u8
 		tag := virtio_fs_tag(tag_buf[:], i)
@@ -1190,7 +1213,8 @@ boot :: proc(cfg: Boot_Config) -> (res: Boot_Result) {
 	}
 
 	has_exec := cfg.run_mode && len(cfg.exec_sock_path) > 0
-	has_uart2 := has_exec || (cfg.run_mode && (cfg.enable_uart2 || cfg.snapshot_on_ready))
+	has_docker_sock := cfg.run_mode && (has_docker_sock_mount || cfg.docker_sock_handler.on_frame != nil)
+	has_uart2 := has_exec || has_docker_sock || (cfg.run_mode && (cfg.enable_uart2 || cfg.snapshot_on_ready))
 	mmio_bus: device.MMIO_Bus
 	setup_mmio_bus(&mmio_bus, cfg.run_mode, has_blk, has_net, mount_count, has_uart2)
 
@@ -1416,8 +1440,8 @@ boot :: proc(cfg: Boot_Config) -> (res: Boot_Result) {
 	}
 	defer net_pump_stop(&net_pump)
 
-	if has_exec {
-		if exec_bridge_start(&exec_bridge, cfg.exec_sock_path, &uarts[2], &uart_mu, vcpu, &wake_requested, &guest_ready) {
+	if has_exec || has_docker_sock {
+		if exec_bridge_start(&exec_bridge, cfg.exec_sock_path, &uarts[2], &uart_mu, vcpu, &wake_requested, &guest_ready, true, cfg.docker_sock_handler) {
 			exec_bridge.on_snapshot_req = vmm_handle_snapshot_ipc
 			exec_bridge.snapshot_ctx = rt
 		}

@@ -670,7 +670,13 @@ marshal_container_record_json :: proc(rec: Container_Record, allocator := contex
 			strings.write_string(&sb, ", ")
 		}
 		strings.write_string(&sb, `{"type": `)
-		write_json_escaped_string(&sb, "volume" if m.kind == .Volume else "bind")
+		mtype_s := "bind"
+		if m.kind == .Volume {
+			mtype_s = "volume"
+		} else if m.kind == .Docker_Sock {
+			mtype_s = "docker_sock"
+		}
+		write_json_escaped_string(&sb, mtype_s)
 		if m.kind == .Volume && len(m.volume_name) > 0 {
 			strings.write_string(&sb, `, "name": `)
 			write_json_escaped_string(&sb, m.volume_name)
@@ -1170,7 +1176,12 @@ load_container_record :: proc(path: string, allocator := context.allocator) -> (
 					ro := json_obj_bool(mobj, "read_only")
 					is_file := json_obj_bool(mobj, "is_file")
 					is_anon := json_obj_bool(mobj, "is_anonymous")
-					kind := vmm.Mount_Kind.Volume if mtype == "volume" else vmm.Mount_Kind.Bind
+					kind := vmm.Mount_Kind.Bind
+					if mtype == "volume" {
+						kind = .Volume
+					} else if mtype == "docker_sock" || is_docker_sock_host_path(src) {
+						kind = .Docker_Sock
+					}
 					delete(mtype, allocator)
 					if len(src) > 0 && len(dst) > 0 {
 						append(&mlist, vmm.Bind_Mount{

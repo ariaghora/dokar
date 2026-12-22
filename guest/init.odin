@@ -722,6 +722,12 @@ run_container :: proc "contextless" () -> ! {
 		env_set_entry_cstr(&g_env, g_cfg.envs[i])
 	}
 
+	docker_sock_table_init(&g_docker_sock_table)
+	if g_cfg.docker_sock != nil && cstr_len(g_cfg.docker_sock) > 0 && exec_fd >= 0 {
+		// Bind & listen before spawning the container entrypoint so /var/run/docker.sock is immediately ready.
+		_ = docker_sock_setup(&g_docker_sock_table, g_cfg.docker_sock)
+	}
+
 	sig_pipe := [2]i32{-1, -1}
 	if sys_pipe(&sig_pipe, O_NONBLOCK) != 0 {
 		if app_fd >= 0 {
@@ -782,6 +788,7 @@ run_container :: proc "contextless" () -> ! {
 		if exec_fd >= 0 {
 			_ = sys_close(exec_fd)
 		}
+		docker_sock_close_all(&g_docker_sock_table)
 		if g_cfg.is_tty {
 			_ = sys_setsid()
 			if app_fd >= 0 {
@@ -862,16 +869,18 @@ run_container :: proc "contextless" () -> ! {
 
 		exec_table_maybe_finish(&g_exec_table, exec_fd)
 
-		pfds: [5 + EXEC_MAX_SESSIONS * 3]Pollfd
+		pfds: [6 + EXEC_MAX_SESSIONS * 3 + DOCKER_SOCK_MAX_CONNS]Pollfd
 		nfds := 0
 		sig_idx := -1
 		app_idx := -1
 		out_idx := -1
 		ctrl_idx := -1
 		exec_idx := -1
+		ds_listen_idx := -1
 		eout_idx: [EXEC_MAX_SESSIONS]int
 		eerr_idx: [EXEC_MAX_SESSIONS]int
 		ein_idx: [EXEC_MAX_SESSIONS]int
+		ds_conn_idx: [DOCKER_SOCK_MAX_CONNS]int
 
 		sig_idx = nfds
 		pfds[nfds] = Pollfd{fd = sig_pipe[0], events = POLLIN}
@@ -896,6 +905,31 @@ run_container :: proc "contextless" () -> ! {
 			exec_idx = nfds
 			pfds[nfds] = Pollfd{fd = exec_fd, events = POLLIN}
 			nfds += 1
+		}
+		if g_docker_sock_table.listen_fd >= 0 {
+			if docker_sock_find_free(&g_docker_sock_table) >= 0 {
+				ds_listen_idx = nfds
+				pfds[nfds] = Pollfd{fd = g_docker_sock_table.listen_fd, events = POLLIN}
+				nfds += 1
+			}
+		}
+		for i := 0; i < DOCKER_SOCK_MAX_CONNS; i += 1 {
+			ds_conn_idx[i] = -1
+			if !g_docker_sock_table.slots[i].active || g_docker_sock_table.slots[i].fd < 0 {
+				continue
+			}
+			evs: i16 = 0
+			if !g_docker_sock_table.slots[i].guest_eof {
+				evs |= POLLIN
+			}
+			if g_docker_sock_table.slots[i].out_len > 0 {
+				evs |= POLLOUT
+			}
+			if evs != 0 {
+				ds_conn_idx[i] = nfds
+				pfds[nfds] = Pollfd{fd = g_docker_sock_table.slots[i].fd, events = evs}
+				nfds += 1
+			}
 		}
 		for i := 0; i < EXEC_MAX_SESSIONS; i += 1 {
 			eout_idx[i] = -1
@@ -1053,6 +1087,45 @@ run_container :: proc "contextless" () -> ! {
 			}
 		}
 
+		if ds_listen_idx >= 0 && (pfds[ds_listen_idx].revents & POLLIN) != 0 {
+			docker_sock_accept(&g_docker_sock_table, exec_fd)
+		}
+		for i := 0; i < DOCKER_SOCK_MAX_CONNS; i += 1 {
+			pidx := ds_conn_idx[i]
+			if pidx < 0 || !g_docker_sock_table.slots[i].active || g_docker_sock_table.slots[i].fd < 0 {
+				continue
+			}
+			rev := pfds[pidx].revents
+			if (rev & POLLOUT) != 0 && g_docker_sock_table.slots[i].out_len > 0 {
+				docker_sock_flush_out(&g_docker_sock_table, i, exec_fd)
+				if !g_docker_sock_table.slots[i].active {
+					continue
+				}
+			}
+			if (rev & (POLLIN | POLLHUP | POLLERR)) != 0 && !g_docker_sock_table.slots[i].guest_eof && g_docker_sock_table.slots[i].fd >= 0 {
+				cid := g_docker_sock_table.slots[i].conn_id
+				for chunk := 0; chunk < 4; chunk += 1 {
+					n := sys_read(g_docker_sock_table.slots[i].fd, &io_buf[0], len(io_buf))
+					if n > 0 {
+						exec_send_frame(exec_fd, cid, EXEC_MSG_DOCKER_DATA, io_buf[:n])
+					} else if n == 0 {
+						g_docker_sock_table.slots[i].guest_eof = true
+						exec_send_frame(exec_fd, cid, EXEC_MSG_DOCKER_EOF, nil)
+						if (g_docker_sock_table.slots[i].host_eof || g_docker_sock_table.slots[i].host_close) && g_docker_sock_table.slots[i].out_len == 0 {
+							docker_sock_close_slot(&g_docker_sock_table, i)
+						}
+						break
+					} else if -n == EAGAIN || -n == EINTR {
+						break
+					} else {
+						docker_sock_close_slot(&g_docker_sock_table, i)
+						exec_send_frame(exec_fd, cid, EXEC_MSG_DOCKER_CLOSE, nil)
+						break
+					}
+				}
+			}
+		}
+
 		if exec_idx >= 0 && (pfds[exec_idx].revents & POLLIN) != 0 {
 			ebuf: [1024]u8
 			for {
@@ -1071,6 +1144,7 @@ run_container :: proc "contextless" () -> ! {
 	}
 
 	exec_table_kill_all(&g_exec_table)
+	docker_sock_close_all(&g_docker_sock_table)
 	if out_pipe[0] >= 0 {
 		for {
 			n := sys_read(out_pipe[0], &io_buf[0], len(io_buf))

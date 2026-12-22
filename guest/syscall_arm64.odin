@@ -7,10 +7,12 @@ SYS_dup3          :: uintptr(24)
 SYS_fcntl         :: uintptr(25)
 SYS_ioctl         :: uintptr(29)
 SYS_mkdirat       :: uintptr(34)
+SYS_unlinkat      :: uintptr(35)
 SYS_mount         :: uintptr(40)
 SYS_faccessat     :: uintptr(48)
 SYS_chdir         :: uintptr(49)
 SYS_chroot        :: uintptr(51)
+SYS_fchmodat      :: uintptr(53)
 SYS_openat        :: uintptr(56)
 SYS_close         :: uintptr(57)
 SYS_pipe2         :: uintptr(59)
@@ -34,8 +36,12 @@ SYS_setgroups     :: uintptr(159)
 SYS_uname         :: uintptr(160)
 SYS_sethostname   :: uintptr(161)
 SYS_socket        :: uintptr(198)
+SYS_bind          :: uintptr(200)
+SYS_listen        :: uintptr(201)
+SYS_shutdown      :: uintptr(210)
 SYS_clone         :: uintptr(220)
 SYS_execve        :: uintptr(221)
+SYS_accept4       :: uintptr(242)
 SYS_wait4         :: uintptr(260)
 SYS_finit_module  :: uintptr(273)
 
@@ -152,9 +158,15 @@ ECHONL :: u32(0x00000040)
 IEXTEN :: u32(0x00008000)
 
 // Networking socket & ioctl constants (Linux uapi).
+AF_UNIX        :: u16(1)
 AF_INET        :: u16(2)
+SOCK_STREAM    :: i32(1)
 SOCK_DGRAM     :: i32(2)
+SOCK_NONBLOCK  :: i32(0o0004000)
 SOCK_CLOEXEC   :: i32(0o2000000)
+SHUT_RD        :: i32(0)
+SHUT_WR        :: i32(1)
+SHUT_RDWR      :: i32(2)
 IFNAMSIZ       :: 16
 SIOCADDRT      :: uintptr(0x890B)
 SIOCGIFFLAGS   :: uintptr(0x8913)
@@ -271,6 +283,12 @@ Sockaddr_In :: struct {
 }
 #assert(size_of(Sockaddr_In) == 16)
 
+Sockaddr_Un :: struct {
+	sun_family: u16,
+	sun_path:   [108]u8,
+}
+#assert(size_of(Sockaddr_Un) == 110)
+
 Ifreq :: struct {
 	ifr_name: [IFNAMSIZ]u8,
 	using ifru: struct #raw_union {
@@ -332,6 +350,14 @@ sys_stat :: proc "contextless" (path: cstring, st: ^Stat) -> int {
 
 sys_mkdir :: proc "contextless" (path: cstring, mode: u32) -> int {
 	return int(intrinsics.syscall(SYS_mkdirat, AT_FDCWD, uintptr(rawptr(path)), uintptr(mode)))
+}
+
+sys_unlink :: proc "contextless" (path: cstring) -> int {
+	return int(intrinsics.syscall(SYS_unlinkat, AT_FDCWD, uintptr(rawptr(path)), 0))
+}
+
+sys_chmod :: proc "contextless" (path: cstring, mode: u32) -> int {
+	return int(intrinsics.syscall(SYS_fchmodat, AT_FDCWD, uintptr(rawptr(path)), uintptr(mode), 0))
 }
 
 sys_chdir :: proc "contextless" (path: cstring) -> int {
@@ -468,6 +494,22 @@ sys_pause :: proc "contextless" () {
 
 sys_socket :: proc "contextless" (domain: u16, sock_type: i32, protocol: i32) -> i32 {
 	return i32(intrinsics.syscall(SYS_socket, uintptr(domain), uintptr(sock_type), uintptr(protocol)))
+}
+
+sys_bind :: proc "contextless" (fd: i32, addr: rawptr, addrlen: u32) -> int {
+	return int(intrinsics.syscall(SYS_bind, uintptr(fd), uintptr(addr), uintptr(addrlen)))
+}
+
+sys_listen :: proc "contextless" (fd: i32, backlog: i32) -> int {
+	return int(intrinsics.syscall(SYS_listen, uintptr(fd), uintptr(backlog)))
+}
+
+sys_accept4 :: proc "contextless" (fd: i32, addr: rawptr, addrlen: ^u32, flags: i32) -> i32 {
+	return i32(intrinsics.syscall(SYS_accept4, uintptr(fd), uintptr(addr), uintptr(addrlen), uintptr(flags)))
+}
+
+sys_shutdown :: proc "contextless" (fd: i32, how: i32) -> int {
+	return int(intrinsics.syscall(SYS_shutdown, uintptr(fd), uintptr(how)))
 }
 
 sys_finit_module :: proc "contextless" (fd: i32, params: cstring, flags: i32) -> int {
