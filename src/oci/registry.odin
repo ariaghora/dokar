@@ -13,7 +13,9 @@ MEDIA_TYPE_OCI_MANIFEST         :: "application/vnd.oci.image.manifest.v1+json"
 MEDIA_TYPE_DOCKER_MANIFEST_V2   :: "application/vnd.docker.distribution.manifest.v2+json"
 MEDIA_TYPE_OCI_CONFIG           :: "application/vnd.oci.image.config.v1+json"
 MEDIA_TYPE_DOCKER_CONFIG        :: "application/vnd.docker.container.image.v1+json"
+MEDIA_TYPE_OCI_LAYER_TAR        :: "application/vnd.oci.image.layer.v1.tar"
 MEDIA_TYPE_OCI_LAYER_GZIP       :: "application/vnd.oci.image.layer.v1.tar+gzip"
+MEDIA_TYPE_OCI_LAYER_ZSTD       :: "application/vnd.oci.image.layer.v1.tar+zstd"
 
 ACCEPT_MANIFEST_HEADER :: MEDIA_TYPE_OCI_INDEX + ", " +
 	MEDIA_TYPE_DOCKER_MANIFEST_LIST + ", " +

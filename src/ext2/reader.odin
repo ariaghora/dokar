@@ -339,15 +339,25 @@ reader_read_extent_node :: proc(r: ^Ext2_Reader, node_bytes: []u8, out: []u8) ->
 		ei_leaf_lo, _ := endian.get_u32(node_bytes[off + 4 : off + 8], .Little)
 		ei_leaf_hi, _ := endian.get_u16(node_bytes[off + 8 : off + 10], .Little)
 		leaf_blk := (u64(ei_leaf_hi) << 32) | u64(ei_leaf_lo)
-		blk_copy := make([]u8, int(r.block_size), r.allocator)
-		if !reader_read_block_into(r, u32(leaf_blk), blk_copy) {
+		if !r.is_file_backed {
+			blk_slice, bok := reader_read_block_cached(r, u32(leaf_blk))
+			if !bok {
+				return false
+			}
+			if !reader_read_extent_node(r, blk_slice, out) {
+				return false
+			}
+		} else {
+			blk_copy := make([]u8, int(r.block_size), r.allocator)
+			if !reader_read_block_into(r, u32(leaf_blk), blk_copy) {
+				delete(blk_copy, r.allocator)
+				return false
+			}
+			ok := reader_read_extent_node(r, blk_copy, out)
 			delete(blk_copy, r.allocator)
-			return false
-		}
-		ok := reader_read_extent_node(r, blk_copy, out)
-		delete(blk_copy, r.allocator)
-		if !ok {
-			return false
+			if !ok {
+				return false
+			}
 		}
 	}
 	return true
@@ -370,10 +380,24 @@ reader_copy_indirect_block :: proc(
 		logical_blk^ += span
 		return true
 	}
-	blk_data := make([]u8, int(r.block_size), r.allocator)
-	defer delete(blk_data, r.allocator)
-	if !reader_read_block_into(r, ind_blk, blk_data) {
-		return false
+	blk_data: []u8
+	owned_blk := false
+	if !r.is_file_backed {
+		bok: bool
+		blk_data, bok = reader_read_block_cached(r, ind_blk)
+		if !bok {
+			return false
+		}
+	} else {
+		blk_data = make([]u8, int(r.block_size), r.allocator)
+		owned_blk = true
+		if !reader_read_block_into(r, ind_blk, blk_data) {
+			delete(blk_data, r.allocator)
+			return false
+		}
+	}
+	defer if owned_blk {
+		delete(blk_data, r.allocator)
 	}
 
 	for i in u64(0) ..< ptrs_per_blk {
@@ -808,6 +832,21 @@ read_ext2_subpath_to_vfs :: proc(path: string, subpath: string, allocator := con
 	if posix.fstat(fd, &st) != .OK || st.st_size < 2048 {
 		return {}, false
 	}
+
+	// Fast zero-syscall path: map the sparse ext2 file read-only via mmap(PROT_READ, MAP_PRIVATE).
+	// Untouched APFS sparse holes are never faulted (0 RAM, 0 I/O), and all block/inode reads
+	// avoid per-block pread syscall overhead. Falls back to sparse pread if mmap fails.
+	mapped_ptr := posix.mmap(nil, c.size_t(st.st_size), {.READ}, {.PRIVATE}, fd, 0)
+	if mapped_ptr != nil && mapped_ptr != posix.MAP_FAILED {
+		defer _ = posix.munmap(mapped_ptr, c.size_t(st.st_size))
+		mapped := ([^]u8)(mapped_ptr)[:int(st.st_size)]
+		reader, rok := reader_parse_superblock(mapped[1024:2048], u64(st.st_size), mapped, -1, false, allocator)
+		if !rok {
+			return {}, false
+		}
+		return reader_extract_subpath(&reader, subpath, allocator, skip_file_data)
+	}
+
 	sb: [1024]u8
 	if !pread_exact(fd, sb[:], 1024) {
 		return {}, false

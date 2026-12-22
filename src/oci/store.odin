@@ -905,6 +905,31 @@ store_blob_size :: proc(store: ^Store, digest: string) -> (size: i64, ok: bool) 
 	return sz, true
 }
 
+// Detects the OCI layer media type from the first 4 magic bytes of a stored blob
+// (gzip 1f 8b, zstd 28 b5 2f fd, or uncompressed OCI tar).
+@(private)
+store_blob_layer_media_type :: proc(store: ^Store, digest: string, allocator: mem.Allocator) -> string {
+	bpath, pok := store_blob_path(store, digest, allocator)
+	if !pok {
+		return MEDIA_TYPE_OCI_LAYER_GZIP
+	}
+	cpath := strings.clone_to_cstring(bpath, allocator)
+	fd := posix.open(cpath, {.CLOEXEC})
+	if fd < 0 {
+		return MEDIA_TYPE_OCI_LAYER_GZIP
+	}
+	defer posix.close(fd)
+	magic: [4]u8
+	n := posix.read(fd, &magic[0], 4)
+	if n >= 2 && magic[0] == 0x1F && magic[1] == 0x8B {
+		return MEDIA_TYPE_OCI_LAYER_GZIP
+	}
+	if n >= 4 && magic[0] == 0x28 && magic[1] == 0xB5 && magic[2] == 0x2F && magic[3] == 0xFD {
+		return MEDIA_TYPE_OCI_LAYER_ZSTD
+	}
+	return MEDIA_TYPE_OCI_LAYER_TAR
+}
+
 // Content-addressed atomic blob write into blobs/sha256/<hex>.
 // Deduplicates when an identical blob already exists on disk.
 store_put_blob :: proc(
@@ -1003,7 +1028,7 @@ store_commit_local_image :: proc(
 		}
 		eff_sz := layer_sizes[i] if layer_sizes[i] > 0 else sz
 		descs[i] = Descriptor{
-			media_type = MEDIA_TYPE_OCI_LAYER_GZIP,
+			media_type = store_blob_layer_media_type(store, d, a),
 			digest     = d,
 			size       = eff_sz,
 		}

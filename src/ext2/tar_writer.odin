@@ -473,6 +473,9 @@ OCI_Layer_Stream_Writer :: struct {
 	diff_sha:          SHA256_Stream,
 	blob_sha:          SHA256_Stream,
 	pgz:               Parallel_Gzip_Stream,
+	raw_tar:           bool,
+	raw_buf:           []u8,
+	raw_buf_len:       int,
 	fd:                posix.FD,
 	owns_fd:           bool,
 	compressed_size:   i64,
@@ -525,6 +528,30 @@ oci_layer_stream_tar_sink :: proc(user_data: rawptr, chunk: []u8) -> bool {
 	}
 	sha256_update(&sw.diff_sha, chunk)
 	sw.uncompressed_size += u64(len(chunk))
+	if sw.raw_tar {
+		if sw.raw_buf_len + len(chunk) <= len(sw.raw_buf) {
+			copy(sw.raw_buf[sw.raw_buf_len:], chunk)
+			sw.raw_buf_len += len(chunk)
+			return true
+		}
+		if sw.raw_buf_len > 0 {
+			if !write_all_fd(sw.fd, sw.raw_buf[:sw.raw_buf_len]) {
+				sw.io_failed = true
+				return false
+			}
+			sw.raw_buf_len = 0
+		}
+		if len(chunk) >= len(sw.raw_buf) {
+			if !write_all_fd(sw.fd, chunk) {
+				sw.io_failed = true
+				return false
+			}
+		} else {
+			copy(sw.raw_buf[:len(chunk)], chunk)
+			sw.raw_buf_len = len(chunk)
+		}
+		return true
+	}
 	if !pgz_stream_write(&sw.pgz, chunk) {
 		sw.io_failed = true
 		return false
@@ -537,8 +564,10 @@ oci_layer_stream_init_file :: proc(
 	out_path: string,
 	level: c.int = GZIP_DEFAULT_LEVEL,
 	allocator := context.allocator,
+	compress := true,
 ) -> bool {
 	sw^ = OCI_Layer_Stream_Writer{
+		raw_tar   = !compress,
 		fd        = -1,
 		allocator = allocator,
 	}
@@ -551,14 +580,25 @@ oci_layer_stream_init_file :: proc(
 	sw.fd = fd
 	sw.owns_fd = true
 	sha256_init(&sw.diff_sha)
-	sha256_init(&sw.blob_sha)
-	pgz_stream_init(&sw.pgz, oci_layer_stream_gz_sink, sw, level, PGZ_DEFAULT_WORKERS, allocator)
+	if compress {
+		sha256_init(&sw.blob_sha)
+		pgz_stream_init(&sw.pgz, oci_layer_stream_gz_sink, sw, level, PGZ_DEFAULT_WORKERS, allocator)
+	} else {
+		sw.raw_buf = make([]u8, 256 * 1024, allocator)
+	}
 	tar_writer_init_sink(&sw.tar, oci_layer_stream_tar_sink, sw, allocator)
 	return true
 }
 
 oci_layer_stream_destroy :: proc(sw: ^OCI_Layer_Stream_Writer) {
-	pgz_stream_destroy(&sw.pgz)
+	if sw.raw_tar {
+		if len(sw.raw_buf) > 0 {
+			delete(sw.raw_buf, sw.allocator)
+			sw.raw_buf = nil
+		}
+	} else {
+		pgz_stream_destroy(&sw.pgz)
+	}
 	if sw.owns_fd && sw.fd >= 0 {
 		posix.close(sw.fd)
 		sw.fd = -1
@@ -581,10 +621,20 @@ oci_layer_stream_finish :: proc(
 	if sw.io_failed || sw.tar.had_error {
 		return "", "", 0, false
 	}
-	if !pgz_stream_finish(&sw.pgz) || sw.io_failed {
-		return "", "", 0, false
+	if sw.raw_tar {
+		if sw.raw_buf_len > 0 {
+			if !write_all_fd(sw.fd, sw.raw_buf[:sw.raw_buf_len]) {
+				sw.io_failed = true
+				return "", "", 0, false
+			}
+			sw.raw_buf_len = 0
+		}
+	} else {
+		if !pgz_stream_finish(&sw.pgz) || sw.io_failed {
+			return "", "", 0, false
+		}
+		pgz_stream_destroy(&sw.pgz)
 	}
-	pgz_stream_destroy(&sw.pgz)
 	if sw.owns_fd && sw.fd >= 0 {
 		posix.close(sw.fd)
 		sw.fd = -1
@@ -592,6 +642,9 @@ oci_layer_stream_finish :: proc(
 	}
 	sw.finished = true
 	diff_id = sha256_final_digest(&sw.diff_sha, allocator)
+	if sw.raw_tar {
+		return diff_id, strings.clone(diff_id, allocator), i64(sw.uncompressed_size), true
+	}
 	blob_digest = sha256_final_digest(&sw.blob_sha, allocator)
 	return diff_id, blob_digest, sw.compressed_size, true
 }
@@ -605,9 +658,10 @@ stream_vfs_diff_to_oci_file :: proc(
 	out_path: string,
 	opts := Diff_Options{},
 	allocator := context.allocator,
+	compress := true,
 ) -> (diff_id: string, blob_digest: string, blob_size: i64, stats: Diff_Stats, has_changes: bool, ok: bool) {
 	sw: OCI_Layer_Stream_Writer
-	if !oci_layer_stream_init_file(&sw, out_path, GZIP_DEFAULT_LEVEL, allocator) {
+	if !oci_layer_stream_init_file(&sw, out_path, GZIP_DEFAULT_LEVEL, allocator, compress) {
 		return "", "", 0, stats, false, false
 	}
 	defer oci_layer_stream_destroy(&sw)
@@ -802,6 +856,7 @@ stream_overlay_upper_to_oci_file :: proc(
 	out_path: string,
 	opts := Diff_Options{},
 	allocator := context.allocator,
+	compress := true,
 ) -> (diff_id: string, blob_digest: string, blob_size: i64, stats: Diff_Stats, has_changes: bool, ok: bool) {
 	prune_overlay_upper_dir(base, i64(base.root_id), upper, upper.root_id, "", opts, allocator)
 	if len(upper.nodes[upper.root_id].children) == 0 {
@@ -809,7 +864,7 @@ stream_overlay_upper_to_oci_file :: proc(
 	}
 
 	sw: OCI_Layer_Stream_Writer
-	if !oci_layer_stream_init_file(&sw, out_path, GZIP_DEFAULT_LEVEL, allocator) {
+	if !oci_layer_stream_init_file(&sw, out_path, GZIP_DEFAULT_LEVEL, allocator, compress) {
 		return "", "", 0, stats, false, false
 	}
 	defer oci_layer_stream_destroy(&sw)
@@ -1043,6 +1098,7 @@ stream_overlay_upper_detached_to_oci_file :: proc(
 	out_path: string,
 	opts := Diff_Options{},
 	allocator := context.allocator,
+	compress := true,
 ) -> (diff_id: string, blob_digest: string, blob_size: i64, stats: Diff_Stats, has_changes: bool, ok: bool) {
 	prune_overlay_upper_dir_detached(hint, upper, upper.root_id, "", opts, allocator)
 	if len(upper.nodes[upper.root_id].children) == 0 {
@@ -1050,7 +1106,7 @@ stream_overlay_upper_detached_to_oci_file :: proc(
 	}
 
 	sw: OCI_Layer_Stream_Writer
-	if !oci_layer_stream_init_file(&sw, out_path, GZIP_DEFAULT_LEVEL, allocator) {
+	if !oci_layer_stream_init_file(&sw, out_path, GZIP_DEFAULT_LEVEL, allocator, compress) {
 		return "", "", 0, stats, false, false
 	}
 	defer oci_layer_stream_destroy(&sw)
@@ -1280,6 +1336,7 @@ stream_vfs_changed_paths_to_oci_file :: proc(
 	changed: ^map[string]bool,
 	out_path: string,
 	allocator := context.allocator,
+	compress := true,
 ) -> (diff_id: string, blob_digest: string, blob_size: i64, has_changes: bool, ok: bool) {
 	if changed == nil || len(changed) == 0 {
 		return "", "", 0, false, true
@@ -1295,7 +1352,7 @@ stream_vfs_changed_paths_to_oci_file :: proc(
 	slice.sort_by(paths, path_less_tree_order)
 
 	sw: OCI_Layer_Stream_Writer
-	if !oci_layer_stream_init_file(&sw, out_path, GZIP_DEFAULT_LEVEL, allocator) {
+	if !oci_layer_stream_init_file(&sw, out_path, GZIP_DEFAULT_LEVEL, allocator, compress) {
 		return "", "", 0, false, false
 	}
 	defer oci_layer_stream_destroy(&sw)
