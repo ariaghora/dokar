@@ -42,7 +42,7 @@ tar_writer_destroy :: proc(w: ^Tar_Writer) {
 	w^ = {}
 }
 
-@(private = "file")
+@(private)
 tar_writer_emit :: proc(w: ^Tar_Writer, data: []u8) {
 	if len(data) == 0 || w.had_error {
 		return
@@ -72,7 +72,7 @@ write_octal_field :: proc(dst: []u8, val: u64) {
 	dst[n - 1] = 0
 }
 
-@(private = "file")
+@(private)
 append_pax_record :: proc(pax_buf: ^[dynamic]u8, key, val: string) {
 	body_len := 1 + len(key) + 1 + len(val) + 1
 	total_len := body_len + 1
@@ -92,7 +92,7 @@ append_pax_record :: proc(pax_buf: ^[dynamic]u8, key, val: string) {
 	}
 }
 
-@(private = "file")
+@(private)
 write_raw_header :: proc(
 	w: ^Tar_Writer,
 	name: string,
@@ -271,7 +271,7 @@ Diff_Stats :: struct {
 @(private = "file")
 DEFAULT_GUEST_RESOLV_CONF :: "nameserver 10.0.2.3\n"
 
-@(private = "file")
+@(private)
 sorted_children_copy :: proc(children: []VChild, allocator: mem.Allocator) -> []VChild {
 	if len(children) == 0 {
 		return nil

@@ -313,6 +313,36 @@ exec_bridge_flush_slot_out :: proc(rt: ^Exec_Bridge_Runtime, idx: int) -> bool {
 	return true
 }
 
+// Waits briefly for a temporarily full client socket to become writable so bursty
+// multi-MB binary streams (e.g. `dokar cp`) apply clean backpressure instead of aborting.
+@(private)
+exec_bridge_flush_slot_out_wait :: proc(rt: ^Exec_Bridge_Runtime, idx: int, needed: int, max_wait_ms := 500) -> bool {
+	if !exec_bridge_flush_slot_out(rt, idx) {
+		return false
+	}
+	if EXEC_SLOT_OUT_CAP - rt.slots[idx].out_count >= needed {
+		return true
+	}
+	start := time.tick_now()
+	for rt.slots[idx].state == .Active && rt.slots[idx].fd >= 0 {
+		elapsed_ms := time.duration_nanoseconds(time.tick_since(start)) / 1_000_000
+		if elapsed_ms >= i64(max_wait_ms) {
+			return false
+		}
+		pfd := posix.pollfd{fd = rt.slots[idx].fd, events = {.OUT}}
+		pr := posix.poll(&pfd, 1, 20)
+		if pr > 0 {
+			if !exec_bridge_flush_slot_out(rt, idx) {
+				return false
+			}
+			if EXEC_SLOT_OUT_CAP - rt.slots[idx].out_count >= needed {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 @(private)
 exec_bridge_fail_guest_protocol_mismatch :: proc(rt: ^Exec_Bridge_Runtime) {
 	err_msg := "guest exec protocol mismatch (container may be running a stale initramfs.cpio; rebuild/reinstall or restart container)"
@@ -442,8 +472,9 @@ exec_bridge_proc :: proc(t: ^thread.Thread) {
 					frame.flags,
 				)
 				if !pushed {
-					// Try draining socket immediately before declaring client wedged.
-					if exec_bridge_flush_slot_out(rt, slot_idx) {
+					// Apply brief write backpressure before declaring client wedged.
+					needed := EXEC_HEADER_SIZE + len(frame.payload)
+					if exec_bridge_flush_slot_out_wait(rt, slot_idx, needed) {
 						pushed = exec_ring_push_frame(
 							rt.slot_out_buf[slot_idx][:],
 							&rt.slots[slot_idx].out_head,
