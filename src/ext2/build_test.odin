@@ -635,3 +635,82 @@ test_parallel_gzip_layer_stream_meta_only_reader_and_delta_ext2_perms :: proc(t:
 	vfs_hydrate_overlay_upper(&base, &full_vfs, 7)
 	testing.expect(t, base.nodes[b_big_id].deferred_tag == 0 && bytes_equal_simd(base.nodes[b_big_id].data, big_payload), "hydrated bytes match exact payload")
 }
+
+@(test)
+test_ext2_mmap_targeted_hydration_and_selective_prefix_extract :: proc(t: ^testing.T) {
+	// 1. Build a sparse ext2 image with inline metadata files (/etc/passwd, /etc/group, /etc/resolv.conf)
+	//    plus regular binary payloads (/bin/tool_a, /bin/tool_b, /usr/share/huge.bin).
+	src: VFS_Tree
+	vfs_init(&src, context.allocator)
+	defer vfs_destroy(&src)
+	vfs_set_file(&src, []string{"etc", "passwd"}, transmute([]u8)string("root:x:0:0:root:/root:/bin/sh\napp:x:1000:1000::/home/app:/bin/sh\n"), 0o644, 0, 0, 100)
+	vfs_set_file(&src, []string{"etc", "group"}, transmute([]u8)string("root:x:0:\napp:x:1000:\n"), 0o644, 0, 0, 100)
+	vfs_set_file(&src, []string{"etc", "resolv.conf"}, transmute([]u8)string("nameserver 10.0.2.3\n"), 0o644, 0, 0, 100)
+	vfs_set_file(&src, []string{"bin", "tool_a"}, transmute([]u8)string("TOOL_A_PAYLOAD_12345"), 0o755, 0, 0, 101)
+	vfs_set_file(&src, []string{"bin", "tool_b"}, transmute([]u8)string("TOOL_B_PAYLOAD_67890"), 0o755, 0, 0, 102)
+	vfs_set_file(&src, []string{"usr", "share", "huge.bin"}, transmute([]u8)string("HUGE_SHARED_DATA_XYZ"), 0o644, 0, 0, 103)
+	vfs_set_symlink(&src, []string{"uv_link"}, "bin/tool_a", 0, 0, 104)
+
+	img_path := fmt.aprintf("/tmp/dokar-meta-hydrate-%d.img", posix.getpid())
+	defer {
+		_ = os.remove(img_path)
+		delete(img_path)
+	}
+	_, bok := vfs_build_ext2_to_file(&src, img_path, OCI_Build_Options{min_size_mib = 4})
+	testing.expect(t, bok, "vfs_build_ext2_to_file")
+
+	// Metadata-only mmap load with deferred_tag = 3 keeps /etc/passwd, /etc/group, /etc/resolv.conf inline
+	// and records ext2_ino + deferred_tag + deferred_size for other regular files.
+	meta, mok := read_ext2_subpath_to_vfs(img_path, "", context.allocator, true, 3)
+	testing.expect(t, mok, "read_ext2_subpath_to_vfs metadata-only with deferred_tag=3")
+	defer vfs_destroy(&meta)
+
+	pw_id, pw_ok := vfs_lookup_parts(&meta, []string{"etc", "passwd"})
+	testing.expect(t, pw_ok && meta.nodes[pw_id].deferred_tag == 0 && strings.contains(string(meta.nodes[pw_id].data), "app:x:1000"), "/etc/passwd stays inline")
+	gr_id, gr_ok := vfs_lookup_parts(&meta, []string{"etc", "group"})
+	testing.expect(t, gr_ok && meta.nodes[gr_id].deferred_tag == 0 && strings.contains(string(meta.nodes[gr_id].data), "app:x:1000"), "/etc/group stays inline")
+	rc_id, rc_ok := vfs_lookup_parts(&meta, []string{"etc", "resolv.conf"})
+	testing.expect(t, rc_ok && meta.nodes[rc_id].deferred_tag == 0 && len(meta.nodes[rc_id].data) > 0, "/etc/resolv.conf stays inline")
+
+	ta_id, ta_ok := vfs_lookup_parts(&meta, []string{"bin", "tool_a"})
+	tb_id, tb_ok := vfs_lookup_parts(&meta, []string{"bin", "tool_b"})
+	hg_id, hg_ok := vfs_lookup_parts(&meta, []string{"usr", "share", "huge.bin"})
+	testing.expect(t, ta_ok && meta.nodes[ta_id].deferred_tag == 3 && len(meta.nodes[ta_id].data) == 0 && meta.nodes[ta_id].ext2_ino != 0, "tool_a deferred")
+	testing.expect(t, tb_ok && meta.nodes[tb_id].deferred_tag == 3 && len(meta.nodes[tb_id].data) == 0, "tool_b deferred")
+	testing.expect(t, hg_ok && meta.nodes[hg_id].deferred_tag == 3 && meta.nodes[hg_id].deferred_size == u64(len("HUGE_SHARED_DATA_XYZ")), "huge.bin deferred_size")
+
+	// Targeted hydration loads ONLY tool_a; tool_b and huge.bin stay deferred.
+	testing.expect(t, vfs_hydrate_nodes_from_ext2(&meta, img_path, 3, []u32{ta_id}), "targeted hydrate tool_a")
+	testing.expect(t, meta.nodes[ta_id].deferred_tag == 0 && string(meta.nodes[ta_id].data) == "TOOL_A_PAYLOAD_12345", "tool_a hydrated")
+	testing.expect(t, meta.nodes[tb_id].deferred_tag == 3 && len(meta.nodes[tb_id].data) == 0, "tool_b still deferred")
+	testing.expect(t, meta.nodes[hg_id].deferred_tag == 3 && len(meta.nodes[hg_id].data) == 0, "huge.bin still deferred")
+
+	// Full hydration (node_ids = nil) loads all remaining tag-3 files.
+	testing.expect(t, vfs_hydrate_nodes_from_ext2(&meta, img_path, 3, nil), "full hydrate tag 3")
+	testing.expect(t, meta.nodes[tb_id].deferred_tag == 0 && string(meta.nodes[tb_id].data) == "TOOL_B_PAYLOAD_67890", "tool_b hydrated")
+	testing.expect(t, meta.nodes[hg_id].deferred_tag == 0 && string(meta.nodes[hg_id].data) == "HUGE_SHARED_DATA_XYZ", "huge.bin hydrated")
+
+	// 2. Selective prefix extraction on OCI tar layers keeps matched prefix payloads and
+	//    marks skipped files with VFS_DEFERRED_SKIPPED while preserving symlinks.
+	empty: VFS_Tree
+	vfs_init(&empty, context.allocator)
+	defer vfs_destroy(&empty)
+	tar_bytes, _, dok := diff_vfs_to_tar(&empty, &src)
+	testing.expect(t, dok && len(tar_bytes) > 0, "diff_vfs_to_tar")
+	defer delete(tar_bytes)
+
+	sel: VFS_Tree
+	vfs_init(&sel, context.allocator)
+	defer vfs_destroy(&sel)
+	_, sok := vfs_apply_layer_sources(&sel, []Layer_Source{tar_bytes}, context.allocator, []string{"bin"})
+	testing.expect(t, sok, "selective prefix vfs_apply_layer_sources")
+
+	sta_id, sta_ok := vfs_lookup_parts(&sel, []string{"bin", "tool_a"})
+	testing.expect(t, sta_ok && sel.nodes[sta_id].deferred_tag == 0 && string(sel.nodes[sta_id].data) == "TOOL_A_PAYLOAD_12345", "matched prefix bin/tool_a extracted")
+	shg_id, shg_ok := vfs_lookup_parts(&sel, []string{"usr", "share", "huge.bin"})
+	testing.expect(t, shg_ok && sel.nodes[shg_id].deferred_tag == VFS_DEFERRED_SKIPPED && len(sel.nodes[shg_id].data) == 0, "unmatched file marked VFS_DEFERRED_SKIPPED")
+	slk_id, slk_ok := vfs_lookup_parts(&sel, []string{"uv_link"}, false)
+	testing.expect(t, slk_ok && sel.nodes[slk_id].kind == .Symlink && sel.nodes[slk_id].target == "bin/tool_a", "symlink preserved under prefix filter")
+	slk_res, slk_res_ok := vfs_lookup_parts(&sel, []string{"uv_link"}, true)
+	testing.expect(t, slk_res_ok && sel.nodes[slk_res].deferred_tag == 0 && string(sel.nodes[slk_res].data) == "TOOL_A_PAYLOAD_12345", "symlink resolves to extracted file")
+}
