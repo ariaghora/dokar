@@ -1210,6 +1210,7 @@ apply_overlay_upper_dir_in_place :: proc(
 					mtime         = unode.mtime,
 					ref_count     = 1,
 					data          = dcopy,
+					ext2_ino      = unode.ext2_ino if node_dtag > 0 else 0,
 					deferred_tag  = node_dtag,
 					deferred_size = node_dsize,
 				})
