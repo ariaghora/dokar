@@ -502,9 +502,15 @@ parse_ps_args :: proc(args: []string, allocator := context.allocator) -> (opts: 
 						opts.err_msg = "invalid exited filter (expected integer exit code)"
 						return opts, false
 					}
+				case "health":
+					if kv.val != "starting" && kv.val != "healthy" && kv.val != "unhealthy" && kv.val != "none" {
+						destroy_ps_cli_options(&opts)
+						opts.err_msg = "invalid health filter (expected starting, healthy, unhealthy, or none)"
+						return opts, false
+					}
 				case:
 					destroy_ps_cli_options(&opts)
-					opts.err_msg = "unsupported ps filter key (supported: id, name, status, ancestor, exited, volume, network, label)"
+					opts.err_msg = "unsupported ps filter key (supported: id, name, status, ancestor, exited, volume, network, label, health)"
 					return opts, false
 				}
 				append(&opts.filters, kv)
@@ -878,6 +884,11 @@ container_matches_filter_kv :: proc(rec: Container_Record, kv: Filter_KV, alloca
 			}
 		}
 		return false
+	case "health":
+		if kv.val == "none" {
+			return len(rec.health.status) == 0
+		}
+		return rec.health.status == kv.val
 	}
 	return false
 }
@@ -886,7 +897,7 @@ container_matches_filters :: proc(rec: Container_Record, filters: []Filter_KV, a
 	if len(filters) == 0 {
 		return true
 	}
-	keys := [7]string{"id", "name", "status", "ancestor", "exited", "volume", "network"}
+	keys := [8]string{"id", "name", "status", "ancestor", "exited", "volume", "network", "health"}
 	for k in keys {
 		present := false
 		matched := false
@@ -955,6 +966,23 @@ ps_table_headers :: proc(alloc: mem.Allocator) -> map[string]string {
 }
 
 @(private)
+format_running_status_with_health :: proc(
+	span: string,
+	health_status: string,
+	allocator := context.allocator,
+) -> string {
+	switch health_status {
+	case "starting":
+		return fmt.aprintf("Up %s (health: starting)", span, allocator = allocator)
+	case "healthy":
+		return fmt.aprintf("Up %s (healthy)", span, allocator = allocator)
+	case "unhealthy":
+		return fmt.aprintf("Up %s (unhealthy)", span, allocator = allocator)
+	}
+	return fmt.aprintf("Up %s", span, allocator = allocator)
+}
+
+@(private)
 build_ps_row_json :: proc(
 	r: Container_Record,
 	no_trunc: bool,
@@ -978,7 +1006,7 @@ build_ps_row_json :: proc(
 		status_s = "Created"
 		ports_s = ""
 	} else {
-		status_s = fmt.aprintf("Up %s", span, allocator = alloc)
+		status_s = format_running_status_with_health(span, r.health.status, alloc)
 		ports_s = strings.join(r.ports, ", ", alloc) if len(r.ports) > 0 else ""
 	}
 
@@ -1121,7 +1149,7 @@ format_ps_output_checked :: proc(
 			status = strings.clone("Created", allocator)
 			ports_s = strings.clone("", allocator)
 		} else {
-			status = fmt.aprintf("Up %s", span, allocator = allocator)
+			status = format_running_status_with_health(span, r.health.status, allocator)
 			ports_s = strings.join(r.ports, ", ", allocator) if len(r.ports) > 0 else strings.clone("", allocator)
 		}
 		delete(span, allocator)
@@ -1447,6 +1475,30 @@ append_container_inspect_json :: proc(sb: ^strings.Builder, rec: Container_Recor
 	fmt.sbprintf(sb, "      \"ExitCode\": %d,\n", rec.exit_code)
 	strings.write_string(sb, `      "FinishedAt": `)
 	write_json_escaped_string(sb, finished_iso)
+	if len(rec.health.status) > 0 {
+		strings.write_string(sb, ",\n      \"Health\": {\n        \"Status\": ")
+		write_json_escaped_string(sb, rec.health.status)
+		fmt.sbprintf(sb, ",\n        \"FailingStreak\": %d,\n        \"Log\": [", rec.health.failing_streak)
+		if len(rec.health.log) > 0 {
+			strings.write_byte(sb, '\n')
+			for entry, li in rec.health.log {
+				if li > 0 {
+					strings.write_string(sb, ",\n")
+				}
+				strings.write_string(sb, "          {\n            \"Start\": ")
+				write_json_escaped_string(sb, entry.start)
+				strings.write_string(sb, ",\n            \"End\": ")
+				write_json_escaped_string(sb, entry.end)
+				fmt.sbprintf(sb, ",\n            \"ExitCode\": %d,\n            \"Output\": ", entry.exit_code)
+				write_json_escaped_string(sb, entry.output)
+				strings.write_string(sb, "\n          }")
+			}
+			strings.write_string(sb, "\n        ]\n")
+		} else {
+			strings.write_string(sb, "]\n")
+		}
+		strings.write_string(sb, "      }")
+	}
 	strings.write_string(sb, "\n")
 	strings.write_string(sb, "    },\n")
 	strings.write_string(sb, `    "Image": `)
@@ -1465,7 +1517,7 @@ append_container_inspect_json :: proc(sb: ^strings.Builder, rec: Container_Recor
 	strings.write_string(sb, ",\n      \"Image\": ")
 	write_json_escaped_string(sb, rec.image)
 	if len(rec.labels) == 0 {
-		strings.write_string(sb, ",\n      \"Labels\": {}\n    },\n")
+		strings.write_string(sb, ",\n      \"Labels\": {}")
 	} else {
 		strings.write_string(sb, ",\n      \"Labels\": {\n")
 		for l, li in rec.labels {
@@ -1477,8 +1529,36 @@ append_container_inspect_json :: proc(sb: ^strings.Builder, rec: Container_Recor
 			strings.write_string(sb, ": ")
 			write_json_escaped_string(sb, l.value)
 		}
-		strings.write_string(sb, "\n      }\n    },\n")
+		strings.write_string(sb, "\n      }")
 	}
+	if healthcheck_has_config(rec.healthcheck) {
+		strings.write_string(sb, ",\n      \"Healthcheck\": {\n        \"Test\": ")
+		if len(rec.healthcheck.test) > 0 {
+			write_json_string_array(sb, rec.healthcheck.test)
+		} else if rec.healthcheck.disabled {
+			none_arr := [1]string{"NONE"}
+			write_json_string_array(sb, none_arr[:])
+		} else {
+			write_json_string_array(sb, nil)
+		}
+		if rec.healthcheck.interval_ns > 0 {
+			fmt.sbprintf(sb, ",\n        \"Interval\": %d", rec.healthcheck.interval_ns)
+		}
+		if rec.healthcheck.timeout_ns > 0 {
+			fmt.sbprintf(sb, ",\n        \"Timeout\": %d", rec.healthcheck.timeout_ns)
+		}
+		if rec.healthcheck.start_period_ns > 0 {
+			fmt.sbprintf(sb, ",\n        \"StartPeriod\": %d", rec.healthcheck.start_period_ns)
+		}
+		if rec.healthcheck.start_interval_ns > 0 {
+			fmt.sbprintf(sb, ",\n        \"StartInterval\": %d", rec.healthcheck.start_interval_ns)
+		}
+		if rec.healthcheck.retries > 0 {
+			fmt.sbprintf(sb, ",\n        \"Retries\": %d", rec.healthcheck.retries)
+		}
+		strings.write_string(sb, "\n      }")
+	}
+	strings.write_string(sb, "\n    },\n")
 	strings.write_string(sb, "    \"HostConfig\": {\n")
 	fmt.sbprintf(sb, "      \"Memory\": %d,\n", rec.mem_mib * 1024 * 1024)
 	fmt.sbprintf(sb, "      \"NanoCpus\": %d,\n", u64(eff_vcpus) * 1_000_000_000)
