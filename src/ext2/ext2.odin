@@ -33,7 +33,10 @@ FT_SYMLINK :: u8(7)
 
 DIRECT_BLOCKS    :: u32(12)
 PTRS_PER_BLOCK   :: u32(BLOCK_SIZE / 4) // 1024 u32 block pointers per 4 KiB block
-FAST_SYMLINK_MAX :: 60
+// Linux ext4_iget() requires fast symlinks (i_blocks == 0) to leave room for a trailing NUL
+// byte inside i_block[60] (i_size < sizeof(i_data) = 60), rejecting exact 60-byte fast symlinks
+// with -EFSCORRUPTED (EUCLEAN / "Structure needs cleaning").
+FAST_SYMLINK_MAX :: 59
 
 Dir_Child :: struct {
 	name:      string,

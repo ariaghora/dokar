@@ -93,11 +93,17 @@ test_ext2_superblock_bitmaps_symlinks_hardlinks_and_double_indirect :: proc(t: ^
 	testing.expect(t, builder_init(&b, 12), "builder_init 12 MiB")
 	defer builder_destroy(&b)
 
-	// 1. Small file, fast symlink (<=60B), slow symlink (>60B), and hardlink.
+	// 1. Small file, fast symlink (<=59B), exact 60B symlink (must be slow for Linux ext4), slow symlink (>60B), and hardlink.
 	_, ok1 := add_file(&b, "/etc/hello.txt", transmute([]u8)string("dokar-ext2-ok\n"), 0o644)
 	testing.expect(t, ok1, "add small file")
 	_, ok2 := add_symlink(&b, "/bin/sh", "/bin/busybox")
 	testing.expect(t, ok2, "add fast symlink")
+	exact59_target := "/usr/share/postgresql/16/man/man7/ALTER_OPERATOR_FAMIL.7.gz"
+	_, ok2_59 := add_symlink(&b, "/etc/alternatives/exact59.7.gz", exact59_target)
+	testing.expect(t, ok2_59 && len(exact59_target) == 59, "add 59-byte fast symlink")
+	exact60_target := "/usr/share/postgresql/16/man/man7/ALTER_OPERATOR_FAMILY.7.gz"
+	_, ok2_60 := add_symlink(&b, "/etc/alternatives/ALTER_OPERATOR_FAMILY.7.gz", exact60_target)
+	testing.expect(t, ok2_60 && len(exact60_target) == 60, "add 60-byte slow symlink")
 	long_target := "/usr/local/share/very/long/symlink/target/path/exceeding/sixty/bytes/file.so"
 	_, ok3 := add_symlink(&b, "/lib/long.so", long_target)
 	testing.expect(t, ok3, "add slow symlink")
@@ -158,6 +164,23 @@ test_ext2_superblock_bitmaps_symlinks_hardlinks_and_double_indirect :: proc(t: ^
 	sh_raw := read_inode_raw(img, sh_ino)
 	testing.expect_value(t, read_u32le(sh_raw, 28), u32(0)) // fast symlink uses 0 blocks
 	testing.expect_value(t, string(sh_raw[40 : 40 + len("/bin/busybox")]), "/bin/busybox")
+
+	// Verify 59-byte symlink stays fast (i_blocks == 0) while exact 60-byte symlink uses a data block
+	// (i_blocks > 0) so Linux ext4 does not reject it with EUCLEAN ("Structure needs cleaning").
+	alt_ino, _, ok_alt := lookup_dir_child(img, etc_ino, "alternatives")
+	testing.expect(t, ok_alt, "find /etc/alternatives")
+	s59_ino, s59_ft, ok_s59 := lookup_dir_child(img, alt_ino, "exact59.7.gz")
+	testing.expect(t, ok_s59 && s59_ft == FT_SYMLINK, "find 59-byte symlink")
+	testing.expect_value(t, read_u32le(read_inode_raw(img, s59_ino), 28), u32(0))
+	s59_read := read_symlink_via_inode(img, s59_ino)
+	defer delete(s59_read)
+	testing.expect_value(t, s59_read, exact59_target)
+	s60_ino, s60_ft, ok_s60 := lookup_dir_child(img, alt_ino, "ALTER_OPERATOR_FAMILY.7.gz")
+	testing.expect(t, ok_s60 && s60_ft == FT_SYMLINK, "find 60-byte symlink")
+	testing.expect(t, read_u32le(read_inode_raw(img, s60_ino), 28) > 0, "60-byte symlink must use data block (not fast symlink)")
+	s60_read := read_symlink_via_inode(img, s60_ino)
+	defer delete(s60_read)
+	testing.expect_value(t, s60_read, exact60_target)
 
 	// Verify slow symlink (>60 bytes) stored in data block.
 	lib_ino, _, ok_lib := lookup_dir_child(img, EXT2_ROOT_INO, "lib")

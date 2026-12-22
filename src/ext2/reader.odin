@@ -369,7 +369,7 @@ reader_walk_dir :: proc(
 
 		case S_IFLNK:
 			target_str: string
-			if child_raw.size <= FAST_SYMLINK_MAX && child_raw.blocks == 0 {
+			if child_raw.size <= len(child_raw.block_raw) && child_raw.blocks == 0 {
 				target_str = strings.clone(string(child_raw.block_raw[:int(child_raw.size)]), tree.allocator)
 			} else {
 				ldata, lok := reader_read_inode_data(r, &child_raw, tree.allocator)
