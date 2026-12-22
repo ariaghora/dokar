@@ -601,3 +601,44 @@ func TestNeedsDokarHomeEnv(t *testing.T) {
 		t.Fatalf("explicit DOKAR_HOME must continue to be forwarded")
 	}
 }
+
+func TestClientRemoveImageWithForce(t *testing.T) {
+	dir := t.TempDir()
+	logFile := filepath.Join(dir, "invocations.log")
+	fakeBin := filepath.Join(dir, "dokar")
+	script := `#!/bin/sh
+printf '%s\n' "$*" >> ` + ShellQuote(logFile) + `
+if [ "$1" = "rmi" ] && [ "$2" = "missing:latest" ]; then
+    echo "error: No such image: missing:latest" >&2
+    exit 1
+fi
+`
+	if err := os.WriteFile(fakeBin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	client := &Client{Binary: fakeBin, DataDir: dir}
+	if err := client.RemoveImage(context.Background(), "alpine:3.21"); err != nil {
+		t.Fatalf("RemoveImage failed: %v", err)
+	}
+	if err := client.RemoveImageWithForce(context.Background(), "nginx:alpine", true); err != nil {
+		t.Fatalf("RemoveImageWithForce(true) failed: %v", err)
+	}
+	if err := client.RemoveImageWithForce(context.Background(), "missing:latest", false); err == nil || !strings.Contains(err.Error(), "No such image") {
+		t.Fatalf("expected missing image error, got %v", err)
+	}
+
+	raw, err := os.ReadFile(logFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotLines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	wantLines := []string{
+		"rmi alpine:3.21",
+		"rmi -f nginx:alpine",
+		"rmi missing:latest",
+	}
+	if !reflect.DeepEqual(gotLines, wantLines) {
+		t.Fatalf("CLI invocations mismatch:\ngot:  %#v\nwant: %#v", gotLines, wantLines)
+	}
+}

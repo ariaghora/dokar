@@ -199,6 +199,15 @@ func (c *Client) Restart(ctx context.Context, target string) error {
 
 // RemoveImage deletes a cached OCI image (`dokar rmi <ref>`).
 func (c *Client) RemoveImage(ctx context.Context, ref string) error {
+	return c.RemoveImageWithForce(ctx, ref, false)
+}
+
+// RemoveImageWithForce deletes a cached OCI image (`dokar rmi [-f] <ref>`).
+func (c *Client) RemoveImageWithForce(ctx context.Context, ref string, force bool) error {
+	if force {
+		_, err := c.runSimple(ctx, "rmi", "-f", ref)
+		return err
+	}
 	_, err := c.runSimple(ctx, "rmi", ref)
 	return err
 }
