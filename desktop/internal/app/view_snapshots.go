@@ -53,8 +53,9 @@ func (a *App) viewSnapshotsListIsland(c *ui.Context) {
 						}
 						ui.Column(c).Gap(0).Children(func() {
 							ui.Text(c, "Snapshots").FontSize(13).FontWeight(600).TextColor(colText).SingleLine()
-							ui.Textf(c, "%d saved · %s", len(a.snapshots), dokar.FormatStorageBytes(totalBytes)).
-								FontSize(11).FontWeight(400).TextColor(colMuted).FontFeatures("tnum").SingleLine()
+							inlineTokenRow(c, 11, colMuted,
+								fmt.Sprintf("%d saved", len(a.snapshots)),
+								dokar.FormatStorageBytes(totalBytes))
 						})
 					})
 
@@ -168,8 +169,13 @@ func (a *App) viewSnapshotRow(c *ui.Context, r *rowGlideSet, snap dokar.Snapshot
 			if nameEl.Truncated() {
 				nameEl.Tooltip(snap.Info.Name)
 			}
-			sub := fmt.Sprintf("%s · %d MiB · %d vCPU", snap.EffectiveSource(), snap.EffectiveMemMiB(), snap.EffectiveVCPUs())
-			ui.Text(c, sub).FontSize(11).FontWeight(400).TextColor(colMuted).FontFeatures("tnum").SingleLine()
+			ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
+				ui.Text(c, snap.EffectiveSource()).Shrink(1).MinWidth(0).FontSize(11).FontWeight(400).TextColor(colMuted).SingleLine()
+				inlineDivider(c)
+				ui.Text(c, dokar.FormatMemLimitMiB(snap.EffectiveMemMiB())).FontSize(11).FontWeight(400).TextColor(colDim).FontFeatures("tnum").SingleLine().Shrink(0)
+				inlineDivider(c)
+				ui.Textf(c, "%d vCPU", snap.EffectiveVCPUs()).FontSize(11).FontWeight(400).TextColor(colDim).FontFeatures("tnum").SingleLine().Shrink(0)
+			})
 		})
 
 		ui.Text(c, dokar.FormatStorageBytes(snap.DiskBytes)).
@@ -233,8 +239,9 @@ func (a *App) viewSnapshotInspectorIsland(c *ui.Context) {
 				Children(func() {
 					ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Gap(0).Children(func() {
 						ui.Text(c, snap.Info.Name).FontSize(13).FontWeight(600).TextColor(colText).SingleLine()
-						ui.Textf(c, "%s · %s on disk", snap.EffectiveSource(), dokar.FormatStorageBytes(snap.DiskBytes)).
-							FontSize(11).FontWeight(400).TextColor(colMuted).FontFeatures("tnum").SingleLine()
+						inlineTokenRow(c, 11, colMuted,
+							snap.EffectiveSource(),
+							dokar.FormatStorageBytes(snap.DiskBytes)+" on disk")
 					})
 
 					ui.Row(c).Gap(8).AlignItems(ui.Center).Shrink(0).Children(func() {
@@ -268,7 +275,13 @@ func (a *App) viewSnapshotInspectorIsland(c *ui.Context) {
 					if snap.Info.Image != "" && snap.Info.Image != snap.Info.Source {
 						groupKVRow(c, "Image", snap.Info.Image, true, true)
 					}
-					groupKVRow(c, "Resources", fmt.Sprintf("%d MiB RAM · %d vCPU", snap.EffectiveMemMiB(), snap.EffectiveVCPUs()), true, true)
+					groupCustomRow(c, "Resources", true, func() {
+						ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+							ui.Textf(c, "%d vCPU", snap.EffectiveVCPUs()).FontSize(13).FontWeight(400).TextColor(colText).FontFeatures("tnum").SingleLine()
+							inlineDivider(c)
+							ui.Text(c, dokar.FormatMemLimitMiB(snap.EffectiveMemMiB())).FontSize(13).FontWeight(400).TextColor(colText).FontFeatures("tnum").SingleLine()
+						})
+					})
 					groupKVRow(c, "Disk Size", dokar.FormatStorageBytes(snap.DiskBytes), true, true)
 					createdStr := "—"
 					if snap.Info.CreatedUnix > 0 {

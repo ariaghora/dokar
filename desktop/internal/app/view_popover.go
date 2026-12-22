@@ -1,8 +1,6 @@
 package app
 
 import (
-	"fmt"
-
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 
@@ -34,29 +32,32 @@ func (a *App) ViewPopover(c *ui.Context) {
 		Padding(8).
 		Gap(4).
 		Children(func() {
-			// Popover Header (h=28, pad 0 8)
+			// Popover Header: "Dokar" + running count on left, quiet tabular telemetry pair on right.
 			ui.Row(c).
 				FillWidth().
-				Height(28).
-				Padding(0, 8).
+				MinHeight(36).
+				Padding(2, 8, 4, 8).
 				Gap(8).
 				Justify(ui.SpaceBetween).
 				AlignItems(ui.Center).
 				Children(func() {
-					ui.Text(c, "Containers").FontSize(13).FontWeight(600).TextColor(colText).SingleLine().Shrink(0)
+					ui.Column(c).Gap(0).Shrink(0).Children(func() {
+						ui.Text(c, "Dokar").FontSize(13).FontWeight(600).TextColor(colText).SingleLine()
+						ui.Textf(c, "%d running", len(running)).FontSize(11).FontWeight(400).TextColor(colMuted).FontFeatures("tnum").SingleLine()
+					})
 					if len(running) > 0 {
 						if a.metrics.Aggregate.SampledCount > 0 {
-							ui.Textf(c, "%d running · %s · %s CPU",
-								len(running),
-								dokar.FormatMemBytes(a.metrics.Aggregate.TotalMemBytes),
-								dokar.FormatCPUPercent(a.metrics.Aggregate.TotalCPUPct),
-							).Shrink(1).MinWidth(0).FontSize(11).FontWeight(400).TextColor(colMuted).FontFeatures("tnum").SingleLine()
+							ui.Row(c).Gap(8).AlignItems(ui.Center).Shrink(0).Children(func() {
+								ui.Text(c, dokar.FormatMemBytes(a.metrics.Aggregate.TotalMemBytes)).
+									FontSize(11.5).FontWeight(500).TextColor(colSecondary).FontFeatures("tnum").SingleLine()
+								inlineDivider(c)
+								ui.Text(c, dokar.FormatCPUPercent(a.metrics.Aggregate.TotalCPUPct)+" CPU").
+									FontSize(11.5).FontWeight(400).TextColor(colMuted).FontFeatures("tnum").SingleLine()
+							})
 						} else {
-							ui.Textf(c, "%d running · %s", len(running), dokar.FormatMemLimitMiB(totalMemMiB)).
-								Shrink(1).MinWidth(0).FontSize(11).FontWeight(400).TextColor(colMuted).FontFeatures("tnum").SingleLine()
+							ui.Text(c, dokar.FormatMemLimitMiB(totalMemMiB)).
+								FontSize(11).FontWeight(400).TextColor(colMuted).FontFeatures("tnum").SingleLine().Shrink(0)
 						}
-					} else {
-						ui.Text(c, "0 running").FontSize(11).FontWeight(400).TextColor(colMuted).FontFeatures("tnum").SingleLine()
 					}
 				})
 
@@ -89,18 +90,31 @@ func (a *App) ViewPopover(c *ui.Context) {
 							row.Children(func() {
 								ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Gap(0).Children(func() {
 									ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
-										livePulseDot(c.Key("pop-dot-"+r.ID), colSecondary, 4.5, 9, true)
+										dotCol := colSecondary
+										pulse := false
+										switch r.HealthStatus() {
+										case "unhealthy":
+											dotCol = colDanger
+										case "starting":
+											dotCol = colHealthStarting
+											pulse = true
+										}
+										livePulseDot(c.Key("pop-dot-"+r.ID), dotCol, 4.5, 9, pulse)
 										ui.Text(c, r.Name).Grow(1).Shrink(1).MinWidth(0).FontSize(13).FontWeight(500).TextColor(colText).SingleLine()
 									})
 									img := r.Image
 									if img == "" {
 										img = "alpine"
 									}
-									sub := img
 									if (hovered || hasSample) && len(ports) > 0 && ports[0].HostPort > 0 {
-										sub = fmt.Sprintf("%s · %s", img, ports[0].ShortLabel())
+										ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
+											ui.Text(c, img).Shrink(1).MinWidth(0).FontSize(11).FontWeight(400).TextColor(colMuted).SingleLine()
+											inlineDivider(c)
+											ui.Text(c, ports[0].ShortLabel()).FontSize(11).FontWeight(400).TextColor(colDim).FontFeatures("tnum").SingleLine().Shrink(0)
+										})
+									} else {
+										ui.Text(c, img).FontSize(11).FontWeight(400).TextColor(colMuted).SingleLine()
 									}
-									ui.Text(c, sub).FontSize(11).FontWeight(400).TextColor(colMuted).SingleLine()
 								})
 
 								if hovered {

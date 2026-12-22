@@ -122,14 +122,12 @@ func (a *App) viewContainersBulkInspector(c *ui.Context) {
 		}
 	}
 
-	var breakdown string
-	switch {
-	case runningCount > 0 && stoppedCount > 0:
-		breakdown = fmt.Sprintf("%d running · %d stopped", runningCount, stoppedCount)
-	case runningCount > 0:
-		breakdown = fmt.Sprintf("%d running", runningCount)
-	default:
-		breakdown = fmt.Sprintf("%d stopped", stoppedCount)
+	var breakdownParts []string
+	if runningCount > 0 {
+		breakdownParts = append(breakdownParts, fmt.Sprintf("%d running", runningCount))
+	}
+	if stoppedCount > 0 {
+		breakdownParts = append(breakdownParts, fmt.Sprintf("%d stopped", stoppedCount))
 	}
 
 	busy := a.isBusy()
@@ -149,8 +147,7 @@ func (a *App) viewContainersBulkInspector(c *ui.Context) {
 			ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Gap(0).Children(func() {
 				ui.Textf(c, "%d containers selected", len(selected)).
 					FontSize(13).FontWeight(600).TextColor(colText).FontFeatures("tnum").SingleLine()
-				ui.Text(c, breakdown).
-					FontSize(11).FontWeight(400).TextColor(colMuted).FontFeatures("tnum").SingleLine()
+				inlineTokenRow(c, 11, colMuted, breakdownParts...)
 			})
 
 			ui.Row(c).Gap(6).AlignItems(ui.Center).Shrink(0).Children(func() {
@@ -302,7 +299,7 @@ func (a *App) viewContainersBulkInspector(c *ui.Context) {
 								Border(1, colChipLine).
 								AlignItems(ui.Center).
 								Children(func() {
-									livePulseDot(c.Key("bulk-dot-"+r.ID), colSecondary, 4.5, 9, true)
+									livePulseDot(c.Key("bulk-dot-"+r.ID), colSecondary, 4.5, 9, false)
 									ui.Text(c, "Running").FontSize(11).FontWeight(500).TextColor(colText).SingleLine()
 								})
 						} else if r.ExitCode != 0 {
@@ -361,14 +358,12 @@ func (a *App) viewImagesBulkInspector(c *ui.Context) {
 		}
 	}
 
-	var usageSummary string
-	switch {
-	case unusedCount > 0 && inUseCount > 0:
-		usageSummary = fmt.Sprintf("%s total · %d unused, %d in use", dokar.FormatBytes(totalBytes), unusedCount, inUseCount)
-	case unusedCount > 0:
-		usageSummary = fmt.Sprintf("%s total · %d unused", dokar.FormatBytes(totalBytes), unusedCount)
-	default:
-		usageSummary = fmt.Sprintf("%s total · %d in use", dokar.FormatBytes(totalBytes), inUseCount)
+	usageParts := []string{fmt.Sprintf("%s total", dokar.FormatBytes(totalBytes))}
+	if unusedCount > 0 {
+		usageParts = append(usageParts, fmt.Sprintf("%d unused", unusedCount))
+	}
+	if inUseCount > 0 {
+		usageParts = append(usageParts, fmt.Sprintf("%d in use", inUseCount))
 	}
 
 	busy := a.isBusy()
@@ -388,8 +383,7 @@ func (a *App) viewImagesBulkInspector(c *ui.Context) {
 			ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Gap(0).Children(func() {
 				ui.Textf(c, "%d images selected", len(selected)).
 					FontSize(13).FontWeight(600).TextColor(colText).FontFeatures("tnum").SingleLine()
-				ui.Text(c, usageSummary).
-					FontSize(11).FontWeight(400).TextColor(colMuted).FontFeatures("tnum").SingleLine()
+				inlineTokenRow(c, 11, colMuted, usageParts...)
 			})
 
 			ui.Row(c).Gap(6).AlignItems(ui.Center).Shrink(0).Children(func() {
@@ -600,14 +594,12 @@ func (a *App) viewVolumesBulkInspector(c *ui.Context) {
 		}
 	}
 
-	var summary string
-	switch {
-	case unusedCount > 0 && inUseCount > 0:
-		summary = fmt.Sprintf("%s total · %d unused, %d in use", dokar.FormatStorageBytes(totalBytes), unusedCount, inUseCount)
-	case unusedCount > 0:
-		summary = fmt.Sprintf("%s total · %d unused", dokar.FormatStorageBytes(totalBytes), unusedCount)
-	default:
-		summary = fmt.Sprintf("%s total · %d in use", dokar.FormatStorageBytes(totalBytes), inUseCount)
+	summaryParts := []string{fmt.Sprintf("%s total", dokar.FormatStorageBytes(totalBytes))}
+	if unusedCount > 0 {
+		summaryParts = append(summaryParts, fmt.Sprintf("%d unused", unusedCount))
+	}
+	if inUseCount > 0 {
+		summaryParts = append(summaryParts, fmt.Sprintf("%d in use", inUseCount))
 	}
 
 	busy := a.isBusy()
@@ -626,8 +618,7 @@ func (a *App) viewVolumesBulkInspector(c *ui.Context) {
 			ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Gap(0).Children(func() {
 				ui.Textf(c, "%d volumes selected", len(selected)).
 					FontSize(13).FontWeight(600).TextColor(colText).FontFeatures("tnum").SingleLine()
-				ui.Text(c, summary).
-					FontSize(11).FontWeight(400).TextColor(colMuted).FontFeatures("tnum").SingleLine()
+				inlineTokenRow(c, 11, colMuted, summaryParts...)
 			})
 			if ghostButton(c.Key("bulk-v-clear"), "Clear selection", colMuted).
 				Tooltip("Exit multi-select (Esc)").
@@ -725,11 +716,15 @@ func (a *App) viewVolumesBulkInspector(c *ui.Context) {
 				row.Children(func() {
 					ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Gap(1).Children(func() {
 						ui.Text(c, v.Name).FontSize(13).FontWeight(500).TextColor(colText).SingleLine()
-						sub := "Unused"
 						if v.InUse() {
-							sub = fmt.Sprintf("In Use · %d container(s)", len(v.UsedBy))
+							unit := "containers"
+							if len(v.UsedBy) == 1 {
+								unit = "container"
+							}
+							inlineTokenRow(c, 11, colMuted, "In Use", fmt.Sprintf("%d %s", len(v.UsedBy), unit))
+						} else {
+							ui.Text(c, "Unused").FontSize(11).TextColor(colMuted).SingleLine()
 						}
-						ui.Text(c, sub).FontSize(11).TextColor(colMuted).SingleLine()
 					})
 					ui.Row(c).Gap(8).AlignItems(ui.Center).Shrink(0).Children(func() {
 						ui.Text(c, dokar.FormatStorageBytes(v.DiskBytes)).FontSize(11).TextColor(colMuted).FontFeatures("tnum").SingleLine()
@@ -786,7 +781,6 @@ func (a *App) viewNetworksBulkInspector(c *ui.Context) {
 	if inUseCount > 0 {
 		parts = append(parts, fmt.Sprintf("%d in use", inUseCount))
 	}
-	summary := strings.Join(parts, " · ")
 	busy := a.isBusy()
 
 	ui.Row(c).
@@ -803,8 +797,7 @@ func (a *App) viewNetworksBulkInspector(c *ui.Context) {
 			ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Gap(0).Children(func() {
 				ui.Textf(c, "%d networks selected", len(selected)).
 					FontSize(13).FontWeight(600).TextColor(colText).FontFeatures("tnum").SingleLine()
-				ui.Text(c, summary).
-					FontSize(11).FontWeight(400).TextColor(colMuted).FontFeatures("tnum").SingleLine()
+				inlineTokenRow(c, 11, colMuted, parts...)
 			})
 			if ghostButton(c.Key("bulk-n-clear"), "Clear selection", colMuted).
 				Tooltip("Exit multi-select (Esc)").
@@ -883,13 +876,14 @@ func (a *App) viewNetworksBulkInspector(c *ui.Context) {
 				row.Children(func() {
 					ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Gap(1).Children(func() {
 						ui.Text(c, n.Name).FontSize(13).FontWeight(500).TextColor(colText).SingleLine()
-						sub := n.Driver
 						if n.Subnet != "" {
-							sub = n.Subnet + " · " + n.Driver
+							ui.Text(c, n.Subnet).FontSize(11).TextColor(colMuted).FontFeatures("tnum").SingleLine()
 						}
-						ui.Text(c, sub).FontSize(11).TextColor(colMuted).SingleLine()
 					})
 					ui.Row(c).Gap(8).AlignItems(ui.Center).Shrink(0).Children(func() {
+						if n.Driver != "" {
+							ui.Text(c, n.Driver).FontSize(11).TextColor(colMuted).SingleLine()
+						}
 						if n.Builtin {
 							ui.Text(c, "Built-in").FontSize(11).TextColor(colDim).SingleLine()
 						} else if n.RunningCount > 0 {
@@ -1016,8 +1010,9 @@ func (a *App) viewSnapshotsBulkInspector(c *ui.Context) {
 				row.Children(func() {
 					ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Gap(1).Children(func() {
 						ui.Text(c, s.Info.Name).FontSize(13).FontWeight(500).TextColor(colText).SingleLine()
-						ui.Textf(c, "%s · %d MiB", s.EffectiveSource(), s.EffectiveMemMiB()).
-							FontSize(11).TextColor(colMuted).FontFeatures("tnum").SingleLine()
+						inlineTokenRow(c, 11, colMuted,
+							s.EffectiveSource(),
+							dokar.FormatMemLimitMiB(s.EffectiveMemMiB()))
 					})
 					ui.Row(c).Gap(8).AlignItems(ui.Center).Shrink(0).Children(func() {
 						ui.Text(c, dokar.FormatStorageBytes(s.DiskBytes)).FontSize(11).TextColor(colMuted).FontFeatures("tnum").SingleLine()

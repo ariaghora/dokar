@@ -460,10 +460,11 @@ func (a *App) viewSettingsStorageSection(c *ui.Context) {
 							ui.Text(c, "Calculating…").FontSize(12).TextColor(colMuted).SingleLine()
 						})
 					case a.storageScanning:
-						ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
+						ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
 							liveSpinner(c.Key("storage-scan-spin"), 12, 1.4, colMuted)
-							ui.Text(c, dokar.FormatStorageBytes(usage.TotalBytes)+" · Calculating…").
-								Font(monoFont).FontSize(12).TextColor(colMuted).FontFeatures("tnum").SingleLine()
+							ui.Text(c, dokar.FormatStorageBytes(usage.TotalBytes)).
+								Font(monoFont).FontSize(12).TextColor(colSecondary).FontFeatures("tnum").SingleLine()
+							ui.Text(c, "Calculating…").FontSize(11.5).TextColor(colDim).SingleLine()
 						})
 					default:
 						ui.Text(c, dokar.FormatStorageBytes(usage.TotalBytes)).
@@ -501,10 +502,10 @@ func (a *App) viewSettingsStorageSection(c *ui.Context) {
 					ui.Row(c).Grow(1).MinWidth(0).Gap(10).AlignItems(ui.Center).Children(func() {
 						ui.Box(c).Size(7, 7).Radius(2).Background(r.swatch).Shrink(0)
 						ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
-							ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
+							ui.Row(c).Gap(8).AlignItems(ui.Baseline).Children(func() {
 								ui.Text(c, r.label).FontSize(13).FontWeight(500).TextColor(colText).SingleLine()
 								if r.countText != "" {
-									ui.Text(c, "· "+r.countText).FontSize(11.5).TextColor(colDim).SingleLine()
+									ui.Text(c, r.countText).FontSize(11.5).TextColor(colDim).FontFeatures("tnum").SingleLine()
 								}
 							})
 							ui.Text(c, r.subtitle).FontSize(11.5).TextColor(colMuted).SingleLine()

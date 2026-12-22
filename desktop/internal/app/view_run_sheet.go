@@ -62,11 +62,10 @@ func (a *App) viewRunSheet(c *ui.Context) {
 						ui.Row(c).Grow(1).Gap(8).Justify(ui.SpaceBetween).AlignItems(ui.Center).Children(func() {
 							ui.Text(c, a.runFromSnapshot).Font(monoFont).FontSize(12.5).FontWeight(500).TextColor(colText).SingleLine()
 							if a.runFromSnapshotMeta != nil {
-								ui.Textf(c, "%s · %d MiB · %d vCPU",
+								inlineTokenRow(c, 11, colMuted,
 									a.runFromSnapshotMeta.EffectiveSource(),
-									a.runFromSnapshotMeta.EffectiveMemMiB(),
-									a.runFromSnapshotMeta.EffectiveVCPUs()).
-									FontSize(11).TextColor(colMuted).FontFeatures("tnum").SingleLine().Shrink(0)
+									dokar.FormatMemLimitMiB(a.runFromSnapshotMeta.EffectiveMemMiB()),
+									fmt.Sprintf("%d vCPU", a.runFromSnapshotMeta.EffectiveVCPUs()))
 							}
 						})
 					})
@@ -258,14 +257,28 @@ func (a *App) viewRunSheet(c *ui.Context) {
 				Children(func() {
 					ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Gap(8).Children(func() {
 						ui.Row(c).FillWidth().Gap(8).Justify(ui.SpaceBetween).AlignItems(ui.Baseline).Children(func() {
-							phaseLbl := formatRunPullPhaseLabel(p)
+							phaseTitle, phaseDetail := formatRunPullPhaseLabel(p)
 							ui.Row(c).Grow(1).Shrink(1).MinWidth(0).Gap(6).AlignItems(ui.Center).Children(func() {
 								liveSpinner(c.Key("run-pull-spin"), 12, 1.4, colAccent)
-								ui.Text(c, phaseLbl).Grow(1).Shrink(1).MinWidth(0).FontSize(13).FontWeight(400).TextColor(colText).SingleLine()
+								ui.Text(c, phaseTitle).Shrink(1).MinWidth(0).FontSize(13).FontWeight(400).TextColor(colText).SingleLine()
+								if phaseDetail != "" {
+									inlineDivider(c)
+									ui.Text(c, phaseDetail).FontSize(12).FontWeight(400).TextColor(colMuted).FontFeatures("tnum").SingleLine().Shrink(0)
+								}
 							})
-							rightMetric := formatRunPullMetric(p)
-							if rightMetric != "" {
-								ui.Text(c, rightMetric).FontSize(11).FontWeight(500).TextColor(colSecondary).FontFeatures("tnum").SingleLine().Shrink(0)
+							bytesPart, pctPart := formatRunPullMetric(p)
+							if bytesPart != "" || pctPart != "" {
+								ui.Row(c).Gap(6).AlignItems(ui.Center).Shrink(0).Children(func() {
+									if bytesPart != "" {
+										ui.Text(c, bytesPart).FontSize(11).FontWeight(400).TextColor(colMuted).FontFeatures("tnum").SingleLine()
+									}
+									if bytesPart != "" && pctPart != "" {
+										inlineDivider(c)
+									}
+									if pctPart != "" {
+										ui.Text(c, pctPart).FontSize(11).FontWeight(500).TextColor(colSecondary).FontFeatures("tnum").SingleLine()
+									}
+								})
 							}
 						})
 						if !p.HasDeterminate {
@@ -371,33 +384,33 @@ func (a *App) viewRunSheet(c *ui.Context) {
 	})
 }
 
-func formatRunPullPhaseLabel(p dokar.PullProgress) string {
+func formatRunPullPhaseLabel(p dokar.PullProgress) (title, detail string) {
 	switch p.Phase {
 	case dokar.PullPhaseResolve:
-		return fmt.Sprintf("Pulling %s · %s", p.RefInput, p.StatusNote)
+		return fmt.Sprintf("Pulling %s", p.RefInput), p.StatusNote
 	case dokar.PullPhaseBuildRootfs:
 		if p.StatusNote != "" {
-			return fmt.Sprintf("Building %s · %s", p.RefInput, p.StatusNote)
+			return fmt.Sprintf("Building %s", p.RefInput), p.StatusNote
 		}
-		return fmt.Sprintf("Building rootfs for %s…", p.RefInput)
+		return fmt.Sprintf("Building rootfs for %s…", p.RefInput), ""
 	case dokar.PullPhaseDone:
-		return fmt.Sprintf("Starting %s…", p.RefInput)
+		return fmt.Sprintf("Starting %s…", p.RefInput), ""
 	default:
 		if cur, tot := p.ActiveLayerDisplay(); tot > 0 {
-			return fmt.Sprintf("Pulling %s · Layer %d of %d", p.RefInput, cur, tot)
+			return fmt.Sprintf("Pulling %s", p.RefInput), fmt.Sprintf("Layer %d of %d", cur, tot)
 		}
-		return fmt.Sprintf("Pulling %s…", p.RefInput)
+		return fmt.Sprintf("Pulling %s…", p.RefInput), ""
 	}
 }
 
-func formatRunPullMetric(p dokar.PullProgress) string {
+func formatRunPullMetric(p dokar.PullProgress) (bytesPart, pctPart string) {
 	if p.HasDeterminate && p.BytesTotal > 0 {
-		return fmt.Sprintf("%s · %d%%", dokar.FormatBytesPairCompact(p.BytesDone, p.BytesTotal), int(math.Round(p.OverallPct)))
+		return dokar.FormatBytesPairCompact(p.BytesDone, p.BytesTotal), fmt.Sprintf("%d%%", int(math.Round(p.OverallPct)))
 	}
 	if p.HasDeterminate {
-		return fmt.Sprintf("%d%%", int(math.Round(p.OverallPct)))
+		return "", fmt.Sprintf("%d%%", int(math.Round(p.OverallPct)))
 	}
-	return ""
+	return "", ""
 }
 
 func sheetFieldRow(c *ui.Context, label string, topDivider bool, field func()) {

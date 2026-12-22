@@ -63,11 +63,13 @@ func (a *App) viewImagesListIsland(c *ui.Context) {
 						ui.Column(c).Gap(0).Children(func() {
 							ui.Text(c, "Images").FontSize(13).FontWeight(600).TextColor(colText).SingleLine()
 							if len(a.pulls) > 0 {
-								ui.Textf(c, "%d pulling · %d local", len(a.pulls), len(a.imageStore.Images)).
-									FontSize(11).FontWeight(400).TextColor(colMuted).FontFeatures("tnum").SingleLine()
+								inlineTokenRow(c, 11, colMuted,
+									fmt.Sprintf("%d pulling", len(a.pulls)),
+									fmt.Sprintf("%d local", len(a.imageStore.Images)))
 							} else {
-								ui.Textf(c, "%d local · %s", len(a.imageStore.Images), dokar.FormatBytes(a.imageStore.TotalDiskBytes)).
-									FontSize(11).FontWeight(400).TextColor(colMuted).FontFeatures("tnum").SingleLine()
+								inlineTokenRow(c, 11, colMuted,
+									fmt.Sprintf("%d local", len(a.imageStore.Images)),
+									dokar.FormatBytes(a.imageStore.TotalDiskBytes))
 							}
 						})
 					})
@@ -322,10 +324,19 @@ func (a *App) viewPullingRow(c *ui.Context, r *rowGlideSet, job *pullJob) {
 		} else if p.Phase == dokar.PullPhaseError {
 			statusCol = colDanger
 		}
-		stText := p.CompactStatusLine()
-		stEl := ui.Text(c, stText).FillWidth().FontSize(11).FontWeight(400).TextColor(statusCol).FontFeatures("tnum").SingleLine()
-		if stEl.Truncated() {
-			stEl.Tooltip(stText)
+		if p.Phase == dokar.PullPhaseDownload && p.BytesTotal > 0 && p.SpeedBPS >= 1000 {
+			ui.Row(c).FillWidth().Gap(8).Justify(ui.SpaceBetween).AlignItems(ui.Center).Children(func() {
+				ui.Text(c, dokar.FormatBytesPairCompact(p.BytesDone, p.BytesTotal)).
+					FontSize(11).FontWeight(400).TextColor(statusCol).FontFeatures("tnum").SingleLine()
+				ui.Text(c, dokar.FormatSpeedDecimal(p.SpeedBPS)).
+					FontSize(11).FontWeight(400).TextColor(colDim).FontFeatures("tnum").SingleLine().Shrink(0)
+			})
+		} else {
+			stText := p.CompactStatusLine()
+			stEl := ui.Text(c, stText).FillWidth().FontSize(11).FontWeight(400).TextColor(statusCol).FontFeatures("tnum").SingleLine()
+			if stEl.Truncated() {
+				stEl.Tooltip(stText)
+			}
 		}
 	})
 
@@ -394,11 +405,20 @@ func (a *App) viewImageRow(c *ui.Context, r *rowGlideSet, img dokar.ImageRecord,
 				tagText = "latest"
 			}
 			if unused && !selected {
-				tagText += " · Unused"
+				ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
+					ui.Text(c, tagText).Shrink(1).MinWidth(0).FontSize(11).FontWeight(400).TextColor(subCol).SingleLine()
+					inlineDivider(c)
+					ui.Text(c, "Unused").FontSize(11).FontWeight(400).TextColor(colDim).SingleLine().Shrink(0)
+				})
 			} else if img.RunningCount > 0 {
-				tagText = fmt.Sprintf("%s · %d running", tagText, img.RunningCount)
+				ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
+					ui.Text(c, tagText).Shrink(1).MinWidth(0).FontSize(11).FontWeight(400).TextColor(subCol).SingleLine()
+					inlineDivider(c)
+					ui.Textf(c, "%d running", img.RunningCount).FontSize(11).FontWeight(400).TextColor(colSecondary).FontFeatures("tnum").SingleLine().Shrink(0)
+				})
+			} else {
+				ui.Text(c, tagText).FontSize(11).FontWeight(400).TextColor(subCol).FontFeatures("tnum").SingleLine()
 			}
-			ui.Text(c, tagText).FontSize(11).FontWeight(400).TextColor(subCol).FontFeatures("tnum").SingleLine()
 		})
 
 		ui.Text(c, dokar.FormatBytes(img.TotalDiskBytes)).
@@ -664,11 +684,11 @@ func (a *App) viewPullInspectorContent(c *ui.Context, job *pullJob) {
 		Children(func() {
 			ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Gap(0).Children(func() {
 				ui.Text(c, p.RefInput).FontSize(13).FontWeight(600).TextColor(colText).SingleLine()
-				sub := fmt.Sprintf("Pulling from %s · linux/arm64", p.RegistryLabel)
+				fromLbl := "Pulling from " + p.RegistryLabel
 				if isErr {
-					sub = fmt.Sprintf("Pull failed from %s · linux/arm64", p.RegistryLabel)
+					fromLbl = "Pull failed from " + p.RegistryLabel
 				}
-				ui.Text(c, sub).FontSize(11).FontWeight(400).TextColor(colMuted).SingleLine()
+				inlineTokenRow(c, 11, colMuted, fromLbl, "linux/arm64")
 			})
 
 			ui.Row(c).Gap(8).AlignItems(ui.Center).Shrink(0).Children(func() {
@@ -880,9 +900,13 @@ func (a *App) viewPullInspectorContent(c *ui.Context, job *pullJob) {
 						})
 
 						// Right-aligned tabular status
-						stText, stCol, stWeight := formatLayerStatus(layer)
-						ui.Row(c).Width(132).Shrink(0).Justify(ui.End).Children(func() {
-							ui.Text(c, stText).FontSize(11).FontWeight(stWeight).TextColor(stCol).FontFeatures("tnum").SingleLine()
+						stState, stSize, stCol, stWeight := formatLayerStatus(layer)
+						ui.Row(c).Width(132).Shrink(0).Gap(6).Justify(ui.End).AlignItems(ui.Center).Children(func() {
+							ui.Text(c, stState).FontSize(11).FontWeight(stWeight).TextColor(stCol).FontFeatures("tnum").SingleLine()
+							if stSize != "" {
+								inlineDivider(c)
+								ui.Text(c, stSize).FontSize(11).FontWeight(400).TextColor(stCol).FontFeatures("tnum").SingleLine()
+							}
 						})
 					})
 			}
@@ -923,40 +947,40 @@ func viewPullPhaseStep(c *ui.Context, label string, activeIcon *ui.SVG, st pullS
 	})
 }
 
-func formatLayerStatus(l dokar.LayerProgress) (text string, col ui.Color, fw int) {
+func formatLayerStatus(l dokar.LayerProgress) (state, size string, col ui.Color, fw int) {
 	switch l.Status {
 	case dokar.LayerCached:
 		if l.BytesTotal > 0 {
-			return "Cached · " + dokar.FormatBytesDecimal(l.BytesTotal), colDim, 400
+			return "Cached", dokar.FormatBytesDecimal(l.BytesTotal), colDim, 400
 		}
-		return "Cached", colDim, 400
+		return "Cached", "", colDim, 400
 	case dokar.LayerDone:
 		sz := l.BytesDone
 		if sz == 0 {
 			sz = l.BytesTotal
 		}
 		if sz > 0 {
-			return "Done · " + dokar.FormatBytesDecimal(sz), colMuted, 400
+			return "Done", dokar.FormatBytesDecimal(sz), colMuted, 400
 		}
-		return "Done", colMuted, 400
+		return "Done", "", colMuted, 400
 	case dokar.LayerVerifying:
 		sz := l.BytesDone
 		if sz == 0 {
 			sz = l.BytesTotal
 		}
 		if sz > 0 {
-			return "Verifying · " + dokar.FormatBytesDecimal(sz), colSecondary, 400
+			return "Verifying", dokar.FormatBytesDecimal(sz), colSecondary, 400
 		}
-		return "Verifying…", colSecondary, 400
+		return "Verifying…", "", colSecondary, 400
 	case dokar.LayerDownloading:
 		if l.BytesTotal > 0 {
-			return dokar.FormatBytesPairCompact(l.BytesDone, l.BytesTotal), colText, 500
+			return dokar.FormatBytesPairCompact(l.BytesDone, l.BytesTotal), "", colText, 500
 		}
-		return dokar.FormatBytesDecimal(l.BytesDone), colText, 500
+		return dokar.FormatBytesDecimal(l.BytesDone), "", colText, 500
 	default: // LayerQueued
 		if l.BytesTotal > 0 {
-			return "Queued · " + dokar.FormatBytesDecimal(l.BytesTotal), colDim, 400
+			return "Queued", dokar.FormatBytesDecimal(l.BytesTotal), colDim, 400
 		}
-		return "Queued", colDim, 400
+		return "Queued", "", colDim, 400
 	}
 }

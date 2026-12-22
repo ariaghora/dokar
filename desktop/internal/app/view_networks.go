@@ -57,8 +57,9 @@ func (a *App) viewNetworksListIsland(c *ui.Context) {
 						}
 						ui.Column(c).Gap(0).Children(func() {
 							ui.Text(c, "Networks").FontSize(13).FontWeight(600).TextColor(colText).SingleLine()
-							ui.Textf(c, "%d total · %d custom", len(a.networks), customCount).
-								FontSize(11).FontWeight(400).TextColor(colMuted).FontFeatures("tnum").SingleLine()
+							inlineTokenRow(c, 11, colMuted,
+								fmt.Sprintf("%d total", len(a.networks)),
+								fmt.Sprintf("%d custom", customCount))
 						})
 					})
 
@@ -188,17 +189,18 @@ func (a *App) viewNetworkRow(c *ui.Context, r *rowGlideSet, netRec dokar.Network
 			if nameEl.Truncated() {
 				nameEl.Tooltip(netRec.Name)
 			}
-			sub := netRec.Driver
 			if netRec.Subnet != "" {
-				sub = netRec.Subnet + " · " + netRec.Driver
+				ui.Text(c, netRec.Subnet).FontSize(11).FontWeight(400).TextColor(colMuted).FontFeatures("tnum").SingleLine()
 			}
-			ui.Text(c, sub).FontSize(11).FontWeight(400).TextColor(colMuted).FontFeatures("tnum").SingleLine()
 		})
 
 		ui.Row(c).Gap(6).AlignItems(ui.Center).Shrink(0).Children(func() {
 			if len(netRec.Containers) > 0 {
 				ui.Textf(c, "%d", len(netRec.Containers)).
 					Font(monoFont).FontSize(11).TextColor(colSecondary).FontFeatures("tnum").SingleLine()
+			}
+			if netRec.Driver != "" {
+				ui.Text(c, netRec.Driver).FontSize(11).FontWeight(400).TextColor(colMuted).SingleLine()
 			}
 			if netRec.Builtin {
 				ui.Row(c).Padding(2, 6).Radius(5).Background(colChip).Border(1, colChipLine).Children(func() {
@@ -265,11 +267,7 @@ func (a *App) viewNetworkInspectorIsland(c *ui.Context) {
 				Children(func() {
 					ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Gap(0).Children(func() {
 						ui.Text(c, netRec.Name).FontSize(13).FontWeight(600).TextColor(colText).SingleLine()
-						sub := netRec.Driver
-						if netRec.Subnet != "" {
-							sub = fmt.Sprintf("%s · %s", netRec.Driver, netRec.Subnet)
-						}
-						ui.Text(c, sub).FontSize(11).FontWeight(400).TextColor(colMuted).FontFeatures("tnum").SingleLine()
+						inlineTokenRow(c, 11, colMuted, netRec.Driver, netRec.Subnet)
 					})
 					if a.busyAction != "" {
 						ui.Row(c).Gap(6).AlignItems(ui.Center).Shrink(0).Children(func() {
@@ -317,11 +315,17 @@ func (a *App) viewNetworkInspectorIsland(c *ui.Context) {
 					if netRec.DNSIP != "" {
 						groupKVRow(c, "DNS", netRec.DNSIP, true, true)
 					}
-					scopeVal := "local · User-defined"
+					scopeKind := "User-defined"
 					if netRec.Builtin {
-						scopeVal = "local · Built-in"
+						scopeKind = "Built-in"
 					}
-					groupKVRow(c, "Scope", scopeVal, false, true)
+					groupCustomRow(c, "Scope", true, func() {
+						ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+							ui.Text(c, "local").FontSize(13).FontWeight(400).TextColor(colText).SingleLine()
+							inlineDivider(c)
+							ui.Text(c, scopeKind).FontSize(13).FontWeight(400).TextColor(colMuted).SingleLine()
+						})
+					})
 				})
 
 				// 2. Connected Containers Card
@@ -360,17 +364,19 @@ func (a *App) viewNetworkInspectorIsland(c *ui.Context) {
 							row.Children(func() {
 								ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Gap(2).Children(func() {
 									ui.Text(c, e.Container.Name).FontSize(13).FontWeight(500).TextColor(colText).SingleLine()
-									var metaParts []string
-									if e.IPv4Address != "" {
-										metaParts = append(metaParts, e.IPv4Address)
+									if e.IPv4Address != "" && len(e.Aliases) > 0 {
+										ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
+											ui.Text(c, e.IPv4Address).Font(monoFont).FontSize(11).TextColor(colMuted).SingleLine().Shrink(0)
+											inlineDivider(c)
+											ui.Text(c, "aliases: "+strings.Join(e.Aliases, ", ")).Shrink(1).MinWidth(0).Font(monoFont).FontSize(11).TextColor(colDim).SingleLine()
+										})
+									} else if e.IPv4Address != "" {
+										ui.Text(c, e.IPv4Address).Font(monoFont).FontSize(11).TextColor(colMuted).SingleLine()
+									} else if len(e.Aliases) > 0 {
+										ui.Text(c, "aliases: "+strings.Join(e.Aliases, ", ")).Font(monoFont).FontSize(11).TextColor(colMuted).SingleLine()
+									} else {
+										ui.Text(c, e.Container.Status).Font(monoFont).FontSize(11).TextColor(colMuted).SingleLine()
 									}
-									if len(e.Aliases) > 0 {
-										metaParts = append(metaParts, "aliases: "+strings.Join(e.Aliases, ", "))
-									}
-									if len(metaParts) == 0 {
-										metaParts = append(metaParts, e.Container.Status)
-									}
-									ui.Text(c, strings.Join(metaParts, " · ")).Font(monoFont).FontSize(11).TextColor(colMuted).SingleLine()
 								})
 								ui.Row(c).Gap(8).AlignItems(ui.Center).Shrink(0).Children(func() {
 									stateLbl := "Stopped"

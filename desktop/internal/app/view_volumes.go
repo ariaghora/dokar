@@ -58,8 +58,9 @@ func (a *App) viewVolumesListIsland(c *ui.Context) {
 						}
 						ui.Column(c).Gap(0).Children(func() {
 							ui.Text(c, "Volumes").FontSize(13).FontWeight(600).TextColor(colText).SingleLine()
-							ui.Textf(c, "%d local · %s", len(a.volumes), dokar.FormatStorageBytes(totalBytes)).
-								FontSize(11).FontWeight(400).TextColor(colMuted).FontFeatures("tnum").SingleLine()
+							inlineTokenRow(c, 11, colMuted,
+								fmt.Sprintf("%d local", len(a.volumes)),
+								dokar.FormatStorageBytes(totalBytes))
 						})
 					})
 
@@ -150,8 +151,9 @@ func (a *App) viewVolumesListIsland(c *ui.Context) {
 				BorderColor(colHairline).
 				Children(func() {
 					if unusedCount > 0 {
-						ui.Textf(c, "%d unused · %s", unusedCount, dokar.FormatStorageBytes(unusedBytes)).
-							FontSize(11).FontWeight(400).TextColor(colMuted).FontFeatures("tnum").SingleLine()
+						inlineTokenRow(c, 11, colMuted,
+							fmt.Sprintf("%d unused", unusedCount),
+							dokar.FormatStorageBytes(unusedBytes))
 					} else {
 						ui.Textf(c, "%s on disk", dokar.FormatStorageBytes(totalBytes)).
 							FontSize(11).FontWeight(400).TextColor(colMuted).FontFeatures("tnum").SingleLine()
@@ -214,14 +216,8 @@ func (a *App) viewVolumeRow(c *ui.Context, r *rowGlideSet, vol dokar.VolumeRecor
 	}
 	nameCol := row.AnimateColor("name", nameTarget, hoverColorAnim)
 
-	sub := "Unused"
 	subTarget := colDim
 	if inUse {
-		unit := "containers"
-		if len(vol.UsedBy) == 1 {
-			unit = "container"
-		}
-		sub = fmt.Sprintf("In Use · %d %s", len(vol.UsedBy), unit)
 		subTarget = colMuted
 	}
 	subCol := row.AnimateColor("sub", subTarget, hoverColorAnim)
@@ -238,7 +234,19 @@ func (a *App) viewVolumeRow(c *ui.Context, r *rowGlideSet, vol dokar.VolumeRecor
 			if nameEl.Truncated() {
 				nameEl.Tooltip(vol.Name)
 			}
-			ui.Text(c, sub).FontSize(11).FontWeight(400).TextColor(subCol).FontFeatures("tnum").SingleLine()
+			if inUse {
+				unit := "containers"
+				if len(vol.UsedBy) == 1 {
+					unit = "container"
+				}
+				ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
+					ui.Text(c, "In Use").FontSize(11).FontWeight(400).TextColor(subCol).SingleLine()
+					inlineDivider(c)
+					ui.Textf(c, "%d %s", len(vol.UsedBy), unit).FontSize(11).FontWeight(400).TextColor(subCol).FontFeatures("tnum").SingleLine()
+				})
+			} else {
+				ui.Text(c, "Unused").FontSize(11).FontWeight(400).TextColor(subCol).SingleLine()
+			}
 		})
 
 		ui.Text(c, dokar.FormatStorageBytes(vol.DiskBytes)).
@@ -311,12 +319,18 @@ func (a *App) viewVolumeInspectorIsland(c *ui.Context) {
 						if nameEl.Truncated() {
 							nameEl.Tooltip(vol.Name)
 						}
-						status := "Unused"
 						if vol.InUse() {
-							status = fmt.Sprintf("In Use · %d container(s)", len(vol.UsedBy))
+							unit := "containers"
+							if len(vol.UsedBy) == 1 {
+								unit = "container"
+							}
+							inlineTokenRow(c, 11, colMuted,
+								"In Use",
+								fmt.Sprintf("%d %s", len(vol.UsedBy), unit),
+								dokar.FormatStorageBytes(vol.DiskBytes))
+						} else {
+							inlineTokenRow(c, 11, colMuted, "Unused", dokar.FormatStorageBytes(vol.DiskBytes))
 						}
-						ui.Textf(c, "%s · %s", status, dokar.FormatStorageBytes(vol.DiskBytes)).
-							FontSize(11).FontWeight(400).TextColor(colMuted).FontFeatures("tnum").SingleLine()
 					})
 
 					ui.Row(c).Gap(8).AlignItems(ui.Center).Shrink(0).Children(func() {

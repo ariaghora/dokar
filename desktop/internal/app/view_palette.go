@@ -179,6 +179,8 @@ type paletteCommand struct {
 	Category paletteCategory
 	Title    string
 	Subtitle string
+	Meta     []string
+	MetaCol  ui.Color
 	Keywords string
 	Icon     *ui.SVG
 	Badge    string
@@ -300,12 +302,16 @@ func (a *App) buildPaletteCommands() []paletteCommand {
 	)
 
 	// 2. Navigation
+	navContainersSub := "0 containers"
+	if len(a.containers) > 0 {
+		navContainersSub = fmt.Sprintf("%d running of %d", len(a.runningContainers()), len(a.containers))
+	}
 	cmds = append(cmds,
 		paletteCommand{
 			ID:       "nav-containers",
 			Category: paletteCatNavigation,
 			Title:    "Containers",
-			Subtitle: fmt.Sprintf("%d total · %d running", len(a.containers), len(a.runningContainers())),
+			Subtitle: navContainersSub,
 			Keywords: "go to switch section containers ps list",
 			Icon:     iconBox,
 			Shortcut: "⌘1",
@@ -379,14 +385,23 @@ func (a *App) buildPaletteCommands() []paletteCommand {
 		running := c.IsRunning()
 		isSelected := a.page == PageContainers && !a.isContainerMultiSelect() && a.selectedContainerID == c.ID
 
-		statusBadge := "Exited"
-		statusCol := colMuted
+		var statusMeta []string
+		var statusMetaCol ui.Color
 		if running {
-			statusBadge = "Running"
-			statusCol = colSecondary
+			switch c.HealthStatus() {
+			case "unhealthy":
+				statusMeta = []string{"Unhealthy"}
+				statusMetaCol = colDanger
+			case "starting":
+				statusMeta = []string{"Starting"}
+				statusMetaCol = colHealthStarting
+			}
 		} else if c.ExitCode != 0 {
-			statusBadge = fmt.Sprintf("exit %d", c.ExitCode)
-			statusCol = colDanger
+			statusMeta = []string{fmt.Sprintf("exit %d", c.ExitCode)}
+			statusMetaCol = colDanger
+		} else {
+			statusMeta = []string{"Exited"}
+			statusMetaCol = colDim
 		}
 
 		infoShortcut := ""
@@ -403,11 +418,13 @@ func (a *App) buildPaletteCommands() []paletteCommand {
 				ID:       "container-info-" + c.ID,
 				Category: paletteCatContainers,
 				Title:    c.Name,
-				Subtitle: img + " · Info",
+				Subtitle: img,
+				Meta:     statusMeta,
+				MetaCol:  statusMetaCol,
 				Keywords: strings.Join([]string{c.Name, c.ID, img, c.Command, "container", "info", "inspect", "jump"}, " "),
 				Icon:     iconBox,
-				Badge:    statusBadge,
-				BadgeCol: statusCol,
+				Badge:    "Info",
+				BadgeCol: colMuted,
 				Shortcut: infoShortcut,
 				Priority: 42,
 				run:      func() { a.jumpToContainerTab(c.ID, TabInfo) },
@@ -527,7 +544,7 @@ func (a *App) buildPaletteCommands() []paletteCommand {
 				ID:       "image-run-" + img.CanonicalRef,
 				Category: paletteCatImages,
 				Title:    "Run Container from " + label,
-				Subtitle: sizeText + " · Pre-fill Run sheet",
+				Subtitle: sizeText,
 				Keywords: strings.Join([]string{"run", "launch", "create", "container", "from image", label, img.DisplayName, img.Tag}, " "),
 				Icon:     iconPlay,
 				Badge:    "Run",
@@ -587,13 +604,14 @@ func (a *App) buildPaletteCommands() []paletteCommand {
 	// 7. Snapshots (jump to snapshot, Warm-run from snapshot)
 	for _, snapRec := range a.snapshots {
 		s := snapRec
-		sub := fmt.Sprintf("%s · %d MiB", s.EffectiveSource(), s.EffectiveMemMiB())
+		memLabel := dokar.FormatMemLimitMiB(s.EffectiveMemMiB())
 		cmds = append(cmds,
 			paletteCommand{
 				ID:       "snapshot-jump-" + s.Info.Name,
 				Category: paletteCatSnapshots,
 				Title:    s.Info.Name,
-				Subtitle: sub,
+				Subtitle: s.EffectiveSource(),
+				Meta:     []string{memLabel},
 				Keywords: strings.Join([]string{s.Info.Name, s.EffectiveSource(), "snapshot", "vm", "jump"}, " "),
 				Icon:     iconCamera,
 				Badge:    "Snapshot",
@@ -605,7 +623,8 @@ func (a *App) buildPaletteCommands() []paletteCommand {
 				ID:       "snapshot-warmrun-" + s.Info.Name,
 				Category: paletteCatSnapshots,
 				Title:    "Warm-run from Snapshot: " + s.Info.Name,
-				Subtitle: fmt.Sprintf("%s · %d MiB · %d vCPU", s.EffectiveSource(), s.EffectiveMemMiB(), s.EffectiveVCPUs()),
+				Subtitle: s.EffectiveSource(),
+				Meta:     []string{memLabel, fmt.Sprintf("%d vCPU", s.EffectiveVCPUs())},
 				Keywords: strings.Join([]string{"warm-run", "warm run", "launch", "restore", "from snapshot", "run", s.Info.Name, s.EffectiveSource()}, " "),
 				Icon:     iconPlay,
 				Badge:    "Warm-run",
@@ -1066,9 +1085,16 @@ func (a *App) viewCommandPalette(c *ui.Context) {
 									}
 								})
 
-								// Right-aligned status badge and/or shortcut keycap
-								if cmd.Badge != "" || cmd.Shortcut != "" {
+								// Right-aligned trailing metadata, action badge, and/or shortcut keycap
+								if len(cmd.Meta) > 0 || cmd.Badge != "" || cmd.Shortcut != "" {
 									ui.Row(c).Gap(6).AlignItems(ui.Center).Shrink(0).Children(func() {
+										if len(cmd.Meta) > 0 {
+											mCol := cmd.MetaCol
+											if mCol == (ui.Color{}) {
+												mCol = colDim
+											}
+											inlineTokenRow(c, 11, mCol, cmd.Meta...)
+										}
 										if cmd.Badge != "" {
 											bCol := cmd.BadgeCol
 											if bCol == (ui.Color{}) {
