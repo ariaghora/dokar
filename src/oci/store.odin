@@ -27,6 +27,9 @@ FLOCK_EX :: c.int(2)
 @(private)
 FLOCK_UN :: c.int(8)
 
+@(private)
+g_store_tmp_seq: u64
+
 INDEX_MAGIC   :: "DOKAROCI"
 INDEX_VERSION :: u32(1)
 
@@ -371,7 +374,7 @@ index_load :: proc(store: ^Store) -> OCI_Error {
 
 @(private)
 next_tmp_path :: proc(store: ^Store, prefix: string, allocator: mem.Allocator) -> string {
-	seq := sync.atomic_add(&store.tmp_seq, 1) + 1
+	seq := sync.atomic_add(&g_store_tmp_seq, 1) + 1
 	return fmt.aprintf("%s/%s-%d-%d.part", store.tmp_dir, prefix, os.get_pid(), seq, allocator = allocator)
 }
 
@@ -406,7 +409,7 @@ index_save :: proc(store: ^Store) -> OCI_Error {
 		append_u32le(&buf, e.layer_count)
 	}
 
-	seq := sync.atomic_add(&store.tmp_seq, 1) + 1
+	seq := sync.atomic_add(&g_store_tmp_seq, 1) + 1
 	tmp := fmt.aprintf("%s/index.dat.%d.%d.tmp", store.root_dir, os.get_pid(), seq, allocator = a)
 	if werr := os.write_entire_file(tmp, buf[:]); werr != nil {
 		_ = os.remove(tmp)

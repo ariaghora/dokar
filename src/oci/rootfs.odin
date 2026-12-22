@@ -212,7 +212,7 @@ ensure_image_rootfs :: proc(
 	// 5. Publish atomically via same-directory temp file + rename so concurrent processes
 	// never observe a half-written image.
 	_, mhex, _ := split_digest(manifest_digest)
-	seq := sync.atomic_add(&store.tmp_seq, 1) + 1
+	seq := sync.atomic_add(&g_store_tmp_seq, 1) + 1
 	tmp_path := fmt.aprintf(
 		"%s/.tmp-%s-%d-%d-%x.img",
 		rdir,
