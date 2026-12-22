@@ -124,6 +124,19 @@ func (a *App) showContainerCheckboxes() bool {
 	return a.containerSelectMode || a.selectedContainerCount() >= 2
 }
 
+func (a *App) allVisibleContainersSelected() bool {
+	visible := a.visibleContainers()
+	if len(visible) == 0 {
+		return false
+	}
+	for _, rec := range visible {
+		if !a.isContainerSelected(rec.ID) {
+			return false
+		}
+	}
+	return true
+}
+
 func (a *App) selectedContainersInOrder() []dokar.ContainerRecord {
 	if a.selectedContainerIDs == nil {
 		if sel := a.selectedContainer(); sel != nil {
@@ -411,6 +424,19 @@ func (a *App) isImageMultiSelect() bool {
 
 func (a *App) showImageCheckboxes() bool {
 	return a.imageSelectMode || a.selectedImageCount() >= 2
+}
+
+func (a *App) allVisibleImagesSelected() bool {
+	visible := a.visibleImages()
+	if len(visible) == 0 {
+		return false
+	}
+	for _, img := range visible {
+		if !a.isImageSelected(img.CanonicalRef) {
+			return false
+		}
+	}
+	return true
 }
 
 func (a *App) selectedImagesInOrder() []dokar.ImageRecord {

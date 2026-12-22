@@ -176,6 +176,7 @@ func (a *App) viewImagesListIsland(c *ui.Context) {
 					"images",
 					a.selectedImageCount(),
 					visibleLocalCount,
+					a.allVisibleImagesSelected(),
 					a.isBusy(),
 					a.selectAllVisibleImages,
 					a.exitImageMultiSelect,

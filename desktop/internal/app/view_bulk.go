@@ -10,7 +10,7 @@ import (
 )
 
 // viewSelectionFooter renders the compact selection strip at the bottom of the middle list island.
-func viewSelectionFooter(c *ui.Context, keyPrefix string, selectedCount, visibleCount int, busy bool, onSelectAll, onClear func()) {
+func viewSelectionFooter(c *ui.Context, keyPrefix string, selectedCount, visibleCount int, allVisibleSelected, busy bool, onSelectAll, onClear func()) {
 	ui.Row(c.Key(keyPrefix + "-sel-footer")).
 		FillWidth().
 		Height(40).
@@ -30,7 +30,7 @@ func viewSelectionFooter(c *ui.Context, keyPrefix string, selectedCount, visible
 				SingleLine()
 
 			ui.Row(c).Gap(2).AlignItems(ui.Center).Shrink(0).Children(func() {
-				allSelected := visibleCount > 0 && selectedCount >= visibleCount
+				allSelected := visibleCount > 0 && allVisibleSelected
 				selAllBtn := ui.ButtonBase(c.Key(keyPrefix + "-select-all")).
 					Padding(4, 7).
 					Radius(6).

@@ -1,9 +1,12 @@
 package app
 
 import (
+	"fmt"
 	"image/png"
 	"os"
 	"path/filepath"
+	"sort"
+	"strings"
 	"testing"
 	"time"
 
@@ -416,4 +419,550 @@ func TestCaptureLiveScreenshots(t *testing.T) {
 	a.runSubmitting = false
 	a.runPullProgress = nil
 	a.runSheetOpen = false
+
+	// 10. Containers — Multi-select bulk inspector (mixed running + stopped)
+	a.page = PageContainers
+	if len(a.containers) >= 2 {
+		a.selectAllVisibleContainers()
+		save("10-containers-multiselect.png", 1280, 800, a.ViewMain)
+		a.containerBulkDeleteConfirm = true
+		save("11-containers-multiselect-confirm.png", 1280, 800, a.ViewMain)
+		a.exitContainerMultiSelect()
+	}
+
+	// 11. Images — Multi-select bulk inspector (coexisting with Prune footer)
+	a.page = PageImages
+	if len(a.imageStore.Images) >= 2 {
+		a.selectAllVisibleImages()
+		save("12-images-multiselect.png", 1280, 800, a.ViewMain)
+		a.exitImageMultiSelect()
+	}
+}
+
+func newMultiSelectTestApp(t *testing.T) *App {
+	t.Helper()
+	dataDir := t.TempDir()
+	a := New(dokar.EnvPaths{DokarHome: dataDir, Home: t.TempDir()})
+	t.Cleanup(a.Stop)
+
+	myPID := os.Getpid()
+	a.containers = []dokar.ContainerRecord{
+		{ID: "c-api", Name: "api", PID: myPID, Image: "nginx:alpine", Status: "running", MemMiB: 256, VCPUs: 2, Detached: true},
+		{ID: "c-web", Name: "web", PID: myPID, Image: "alpine:3.21", Status: "running", MemMiB: 128, VCPUs: 1, Detached: true},
+		{ID: "c-migrate", Name: "migrate", PID: 0, Image: "postgres:16", Status: "exited", ExitCode: 1, MemMiB: 512, VCPUs: 1, Detached: true},
+		{ID: "c-worker", Name: "worker", PID: 0, Image: "redis:7-alpine", Status: "exited", ExitCode: 0, MemMiB: 128, VCPUs: 1, Detached: true},
+	}
+	a.selectContainer("c-api")
+	a.containerAnchorID = "c-api"
+
+	a.imageStore = dokar.ImageStoreSummary{
+		Images: []dokar.ImageRecord{
+			{
+				CanonicalRef:   "registry-1.docker.io/library/nginx:alpine",
+				DisplayName:    "nginx",
+				DisplayRef:     "nginx:alpine",
+				Tag:            "alpine",
+				ManifestDigest: "sha256:aaaa111122223333",
+				TotalDiskBytes: 28 * 1024 * 1024,
+				UsedBy:         []dokar.ContainerRecord{a.containers[0]},
+				RunningCount:   1,
+			},
+			{
+				CanonicalRef:   "registry-1.docker.io/library/postgres:16",
+				DisplayName:    "postgres",
+				DisplayRef:     "postgres:16",
+				Tag:            "16",
+				ManifestDigest: "sha256:bbbb111122223333",
+				TotalDiskBytes: 420 * 1024 * 1024,
+				UsedBy:         []dokar.ContainerRecord{a.containers[2]},
+			},
+			{
+				CanonicalRef:   "registry-1.docker.io/library/alpine:3.21",
+				DisplayName:    "alpine",
+				DisplayRef:     "alpine:3.21",
+				Tag:            "3.21",
+				ManifestDigest: "sha256:cccc111122223333",
+				TotalDiskBytes: 8 * 1024 * 1024,
+			},
+			{
+				CanonicalRef:   "registry-1.docker.io/library/redis:7-alpine",
+				DisplayName:    "redis",
+				DisplayRef:     "redis:7-alpine",
+				Tag:            "7-alpine",
+				ManifestDigest: "sha256:dddd111122223333",
+				TotalDiskBytes: 42 * 1024 * 1024,
+			},
+		},
+		TotalDiskBytes:   498 * 1024 * 1024,
+		ReclaimableBytes: 50 * 1024 * 1024,
+		UnusedCount:      2,
+	}
+	a.selectedImageRef = a.imageStore.Images[0].CanonicalRef
+	a.imageAnchorRef = a.selectedImageRef
+	return a
+}
+
+func TestMultiSelectContainersInteractionsAndInspector(t *testing.T) {
+	a := newMultiSelectTestApp(t)
+	tt := ui.NewTester(a.ViewMain, 1280, 800)
+	tt.Frame()
+
+	// 1. Default single-select mode: clean UI with no checkboxes and no selection footer.
+	if _, ok := tt.Find("Select api"); ok {
+		t.Fatalf("expected no row checkboxes in default single-select mode")
+	}
+	if tt.HasText("selected") {
+		t.Fatalf("expected no selection footer in default single-select mode; texts: %v", tt.Texts())
+	}
+
+	// 2. Plain click selects a single container and opens its single-item inspector.
+	if err := tt.Click("migrate"); err != nil {
+		t.Fatalf("plain click migrate: %v", err)
+	}
+	tt.Frame()
+	if a.selectedContainerID != "c-migrate" || a.isContainerMultiSelect() {
+		t.Fatalf("expected single selection c-migrate, got id=%q multi=%v", a.selectedContainerID, a.isContainerMultiSelect())
+	}
+	if !tt.HasText("Info") || !tt.HasText("Start") {
+		t.Fatalf("expected single-item inspector for stopped container migrate; texts: %v", tt.Texts())
+	}
+
+	// 3. Cmd-click toggles a second container into multi-selection -> Bulk Inspector appears.
+	if err := tt.ClickWith(ui.Cmd, "api"); err != nil {
+		t.Fatalf("cmd-click api: %v", err)
+	}
+	tt.Frame()
+	if a.selectedContainerCount() != 2 || !a.isContainerMultiSelect() {
+		t.Fatalf("expected 2 containers selected after Cmd-click, got %d", a.selectedContainerCount())
+	}
+	for _, want := range []string{"2 selected", "2 containers selected", "1 running · 1 stopped", "Start (1)", "Stop (1)", "Restart (2)", "Delete (2)"} {
+		if !tt.HasText(want) {
+			t.Fatalf("containers bulk inspector missing %q; texts: %v", want, tt.Texts())
+		}
+	}
+
+	// Cmd-clicking api again removes it and collapses back to single-item inspector.
+	if err := tt.ClickWith(ui.Cmd, "api"); err != nil {
+		t.Fatalf("cmd-click api again: %v", err)
+	}
+	tt.Frame()
+	if a.selectedContainerCount() != 1 || a.isContainerMultiSelect() || a.selectedContainerID != "c-migrate" {
+		t.Fatalf("expected collapse back to single c-migrate, got count=%d id=%q", a.selectedContainerCount(), a.selectedContainerID)
+	}
+
+	// 4. Shift-click selects contiguous range in visible display order (running first: api, web, migrate, worker).
+	if err := tt.Click("api"); err != nil {
+		t.Fatalf("click api: %v", err)
+	}
+	tt.Frame()
+	if err := tt.ClickWith(ui.Shift, "migrate"); err != nil {
+		t.Fatalf("shift-click migrate: %v", err)
+	}
+	tt.Frame()
+	if a.selectedContainerCount() != 3 || !a.isContainerSelected("c-api") || !a.isContainerSelected("c-web") || !a.isContainerSelected("c-migrate") || a.isContainerSelected("c-worker") {
+		t.Fatalf("unexpected Shift-click range selection: %+v", a.selectedContainerIDs)
+	}
+	for _, want := range []string{"3 selected", "3 containers selected", "2 running · 1 stopped", "Start (1)", "Stop (2)", "Restart (3)", "Delete (3)"} {
+		if !tt.HasText(want) {
+			t.Fatalf("shift-range bulk inspector missing %q; texts: %v", want, tt.Texts())
+		}
+	}
+
+	// 5. Delete confirmation for mixed running+stopped offers both stopped-only and force-delete-all; Esc cancels confirmation first, then exits multi-select.
+	if err := tt.Click("Delete (3)"); err != nil {
+		t.Fatalf("click Delete (3): %v", err)
+	}
+	tt.Frame()
+	if !a.containerBulkDeleteConfirm || !tt.HasText("Delete 1 Stopped Only") || !tt.HasText("Force Delete All (3)") {
+		t.Fatalf("expected safe mixed delete confirmation options; texts: %v", tt.Texts())
+	}
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+	if a.containerBulkDeleteConfirm || !a.isContainerMultiSelect() {
+		t.Fatalf("first Esc should cancel delete confirmation while keeping selection (confirm=%v multi=%v)", a.containerBulkDeleteConfirm, a.isContainerMultiSelect())
+	}
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+	if a.isContainerMultiSelect() || a.containerSelectMode {
+		t.Fatalf("second Esc should exit multi-select cleanly")
+	}
+
+	// 6. Cmd+A selects all visible (filtered) containers, but steps aside when filter input has focus.
+	a.filterOpen = true
+	a.filterQuery = "w" // matches "web" and "worker"
+	a.filterHandle.Focus()
+	tt.Frame()
+	tt.Key(ui.Cmd, ui.KeyA)
+	tt.Frame()
+	if a.isContainerMultiSelect() {
+		t.Fatalf("Cmd+A must not select list rows while filter TextInput is focused")
+	}
+	a.filterHandle.CancelFocus()
+	tt.Frame()
+	tt.Key(ui.Cmd, ui.KeyA)
+	tt.Frame()
+	if a.selectedContainerCount() != 2 || !a.isContainerSelected("c-web") || !a.isContainerSelected("c-worker") {
+		t.Fatalf("Cmd+A with filter 'w' should select only web and worker; got %+v", a.selectedContainerIDs)
+	}
+	a.filterOpen = false
+	a.filterQuery = ""
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+
+	// 7. Discoverable mouse-only Select mode toggle in list header.
+	if err := tt.Click("Select Multiple"); err != nil {
+		t.Fatalf("click Select Multiple: %v", err)
+	}
+	tt.Frame()
+	if !a.containerSelectMode {
+		t.Fatalf("expected containerSelectMode=true after header toggle")
+	}
+	if _, ok := tt.Find("Select api"); !ok {
+		t.Fatalf("expected quiet row checkboxes in select mode")
+	}
+	// Plain click on another row in select mode toggles it without Cmd/Shift.
+	if err := tt.Click("worker"); err != nil {
+		t.Fatalf("click worker in select mode: %v", err)
+	}
+	tt.Frame()
+	if a.selectedContainerCount() != 2 || !a.isContainerSelected("c-worker") {
+		t.Fatalf("expected 2 selected after plain click in select mode, got %d (%+v)", a.selectedContainerCount(), a.selectedContainerIDs)
+	}
+	if err := tt.Click("Clear"); err != nil {
+		t.Fatalf("click Clear in footer: %v", err)
+	}
+	tt.Frame()
+	if a.containerSelectMode || a.isContainerMultiSelect() {
+		t.Fatalf("expected Clear to exit select mode and multi-select")
+	}
+
+	// 8. Verify applicable counts & disabled states for all-running vs all-stopped selections.
+	a.handleContainerRowClick("c-api", 0, false)
+	a.handleContainerRowClick("c-web", ui.Cmd, false)
+	tt.Frame()
+	if !tt.HasText("2 running") || !tt.HasText("Start (0)") || !tt.HasText("Stop (2)") {
+		t.Fatalf("expected all-running counts; texts: %v", tt.Texts())
+	}
+	if acc, ok := tt.Access("Start (0)"); !ok || !acc.Disabled {
+		t.Fatalf("expected Start (0) to be disabled for all-running selection (ok=%v disabled=%v)", ok, acc.Disabled)
+	}
+	if acc, ok := tt.Access("Stop (2)"); !ok || acc.Disabled {
+		t.Fatalf("expected Stop (2) to be enabled for all-running selection (ok=%v disabled=%v)", ok, acc.Disabled)
+	}
+
+	a.handleContainerRowClick("c-migrate", 0, false)
+	a.handleContainerRowClick("c-worker", ui.Cmd, false)
+	tt.Frame()
+	if !tt.HasText("2 stopped") || !tt.HasText("Start (2)") || !tt.HasText("Stop (0)") {
+		t.Fatalf("expected all-stopped counts; texts: %v", tt.Texts())
+	}
+	if acc, ok := tt.Access("Stop (0)"); !ok || !acc.Disabled {
+		t.Fatalf("expected Stop (0) to be disabled for all-stopped selection (ok=%v disabled=%v)", ok, acc.Disabled)
+	}
+	if acc, ok := tt.Access("Start (2)"); !ok || acc.Disabled {
+		t.Fatalf("expected Start (2) to be enabled for all-stopped selection (ok=%v disabled=%v)", ok, acc.Disabled)
+	}
+}
+
+func TestMultiSelectImagesInteractionsAndInspector(t *testing.T) {
+	a := newMultiSelectTestApp(t)
+	a.page = PageImages
+	// Include an active pull job to verify multi-select applies ONLY to local cached images.
+	a.pulls = []*pullJob{
+		{id: "pull-1", progress: dokar.NewPullProgress("pull-1", "python:latest", time.Now())},
+	}
+
+	tt := ui.NewTester(a.ViewMain, 1280, 800)
+	tt.Frame()
+
+	// 1. Default mode: no checkboxes, Prune footer present.
+	if _, ok := tt.Find("Select nginx:alpine"); ok {
+		t.Fatalf("expected no checkboxes in default images mode")
+	}
+	if !tt.HasText("Prune") {
+		t.Fatalf("expected existing Prune footer")
+	}
+
+	// 2. Cmd-click mixes in-use (nginx:alpine) and unused (alpine:3.21) images.
+	if err := tt.ClickWith(ui.Cmd, "alpine"); err != nil {
+		t.Fatalf("cmd-click alpine image: %v", err)
+	}
+	tt.Frame()
+	if a.selectedImageCount() != 2 || !a.isImageMultiSelect() {
+		t.Fatalf("expected 2 images selected, got %d", a.selectedImageCount())
+	}
+	for _, want := range []string{"2 selected", "2 images selected", "1 unused, 1 in use", "Delete Unused (1)", "Force Delete All (2)", "Prune"} {
+		if !tt.HasText(want) {
+			t.Fatalf("images bulk inspector missing %q; texts: %v", want, tt.Texts())
+		}
+	}
+
+	// 3. Cmd+A selects all 4 local cached images and never includes in-flight pull job.
+	tt.Key(ui.Cmd, ui.KeyA)
+	tt.Frame()
+	if a.selectedImageCount() != 4 || a.selectedPullID != "" {
+		t.Fatalf("Cmd+A should select all 4 local images only; got count=%d pullID=%q", a.selectedImageCount(), a.selectedPullID)
+	}
+	if !tt.HasText("4 images selected") || !tt.HasText("2 unused, 2 in use") {
+		t.Fatalf("expected 4 images summary; texts: %v", tt.Texts())
+	}
+
+	// 4. Independent selection state preserved across page switch Containers <-> Images.
+	a.handleContainerRowClick("c-api", 0, false)
+	a.handleContainerRowClick("c-web", ui.Cmd, false)
+	if err := tt.Click("Containers"); err != nil {
+		t.Fatalf("switch to Containers: %v", err)
+	}
+	tt.Frame()
+	if a.selectedContainerCount() != 2 || a.selectedImageCount() != 4 {
+		t.Fatalf("expected independent selection state preserved (c=%d i=%d)", a.selectedContainerCount(), a.selectedImageCount())
+	}
+	if err := tt.Click("Images"); err != nil {
+		t.Fatalf("switch back to Images: %v", err)
+	}
+	tt.Frame()
+	if a.selectedImageCount() != 4 {
+		t.Fatalf("expected 4 images still selected after returning to Images, got %d", a.selectedImageCount())
+	}
+
+	// 5. Clicking an in-flight pull row exits image multi-select and opens the pull inspector.
+	if err := tt.Click("python:latest"); err != nil {
+		t.Fatalf("click pulling row: %v", err)
+	}
+	tt.Frame()
+	if a.selectedPullID != "pull-1" || a.isImageMultiSelect() {
+		t.Fatalf("expected clicking pull row to open pull inspector and clear multi-select (pull=%q multi=%v)", a.selectedPullID, a.isImageMultiSelect())
+	}
+
+	// 6. All-in-use selection disables Delete Unused (0) and offers Force Delete (2) with confirmation.
+	a.handleImageRowClick(a.imageStore.Images[0].CanonicalRef, 0, false)
+	a.handleImageRowClick(a.imageStore.Images[1].CanonicalRef, ui.Shift, false)
+	tt.Frame()
+	if a.selectedImageCount() != 2 || !tt.HasText("2 in use") {
+		t.Fatalf("expected 2 in-use images selected via Shift-click; count=%d texts=%v", a.selectedImageCount(), tt.Texts())
+	}
+	if acc, ok := tt.Access("Delete Unused (0)"); !ok || !acc.Disabled {
+		t.Fatalf("expected Delete Unused (0) disabled when all selected images are in use (ok=%v disabled=%v)", ok, acc.Disabled)
+	}
+	if err := tt.Click("Force Delete (2)"); err != nil {
+		t.Fatalf("click Force Delete (2): %v", err)
+	}
+	tt.Frame()
+	if !a.imageBulkDeleteConfirm || !a.imageBulkDeleteForce || !tt.HasText("Force Delete 2 Images") {
+		t.Fatalf("expected explicit force delete confirmation for in-use images; texts: %v", tt.Texts())
+	}
+
+	// Esc cancels confirmation, second Esc exits multi-select.
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+	if a.imageBulkDeleteConfirm || !a.isImageMultiSelect() {
+		t.Fatalf("first Esc should cancel image delete confirm")
+	}
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+	if a.isImageMultiSelect() || a.imageSelectMode {
+		t.Fatalf("second Esc should exit image multi-select")
+	}
+
+	// 7. Select mode toggle works mouse-only on Images.
+	if err := tt.Click("Select Multiple"); err != nil {
+		t.Fatalf("click Images Select Multiple: %v", err)
+	}
+	tt.Frame()
+	if !a.imageSelectMode {
+		t.Fatalf("expected imageSelectMode=true")
+	}
+	if err := tt.Click("redis"); err != nil {
+		t.Fatalf("plain click redis in image select mode: %v", err)
+	}
+	tt.Frame()
+	if a.selectedImageCount() != 2 {
+		t.Fatalf("expected 2 images selected in select mode, got %d", a.selectedImageCount())
+	}
+}
+
+func TestBulkActionsAsyncExecutionProgressPruningAndErrors(t *testing.T) {
+	dataDir := t.TempDir()
+	containersDir := filepath.Join(dataDir, "containers")
+	if err := os.MkdirAll(containersDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	myPID := os.Getpid()
+	writeContainer := func(id, name, status string, pid int) {
+		t.Helper()
+		raw := fmt.Sprintf(`{"id":%q,"name":%q,"pid":%d,"image":"alpine:3.21","status":%q,"detached":true,"mem_mib":128,"vcpus":1}`, id, name, pid, status)
+		if err := os.WriteFile(filepath.Join(containersDir, id+".json"), []byte(raw), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeContainer("c1", "alpha", "running", myPID)
+	writeContainer("c2", "beta", "exited", 0)
+	writeContainer("c3", "gamma", "exited", 0)
+
+	logFile := filepath.Join(dataDir, "cli.log")
+	fakeBin := filepath.Join(dataDir, "dokar")
+	script := `#!/bin/sh
+printf '%s\n' "$*" >> ` + dokar.ShellQuote(logFile) + `
+case "$1" in
+  rm)
+    target="$2"
+    if [ "$2" = "-f" ]; then target="$3"; fi
+    if [ "$target" = "c3" ]; then
+      echo "permission denied removing gamma" >&2
+      exit 1
+    fi
+    rm -f ` + dokar.ShellQuote(containersDir) + `/"$target".json
+    ;;
+  rmi)
+    target="$2"
+    if [ "$2" = "-f" ]; then target="$3"; fi
+    if [ "$target" = "registry-1.docker.io/library/fail:latest" ]; then
+      echo "image store locked" >&2
+      exit 1
+    fi
+    ;;
+esac
+`
+	if err := os.WriteFile(fakeBin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	a := New(dokar.EnvPaths{DokarHome: dataDir, Home: t.TempDir()})
+	defer a.Stop()
+	a.client.Binary = fakeBin
+
+	// Channel-backed main-thread dispatcher mirroring mygo.RunOnMain cleanly & race-free.
+	mainQ := make(chan func(), 64)
+	a.dispatchFn = func(fn func()) {
+		mainQ <- fn
+	}
+	drainUntilDone := func(t *testing.T) (sawProgress bool) {
+		t.Helper()
+		deadline := time.After(5 * time.Second)
+		for a.bulk != nil {
+			select {
+			case fn := <-mainQ:
+				fn()
+				if a.bulk != nil && a.bulk.statusLine() != "" {
+					sawProgress = true
+				}
+			case <-deadline:
+				t.Fatalf("timed out waiting for bulk operation to complete")
+			}
+		}
+		return sawProgress
+	}
+
+	// 1. Bulk Start stopped containers (c2, c3) + duplicate submission prevention while busy.
+	a.selectAllVisibleContainers()
+	tt := ui.NewTester(a.ViewMain, 1280, 800)
+	tt.Frame()
+	a.bulkStartContainers(a.selectedContainersInOrder())
+	if a.bulk == nil || a.bulk.verb != "Starting" || a.bulk.total != 2 {
+		t.Fatalf("expected active bulk Start op for 2 stopped containers, got %+v", a.bulk)
+	}
+	// Render while in-flight to verify live progress card appears cleanly without panic.
+	tt.Frame()
+	if !tt.HasText("Starting 1 of 2…") {
+		t.Fatalf("expected live progress text in bulk inspector; texts: %v", tt.Texts())
+	}
+	// Duplicate submission while busy must be ignored.
+	a.bulkStopContainers(a.selectedContainersInOrder())
+	if a.bulk.verb != "Starting" {
+		t.Fatalf("duplicate bulk submission overwrote active op")
+	}
+	if !drainUntilDone(t) {
+		t.Fatalf("expected live progress dispatches during bulk Start")
+	}
+	if a.errorBanner != "" {
+		t.Fatalf("unexpected error after bulk Start: %q", a.errorBanner)
+	}
+
+	// 2. Bulk Stop running containers (c1) & Bulk Restart (all 3).
+	a.bulkStopContainers(a.selectedContainersInOrder())
+	drainUntilDone(t)
+	a.bulkRestartContainers(a.selectedContainersInOrder())
+	drainUntilDone(t)
+
+	// 3. Bulk Delete with partial failure: c1 (running -> rm -f) & c2 (stopped -> rm) succeed & get pruned; c3 fails & shows error banner.
+	a.selectAllVisibleContainers()
+	a.bulkRemoveContainers(a.selectedContainersInOrder(), true)
+	drainUntilDone(t)
+
+	if len(a.containers) != 1 || a.containers[0].ID != "c3" {
+		t.Fatalf("expected c1 and c2 deleted and only c3 remaining; got %+v", a.containers)
+	}
+	if a.isContainerMultiSelect() || a.selectedContainerID != "c3" {
+		t.Fatalf("expected deleted containers pruned from selection leaving c3; multi=%v id=%q map=%+v", a.isContainerMultiSelect(), a.selectedContainerID, a.selectedContainerIDs)
+	}
+	if !strings.Contains(a.errorBanner, "gamma") || !strings.Contains(a.errorBanner, "permission denied") {
+		t.Fatalf("expected partial-failure error banner naming gamma, got %q", a.errorBanner)
+	}
+	tt.Frame()
+	if !tt.HasText("permission denied removing gamma") {
+		t.Fatalf("expected error banner rendered in UI; texts: %v", tt.Texts())
+	}
+
+	// 4. Bulk Image Delete: Delete Unused skips in-use, reports partial failure cleanly.
+	a.page = PageImages
+	a.imageStore = dokar.ImageStoreSummary{
+		Images: []dokar.ImageRecord{
+			{CanonicalRef: "registry-1.docker.io/library/used:latest", DisplayRef: "used:latest", UsedBy: []dokar.ContainerRecord{{ID: "c3", Name: "gamma"}}},
+			{CanonicalRef: "registry-1.docker.io/library/ok:latest", DisplayRef: "ok:latest"},
+			{CanonicalRef: "registry-1.docker.io/library/fail:latest", DisplayRef: "fail:latest"},
+		},
+		UnusedCount: 2,
+	}
+	a.selectAllVisibleImages()
+	a.bulkRemoveImages(a.selectedImagesInOrder(), false) // skip in-use
+	drainUntilDone(t)
+	if !strings.Contains(a.errorBanner, "fail:latest") || !strings.Contains(a.errorBanner, "image store locked") {
+		t.Fatalf("expected image partial-failure error banner, got %q", a.errorBanner)
+	}
+
+	// Force delete includes in-use image with rmi -f.
+	a.imageStore = dokar.ImageStoreSummary{
+		Images: []dokar.ImageRecord{
+			{CanonicalRef: "registry-1.docker.io/library/used:latest", DisplayRef: "used:latest", UsedBy: []dokar.ContainerRecord{{ID: "c3", Name: "gamma"}}},
+			{CanonicalRef: "registry-1.docker.io/library/ok:latest", DisplayRef: "ok:latest"},
+		},
+		UnusedCount: 1,
+	}
+	a.selectAllVisibleImages()
+	a.bulkRemoveImages(a.selectedImagesInOrder(), true)
+	drainUntilDone(t)
+
+	rawLog, err := os.ReadFile(logFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(rawLog)), "\n")
+	gotSet := make(map[string]bool, len(lines))
+	for _, l := range lines {
+		gotSet[l] = true
+	}
+	for _, want := range []string{
+		"start c2",
+		"start c3",
+		"stop c1",
+		"restart c1",
+		"restart c2",
+		"restart c3",
+		"rm -f c1",
+		"rm c2",
+		"rm c3",
+		"rmi registry-1.docker.io/library/ok:latest",
+		"rmi registry-1.docker.io/library/fail:latest",
+		"rmi -f registry-1.docker.io/library/used:latest",
+		"rmi -f registry-1.docker.io/library/ok:latest",
+	} {
+		if !gotSet[want] {
+			sort.Strings(lines)
+			t.Fatalf("missing expected CLI invocation %q; recorded:\n%s", want, strings.Join(lines, "\n"))
+		}
+	}
+	if gotSet["rmi registry-1.docker.io/library/used:latest"] {
+		t.Fatalf("non-force Delete Unused must never invoke rmi on in-use image")
+	}
 }

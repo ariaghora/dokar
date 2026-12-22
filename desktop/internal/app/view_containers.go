@@ -145,6 +145,7 @@ func (a *App) viewContainersListIsland(c *ui.Context) {
 					"containers",
 					a.selectedContainerCount(),
 					visibleCount,
+					a.allVisibleContainersSelected(),
 					a.isBusy(),
 					a.selectAllVisibleContainers,
 					a.exitContainerMultiSelect,
