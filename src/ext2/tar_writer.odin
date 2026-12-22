@@ -836,6 +836,247 @@ stream_overlay_upper_to_oci_file :: proc(
 	return did, bdig, bsz, stats, true, true
 }
 
+// Self-contained metadata snapshot of how an OverlayFS upperdir interacts with `base`,
+// extracted in ~2 ms on the main thread so a background worker can stream the full
+// OCI layer from the immutable upperdir ext2 disk without ever touching `base`.
+Overlay_Base_Hint :: struct {
+	matching_base_dirs: map[string]bool, // upper dir paths whose base entry is a Dir with identical mode/uid/gid
+	type_swap_paths:    map[string]bool, // upper paths replacing a base Dir with non-Dir or non-Dir with Dir
+	allocator:          mem.Allocator,
+}
+
+overlay_base_hint_destroy :: proc(h: ^Overlay_Base_Hint) {
+	if h == nil || h.allocator.procedure == nil {
+		return
+	}
+	for k in h.matching_base_dirs do delete(k, h.allocator)
+	delete(h.matching_base_dirs)
+	for k in h.type_swap_paths do delete(k, h.allocator)
+	delete(h.type_swap_paths)
+	h^ = {}
+}
+
+@(private = "file")
+collect_overlay_base_hint_dir :: proc(
+	base: ^VFS_Tree,
+	base_dir_id: i64,
+	upper: ^VFS_Tree,
+	upper_dir_id: u32,
+	rel_dir: string,
+	hint: ^Overlay_Base_Hint,
+	allocator: mem.Allocator,
+) {
+	if base_dir_id < 0 {
+		return
+	}
+	udir := &upper.nodes[upper_dir_id]
+	if udir.kind != .Dir {
+		return
+	}
+	for ch in udir.children {
+		bidx := vfs_find_child_index(base, u32(base_dir_id), ch.name)
+		if bidx < 0 {
+			continue
+		}
+		bid := base.nodes[u32(base_dir_id)].children[bidx].node_id
+		bnode := &base.nodes[bid]
+		unode := &upper.nodes[ch.node_id]
+		child_path := fmt.aprintf("%s/%s", rel_dir, ch.name, allocator = allocator) if len(rel_dir) > 0 else strings.clone(ch.name, allocator)
+
+		switch unode.kind {
+		case .File, .Symlink:
+			if bnode.kind == .Dir {
+				hint.type_swap_paths[strings.clone(child_path, allocator)] = true
+			}
+		case .Dir:
+			if bnode.kind != .Dir {
+				hint.type_swap_paths[strings.clone(child_path, allocator)] = true
+			} else if !unode.is_opaque {
+				if (bnode.mode & 0o7777) == (unode.mode & 0o7777) && bnode.uid == unode.uid && bnode.gid == unode.gid {
+					hint.matching_base_dirs[strings.clone(child_path, allocator)] = true
+				}
+				collect_overlay_base_hint_dir(base, i64(bid), upper, ch.node_id, child_path, hint, allocator)
+			}
+		case .Whiteout, .Free:
+		}
+		delete(child_path, allocator)
+	}
+}
+
+extract_overlay_base_hint :: proc(base: ^VFS_Tree, upper: ^VFS_Tree, allocator := context.allocator) -> Overlay_Base_Hint {
+	hint := Overlay_Base_Hint{
+		matching_base_dirs = make(map[string]bool, 16, allocator),
+		type_swap_paths    = make(map[string]bool, 4, allocator),
+		allocator          = allocator,
+	}
+	if base != nil && upper != nil {
+		collect_overlay_base_hint_dir(base, i64(base.root_id), upper, upper.root_id, "", &hint, allocator)
+	}
+	return hint
+}
+
+@(private = "file")
+prune_overlay_upper_dir_detached :: proc(
+	hint: ^Overlay_Base_Hint,
+	upper: ^VFS_Tree,
+	upper_dir_id: u32,
+	rel_dir: string,
+	opts: Diff_Options,
+	allocator: mem.Allocator,
+) -> (pruned_transient: bool) {
+	udir := &upper.nodes[upper_dir_id]
+	if udir.kind != .Dir {
+		return false
+	}
+	had_entries := len(udir.children) > 0
+	i := 0
+	for i < len(udir.children) {
+		ch := udir.children[i]
+		unode := &upper.nodes[ch.node_id]
+		child_path := fmt.aprintf("%s/%s", rel_dir, ch.name, allocator = allocator) if len(rel_dir) > 0 else strings.clone(ch.name, allocator)
+
+		if opts.ignore_default_resolv_conf && child_path == "etc/resolv.conf" && unode.kind == .File {
+			if string(unode.data) == DEFAULT_GUEST_RESOLV_CONF {
+				delete(child_path, allocator)
+				vfs_unlink_child(upper, upper_dir_id, ch.name)
+				udir = &upper.nodes[upper_dir_id]
+				pruned_transient = true
+				continue
+			}
+		}
+
+		if unode.kind == .Dir {
+			child_pruned_transient := prune_overlay_upper_dir_detached(hint, upper, ch.node_id, child_path, opts, allocator)
+			unode = &upper.nodes[ch.node_id]
+			if !unode.is_opaque && len(unode.children) == 0 {
+				matches_base := hint != nil && (child_path in hint.matching_base_dirs)
+				if matches_base || child_pruned_transient {
+					delete(child_path, allocator)
+					vfs_unlink_child(upper, upper_dir_id, ch.name)
+					udir = &upper.nodes[upper_dir_id]
+					continue
+				}
+			}
+		}
+		delete(child_path, allocator)
+		i += 1
+	}
+	return pruned_transient && had_entries && len(udir.children) == 0
+}
+
+@(private = "file")
+emit_overlay_upper_dir_detached :: proc(
+	w: ^Tar_Writer,
+	hint: ^Overlay_Base_Hint,
+	upper: ^VFS_Tree,
+	upper_dir_id: u32,
+	rel_dir: string,
+	emitted_inodes: ^map[u32]string,
+	stats: ^Diff_Stats,
+	allocator: mem.Allocator,
+) {
+	udir := &upper.nodes[upper_dir_id]
+	order := sorted_children_copy(udir.children[:], allocator)
+	defer delete(order, allocator)
+
+	for ch in order {
+		unode := &upper.nodes[ch.node_id]
+		child_path := fmt.aprintf("%s/%s", rel_dir, ch.name, allocator = allocator) if len(rel_dir) > 0 else strings.clone(ch.name, allocator)
+		is_swap := hint != nil && (child_path in hint.type_swap_paths)
+
+		switch unode.kind {
+		case .Whiteout:
+			tar_writer_add_whiteout(w, rel_dir, ch.name)
+			stats.deleted += 1
+			stats.whiteouts += 1
+		case .File:
+			if is_swap {
+				tar_writer_add_whiteout(w, rel_dir, ch.name)
+				stats.whiteouts += 1
+			}
+			if prev_path, seen := emitted_inodes[ch.node_id]; seen {
+				tar_writer_add_hardlink(w, child_path, prev_path)
+			} else {
+				tar_writer_add_file(w, child_path, unode.data, unode.mode, unode.uid, unode.gid, unode.mtime)
+				if unode.ref_count > 1 {
+					emitted_inodes[ch.node_id] = strings.clone(child_path, allocator)
+				}
+			}
+			stats.added += 1
+		case .Symlink:
+			if is_swap {
+				tar_writer_add_whiteout(w, rel_dir, ch.name)
+				stats.whiteouts += 1
+			}
+			if prev_path, seen := emitted_inodes[ch.node_id]; seen {
+				tar_writer_add_hardlink(w, child_path, prev_path)
+			} else {
+				tar_writer_add_symlink(w, child_path, unode.target, unode.uid, unode.gid, unode.mtime)
+				if unode.ref_count > 1 {
+					emitted_inodes[ch.node_id] = strings.clone(child_path, allocator)
+				}
+			}
+			stats.added += 1
+		case .Dir:
+			if is_swap {
+				tar_writer_add_whiteout(w, rel_dir, ch.name)
+				stats.whiteouts += 1
+			}
+			tar_writer_add_dir(w, child_path, unode.mode, unode.uid, unode.gid, unode.mtime)
+			if unode.is_opaque {
+				tar_writer_add_opaque_whiteout(w, child_path)
+				stats.whiteouts += 1
+			}
+			stats.added += 1
+			emit_overlay_upper_dir_detached(w, hint, upper, ch.node_id, child_path, emitted_inodes, stats, allocator)
+		case .Free:
+		}
+		delete(child_path, allocator)
+	}
+}
+
+// Thread-safe detached variant of `stream_overlay_upper_to_oci_file` that uses a pre-extracted
+// `Overlay_Base_Hint` instead of reading `base` concurrently.
+stream_overlay_upper_detached_to_oci_file :: proc(
+	hint: ^Overlay_Base_Hint,
+	upper: ^VFS_Tree,
+	out_path: string,
+	opts := Diff_Options{},
+	allocator := context.allocator,
+) -> (diff_id: string, blob_digest: string, blob_size: i64, stats: Diff_Stats, has_changes: bool, ok: bool) {
+	prune_overlay_upper_dir_detached(hint, upper, upper.root_id, "", opts, allocator)
+	if len(upper.nodes[upper.root_id].children) == 0 {
+		return "", "", 0, stats, false, true
+	}
+
+	sw: OCI_Layer_Stream_Writer
+	if !oci_layer_stream_init_file(&sw, out_path, GZIP_DEFAULT_LEVEL, allocator) {
+		return "", "", 0, stats, false, false
+	}
+	defer oci_layer_stream_destroy(&sw)
+
+	emitted_inodes := make(map[u32]string, 16, allocator)
+	defer {
+		for _, p in emitted_inodes {
+			delete(p, allocator)
+		}
+		delete(emitted_inodes)
+	}
+
+	emit_overlay_upper_dir_detached(&sw.tar, hint, upper, upper.root_id, "", &emitted_inodes, &stats, allocator)
+	if sw.io_failed || sw.tar.had_error {
+		return "", "", 0, stats, false, false
+	}
+	if sw.uncompressed_size == 0 {
+		return "", "", 0, stats, false, true
+	}
+	did, bdig, bsz, fok := oci_layer_stream_finish(&sw, allocator)
+	if !fok {
+		return "", "", 0, stats, false, false
+	}
+	return did, bdig, bsz, stats, true, true
+}
+
 @(private = "file")
 apply_overlay_upper_dir_in_place :: proc(
 	base: ^VFS_Tree,
@@ -843,6 +1084,7 @@ apply_overlay_upper_dir_in_place :: proc(
 	upper: ^VFS_Tree,
 	upper_dir_id: u32,
 	node_map: ^map[u32]u32,
+	deferred_tag: u32 = 0,
 ) {
 	udir := &upper.nodes[upper_dir_id]
 	for ch in udir.children {
@@ -884,7 +1126,7 @@ apply_overlay_upper_dir_in_place :: proc(
 				bn.gid = unode.gid
 				bn.mtime = unode.mtime
 			}
-			apply_overlay_upper_dir_in_place(base, child_base_id, upper, ch.node_id, node_map)
+			apply_overlay_upper_dir_in_place(base, child_base_id, upper, ch.node_id, node_map, deferred_tag)
 
 		case .File:
 			vfs_unlink_child(base, base_dir_id, ch.name)
@@ -901,14 +1143,19 @@ apply_overlay_upper_dir_in_place :: proc(
 					dcopy = make([]u8, len(unode.data), base.allocator)
 					copy(dcopy, unode.data)
 				}
+				// Only mark a file deferred if its payload wasn't already loaded (e.g. resolv.conf).
+				node_dtag := deferred_tag if (deferred_tag > 0 && len(dcopy) == 0 && unode.deferred_size > 0) else u32(0)
+				node_dsize := unode.deferred_size if node_dtag > 0 else u64(0)
 				new_id := vfs_alloc_node(base, VNode{
-					kind      = .File,
-					mode      = unode.mode & 0o7777,
-					uid       = unode.uid,
-					gid       = unode.gid,
-					mtime     = unode.mtime,
-					ref_count = 1,
-					data      = dcopy,
+					kind          = .File,
+					mode          = unode.mode & 0o7777,
+					uid           = unode.uid,
+					gid           = unode.gid,
+					mtime         = unode.mtime,
+					ref_count     = 1,
+					data          = dcopy,
+					deferred_tag  = node_dtag,
+					deferred_size = node_dsize,
 				})
 				if unode.ref_count > 1 {
 					node_map[ch.node_id] = new_id
@@ -952,9 +1199,56 @@ apply_overlay_upper_dir_in_place :: proc(
 // Applies a (pruned) OverlayFS upperdir delta directly onto `base` in O(|upper|) time,
 // preserving hardlinks, whiteouts, and opaque directories with zero decompression.
 vfs_apply_overlay_upper :: proc(base: ^VFS_Tree, upper: ^VFS_Tree, allocator := context.allocator) {
+	vfs_apply_overlay_upper_tagged(base, upper, 0, allocator)
+}
+
+vfs_apply_overlay_upper_tagged :: proc(base: ^VFS_Tree, upper: ^VFS_Tree, deferred_tag: u32, allocator := context.allocator) {
 	node_map := make(map[u32]u32, 16, allocator)
 	defer delete(node_map)
-	apply_overlay_upper_dir_in_place(base, base.root_id, upper, upper.root_id, &node_map)
+	apply_overlay_upper_dir_in_place(base, base.root_id, upper, upper.root_id, &node_map, deferred_tag)
+}
+
+@(private = "file")
+hydrate_overlay_upper_dir :: proc(
+	base: ^VFS_Tree,
+	base_dir_id: u32,
+	upper: ^VFS_Tree,
+	upper_dir_id: u32,
+	target_tag: u32,
+) {
+	udir := &upper.nodes[upper_dir_id]
+	for ch in udir.children {
+		bidx := vfs_find_child_index(base, base_dir_id, ch.name)
+		if bidx < 0 {
+			continue
+		}
+		bid := base.nodes[base_dir_id].children[bidx].node_id
+		bnode := &base.nodes[bid]
+		unode := &upper.nodes[ch.node_id]
+		if unode.kind == .Dir && bnode.kind == .Dir {
+			hydrate_overlay_upper_dir(base, bid, upper, ch.node_id, target_tag)
+		} else if unode.kind == .File && bnode.kind == .File && bnode.deferred_tag == target_tag {
+			if upper.allocator == base.allocator {
+				bnode.data = unode.data
+				unode.data = nil
+			} else if len(unode.data) > 0 {
+				dcopy := make([]u8, len(unode.data), base.allocator)
+				copy(dcopy, unode.data)
+				bnode.data = dcopy
+			}
+			bnode.deferred_tag = 0
+			bnode.deferred_size = 0
+		}
+	}
+}
+
+// Moves file payloads from a fully-read OverlayFS upper tree into matching `deferred_tag`
+// file nodes in `base` (on-demand hydration for `COPY --from` or fallback ext2 rebuilds).
+vfs_hydrate_overlay_upper :: proc(base: ^VFS_Tree, upper: ^VFS_Tree, target_tag: u32) {
+	if base == nil || upper == nil || target_tag == 0 {
+		return
+	}
+	hydrate_overlay_upper_dir(base, base.root_id, upper, upper.root_id, target_tag)
 }
 
 // Deterministic pre-order tree comparator for relative `/`-delimited paths:

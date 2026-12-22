@@ -464,6 +464,7 @@ reader_walk_dir :: proc(
 	dir_vnode_id: u32,
 	ino_map: ^map[u32]u32,
 	depth: int,
+	skip_file_data := false,
 ) -> bool {
 	if depth > 128 {
 		return false
@@ -534,23 +535,31 @@ reader_walk_dir :: proc(
 			})
 			ino_map[ent_ino] = vid
 			vfs_append_child(tree, dir_vnode_id, name, vid)
-			if !reader_walk_dir(r, tree, ent_ino, vid, ino_map, depth + 1) {
+			if !reader_walk_dir(r, tree, ent_ino, vid, ino_map, depth + 1, skip_file_data) {
 				return false
 			}
 
 		case S_IFREG:
-			fdata, fok := reader_read_inode_data(r, &child_raw, tree.allocator)
-			if !fok {
-				return false
+			fdata: []u8 = nil
+			dsize: u64 = 0
+			if skip_file_data && !(name == "resolv.conf" && child_raw.size <= 512) {
+				dsize = child_raw.size
+			} else {
+				fok: bool
+				fdata, fok = reader_read_inode_data(r, &child_raw, tree.allocator)
+				if !fok {
+					return false
+				}
 			}
 			vid := vfs_alloc_node(tree, VNode{
-				kind      = .File,
-				mode      = child_raw.mode & 0o7777,
-				uid       = child_raw.uid,
-				gid       = child_raw.gid,
-				mtime     = child_raw.mtime,
-				ref_count = 1,
-				data      = fdata,
+				kind          = .File,
+				mode          = child_raw.mode & 0o7777,
+				uid           = child_raw.uid,
+				gid           = child_raw.gid,
+				mtime         = child_raw.mtime,
+				ref_count     = 1,
+				data          = fdata,
+				deferred_size = dsize,
 			})
 			ino_map[ent_ino] = vid
 			vfs_append_child(tree, dir_vnode_id, name, vid)
@@ -724,7 +733,7 @@ reader_parse_superblock :: proc(
 }
 
 @(private = "file")
-reader_extract_subpath :: proc(reader: ^Ext2_Reader, subpath: string, allocator: mem.Allocator) -> (tree: VFS_Tree, ok: bool) {
+reader_extract_subpath :: proc(reader: ^Ext2_Reader, subpath: string, allocator: mem.Allocator, skip_file_data := false) -> (tree: VFS_Tree, ok: bool) {
 	start_ino := EXT2_ROOT_INO
 	if len(strings.trim(subpath, "/")) > 0 {
 		var_ino, lok := reader_lookup_dir_ino(reader, subpath)
@@ -755,7 +764,7 @@ reader_extract_subpath :: proc(reader: ^Ext2_Reader, subpath: string, allocator:
 	defer delete(ino_map)
 	ino_map[start_ino] = tree.root_id
 
-	if !reader_walk_dir(reader, &tree, start_ino, tree.root_id, &ino_map, 0) {
+	if !reader_walk_dir(reader, &tree, start_ino, tree.root_id, &ino_map, 0, skip_file_data) {
 		return {}, false
 	}
 
@@ -786,7 +795,7 @@ read_ext2_file_to_vfs :: proc(path: string, allocator := context.allocator) -> (
 
 // Reads only `subpath` (e.g. "upper" for OverlayFS upperdir) from an ext2/ext4 image on disk
 // using sparse pread with a small block cache — never reads untouched blocks or loads the full image.
-read_ext2_subpath_to_vfs :: proc(path: string, subpath: string, allocator := context.allocator) -> (tree: VFS_Tree, ok: bool) {
+read_ext2_subpath_to_vfs :: proc(path: string, subpath: string, allocator := context.allocator, skip_file_data := false) -> (tree: VFS_Tree, ok: bool) {
 	cpath := strings.clone_to_cstring(path, allocator)
 	defer delete(cpath, allocator)
 	fd := posix.open(cpath, {.CLOEXEC})
@@ -810,5 +819,5 @@ read_ext2_subpath_to_vfs :: proc(path: string, subpath: string, allocator := con
 	}
 	defer delete(reader.cache_buf, allocator)
 
-	return reader_extract_subpath(&reader, subpath, allocator)
+	return reader_extract_subpath(&reader, subpath, allocator, skip_file_data)
 }

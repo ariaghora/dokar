@@ -217,18 +217,20 @@ VChild :: struct {
 VFS_CHILD_INDEX_THRESHOLD :: 32
 
 VNode :: struct {
-	kind:        VNode_Kind,
-	mode:        u16,
-	uid:         u16,
-	gid:         u16,
-	mtime:       u32,
-	ref_count:   u32,
-	data:        []u8,
-	target:      string,
-	children:    [dynamic]VChild,
-	child_index: map[string]int, // Lazily built when len(children) >= VFS_CHILD_INDEX_THRESHOLD; keys borrow children[i].name
-	ext2_ino:    u32,
-	is_opaque:   bool,           // OverlayFS trusted.overlay.opaque="y" directory marker
+	kind:          VNode_Kind,
+	mode:          u16,
+	uid:           u16,
+	gid:           u16,
+	mtime:         u32,
+	ref_count:     u32,
+	data:          []u8,
+	target:        string,
+	children:      [dynamic]VChild,
+	child_index:   map[string]int, // Lazily built when len(children) >= VFS_CHILD_INDEX_THRESHOLD; keys borrow children[i].name
+	ext2_ino:      u32,
+	deferred_tag:  u32,            // 0 = hydrated in memory; >0 = payload lives on OverlayFS upper disk (lazy hydration)
+	deferred_size: u64,            // Logical byte size when deferred_tag > 0
+	is_opaque:     bool,           // OverlayFS trusted.overlay.opaque="y" directory marker
 }
 
 VFS_Tree :: struct {
@@ -1912,13 +1914,15 @@ vfs_clone_subtree :: proc(src: ^VFS_Tree, dst: ^VFS_Tree, src_id: u32, id_map: ^
 			copy(data_copy, sn.data)
 		}
 		new_id := vfs_alloc_node(dst, VNode{
-			kind      = .File,
-			mode      = sn.mode,
-			uid       = sn.uid,
-			gid       = sn.gid,
-			mtime     = sn.mtime,
-			ref_count = 1,
-			data      = data_copy,
+			kind          = .File,
+			mode          = sn.mode,
+			uid           = sn.uid,
+			gid           = sn.gid,
+			mtime         = sn.mtime,
+			ref_count     = 1,
+			data          = data_copy,
+			deferred_tag  = sn.deferred_tag,
+			deferred_size = sn.deferred_size,
 		})
 		id_map[src_id] = new_id
 		return new_id
