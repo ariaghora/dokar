@@ -206,6 +206,17 @@ type App struct {
 	storageBusyAction string
 	storageOpCancel   context.CancelFunc
 
+	// Composed UI motion trackers (main-thread only)
+	sidebarGlide     rowGlideList
+	containersGlide  rowGlideList
+	imagesGlide      rowGlideList
+	volumesGlide     rowGlideList
+	networksGlide    rowGlideList
+	snapshotsGlide   rowGlideList
+	popoverListGlide rowGlideList
+	popoverMenuGlide rowGlideList
+	spinRevisions    map[string]int
+
 	refreshCh chan struct{}
 	stopOnce  sync.Once
 	stopCh    chan struct{}
@@ -608,8 +619,8 @@ func (a *App) StartPoller() {
 							needRedraw = true
 						}
 					}
-					if a.hasActivePulls() || a.runSubmitting || a.bulk != nil {
-						a.animTick++
+					if a.hasActivePulls() {
+						// Keep elapsed MM:SS pull telemetry fresh while live painters animate at 30fps.
 						needRedraw = true
 					}
 					if needRedraw {
