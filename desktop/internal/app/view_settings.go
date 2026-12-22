@@ -423,7 +423,18 @@ func (a *App) viewSettingsStorageSection(c *ui.Context) {
 		})
 	}
 
-	groupSection(c, "Storage", func() {
+	storageWrap := ui.Column(c.Key("settings-storage-section")).FillWidth()
+	if a.settingsScrollToStorage {
+		a.settingsScrollToStorage = false
+		if c.Preferences().ReduceMotion {
+			storageWrap.ScrollIntoView(ui.ScrollIntoViewOptions{Block: ui.ScrollStart})
+		} else {
+			storageWrap.ScrollIntoView(ui.ScrollIntoViewOptions{Block: ui.ScrollStart, Animation: &ui.Smooth})
+		}
+	}
+
+	storageWrap.Children(func() {
+		groupSection(c, "Storage", func() {
 		// Top row: $DOKAR_HOME location, total allocated usage, and Reveal in Finder
 		ui.Row(c).
 			FillWidth().
@@ -551,6 +562,7 @@ func (a *App) viewSettingsStorageSection(c *ui.Context) {
 		if a.storageConfirm == storageCleanupSystem {
 			a.viewStorageConfirmStrip(c, storageCleanupSystem, busy)
 		}
+		})
 	})
 }
 

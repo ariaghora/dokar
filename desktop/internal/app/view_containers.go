@@ -1235,7 +1235,7 @@ func (a *App) viewContainerTerminal(c *ui.Context, rec dokar.ContainerRecord) {
 	ui.Box(c).Grow(1).FillWidth().Background(colTerminal).Children(func() {
 		switch {
 		case a.term != nil && a.termContainerID == rec.ID:
-			terminal.View(c.Key("term-"+rec.ID), a.term).Fill().AutoFocus()
+			terminal.View(c.Key("term-"+rec.ID), a.term).Bind(&a.termHandle).Fill().AutoFocus()
 		case a.termStarting:
 			ui.Column(c).Fill().Center().Gap(8).Children(func() {
 				liveSpinner(c.Key("term-spin"), 16, 1.5, colMuted)

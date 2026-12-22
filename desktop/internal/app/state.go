@@ -130,6 +130,15 @@ type App struct {
 	filterQuery  string
 	filterHandle ui.Handle
 
+	// Command Palette (Cmd+K)
+	paletteOpen        bool
+	paletteQuery       string
+	palettePrevQuery   string
+	paletteActiveIdx   int
+	paletteScrollToSel bool
+	paletteInputHandle ui.Handle
+	paletteGlide       rowGlideList
+
 	// Container Logs
 	tailer         *dokar.LogTailer
 	logContainerID string
@@ -140,6 +149,7 @@ type App struct {
 
 	// Container Shell (embedded PTY + external terminal fallback)
 	term            *terminal.Terminal
+	termHandle      ui.Handle
 	termContainerID string
 	termErr         string
 	termStarting    bool
@@ -200,13 +210,14 @@ type App struct {
 	settingsMemText             string
 
 	// Settings → Storage
-	storageUsage      dokar.StorageUsage
-	storageScanned    bool
-	storageScanning   bool
-	storageScanSeq    int
-	storageConfirm    storageCleanupKind
-	storageBusyAction string
-	storageOpCancel   context.CancelFunc
+	storageUsage            dokar.StorageUsage
+	storageScanned          bool
+	storageScanning         bool
+	storageScanSeq          int
+	storageConfirm          storageCleanupKind
+	storageBusyAction       string
+	storageOpCancel         context.CancelFunc
+	settingsScrollToStorage bool
 
 	// Composed UI motion trackers (main-thread only)
 	sidebarGlide     rowGlideList
@@ -738,7 +749,7 @@ func (a *App) selectedSnapshot() *dokar.SnapshotRecord {
 }
 
 func (a *App) anyModalSheetOpen() bool {
-	return a.runSheetOpen || a.pullSheetOpen || a.volumeSheetOpen || a.networkSheetOpen || a.snapshotSheetOpen
+	return a.paletteOpen || a.anyNonPaletteSheetOpen()
 }
 
 // switchPage transitions to a sidebar section, resets transient filters/confirmations,

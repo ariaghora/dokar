@@ -262,6 +262,18 @@ func popoverRowGlideLook() rowGlideLook {
 	}
 }
 
+func paletteRowGlideLook() rowGlideLook {
+	return rowGlideLook{
+		hover:      colRowHover,
+		press:      colRowActive,
+		active:     colRowActive,
+		hasActive:  true,
+		radius:     radiusSm,
+		hoverAnim:  glideSpring,
+		activeAnim: glideSpring,
+	}
+}
+
 type rowGlideList struct {
 	hover      glideRect
 	marks      map[any]*glideMark

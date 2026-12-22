@@ -12,9 +12,17 @@ import (
 func (a *App) ViewMain(c *ui.Context) {
 	c.SetTheme(dokarTheme())
 
+	// Command Palette toggle (⌘K) works globally whenever no other modal sheet is open.
+	if !a.anyNonPaletteSheetOpen() && c.Shortcut(ui.Cmd, ui.KeyK) {
+		a.togglePalette()
+	}
+
+	termActive := a.isTerminalActive(c)
+	textFocused := c.FocusTakesText()
+
 	// Global keyboard shortcuts (when no modal sheet is open)
 	if !a.anyModalSheetOpen() {
-		if c.Shortcut(ui.Cmd, ui.KeyN) {
+		if !termActive && c.Shortcut(ui.Cmd, ui.KeyN) {
 			switch a.page {
 			case PageImages:
 				a.openPullSheet("")
@@ -28,7 +36,7 @@ func (a *App) ViewMain(c *ui.Context) {
 				a.openRunSheet("")
 			}
 		}
-		if c.Shortcut(ui.Cmd, ui.KeyF) && a.page != PageSettings {
+		if !termActive && c.Shortcut(ui.Cmd, ui.KeyF) && a.page != PageSettings {
 			if a.filterOpen && a.filterQuery == "" {
 				a.filterOpen = false
 			} else {
@@ -36,7 +44,7 @@ func (a *App) ViewMain(c *ui.Context) {
 				a.filterHandle.Focus()
 			}
 		}
-		if c.Shortcut(ui.Cmd, ui.KeyComma) {
+		if c.Shortcut(ui.Cmd, ui.KeyComma) || c.Shortcut(ui.Cmd, ui.Key6) {
 			a.showSettingsWindow()
 		}
 		if c.Shortcut(ui.Cmd, ui.Key1) {
@@ -54,10 +62,24 @@ func (a *App) ViewMain(c *ui.Context) {
 		if c.Shortcut(ui.Cmd, ui.Key5) {
 			a.switchPage(PageSnapshots)
 		}
+		if !termActive && c.Shortcut(ui.Cmd, ui.KeyR) {
+			a.refreshAll()
+		}
+		if a.page == PageContainers && !a.isContainerMultiSelect() && a.selectedContainer() != nil {
+			if c.Shortcut(ui.Cmd|ui.Shift, ui.KeyI) {
+				a.setContainerTab(TabInfo)
+			}
+			if c.Shortcut(ui.Cmd|ui.Shift, ui.KeyL) {
+				a.setContainerTab(TabLogs)
+			}
+			if c.Shortcut(ui.Cmd|ui.Shift, ui.KeyT) {
+				a.setContainerTab(TabTerminal)
+			}
+		}
 		if c.Shortcut(ui.Cmd, ui.KeyBackslash) {
 			a.sidebarCollapsed = !a.sidebarCollapsed
 		}
-		if !c.FocusTakesText() {
+		if !textFocused && !termActive {
 			onContainersList := a.page == PageContainers && (a.isContainerMultiSelect() || a.containerTab != TabTerminal)
 			onImagesList := a.page == PageImages
 			onVolumesList := a.page == PageVolumes
@@ -135,8 +157,9 @@ func (a *App) ViewMain(c *ui.Context) {
 				}
 			}
 		}
-		if c.Shortcut(0, ui.KeyEscape) {
-			if a.filterOpen && c.FocusTakesText() {
+		// Never swallow Escape while the user is interacting with the embedded Shell terminal.
+		if (!termActive || (a.filterOpen && a.filterHandle.Focused(c))) && c.Shortcut(0, ui.KeyEscape) {
+			if a.filterOpen && textFocused {
 				a.filterOpen = false
 				a.filterQuery = ""
 			} else if a.page == PageContainers && a.containerBulkDeleteConfirm {
@@ -227,12 +250,24 @@ func (a *App) ViewMain(c *ui.Context) {
 		}
 	})
 
-	// Modal sheets
+	// Modal sheets & Command Palette
 	a.viewRunSheet(c)
 	a.viewPullSheet(c)
 	a.viewVolumeSheet(c)
 	a.viewNetworkSheet(c)
 	a.viewSnapshotSheet(c)
+	a.viewCommandPalette(c)
+}
+
+// isTerminalActive reports whether an embedded Shell PTY currently owns interaction on the Containers view.
+func (a *App) isTerminalActive(c *ui.Context) bool {
+	if a.page != PageContainers || a.isContainerMultiSelect() || a.containerTab != TabTerminal {
+		return false
+	}
+	if a.termHandle.Focused(c) {
+		return true
+	}
+	return a.term != nil && a.termContainerID == a.selectedContainerID && !a.filterHandle.Focused(c)
 }
 
 // viewSidebarIsland renders Island 1 (180px left navigation rail) matching design/dokar-desktop.design.json.
@@ -264,6 +299,9 @@ func (a *App) viewSidebarIsland(c *ui.Context) {
 						a.sidebarCollapsed = true
 					}
 				})
+
+			// Quiet Command Palette search affordance (⌘K)
+			a.viewSidebarPaletteTrigger(c)
 
 			// Navigation rail with shared gliding hover backdrop (glideSpring) and active indicator (pillSpring).
 			navCol := ui.Column(c.Key("sidebar-nav")).FillWidth().Grow(1).Padding(4, 0, 0, 0)
@@ -299,6 +337,51 @@ func (a *App) viewSidebarIsland(c *ui.Context) {
 				})
 			})
 		})
+}
+
+func (a *App) viewSidebarPaletteTrigger(c *ui.Context) {
+	btn := ui.ButtonBase(c.Key("sidebar-palette-trigger")).
+		FillWidth().
+		Height(30).
+		Padding(0, 8).
+		Gap(8).
+		Radius(radiusSm).
+		AlignItems(ui.Center).
+		Cursor(ui.CursorPointer).
+		Label("Command Palette").
+		Tooltip("Open Command Palette (⌘K)")
+
+	bg := colGroup
+	border := colGroupLine
+	icCol := colIconMuted
+	txtCol := colMuted
+	if btn.Pressed() {
+		bg = colRowActive
+		border = colFocusRing
+		icCol = colText
+		txtCol = colText
+	} else if btn.Hovered() {
+		bg = colRowHover
+		border = colChipLine
+		icCol = colSecondary
+		txtCol = colSecondary
+	}
+	anim := buttonColorAnim(btn)
+	btn.Background(btn.AnimateColor("bg", bg, anim)).
+		Border(1, btn.AnimateColor("border", border, anim))
+	ic := btn.AnimateColor("ic", icCol, hoverColorAnim)
+	txt := btn.AnimateColor("txt", txtCol, hoverColorAnim)
+	applyButtonPress(c, btn, pressChip, false)
+
+	btn.Children(func() {
+		ui.Icon(c, iconSearch).Size(14, 14).TextColor(ic)
+		ui.Text(c, "Search…").Grow(1).FontSize(12).FontWeight(400).TextColor(txt).SingleLine()
+		ui.Text(c, "⌘K").FontSize(10.5).FontWeight(500).TextColor(colDim).SingleLine().Shrink(0)
+	})
+
+	if btn.Clicked() {
+		a.openPalette()
+	}
 }
 
 func (a *App) viewNavItem(c *ui.Context, r *rowGlideSet, navKey int, label string, icon, activeIcon *ui.SVG, countBadge string, active bool, onClick func()) {
@@ -418,10 +501,22 @@ func (a *App) buildAppMenu() *mygo.Menu {
 			Label: "File",
 			Submenu: []*mygo.MenuItem{
 				{
+					Label:       "Command Palette…",
+					Accelerator: "CmdOrCtrl+K",
+					Click: func(*mygo.MenuItem, *mygo.Window) {
+						a.showMainWindow()
+						a.togglePalette()
+						a.invalidateMain()
+					},
+				},
+				{
 					Label:       "New…",
 					Accelerator: "CmdOrCtrl+N",
 					Click: func(*mygo.MenuItem, *mygo.Window) {
 						a.showMainWindow()
+						if a.anyModalSheetOpen() {
+							return
+						}
 						switch a.page {
 						case PageImages:
 							a.openPullSheet("")
@@ -450,6 +545,9 @@ func (a *App) buildAppMenu() *mygo.Menu {
 					Accelerator: "CmdOrCtrl+1",
 					Click: func(*mygo.MenuItem, *mygo.Window) {
 						a.showMainWindow()
+						if a.anyModalSheetOpen() {
+							return
+						}
 						a.switchPage(PageContainers)
 						a.invalidateMain()
 					},
@@ -459,6 +557,9 @@ func (a *App) buildAppMenu() *mygo.Menu {
 					Accelerator: "CmdOrCtrl+2",
 					Click: func(*mygo.MenuItem, *mygo.Window) {
 						a.showMainWindow()
+						if a.anyModalSheetOpen() {
+							return
+						}
 						a.switchPage(PageImages)
 						a.invalidateMain()
 					},
@@ -468,6 +569,9 @@ func (a *App) buildAppMenu() *mygo.Menu {
 					Accelerator: "CmdOrCtrl+3",
 					Click: func(*mygo.MenuItem, *mygo.Window) {
 						a.showMainWindow()
+						if a.anyModalSheetOpen() {
+							return
+						}
 						a.switchPage(PageVolumes)
 						a.invalidateMain()
 					},
@@ -477,6 +581,9 @@ func (a *App) buildAppMenu() *mygo.Menu {
 					Accelerator: "CmdOrCtrl+4",
 					Click: func(*mygo.MenuItem, *mygo.Window) {
 						a.showMainWindow()
+						if a.anyModalSheetOpen() {
+							return
+						}
 						a.switchPage(PageNetworks)
 						a.invalidateMain()
 					},
@@ -486,8 +593,68 @@ func (a *App) buildAppMenu() *mygo.Menu {
 					Accelerator: "CmdOrCtrl+5",
 					Click: func(*mygo.MenuItem, *mygo.Window) {
 						a.showMainWindow()
+						if a.anyModalSheetOpen() {
+							return
+						}
 						a.switchPage(PageSnapshots)
 						a.invalidateMain()
+					},
+				},
+				{
+					Label:       "Settings",
+					Accelerator: "CmdOrCtrl+6",
+					Click: func(*mygo.MenuItem, *mygo.Window) {
+						a.showMainWindow()
+						if a.anyModalSheetOpen() {
+							return
+						}
+						a.showSettingsWindow()
+						a.invalidateMain()
+					},
+				},
+				mygo.Separator(),
+				{
+					Label:       "Container Info",
+					Accelerator: "CmdOrCtrl+Shift+I",
+					Click: func(*mygo.MenuItem, *mygo.Window) {
+						if a.anyModalSheetOpen() || a.page != PageContainers || a.isContainerMultiSelect() || a.selectedContainer() == nil {
+							return
+						}
+						a.setContainerTab(TabInfo)
+						a.invalidateMain()
+					},
+				},
+				{
+					Label:       "Container Logs",
+					Accelerator: "CmdOrCtrl+Shift+L",
+					Click: func(*mygo.MenuItem, *mygo.Window) {
+						if a.anyModalSheetOpen() || a.page != PageContainers || a.isContainerMultiSelect() || a.selectedContainer() == nil {
+							return
+						}
+						a.setContainerTab(TabLogs)
+						a.invalidateMain()
+					},
+				},
+				{
+					Label:       "Container Shell",
+					Accelerator: "CmdOrCtrl+Shift+T",
+					Click: func(*mygo.MenuItem, *mygo.Window) {
+						if a.anyModalSheetOpen() || a.page != PageContainers || a.isContainerMultiSelect() || a.selectedContainer() == nil {
+							return
+						}
+						a.setContainerTab(TabTerminal)
+						a.invalidateMain()
+					},
+				},
+				mygo.Separator(),
+				{
+					Label:       "Refresh",
+					Accelerator: "CmdOrCtrl+R",
+					Click: func(*mygo.MenuItem, *mygo.Window) {
+						if a.anyModalSheetOpen() {
+							return
+						}
+						a.refreshAll()
 					},
 				},
 				mygo.Separator(),
@@ -495,6 +662,9 @@ func (a *App) buildAppMenu() *mygo.Menu {
 					Label:       "Toggle Sidebar",
 					Accelerator: "CmdOrCtrl+\\",
 					Click: func(*mygo.MenuItem, *mygo.Window) {
+						if a.anyModalSheetOpen() {
+							return
+						}
 						a.sidebarCollapsed = !a.sidebarCollapsed
 						a.invalidateMain()
 					},
