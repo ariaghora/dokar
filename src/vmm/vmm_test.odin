@@ -781,13 +781,10 @@ test_stdin_pump_dev_null_and_closed_fd_do_not_spin :: proc(t: ^testing.T) {
 		}
 	}
 
-	// Closed fd also produces POLLNVAL on macOS and must not spin.
+	// Closed/invalid fd also produces POLLNVAL on macOS and must not spin.
+	// Use a high unused fd number so posix.pipe() inside stdin_pump_start cannot reuse it.
 	{
-		tmp_pipe: [2]posix.FD
-		testing.expect(t, posix.pipe(&tmp_pipe) == .OK, "create temp pipe")
-		closed_fd := tmp_pipe[0]
-		posix.close(tmp_pipe[0])
-		posix.close(tmp_pipe[1])
+		closed_fd := posix.FD(99999)
 
 		uart0, uart1: device.PL011
 		device.pl011_init(&uart0)
