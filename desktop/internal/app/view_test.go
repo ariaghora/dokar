@@ -2063,3 +2063,226 @@ func TestPopoverGlidingHoverAndActions(t *testing.T) {
 		t.Fatalf("expected popover menu hover glide to track Run Container…, got %+v", a.popoverMenuGlide.hover)
 	}
 }
+
+func TestLiveResourcesCardAndSparklineLayout(t *testing.T) {
+	const mb = 1024 * 1024
+	a := New(dokar.EnvPaths{DokarHome: t.TempDir(), Home: t.TempDir()})
+	defer a.Stop()
+
+	a.containers = []dokar.ContainerRecord{
+		{
+			ID:          "live-1",
+			Name:        "web-api",
+			PID:         os.Getpid(),
+			Image:       "alpine:3.21",
+			Command:     "httpd -f -p 80",
+			CreatedUnix: time.Now().Add(-5 * time.Minute).Unix(),
+			MemMiB:      4096,
+			VCPUs:       2,
+			Status:      "running",
+			Ephemeral:   true,
+			Detached:    true,
+		},
+		{
+			ID:           "dead-1",
+			Name:         "db-migrate",
+			PID:          0,
+			Image:        "alpine:3.21",
+			CreatedUnix:  time.Now().Add(-10 * time.Minute).Unix(),
+			FinishedUnix: time.Now().Add(-9 * time.Minute).Unix(),
+			MemMiB:       512,
+			VCPUs:        1,
+			Status:       "exited",
+			ExitCode:     0,
+		},
+	}
+	a.metrics = dokar.MetricsSnapshot{
+		ByContainer: map[string]dokar.ContainerMetrics{
+			"live-1": {
+				ContainerID:  "live-1",
+				PID:          os.Getpid(),
+				VCPUs:        2,
+				MemLimit:     4096 * mb,
+				HasSample:    true,
+				HasCPUDelta:  true,
+				CPUPercent:   14.2,
+				MemBytes:     66 * mb,
+				MemPercent:   (66.0 / 4096.0) * 100.0,
+				PeakCPUPct:   22.8,
+				PeakMemBytes: 74 * mb,
+				SampledAt:    time.Now(),
+				History: []dokar.MetricPoint{
+					{CPUPercent: 0.4, MemBytes: 74 * mb, MemPercent: 1.8},
+					{CPUPercent: 8.6, MemBytes: 72 * mb, MemPercent: 1.75},
+					{CPUPercent: 22.8, MemBytes: 70 * mb, MemPercent: 1.7},
+					{CPUPercent: 18.0, MemBytes: 68 * mb, MemPercent: 1.66},
+					{CPUPercent: 14.2, MemBytes: 66 * mb, MemPercent: 1.61},
+				},
+			},
+		},
+		Aggregate: dokar.AggregateMetrics{
+			RunningCount:  1,
+			SampledCount:  1,
+			TotalCPUPct:   14.2,
+			TotalMemBytes: 66 * mb,
+			TotalMemLimit: 4096 * mb,
+		},
+	}
+	a.selectContainer("live-1")
+
+	tt := ui.NewTester(a.ViewMain, 1280, 800)
+	tt.Frame()
+	for _, want := range []string{
+		"Live Resources",
+		"CPU",
+		"2 vCPU",
+		"14.2%",
+		"Peak 22.8%",
+		"Physical RAM",
+		"66 MB",
+		"/ 4.0 GB · 1.6%",
+		"Peak 74 MB",
+		"alpine:3.21 · 66 MB · 14.2% CPU",
+	} {
+		if !tt.HasText(want) {
+			t.Fatalf("expected Live Resources text %q; got texts: %v", want, tt.Texts())
+		}
+	}
+
+	// Exercise actual vector rasterization (gradient fill, 1.5px stroke, terminal dot) at both desktop & min width.
+	if img := ui.Render(a.ViewMain, 1280, 800, 1); img == nil || img.Bounds().Dx() != 1280 {
+		t.Fatalf("expected valid 1280x800 render with sparklines")
+	}
+	if img := ui.Render(a.ViewMain, 960, 600, 1); img == nil || img.Bounds().Dx() != 960 {
+		t.Fatalf("expected valid 960x600 min-width render with sparklines")
+	}
+
+	// Single-point history & empty history must also render cleanly without panic.
+	cm := a.metrics.ByContainer["live-1"]
+	cm.History = cm.History[:1]
+	a.metrics.ByContainer["live-1"] = cm
+	if img := ui.Render(a.ViewMain, 1280, 800, 1); img == nil {
+		t.Fatalf("expected valid render with single-point sparkline")
+	}
+	cm.History = nil
+	a.metrics.ByContainer["live-1"] = cm
+	if img := ui.Render(a.ViewMain, 1280, 800, 1); img == nil {
+		t.Fatalf("expected valid render with empty sparkline")
+	}
+
+	// Under ReduceMotion, utilization bars and sparklines must settle with zero pending frames.
+	tt.SetPreferences(ui.Preferences{ReduceMotion: true})
+	tt.Frame()
+	tt.Advance(300 * time.Millisecond)
+	if tt.FramePending() {
+		t.Fatalf("expected zero continuous animation frames for Live Resources under ReduceMotion")
+	}
+
+	// Exited container must not display the Live Resources card.
+	a.selectContainer("dead-1")
+	tt.Frame()
+	if tt.HasText("Live Resources") {
+		t.Fatalf("did not expect Live Resources card for exited container; got texts: %v", tt.Texts())
+	}
+}
+
+func TestPopoverLiveTelemetryGlanceAndAlignment(t *testing.T) {
+	const mb = 1024 * 1024
+	a := New(dokar.EnvPaths{DokarHome: t.TempDir(), Home: t.TempDir()})
+	defer a.Stop()
+
+	a.containers = []dokar.ContainerRecord{
+		{ID: "p1", Name: "web-front", PID: os.Getpid(), Image: "nginx:alpine", Status: "running", VCPUs: 2, MemMiB: 2048, Ports: []string{"127.0.0.1:8080->80/tcp"}},
+		{ID: "p2", Name: "redis-cache", PID: os.Getpid(), Image: "redis:7-alpine", Status: "running", VCPUs: 1, MemMiB: 1024},
+	}
+	a.metrics = dokar.MetricsSnapshot{
+		ByContainer: map[string]dokar.ContainerMetrics{
+			"p1": {ContainerID: "p1", PID: os.Getpid(), VCPUs: 2, MemLimit: 2048 * mb, HasSample: true, HasCPUDelta: true, CPUPercent: 14.2, MemBytes: 66 * mb, MemPercent: 3.2},
+			"p2": {ContainerID: "p2", PID: os.Getpid(), VCPUs: 1, MemLimit: 1024 * mb, HasSample: true, HasCPUDelta: true, CPUPercent: 0.4, MemBytes: 76 * mb, MemPercent: 7.4},
+		},
+		Aggregate: dokar.AggregateMetrics{
+			RunningCount:  2,
+			SampledCount:  2,
+			TotalCPUPct:   14.6,
+			TotalMemBytes: 142 * mb,
+			TotalMemLimit: 3072 * mb,
+		},
+	}
+
+	const popW = 344
+	pt := ui.NewTester(a.ViewPopover, popW, 280)
+	pt.Frame()
+
+	for _, want := range []string{
+		"2 running · 142 MB · 14.6% CPU",
+		"web-front",
+		"nginx:alpine · :8080",
+		"14.2%",
+		"66 MB",
+		"redis-cache",
+		"0.4%",
+		"76 MB",
+	} {
+		rect, ok := pt.Find(want)
+		if !ok {
+			t.Fatalf("expected popover text %q; got texts: %v", want, pt.Texts())
+		}
+		if rect.X < 0 || rect.X+rect.W > float32(popW) {
+			t.Fatalf("popover text %q clipped outside [0, %d]: %+v", want, popW, rect)
+		}
+	}
+
+	// Verify right-aligned metrics do not collide horizontally with container names.
+	nameRect, _ := pt.Find("web-front")
+	cpuRect, _ := pt.Find("14.2%")
+	if cpuRect.X < nameRect.X+nameRect.W {
+		t.Fatalf("popover CPU readout %+v overlaps container name %+v", cpuRect, nameRect)
+	}
+
+	// Hovering a row replaces telemetry with hover action controls cleanly.
+	pt.Move(nameRect.X+nameRect.W/2, nameRect.Y+nameRect.H/2)
+	pt.Advance(40 * time.Millisecond)
+	if img := ui.Render(a.ViewPopover, popW, 280, 1); img == nil {
+		t.Fatalf("expected clean popover render")
+	}
+
+	// Zero running containers state.
+	a.containers = nil
+	a.metrics = dokar.MetricsSnapshot{}
+	pt.Frame()
+	if !pt.HasText("0 running") || !pt.HasText("No running containers") {
+		t.Fatalf("expected idle popover state; got texts: %v", pt.Texts())
+	}
+}
+
+func TestSparklineScalingAndPathHelpers(t *testing.T) {
+	if got := computeCPUSparklineCeiling(0, 200); got != 10.0 {
+		t.Fatalf("expected idle CPU sparkline floor 10.0, got %v", got)
+	}
+	if got := computeCPUSparklineCeiling(40, 200); got != 50.0 {
+		t.Fatalf("expected 40%% peak CPU sparkline ceiling 50.0, got %v", got)
+	}
+	if got := computeCPUSparklineCeiling(190, 200); got != 200.0 {
+		t.Fatalf("expected CPU sparkline ceiling clamped to maxCPU 200.0, got %v", got)
+	}
+
+	// 4096 MiB container with 66 MiB peak uses 10% floor (409.6 MiB) so balloon drops stay visible.
+	if got := computeMemSparklineCeiling(66, 4096); got < 409.0 || got > 410.0 {
+		t.Fatalf("expected mem sparkline floor ~409.6 MiB, got %v", got)
+	}
+	if got := computeMemSparklineCeiling(3800, 4096); got != 4096.0 {
+		t.Fatalf("expected mem sparkline capped at limit 4096.0, got %v", got)
+	}
+
+	// Path builder handles 0, 1, 2, and multi-point series cleanly.
+	for _, pts := range [][][2]float32{
+		nil,
+		{{4, 20}},
+		{{4, 30}, {100, 10}},
+		{{4, 30}, {36, 12}, {68, 22}, {100, 16}},
+	} {
+		lp := &ui.Path{}
+		ap := &ui.Path{}
+		buildSparklinePaths(pts, 38, lp, ap)
+	}
+}
