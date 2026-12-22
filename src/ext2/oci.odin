@@ -784,6 +784,263 @@ vfs_set_symlink :: proc(tree: ^VFS_Tree, parts: []string, target: string, uid: u
 	vfs_append_child(tree, parent_id, name, new_id)
 }
 
+@(private = "file")
+vfs_record_changed_path :: proc(changed: ^map[string]bool, path: string, path_alloc: mem.Allocator) {
+	if len(path) == 0 || changed == nil {
+		return
+	}
+	if _, exists := changed[path]; !exists {
+		changed[strings.clone(path, path_alloc)] = true
+	}
+}
+
+@(private = "file")
+vfs_join_stack_path :: proc(stack: []string, extra: string, allocator: mem.Allocator) -> string {
+	total := len(extra)
+	for s in stack {
+		total += len(s) + 1
+	}
+	if len(extra) == 0 && total > 0 {
+		total -= 1
+	}
+	if total == 0 {
+		return ""
+	}
+	buf := make([]u8, total, allocator)
+	off := 0
+	for s, i in stack {
+		if i > 0 {
+			buf[off] = '/'
+			off += 1
+		}
+		copy(buf[off:], transmute([]u8)s)
+		off += len(s)
+	}
+	if len(extra) > 0 {
+		if off > 0 {
+			buf[off] = '/'
+			off += 1
+		}
+		copy(buf[off:], transmute([]u8)extra)
+	}
+	return string(buf)
+}
+
+// Symlink-preserving directory ensure that also tracks every newly-created directory's
+// canonical path in `changed` (keys allocated with `path_alloc`).
+vfs_ensure_dir_parts_tracked :: proc(
+	tree: ^VFS_Tree,
+	parts: []string,
+	changed: ^map[string]bool,
+	path_alloc: mem.Allocator,
+) -> (dir_id: u32, canon_dir: string, ok: bool) {
+	if len(parts) == 0 {
+		return tree.root_id, "", true
+	}
+	dir_stack := make([dynamic]u32, 0, len(parts) + 4, tree.allocator)
+	defer delete(dir_stack)
+	append(&dir_stack, tree.root_id)
+
+	name_stack := make([dynamic]string, 0, len(parts) + 4, tree.allocator)
+	defer delete(name_stack)
+
+	pending := make([dynamic]string, 0, len(parts) + 8, tree.allocator)
+	defer delete(pending)
+	for i := len(parts) - 1; i >= 0; i -= 1 {
+		seg := parts[i]
+		if len(seg) == 0 || seg == "." {
+			continue
+		}
+		append(&pending, seg)
+	}
+
+	hops := 0
+	for len(pending) > 0 {
+		seg := pop(&pending)
+		if seg == ".." {
+			if len(dir_stack) > 1 {
+				pop(&dir_stack)
+				pop(&name_stack)
+			}
+			continue
+		}
+		cur := dir_stack[len(dir_stack) - 1]
+		idx := vfs_find_child_index(tree, cur, seg)
+		if idx >= 0 {
+			child_id := tree.nodes[cur].children[idx].node_id
+			switch tree.nodes[child_id].kind {
+			case .Dir:
+				append(&dir_stack, child_id)
+				append(&name_stack, tree.nodes[cur].children[idx].name)
+				continue
+			case .Symlink:
+				sym_target := tree.nodes[child_id].target
+				if len(sym_target) == 0 {
+					vfs_unlink_child(tree, cur, seg)
+				} else {
+					resolved_id, found, hit_loop := vfs_lookup_from_stack(tree, dir_stack[:], sym_target, true, hops)
+					if hit_loop {
+						return 0, "", false
+					}
+					if found && tree.nodes[resolved_id].kind == .File {
+						vfs_unlink_child(tree, cur, seg)
+					} else {
+						hops += 1
+						if hops > MAX_SYMLINK_HOPS {
+							return 0, "", false
+						}
+						if sym_target[0] == '/' {
+							clear(&dir_stack)
+							append(&dir_stack, tree.root_id)
+							clear(&name_stack)
+						}
+						vfs_push_path_segments_rev(&pending, sym_target)
+						continue
+					}
+				}
+			case .File, .Whiteout, .Free:
+				vfs_unlink_child(tree, cur, seg)
+			}
+		}
+		new_id := vfs_alloc_node(tree, VNode{
+			kind      = .Dir,
+			mode      = 0o755,
+			ref_count = 1,
+			children  = make([dynamic]VChild, 0, 8, tree.allocator),
+		})
+		vfs_append_child(tree, cur, seg, new_id)
+		// Borrow the stored child name owned by `tree` so `name_stack` stays valid.
+		stored_name := tree.nodes[cur].children[len(tree.nodes[cur].children) - 1].name
+		rel := vfs_join_stack_path(name_stack[:], stored_name, context.temp_allocator)
+		vfs_record_changed_path(changed, rel, path_alloc)
+		append(&dir_stack, new_id)
+		append(&name_stack, stored_name)
+	}
+	return dir_stack[len(dir_stack) - 1], vfs_join_stack_path(name_stack[:], "", context.temp_allocator), true
+}
+
+// Updates or creates a directory in place without cloning the VFS tree, recording
+// any created or metadata-changed canonical path in `changed`.
+vfs_set_dir_tracked :: proc(
+	tree: ^VFS_Tree,
+	parts: []string,
+	mode: u16,
+	uid: u16,
+	gid: u16,
+	mtime: u32,
+	changed: ^map[string]bool,
+	path_alloc: mem.Allocator,
+) -> (dir_id: u32, ok: bool) {
+	did, canon, dok := vfs_ensure_dir_parts_tracked(tree, parts, changed, path_alloc)
+	if !dok {
+		return 0, false
+	}
+	d := &tree.nodes[did]
+	m := mode & 0o7777
+	if len(canon) > 0 && ((d.mode & 0o7777) != m || d.uid != uid || d.gid != gid) {
+		vfs_record_changed_path(changed, canon, path_alloc)
+	}
+	d.mode = m
+	d.uid = uid
+	d.gid = gid
+	d.mtime = mtime
+	return did, true
+}
+
+// Sets a regular file in place without cloning `tree` or copying `owned_data` (which must
+// have been allocated with `tree.allocator`). Returns `took_ownership = true` when `tree`
+// now owns `owned_data`; when the existing file is byte- and metadata-identical, leaves
+// `owned_data` owned by the caller and records no change.
+vfs_set_file_owned_tracked :: proc(
+	tree: ^VFS_Tree,
+	parts: []string,
+	owned_data: []u8,
+	mode: u16,
+	uid: u16,
+	gid: u16,
+	mtime: u32,
+	changed: ^map[string]bool,
+	path_alloc: mem.Allocator,
+) -> (took_ownership: bool, ok: bool) {
+	if len(parts) == 0 {
+		return false, false
+	}
+	parent_id, canon_dir, pok := vfs_ensure_dir_parts_tracked(tree, parts[:len(parts) - 1], changed, path_alloc)
+	if !pok {
+		return false, false
+	}
+	name := parts[len(parts) - 1]
+	m := mode & 0o7777
+
+	if idx := vfs_find_child_index(tree, parent_id, name); idx >= 0 {
+		ex_id := tree.nodes[parent_id].children[idx].node_id
+		ex := &tree.nodes[ex_id]
+		if ex.kind == .File && (ex.mode & 0o7777) == m && ex.uid == uid && ex.gid == gid && bytes_equal_simd(ex.data, owned_data) {
+			ex.mtime = mtime
+			return false, true
+		}
+		vfs_unlink_child(tree, parent_id, name)
+	}
+
+	new_id := vfs_alloc_node(tree, VNode{
+		kind      = .File,
+		mode      = m,
+		uid       = uid,
+		gid       = gid,
+		mtime     = mtime,
+		ref_count = 1,
+		data      = owned_data,
+	})
+	vfs_append_child(tree, parent_id, name, new_id)
+	rel := vfs_join_stack_path([]string{canon_dir}, name, context.temp_allocator) if len(canon_dir) > 0 else name
+	vfs_record_changed_path(changed, rel, path_alloc)
+	return true, true
+}
+
+// Sets a symlink in place without cloning `tree`, recording canonical path in `changed` if modified.
+vfs_set_symlink_tracked :: proc(
+	tree: ^VFS_Tree,
+	parts: []string,
+	target: string,
+	uid: u16,
+	gid: u16,
+	mtime: u32,
+	changed: ^map[string]bool,
+	path_alloc: mem.Allocator,
+) -> bool {
+	if len(parts) == 0 {
+		return false
+	}
+	parent_id, canon_dir, pok := vfs_ensure_dir_parts_tracked(tree, parts[:len(parts) - 1], changed, path_alloc)
+	if !pok {
+		return false
+	}
+	name := parts[len(parts) - 1]
+	if idx := vfs_find_child_index(tree, parent_id, name); idx >= 0 {
+		ex_id := tree.nodes[parent_id].children[idx].node_id
+		ex := &tree.nodes[ex_id]
+		if ex.kind == .Symlink && ex.uid == uid && ex.gid == gid && ex.target == target {
+			ex.mtime = mtime
+			return true
+		}
+		vfs_unlink_child(tree, parent_id, name)
+	}
+
+	new_id := vfs_alloc_node(tree, VNode{
+		kind      = .Symlink,
+		mode      = 0o777,
+		uid       = uid,
+		gid       = gid,
+		mtime     = mtime,
+		ref_count = 1,
+		target    = strings.clone(target, tree.allocator),
+	})
+	vfs_append_child(tree, parent_id, name, new_id)
+	rel := vfs_join_stack_path([]string{canon_dir}, name, context.temp_allocator) if len(canon_dir) > 0 else name
+	vfs_record_changed_path(changed, rel, path_alloc)
+	return true
+}
+
 vfs_set_hardlink :: proc(tree: ^VFS_Tree, parts: []string, target_parts: []string) -> bool {
 	if len(parts) == 0 || len(target_parts) == 0 {
 		return false

@@ -948,3 +948,92 @@ vfs_apply_overlay_upper :: proc(base: ^VFS_Tree, upper: ^VFS_Tree, allocator := 
 	defer delete(node_map)
 	apply_overlay_upper_dir_in_place(base, base.root_id, upper, upper.root_id, &node_map)
 }
+
+// Deterministic pre-order tree comparator for relative `/`-delimited paths:
+// parent directories precede children, and siblings are ordered lexicographically.
+@(private = "file")
+path_less_tree_order :: proc(a, b: string) -> bool {
+	ia, ib := 0, 0
+	for ia < len(a) && ib < len(b) {
+		sa := ia
+		for sa < len(a) && a[sa] != '/' do sa += 1
+		sb := ib
+		for sb < len(b) && b[sb] != '/' do sb += 1
+		sega := a[ia:sa]
+		segb := b[ib:sb]
+		if sega != segb {
+			return sega < segb
+		}
+		ia = sa + 1 if sa < len(a) else len(a)
+		ib = sb + 1 if sb < len(b) else len(b)
+	}
+	return len(a) < len(b)
+}
+
+// Streams only the explicitly tracked canonical changed paths from `tree` in deterministic
+// OCI tree-walk order directly through tar -> CC_SHA256(diff_id) -> libz -> CC_SHA256(blob) -> disk.
+// Avoids cloning or diff-walking unchanged parts of `tree` during COPY / ADD / WORKDIR.
+stream_vfs_changed_paths_to_oci_file :: proc(
+	tree: ^VFS_Tree,
+	changed: ^map[string]bool,
+	out_path: string,
+	allocator := context.allocator,
+) -> (diff_id: string, blob_digest: string, blob_size: i64, has_changes: bool, ok: bool) {
+	if changed == nil || len(changed) == 0 {
+		return "", "", 0, false, true
+	}
+
+	paths := make([]string, len(changed), allocator)
+	defer delete(paths, allocator)
+	pi := 0
+	for k in changed {
+		paths[pi] = k
+		pi += 1
+	}
+	slice.sort_by(paths, path_less_tree_order)
+
+	sw: OCI_Layer_Stream_Writer
+	if !oci_layer_stream_init_file(&sw, out_path, GZIP_DEFAULT_LEVEL, allocator) {
+		return "", "", 0, false, false
+	}
+	defer oci_layer_stream_destroy(&sw)
+
+	parts_buf := make([dynamic]string, 0, 16, allocator)
+	defer delete(parts_buf)
+
+	for p in paths {
+		clear(&parts_buf)
+		rest := p
+		for seg in strings.split_iterator(&rest, "/") {
+			if len(seg) > 0 {
+				append(&parts_buf, seg)
+			}
+		}
+		nid, found := vfs_lookup_parts(tree, parts_buf[:], false)
+		if !found {
+			continue
+		}
+		n := &tree.nodes[nid]
+		switch n.kind {
+		case .File:
+			tar_writer_add_file(&sw.tar, p, n.data, n.mode, n.uid, n.gid, n.mtime)
+		case .Dir:
+			tar_writer_add_dir(&sw.tar, p, n.mode, n.uid, n.gid, n.mtime)
+		case .Symlink:
+			tar_writer_add_symlink(&sw.tar, p, n.target, n.uid, n.gid, n.mtime)
+		case .Whiteout, .Free:
+		}
+		if sw.io_failed || sw.tar.had_error {
+			return "", "", 0, false, false
+		}
+	}
+
+	if sw.uncompressed_size == 0 {
+		return "", "", 0, false, true
+	}
+	did, bdig, bsz, fok := oci_layer_stream_finish(&sw, allocator)
+	if !fok {
+		return "", "", 0, false, false
+	}
+	return did, bdig, bsz, true, true
+}
