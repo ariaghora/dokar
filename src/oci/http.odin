@@ -33,15 +33,26 @@ CURLOPTTYPE_LONG          :: 0
 CURLOPTTYPE_OBJECTPOINT   :: 10000
 @(private)
 CURLOPTTYPE_FUNCTIONPOINT :: 20000
+@(private)
+CURLOPTTYPE_OFF_T         :: 30000
+
+@(private)
+CURL_READFUNC_ABORT       :: c.size_t(0x10000000)
 
 @(private)
 CURLOPT_WRITEDATA      :: CURLoption(CURLOPTTYPE_OBJECTPOINT + 1)
 @(private)
 CURLOPT_URL            :: CURLoption(CURLOPTTYPE_OBJECTPOINT + 2)
 @(private)
+CURLOPT_READDATA       :: CURLoption(CURLOPTTYPE_OBJECTPOINT + 9)
+@(private)
 CURLOPT_WRITEFUNCTION  :: CURLoption(CURLOPTTYPE_FUNCTIONPOINT + 11)
 @(private)
+CURLOPT_READFUNCTION   :: CURLoption(CURLOPTTYPE_FUNCTIONPOINT + 12)
+@(private)
 CURLOPT_TIMEOUT        :: CURLoption(CURLOPTTYPE_LONG + 13)
+@(private)
+CURLOPT_POSTFIELDS     :: CURLoption(CURLOPTTYPE_OBJECTPOINT + 15)
 @(private)
 CURLOPT_USERAGENT      :: CURLoption(CURLOPTTYPE_OBJECTPOINT + 18)
 @(private)
@@ -51,7 +62,13 @@ CURLOPT_HEADERDATA     :: CURLoption(CURLOPTTYPE_OBJECTPOINT + 29)
 @(private)
 CURLOPT_CUSTOMREQUEST  :: CURLoption(CURLOPTTYPE_OBJECTPOINT + 36)
 @(private)
+CURLOPT_NOPROGRESS     :: CURLoption(CURLOPTTYPE_LONG + 43)
+@(private)
 CURLOPT_NOBODY         :: CURLoption(CURLOPTTYPE_LONG + 44)
+@(private)
+CURLOPT_UPLOAD         :: CURLoption(CURLOPTTYPE_LONG + 46)
+@(private)
+CURLOPT_POST           :: CURLoption(CURLOPTTYPE_LONG + 47)
 @(private)
 CURLOPT_FOLLOWLOCATION :: CURLoption(CURLOPTTYPE_LONG + 52)
 @(private)
@@ -60,6 +77,10 @@ CURLOPT_CONNECTTIMEOUT :: CURLoption(CURLOPTTYPE_LONG + 78)
 CURLOPT_HEADERFUNCTION :: CURLoption(CURLOPTTYPE_FUNCTIONPOINT + 79)
 @(private)
 CURLOPT_NOSIGNAL       :: CURLoption(CURLOPTTYPE_LONG + 99)
+@(private)
+CURLOPT_INFILESIZE_LARGE    :: CURLoption(CURLOPTTYPE_OFF_T + 115)
+@(private)
+CURLOPT_POSTFIELDSIZE_LARGE :: CURLoption(CURLOPTTYPE_OFF_T + 120)
 
 @(private)
 CURLINFO_LONG          :: 0x200000
@@ -111,6 +132,9 @@ HTTP_Request :: struct {
 	method:            string,
 	url:               string,
 	headers:           []HTTP_Header,
+	body:              []u8,
+	upload_file_path:  string,
+	upload_size:       u64,
 	timeout_seconds:   i64,
 	max_redirects:     int,
 	progress_cb:       HTTP_Progress_Proc,
@@ -424,6 +448,89 @@ curl_memory_write_cb :: proc "c" (ptr: rawptr, size: c.size_t, nmemb: c.size_t, 
 }
 
 @(private)
+Memory_Read_State :: struct {
+	ctx:               runtime.Context,
+	data:              []u8,
+	offset:            int,
+	cancelled:         bool,
+	progress_cb:       HTTP_Progress_Proc,
+	progress_userdata: rawptr,
+	cancel_flag:       ^bool,
+}
+
+// Zero-allocation streaming read callback for in-memory PUT/PATCH/POST payloads.
+@(private)
+curl_mem_read_cb :: proc "c" (ptr: rawptr, size: c.size_t, nmemb: c.size_t, userdata: rawptr) -> c.size_t {
+	max_bytes := int(size * nmemb)
+	if max_bytes <= 0 || userdata == nil || ptr == nil {
+		return 0
+	}
+	st := (^Memory_Read_State)(userdata)
+	context = st.ctx
+
+	if st.cancel_flag != nil && sync.atomic_load(st.cancel_flag) {
+		st.cancelled = true
+		return CURL_READFUNC_ABORT
+	}
+
+	rem := len(st.data) - st.offset
+	if rem <= 0 {
+		return 0
+	}
+	n := min(max_bytes, rem)
+	mem.copy(ptr, raw_data(st.data[st.offset:]), n)
+	st.offset += n
+	if st.progress_cb != nil {
+		st.progress_cb(st.progress_userdata, u64(st.offset), u64(len(st.data)))
+	}
+	return c.size_t(n)
+}
+
+@(private)
+File_Read_State :: struct {
+	ctx:               runtime.Context,
+	file:              ^os.File,
+	bytes_read:        u64,
+	total_size:        u64,
+	read_err:          bool,
+	cancelled:         bool,
+	progress_cb:       HTTP_Progress_Proc,
+	progress_userdata: rawptr,
+	cancel_flag:       ^bool,
+}
+
+// Zero-allocation streaming read callback for uploading blob files directly from disk.
+@(private)
+curl_file_read_cb :: proc "c" (ptr: rawptr, size: c.size_t, nmemb: c.size_t, userdata: rawptr) -> c.size_t {
+	max_bytes := int(size * nmemb)
+	if max_bytes <= 0 || userdata == nil || ptr == nil {
+		return 0
+	}
+	st := (^File_Read_State)(userdata)
+	context = st.ctx
+
+	if st.cancel_flag != nil && sync.atomic_load(st.cancel_flag) {
+		st.cancelled = true
+		return CURL_READFUNC_ABORT
+	}
+
+	dst := ([^]u8)(ptr)[:max_bytes]
+	n, rerr := os.read(st.file, dst)
+	if n > 0 {
+		st.bytes_read += u64(n)
+		if st.progress_cb != nil {
+			st.progress_cb(st.progress_userdata, st.bytes_read, st.total_size)
+		}
+		return c.size_t(n)
+	}
+	if rerr != nil && rerr != .EOF {
+		st.read_err = true
+		return CURL_READFUNC_ABORT
+	}
+	return 0
+}
+
+@(private)
 File_Write_State :: struct {
 	ctx:               runtime.Context,
 	dest_path:         string,
@@ -492,17 +599,24 @@ curl_file_write_cb :: proc "c" (ptr: rawptr, size: c.size_t, nmemb: c.size_t, us
 }
 
 @(private)
-build_curl_slist :: proc(headers: []HTTP_Header, strip_auth: bool, allocator: mem.Allocator) -> rawptr {
+build_curl_slist :: proc(headers: []HTTP_Header, strip_auth: bool, disable_expect: bool, allocator: mem.Allocator) -> rawptr {
 	slist: rawptr = nil
+	has_expect := false
 	for h in headers {
 		if strip_auth && strings.equal_fold(h.name, "Authorization") {
 			continue
+		}
+		if strings.equal_fold(h.name, "Expect") {
+			has_expect = true
 		}
 		line := fmt.aprintf("%s: %s", h.name, h.value, allocator = allocator)
 		defer delete(line, allocator)
 		cline := strings.clone_to_cstring(line, allocator)
 		defer delete(cline, allocator)
 		slist = curl_slist_append(slist, cline)
+	}
+	if disable_expect && !has_expect {
+		slist = curl_slist_append(slist, cstring("Expect:"))
 	}
 	return slist
 }
@@ -579,8 +693,10 @@ curl_http_request :: proc(
 			hdr_cap = &hdr_cap,
 		}
 
+		has_upload_body := len(req.upload_file_path) > 0 || len(req.body) > 0
+		is_write_method := method == "POST" || method == "PUT" || method == "PATCH"
 		url_cstr := strings.clone_to_cstring(cur_url, allocator)
-		slist := build_curl_slist(req.headers, strip_auth, allocator)
+		slist := build_curl_slist(req.headers, strip_auth, is_write_method || has_upload_body, allocator)
 
 		_ = curl_easy_setopt(curl, CURLOPT_URL, url_cstr)
 		_ = curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, c.long(0))
@@ -588,6 +704,7 @@ curl_http_request :: proc(
 		_ = curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, c.long(15))
 		_ = curl_easy_setopt(curl, CURLOPT_TIMEOUT, c.long(timeout))
 		_ = curl_easy_setopt(curl, CURLOPT_USERAGENT, cstring("dokar/0.2"))
+		_ = curl_easy_setopt(curl, CURLOPT_NOPROGRESS, c.long(1))
 		_ = curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, rawptr(curl_header_cb))
 		_ = curl_easy_setopt(curl, CURLOPT_HEADERDATA, rawptr(&hdr_cap))
 		_ = curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, rawptr(curl_memory_write_cb))
@@ -598,8 +715,76 @@ curl_http_request :: proc(
 		}
 
 		method_cstr: cstring = nil
+		mem_read_st: Memory_Read_State
+		file_read_st: File_Read_State
+		upload_file_opened := false
+
 		if method == "HEAD" {
 			_ = curl_easy_setopt(curl, CURLOPT_NOBODY, c.long(1))
+		} else if len(req.upload_file_path) > 0 {
+			uf, uerr := os.open(req.upload_file_path, os.O_RDONLY)
+			if uerr != nil {
+				if slist != nil do curl_slist_free_all(slist)
+				delete(url_cstr, allocator)
+				clear_captured_headers(&headers, allocator)
+				delete(headers)
+				delete(body)
+				return {}, .File_Open_Failed
+			}
+			upload_file_opened = true
+			up_sz := req.upload_size
+			if up_sz == 0 {
+				if fi, serr := os.stat(req.upload_file_path, allocator); serr == nil {
+					if fi.size > 0 do up_sz = u64(fi.size)
+					os.file_info_delete(fi, allocator)
+				}
+			}
+			file_read_st = File_Read_State{
+				ctx               = context,
+				file              = uf,
+				total_size        = up_sz,
+				progress_cb       = req.progress_cb,
+				progress_userdata = req.progress_userdata,
+				cancel_flag       = req.cancel_flag,
+			}
+			_ = curl_easy_setopt(curl, CURLOPT_UPLOAD, c.long(1))
+			_ = curl_easy_setopt(curl, CURLOPT_INFILESIZE_LARGE, c.int64_t(up_sz))
+			_ = curl_easy_setopt(curl, CURLOPT_READFUNCTION, rawptr(curl_file_read_cb))
+			_ = curl_easy_setopt(curl, CURLOPT_READDATA, rawptr(&file_read_st))
+			if method != "PUT" {
+				method_cstr = strings.clone_to_cstring(method, allocator)
+				_ = curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, method_cstr)
+			}
+		} else if len(req.body) > 0 {
+			mem_read_st = Memory_Read_State{
+				ctx               = context,
+				data              = req.body,
+				progress_cb       = req.progress_cb,
+				progress_userdata = req.progress_userdata,
+				cancel_flag       = req.cancel_flag,
+			}
+			_ = curl_easy_setopt(curl, CURLOPT_UPLOAD, c.long(1))
+			_ = curl_easy_setopt(curl, CURLOPT_INFILESIZE_LARGE, c.int64_t(len(req.body)))
+			_ = curl_easy_setopt(curl, CURLOPT_READFUNCTION, rawptr(curl_mem_read_cb))
+			_ = curl_easy_setopt(curl, CURLOPT_READDATA, rawptr(&mem_read_st))
+			if method != "PUT" {
+				method_cstr = strings.clone_to_cstring(method, allocator)
+				_ = curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, method_cstr)
+			}
+		} else if method == "POST" {
+			_ = curl_easy_setopt(curl, CURLOPT_POST, c.long(1))
+			_ = curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE_LARGE, c.int64_t(0))
+			_ = curl_easy_setopt(curl, CURLOPT_POSTFIELDS, cstring(""))
+		} else if method == "PUT" || method == "PATCH" {
+			mem_read_st = Memory_Read_State{ctx = context}
+			_ = curl_easy_setopt(curl, CURLOPT_UPLOAD, c.long(1))
+			_ = curl_easy_setopt(curl, CURLOPT_INFILESIZE_LARGE, c.int64_t(0))
+			_ = curl_easy_setopt(curl, CURLOPT_READFUNCTION, rawptr(curl_mem_read_cb))
+			_ = curl_easy_setopt(curl, CURLOPT_READDATA, rawptr(&mem_read_st))
+			if method != "PUT" {
+				method_cstr = strings.clone_to_cstring(method, allocator)
+				_ = curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, method_cstr)
+			}
 		} else if method != "GET" {
 			method_cstr = strings.clone_to_cstring(method, allocator)
 			_ = curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, method_cstr)
@@ -612,6 +797,10 @@ curl_http_request :: proc(
 		}
 		curl_easy_reset(curl)
 
+		if upload_file_opened && file_read_st.file != nil {
+			_ = os.close(file_read_st.file)
+			file_read_st.file = nil
+		}
 		if method_cstr != nil {
 			delete(method_cstr, allocator)
 		}
@@ -620,11 +809,11 @@ curl_http_request :: proc(
 		}
 		delete(url_cstr, allocator)
 
-		if rc != CURLE_OK {
+		if file_read_st.cancelled || mem_read_st.cancelled || file_read_st.read_err || rc != CURLE_OK {
 			clear_captured_headers(&headers, allocator)
 			delete(headers)
 			delete(body)
-			return {}, .Connection_Failed
+			return {}, .Transfer_Failed if (file_read_st.cancelled || mem_read_st.cancelled || file_read_st.read_err) else .Connection_Failed
 		}
 
 		status := int(status_long)
@@ -756,7 +945,7 @@ curl_http_download_to_file :: proc(
 		hash.init(&file_st.hash_ctx, .SHA256)
 
 		url_cstr := strings.clone_to_cstring(cur_url, allocator)
-		slist := build_curl_slist(req.headers, strip_auth, allocator)
+		slist := build_curl_slist(req.headers, strip_auth, false, allocator)
 
 		_ = curl_easy_setopt(curl, CURLOPT_URL, url_cstr)
 		_ = curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, c.long(0))

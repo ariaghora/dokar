@@ -143,6 +143,16 @@ progress_pull_options :: proc(r: ^Progress_Reporter) -> oci.Pull_Options {
 	}
 }
 
+progress_push_options :: proc(r: ^Progress_Reporter) -> oci.Push_Options {
+	if r == nil || r.quiet {
+		return oci.Push_Options{}
+	}
+	return oci.Push_Options{
+		progress_cb       = progress_reporter_callback,
+		progress_userdata = r,
+	}
+}
+
 // Zero-allocation short digest view (first 12 hex characters after "sha256:").
 format_short_digest :: proc(digest: string) -> string {
 	s := digest
@@ -588,6 +598,70 @@ reporter_emit_json_event :: proc(r: ^Progress_Reporter, ev: oci.Progress_Event) 
 		}
 	case .Image_Not_Found_Locally, .Pull_Start, .Authenticating, .Manifest_Resolving,
 	     .Blob_Verifying, .Rootfs_Write_Start, .Rootfs_Write_Done:
+	case .Push_Start:
+		reporter_reset_layers(r, ev.total)
+	case .Blob_Check, .Manifest_Push_Start, .Manifest_Push_Done:
+	case .Blob_Exists:
+		if st := reporter_blob_state(r, ev); st != nil {
+			if ev.blob_kind == .Layer && !st.finished {
+				r.layers_done += 1
+			}
+			st.active = false
+			st.finished = true
+			st.bytes_done = ev.bytes_done
+			st.bytes_total = ev.bytes_total
+		}
+	case .Blob_Upload_Start:
+		if st := reporter_blob_state(r, ev); st != nil {
+			st.initialized = true
+			st.active = true
+			st.finished = false
+			st.start_ns = now
+			st.last_emit_ns = now
+			st.last_emit_pct = -1
+			st.last_emit_bytes = 0
+			st.bytes_done = 0
+			st.bytes_total = ev.bytes_total
+		} else {
+			r.phase_start_ns = now
+			r.last_emit_ns = now
+			r.last_emit_pct = -1
+			r.last_emit_bytes = 0
+		}
+	case .Blob_Upload_Progress:
+		is_end := ev.bytes_total > 0 && ev.bytes_done >= ev.bytes_total
+		if st := reporter_blob_state(r, ev); st != nil {
+			if !st.initialized {
+				st.initialized = true
+				st.start_ns = now
+				st.last_emit_ns = now
+				st.last_emit_pct = -1
+				st.last_emit_bytes = 0
+			}
+			st.bytes_done = ev.bytes_done
+			if ev.bytes_total > 0 {
+				st.bytes_total = ev.bytes_total
+			}
+			if !is_end && (now - st.last_emit_ns < reporter_tty_interval(r)) {
+				return
+			}
+			st.last_emit_ns = now
+			st.last_emit_bytes = ev.bytes_done
+			elapsed_ns := now - st.start_ns
+			if elapsed_ns >= PROGRESS_MIN_SPEED_ELAPSED_NS && ev.bytes_done > 0 {
+				speed_bps = u64(f64(ev.bytes_done) / (f64(elapsed_ns) / 1_000_000_000.0))
+			}
+		}
+	case .Blob_Uploaded:
+		if st := reporter_blob_state(r, ev); st != nil {
+			if ev.blob_kind == .Layer && !st.finished {
+				r.layers_done += 1
+			}
+			st.active = false
+			st.finished = true
+			st.bytes_done = ev.bytes_done
+			if ev.bytes_total > 0 do st.bytes_total = ev.bytes_total
+		}
 	}
 
 	buf: [1024]u8
@@ -695,6 +769,59 @@ reporter_emit_json_event :: proc(r: ^Progress_Reporter, ev: oci.Progress_Event) 
 		jbuf_field_str(buf[:], &pos, "digest", ev.digest)
 		jbuf_field_u64(buf[:], &pos, "bytes_done", ev.bytes_done)
 		jbuf_field_u64(buf[:], &pos, "bytes_total", ev.bytes_total)
+	case .Push_Start:
+		jbuf_append_json_str(buf[:], &pos, "push_start")
+		jbuf_field_str(buf[:], &pos, "ref", ev.ref_input)
+		jbuf_field_str(buf[:], &pos, "canonical_ref", ev.canonical_ref)
+		jbuf_field_str(buf[:], &pos, "registry", ev.detail)
+		jbuf_field_int(buf[:], &pos, "layers_total", ev.total)
+	case .Blob_Check:
+		jbuf_append_json_str(buf[:], &pos, "blob_check")
+		jbuf_field_str(buf[:], &pos, "kind", kind_str)
+		jbuf_field_int(buf[:], &pos, "index", ev.index)
+		jbuf_field_int(buf[:], &pos, "total", ev.total)
+		jbuf_field_str(buf[:], &pos, "digest", ev.digest)
+		jbuf_field_u64(buf[:], &pos, "bytes_total", ev.bytes_total)
+	case .Blob_Exists:
+		jbuf_append_json_str(buf[:], &pos, "blob_exists")
+		jbuf_field_str(buf[:], &pos, "kind", kind_str)
+		jbuf_field_int(buf[:], &pos, "index", ev.index)
+		jbuf_field_int(buf[:], &pos, "total", ev.total)
+		jbuf_field_str(buf[:], &pos, "digest", ev.digest)
+		jbuf_field_u64(buf[:], &pos, "bytes_total", ev.bytes_total)
+	case .Blob_Upload_Start:
+		jbuf_append_json_str(buf[:], &pos, "blob_upload_start")
+		jbuf_field_str(buf[:], &pos, "kind", kind_str)
+		jbuf_field_int(buf[:], &pos, "index", ev.index)
+		jbuf_field_int(buf[:], &pos, "total", ev.total)
+		jbuf_field_str(buf[:], &pos, "digest", ev.digest)
+		jbuf_field_u64(buf[:], &pos, "bytes_total", ev.bytes_total)
+	case .Blob_Upload_Progress:
+		jbuf_append_json_str(buf[:], &pos, "blob_upload_progress")
+		jbuf_field_str(buf[:], &pos, "kind", kind_str)
+		jbuf_field_int(buf[:], &pos, "index", ev.index)
+		jbuf_field_int(buf[:], &pos, "total", ev.total)
+		jbuf_field_str(buf[:], &pos, "digest", ev.digest)
+		jbuf_field_u64(buf[:], &pos, "bytes_done", ev.bytes_done)
+		jbuf_field_u64(buf[:], &pos, "bytes_total", ev.bytes_total)
+		jbuf_field_u64(buf[:], &pos, "speed_bps", speed_bps)
+	case .Blob_Uploaded:
+		jbuf_append_json_str(buf[:], &pos, "blob_uploaded")
+		jbuf_field_str(buf[:], &pos, "kind", kind_str)
+		jbuf_field_int(buf[:], &pos, "index", ev.index)
+		jbuf_field_int(buf[:], &pos, "total", ev.total)
+		jbuf_field_str(buf[:], &pos, "digest", ev.digest)
+		jbuf_field_u64(buf[:], &pos, "bytes_done", ev.bytes_done)
+		jbuf_field_u64(buf[:], &pos, "bytes_total", ev.bytes_total)
+	case .Manifest_Push_Start:
+		jbuf_append_json_str(buf[:], &pos, "manifest_push_start")
+		jbuf_field_str(buf[:], &pos, "digest", ev.digest)
+		jbuf_field_u64(buf[:], &pos, "bytes_total", ev.bytes_total)
+	case .Manifest_Push_Done:
+		jbuf_append_json_str(buf[:], &pos, "manifest_push_done")
+		jbuf_field_str(buf[:], &pos, "digest", ev.digest)
+		jbuf_field_u64(buf[:], &pos, "bytes_done", ev.bytes_done)
+		jbuf_field_u64(buf[:], &pos, "bytes_total", ev.bytes_total)
 	}
 
 	jbuf_append(buf[:], &pos, "}\n")
@@ -719,6 +846,30 @@ progress_reporter_emit_pull_complete :: proc(
 	jbuf_field_int(buf[:], &pos, "layers_total", layers_total)
 	jbuf_field_u64(buf[:], &pos, "rootfs_bytes", rootfs_bytes)
 	jbuf_field_bool(buf[:], &pos, "rootfs_cached", rootfs_cached)
+	jbuf_append(buf[:], &pos, "}\n")
+	reporter_write_bytes(r, buf[:pos])
+}
+
+// Emits the terminal push_complete NDJSON record in JSON mode.
+progress_reporter_emit_push_complete :: proc(
+	r: ^Progress_Reporter,
+	canonical_ref: string,
+	digest: string,
+	layers_total: int,
+	blobs_uploaded: int,
+	blobs_skipped: int,
+	bytes_uploaded: u64,
+) {
+	if r == nil || r.quiet || !r.json_mode do return
+	buf: [1024]u8
+	pos := 0
+	jbuf_append(buf[:], &pos, `{"event":"push_complete"`)
+	jbuf_field_str(buf[:], &pos, "canonical_ref", canonical_ref)
+	jbuf_field_str(buf[:], &pos, "digest", digest)
+	jbuf_field_int(buf[:], &pos, "layers_total", layers_total)
+	jbuf_field_int(buf[:], &pos, "blobs_uploaded", blobs_uploaded)
+	jbuf_field_int(buf[:], &pos, "blobs_skipped", blobs_skipped)
+	jbuf_field_u64(buf[:], &pos, "bytes_uploaded", bytes_uploaded)
 	jbuf_append(buf[:], &pos, "}\n")
 	reporter_write_bytes(r, buf[:pos])
 }
@@ -1144,6 +1295,213 @@ progress_reporter_on_event :: proc(r: ^Progress_Reporter, ev: oci.Progress_Event
 	case .Rootfs_Write_Done:
 		sz := format_progress_bytes(sz1_buf[:], ev.bytes_done)
 		line := fmt.bprintf(line_buf[:], "Wrote rootfs cache (%s)", sz)
+		reporter_emit_line(r, line)
+
+	case .Push_Start:
+		reporter_reset_layers(r, ev.total)
+		if len(ev.canonical_ref) > 0 && ev.canonical_ref != ev.ref_input {
+			line := fmt.bprintf(line_buf[:], "Pushing %s (%s)...", ev.ref_input, ev.canonical_ref)
+			reporter_emit_line(r, line)
+		} else {
+			target := ev.canonical_ref if len(ev.canonical_ref) > 0 else ev.ref_input
+			line := fmt.bprintf(line_buf[:], "Pushing %s...", target)
+			reporter_emit_line(r, line)
+		}
+
+	case .Blob_Check:
+		short := format_short_digest(ev.digest)
+		if ev.blob_kind == .Config {
+			line := fmt.bprintf(line_buf[:], "Config %s  Checking...", short)
+			reporter_emit_inplace(r, line)
+		} else {
+			line := fmt.bprintf(line_buf[:], "Layer %d/%d %s  Checking...", ev.index + 1, max(ev.total, 1), short)
+			reporter_emit_inplace(r, line)
+		}
+
+	case .Blob_Exists:
+		if st := reporter_blob_state(r, ev); st != nil {
+			if ev.blob_kind == .Layer && !st.finished {
+				r.layers_done += 1
+			}
+			st.active = false
+			st.finished = true
+			st.bytes_done = ev.bytes_done
+			st.bytes_total = ev.bytes_total
+		}
+		short := format_short_digest(ev.digest)
+		sz := format_progress_bytes(sz1_buf[:], ev.bytes_total)
+		if ev.blob_kind == .Config {
+			line := fmt.bprintf(line_buf[:], "Config %s  Already exists (%s)", short, sz)
+			reporter_emit_line(r, line)
+		} else {
+			line := fmt.bprintf(line_buf[:], "Layer %d/%d %s  Layer already exists (%s)", ev.index + 1, max(ev.total, 1), short, sz)
+			reporter_emit_line(r, line)
+		}
+
+	case .Blob_Upload_Start:
+		now := reporter_now_ns(r)
+		if st := reporter_blob_state(r, ev); st != nil {
+			st.initialized = true
+			st.active = true
+			st.finished = false
+			st.start_ns = now
+			st.last_emit_ns = now
+			st.last_emit_pct = -1
+			st.last_emit_bytes = 0
+			st.bytes_done = 0
+			st.bytes_total = ev.bytes_total
+		} else {
+			r.phase_start_ns = now
+			r.last_emit_ns = now
+			r.last_emit_pct = -1
+			r.last_emit_bytes = 0
+		}
+		short := format_short_digest(ev.digest)
+		label := fmt.bprintf(lbl_buf[:], "Config %s", short) if ev.blob_kind == .Config else fmt.bprintf(lbl_buf[:], "Layer %d/%d %s", ev.index + 1, max(ev.total, 1), short)
+		if r.is_tty && ev.bytes_total > 0 {
+			bar := format_progress_bar(bar_buf[:], 0)
+			tot := format_progress_bytes(sz1_buf[:], ev.bytes_total)
+			line := fmt.bprintf(line_buf[:], "%s  %s 0 B / %s  0%%", label, bar, tot)
+			reporter_emit_inplace(r, line)
+		} else if ev.bytes_total > 0 {
+			tot := format_progress_bytes(sz1_buf[:], ev.bytes_total)
+			line := fmt.bprintf(line_buf[:], "%s  Pushing (%s)...", label, tot)
+			reporter_emit_inplace(r, line)
+		} else {
+			line := fmt.bprintf(line_buf[:], "%s  Pushing...", label)
+			reporter_emit_inplace(r, line)
+		}
+
+	case .Blob_Upload_Progress:
+		now := reporter_now_ns(r)
+		st := reporter_blob_state(r, ev)
+		if st != nil {
+			if !st.initialized {
+				st.initialized = true
+				st.start_ns = now
+				st.last_emit_ns = now
+				st.last_emit_pct = -1
+				st.last_emit_bytes = 0
+			}
+			st.bytes_done = ev.bytes_done
+			if ev.bytes_total > 0 do st.bytes_total = ev.bytes_total
+		}
+		last_ns := st.last_emit_ns if st != nil else r.last_emit_ns
+		last_pct := st.last_emit_pct if st != nil else r.last_emit_pct
+		last_bytes := st.last_emit_bytes if st != nil else r.last_emit_bytes
+		start_ns := st.start_ns if st != nil else r.phase_start_ns
+
+		pct := calc_progress_percent(ev.bytes_done, ev.bytes_total)
+		should_emit := false
+		if r.is_tty {
+			should_emit = (now - last_ns >= reporter_tty_interval(r)) ||
+				(ev.bytes_total > 0 && ev.bytes_done >= ev.bytes_total)
+		} else {
+			step := reporter_pipe_step(r)
+			pct_crossed := pct >= 0 && pct < 100 &&
+				((last_pct < 0 && pct >= step) || (last_pct >= 0 && pct >= last_pct + step))
+			time_crossed := (now - last_ns >= reporter_pipe_interval(r)) &&
+				ev.bytes_done > last_bytes &&
+				(pct < 0 || pct < 100)
+			should_emit = pct_crossed || time_crossed
+		}
+		if !should_emit {
+			return
+		}
+		if st != nil {
+			st.last_emit_ns = now
+			st.last_emit_bytes = ev.bytes_done
+			if pct >= 0 do st.last_emit_pct = pct
+		} else {
+			r.last_emit_ns = now
+			r.last_emit_bytes = ev.bytes_done
+			if pct >= 0 do r.last_emit_pct = pct
+		}
+
+		short := format_short_digest(ev.digest)
+		label := fmt.bprintf(lbl_buf[:], "Config %s", short) if ev.blob_kind == .Config else fmt.bprintf(lbl_buf[:], "Layer %d/%d %s", ev.index + 1, max(ev.total, 1), short)
+		done_s := format_progress_bytes(sz1_buf[:], ev.bytes_done)
+		elapsed_ns := now - start_ns
+		has_speed := elapsed_ns >= PROGRESS_MIN_SPEED_ELAPSED_NS && ev.bytes_done > 0
+		spd_s := ""
+		if has_speed {
+			bps := f64(ev.bytes_done) / (f64(elapsed_ns) / 1_000_000_000.0)
+			spd_s = format_progress_speed(spd_buf[:], bps)
+		}
+		line: string
+		if pct >= 0 {
+			tot_s := format_progress_bytes(sz2_buf[:], ev.bytes_total)
+			if r.is_tty {
+				bar := format_progress_bar(bar_buf[:], pct)
+				if has_speed {
+					line = fmt.bprintf(line_buf[:], "%s  %s %s / %s  %d%%  %s", label, bar, done_s, tot_s, pct, spd_s)
+				} else {
+					line = fmt.bprintf(line_buf[:], "%s  %s %s / %s  %d%%", label, bar, done_s, tot_s, pct)
+				}
+			} else {
+				if has_speed {
+					line = fmt.bprintf(line_buf[:], "%s  %s / %s  %d%%  %s", label, done_s, tot_s, pct, spd_s)
+				} else {
+					line = fmt.bprintf(line_buf[:], "%s  %s / %s  %d%%", label, done_s, tot_s, pct)
+				}
+			}
+		} else {
+			if has_speed {
+				line = fmt.bprintf(line_buf[:], "%s  %s  %s", label, done_s, spd_s)
+			} else {
+				line = fmt.bprintf(line_buf[:], "%s  %s", label, done_s)
+			}
+		}
+		reporter_emit_inplace(r, line)
+
+	case .Blob_Uploaded:
+		short := format_short_digest(ev.digest)
+		sz := format_progress_bytes(sz1_buf[:], ev.bytes_done)
+		now := reporter_now_ns(r)
+		st := reporter_blob_state(r, ev)
+		start_ns := st.start_ns if (st != nil && st.initialized) else r.phase_start_ns
+		if st != nil {
+			if ev.blob_kind == .Layer && !st.finished {
+				r.layers_done += 1
+			}
+			st.active = false
+			st.finished = true
+			st.bytes_done = ev.bytes_done
+			if ev.bytes_done > st.bytes_total do st.bytes_total = ev.bytes_done
+		}
+		label := fmt.bprintf(lbl_buf[:], "Config %s", short) if ev.blob_kind == .Config else fmt.bprintf(lbl_buf[:], "Layer %d/%d %s", ev.index + 1, max(ev.total, 1), short)
+		elapsed_ns := now - start_ns
+		has_speed := elapsed_ns >= PROGRESS_MIN_SPEED_ELAPSED_NS && ev.bytes_done > 0
+		spd_s := ""
+		if has_speed {
+			bps := f64(ev.bytes_done) / (f64(elapsed_ns) / 1_000_000_000.0)
+			spd_s = format_progress_speed(spd_buf[:], bps)
+		}
+		line: string
+		if r.is_tty {
+			bar := format_progress_bar(bar_buf[:], 100)
+			if has_speed {
+				line = fmt.bprintf(line_buf[:], "%s  %s %s  100%%  %s  Pushed", label, bar, sz, spd_s)
+			} else {
+				line = fmt.bprintf(line_buf[:], "%s  %s %s  100%%  Pushed", label, bar, sz)
+			}
+		} else {
+			if has_speed {
+				line = fmt.bprintf(line_buf[:], "%s  %s  100%%  %s  Pushed", label, sz, spd_s)
+			} else {
+				line = fmt.bprintf(line_buf[:], "%s  %s  100%%  Pushed", label, sz)
+			}
+		}
+		reporter_emit_line(r, line)
+
+	case .Manifest_Push_Start:
+		short := format_short_digest(ev.digest)
+		line := fmt.bprintf(line_buf[:], "Pushing manifest %s...", short)
+		reporter_emit_inplace(r, line)
+
+	case .Manifest_Push_Done:
+		short := format_short_digest(ev.digest)
+		line := fmt.bprintf(line_buf[:], "Pushed manifest %s", short)
 		reporter_emit_line(r, line)
 	}
 }

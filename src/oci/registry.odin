@@ -3,7 +3,6 @@ package oci
 import "core:encoding/json"
 import "core:fmt"
 import "core:mem"
-import "core:os"
 import "core:slice"
 import "core:strings"
 
@@ -23,6 +22,19 @@ ACCEPT_MANIFEST_HEADER :: MEDIA_TYPE_OCI_INDEX + ", " +
 	MEDIA_TYPE_DOCKER_MANIFEST_V2
 
 ACCEPT_SINGLE_MANIFEST_HEADER :: MEDIA_TYPE_OCI_MANIFEST + ", " + MEDIA_TYPE_DOCKER_MANIFEST_V2
+
+Auth_Challenge_Kind :: enum u8 {
+	Unknown,
+	Bearer,
+	Basic,
+}
+
+Auth_Challenge :: struct {
+	kind:    Auth_Challenge_Kind,
+	realm:   string,
+	service: string,
+	scope:   string,
+}
 
 Bearer_Challenge :: struct {
 	realm:   string,
@@ -181,90 +193,50 @@ bearer_challenge_destroy :: proc(ch: ^Bearer_Challenge, allocator := context.all
 	ch^ = {}
 }
 
-// =============================================================================
-// Optional ~/.docker/config.json Basic Auth Credentials Lookup
-// =============================================================================
-
-@(private)
-Docker_Auth_Entry :: struct {
-	auth: string `json:"auth"`,
-}
-
-@(private)
-Docker_Config_JSON :: struct {
-	auths: map[string]Docker_Auth_Entry `json:"auths"`,
-}
-
-@(private)
-registry_key_matches :: proc(entry_key: string, target_registry: string) -> bool {
-	k := strings.trim_space(entry_key)
-	if strings.has_prefix(k, "https://") {
-		k = k[len("https://"):]
-	} else if strings.has_prefix(k, "http://") {
-		k = k[len("http://"):]
+// Parses either a `Bearer realm=...,service=...,scope=...` or `Basic [realm=...]` WWW-Authenticate header.
+parse_www_authenticate :: proc(header: string, allocator := context.allocator) -> (ch: Auth_Challenge, ok: bool) {
+	if bch, bok := parse_www_authenticate_bearer(header, allocator); bok {
+		return Auth_Challenge{
+			kind    = .Bearer,
+			realm   = bch.realm,
+			service = bch.service,
+			scope   = bch.scope,
+		}, true
 	}
-	if slash := strings.index_byte(k, '/'); slash >= 0 {
-		k = k[:slash]
-	}
-	if strings.equal_fold(k, target_registry) {
-		return true
-	}
-	if target_registry == DEFAULT_REGISTRY {
-		if strings.equal_fold(k, "index.docker.io") || strings.equal_fold(k, "docker.io") {
-			return true
-		}
-	}
-	return false
-}
 
-lookup_docker_config_basic_auth :: proc(
-	registry: string,
-	config_path := "",
-	allocator := context.allocator,
-) -> (
-	auth_value: string,
-	found: bool,
-) {
-	arena: mem.Dynamic_Arena
-	mem.dynamic_arena_init(&arena)
-	defer mem.dynamic_arena_destroy(&arena)
-	a := mem.dynamic_arena_allocator(&arena)
-
-	path := config_path
-	if len(path) == 0 {
-		docker_cfg_dir := os.get_env("DOCKER_CONFIG", a)
-		if len(docker_cfg_dir) > 0 {
-			path = fmt.aprintf("%s/config.json", strings.trim_right(docker_cfg_dir, "/"), allocator = a)
-		} else {
-			home := os.get_env("HOME", a)
-			if len(home) == 0 {
-				return "", false
+	s := strings.trim_space(header)
+	if len(s) >= 5 && strings.equal_fold(s[:5], "Basic") && (len(s) == 5 || s[5] == ' ' || s[5] == '\t') {
+		realm_s := ""
+		rest := strings.trim_space(s[5:])
+		if idx := strings.index(rest, "realm="); idx >= 0 {
+			val_part := strings.trim_space(rest[idx + len("realm="):])
+			if len(val_part) > 0 && val_part[0] == '"' {
+				val_part = val_part[1:]
+				if q := strings.index_byte(val_part, '"'); q >= 0 {
+					realm_s = val_part[:q]
+				} else {
+					realm_s = val_part
+				}
+			} else if c := strings.index_any(val_part, ", \t"); c >= 0 {
+				realm_s = val_part[:c]
+			} else {
+				realm_s = val_part
 			}
-			path = fmt.aprintf("%s/.docker/config.json", strings.trim_right(home, "/"), allocator = a)
 		}
+		return Auth_Challenge{
+			kind  = .Basic,
+			realm = strings.clone(realm_s, allocator),
+		}, true
 	}
 
-	if !os.is_file(path) {
-		return "", false
-	}
+	return {}, false
+}
 
-	raw, rerr := os.read_entire_file(path, a)
-	if rerr != nil || len(raw) == 0 {
-		return "", false
-	}
-
-	parsed: Docker_Config_JSON
-	if uerr := json.unmarshal(raw, &parsed, .JSON, a); uerr != nil {
-		return "", false
-	}
-
-	for key, entry in parsed.auths {
-		if len(entry.auth) > 0 && registry_key_matches(key, registry) {
-			return fmt.aprintf("Basic %s", entry.auth, allocator = allocator), true
-		}
-	}
-
-	return "", false
+auth_challenge_destroy :: proc(ch: ^Auth_Challenge, allocator := context.allocator) {
+	delete(ch.realm, allocator)
+	delete(ch.service, allocator)
+	delete(ch.scope, allocator)
+	ch^ = {}
 }
 
 // =============================================================================
@@ -306,6 +278,8 @@ fetch_bearer_token :: proc(
 	timeout_seconds := i64(30),
 	allocator := context.allocator,
 	cancel_flag: ^bool = nil,
+	account := "",
+	identity_token := "",
 ) -> (
 	token: string,
 	err: OCI_Error,
@@ -317,6 +291,42 @@ fetch_bearer_token :: proc(
 
 	if len(ch.realm) == 0 {
 		return "", .Auth_Challenge_Malformed
+	}
+
+	// If we have an OAuth2 refresh/identity token and no Basic username:password,
+	// exchange it via POST form (Docker Registry Token Auth v2 OAuth2 flow).
+	if len(basic_auth) == 0 && len(identity_token) > 0 {
+		fb: strings.Builder
+		strings.builder_init_len_cap(&fb, 0, 128 + len(identity_token), a)
+		strings.write_string(&fb, "grant_type=refresh_token&client_id=dokar&refresh_token=")
+		strings.write_string(&fb, url_query_encode(identity_token, a))
+		if len(ch.service) > 0 {
+			strings.write_string(&fb, "&service=")
+			strings.write_string(&fb, url_query_encode(ch.service, a))
+		}
+		if len(ch.scope) > 0 {
+			strings.write_string(&fb, "&scope=")
+			strings.write_string(&fb, url_query_encode(ch.scope, a))
+		}
+		form_str := strings.to_string(fb)
+		post_hdrs := [1]HTTP_Header{{name = "Content-Type", value = "application/x-www-form-urlencoded"}}
+		presp, pherr := client.request(client.user_data, HTTP_Request{
+			method          = "POST",
+			url             = ch.realm,
+			headers         = post_hdrs[:],
+			body            = transmute([]u8)form_str,
+			timeout_seconds = timeout_seconds,
+			cancel_flag     = cancel_flag,
+		}, a)
+		if pherr == .None && presp.status_code == 200 {
+			parsed: Token_Response_JSON
+			if json.unmarshal(presp.body[:], &parsed, .JSON, a) == nil {
+				tok := parsed.token if len(parsed.token) > 0 else parsed.access_token
+				if len(tok) > 0 {
+					return strings.clone(tok, allocator), .None
+				}
+			}
+		}
 	}
 
 	ub: strings.Builder
@@ -332,8 +342,14 @@ fetch_bearer_token :: proc(
 	}
 	if len(ch.scope) > 0 {
 		strings.write_byte(&ub, '&' if has_query else '?')
+		has_query = true
 		strings.write_string(&ub, "scope=")
 		strings.write_string(&ub, url_query_encode(ch.scope, a))
+	}
+	if len(account) > 0 {
+		strings.write_byte(&ub, '&' if has_query else '?')
+		strings.write_string(&ub, "account=")
+		strings.write_string(&ub, url_query_encode(account, a))
 	}
 	token_url := strings.to_string(ub)
 

@@ -17,6 +17,14 @@ Progress_Phase :: enum u8 {
 	Rootfs_Build_Ext2,
 	Rootfs_Write_Start,
 	Rootfs_Write_Done,
+	Push_Start,
+	Blob_Check,
+	Blob_Exists,
+	Blob_Upload_Start,
+	Blob_Upload_Progress,
+	Blob_Uploaded,
+	Manifest_Push_Start,
+	Manifest_Push_Done,
 }
 
 Blob_Kind :: enum u8 {

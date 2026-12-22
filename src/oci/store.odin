@@ -100,6 +100,9 @@ Pull_Options :: struct {
 	force_refresh:          bool,
 	docker_config_path:     string,
 	disable_docker_config:  bool,
+	helper_exec:            Credential_Helper_Exec_Proc,
+	helper_userdata:        rawptr,
+	helper_search_path:     string,
 	timeout_seconds:        i64,
 	max_concurrency:        int,
 	progress_cb:            Progress_Proc,
@@ -1357,6 +1360,10 @@ Shared_Auth_State :: struct {
 	mu:              sync.Mutex,
 	bearer_token:    string,
 	token_allocator: mem.Allocator,
+	use_basic:       bool,
+	basic_auth:      string,
+	username:        string,
+	identity_token:  string,
 }
 
 @(private)
@@ -1396,6 +1403,151 @@ shared_auth_set_token :: proc(auth: ^Shared_Auth_State, new_token: string) {
 		delete(auth.bearer_token, auth.token_allocator)
 	}
 	auth.bearer_token = strings.clone(new_token, auth.token_allocator)
+	auth.use_basic = false
+}
+
+@(private)
+shared_auth_should_use_basic :: proc(auth: ^Shared_Auth_State) -> bool {
+	if auth == nil do return false
+	sync.mutex_lock(&auth.mu)
+	defer sync.mutex_unlock(&auth.mu)
+	return auth.use_basic
+}
+
+@(private)
+shared_auth_enable_basic :: proc(auth: ^Shared_Auth_State) {
+	if auth == nil do return
+	sync.mutex_lock(&auth.mu)
+	defer sync.mutex_unlock(&auth.mu)
+	auth.use_basic = true
+}
+
+// Executes an HTTP request against an OCI v2 registry with automatic Bearer & Basic
+// challenge negotiation (including scope upgrades on 401).
+@(private)
+registry_request_with_auth :: proc(
+	client: HTTP_Client,
+	base_req: HTTP_Request,
+	auth: ^Shared_Auth_State,
+	basic_auth: string,
+	timeout_seconds: i64,
+	allocator: mem.Allocator,
+	progress_cb: Progress_Proc = nil,
+	progress_userdata: rawptr = nil,
+	cancel_flag: ^bool = nil,
+	send_auth := true,
+) -> (
+	resp: HTTP_Response,
+	err: OCI_Error,
+) {
+	eff_basic := basic_auth
+	eff_user := ""
+	eff_id_tok := ""
+	if auth != nil {
+		if len(eff_basic) == 0 do eff_basic = auth.basic_auth
+		eff_user = auth.username
+		eff_id_tok = auth.identity_token
+	}
+
+	for attempt := 0; attempt < 2; attempt += 1 {
+		if cancel_flag != nil && sync.atomic_load(cancel_flag) {
+			return {}, .HTTP_Failed
+		}
+
+		hdrs := make([dynamic]HTTP_Header, 0, len(base_req.headers) + 1, allocator)
+		defer delete(hdrs)
+		for h in base_req.headers {
+			append(&hdrs, h)
+		}
+
+		tok_snap := shared_auth_snapshot(auth, allocator)
+		defer delete(tok_snap, allocator)
+		auth_buf := ""
+		defer delete(auth_buf, allocator)
+		sent_basic := false
+
+		if send_auth {
+			if len(tok_snap) > 0 {
+				auth_buf = fmt.aprintf("Bearer %s", tok_snap, allocator = allocator)
+				append(&hdrs, HTTP_Header{name = "Authorization", value = auth_buf})
+			} else if shared_auth_should_use_basic(auth) && len(eff_basic) > 0 {
+				append(&hdrs, HTTP_Header{name = "Authorization", value = eff_basic})
+				sent_basic = true
+			} else if len(eff_basic) > 0 && attempt > 0 {
+				append(&hdrs, HTTP_Header{name = "Authorization", value = eff_basic})
+				sent_basic = true
+			}
+		}
+
+		req := base_req
+		req.headers = hdrs[:]
+		if req.timeout_seconds <= 0 {
+			req.timeout_seconds = timeout_seconds
+		}
+		if req.cancel_flag == nil {
+			req.cancel_flag = cancel_flag
+		}
+
+		r, herr := client.request(client.user_data, req, allocator)
+		if herr != .None {
+			return {}, .HTTP_Failed
+		}
+
+		if r.status_code == 401 && attempt == 0 && send_auth {
+			www_hdr, has_www := http_header_get(r.headers[:], "WWW-Authenticate")
+			if !has_www {
+				http_response_destroy(&r, allocator)
+				return {}, .Unauthorized
+			}
+			ch, chok := parse_www_authenticate(www_hdr, allocator)
+			http_response_destroy(&r, allocator)
+			if !chok {
+				return {}, .Auth_Challenge_Malformed
+			}
+			defer auth_challenge_destroy(&ch, allocator)
+
+			switch ch.kind {
+			case .Bearer:
+				if shared_auth_has_newer_token(auth, tok_snap) {
+					continue
+				}
+				emit_progress(progress_cb, progress_userdata, Progress_Event{
+					phase  = .Authenticating,
+					detail = ch.realm,
+				})
+				new_tok, terr := fetch_bearer_token(
+					client,
+					Bearer_Challenge{realm = ch.realm, service = ch.service, scope = ch.scope},
+					eff_basic,
+					timeout_seconds,
+					allocator,
+					cancel_flag,
+					eff_user,
+					eff_id_tok,
+				)
+				if terr != .None {
+					return {}, terr
+				}
+				defer delete(new_tok, allocator)
+				shared_auth_set_token(auth, new_tok)
+				continue
+
+			case .Basic:
+				if sent_basic || len(eff_basic) == 0 {
+					return {}, .Unauthorized
+				}
+				shared_auth_enable_basic(auth)
+				continue
+
+			case .Unknown:
+				return {}, .Auth_Challenge_Malformed
+			}
+		}
+
+		return r, .None
+	}
+
+	return {}, .Unauthorized
 }
 
 @(private)
@@ -1460,74 +1612,19 @@ registry_get_with_auth :: proc(
 	resp: HTTP_Response,
 	err: OCI_Error,
 ) {
-	for attempt := 0; attempt < 2; attempt += 1 {
-		if cancel_flag != nil && sync.atomic_load(cancel_flag) {
-			return {}, .HTTP_Failed
-		}
-		hdrs: [2]HTTP_Header
-		hdr_count := 0
-		if len(accept) > 0 {
-			hdrs[hdr_count] = HTTP_Header{name = "Accept", value = accept}
-			hdr_count += 1
-		}
-		tok_snap := shared_auth_snapshot(auth, allocator)
-		defer delete(tok_snap, allocator)
-		auth_buf := ""
-		defer delete(auth_buf, allocator)
-		if len(tok_snap) > 0 {
-			auth_buf = fmt.aprintf("Bearer %s", tok_snap, allocator = allocator)
-			hdrs[hdr_count] = HTTP_Header{name = "Authorization", value = auth_buf}
-			hdr_count += 1
-		} else if len(basic_auth) > 0 {
-			hdrs[hdr_count] = HTTP_Header{name = "Authorization", value = basic_auth}
-			hdr_count += 1
-		}
-
-		r, herr := client.request(client.user_data, HTTP_Request{
-			method          = "GET",
-			url             = url,
-			headers         = hdrs[:hdr_count],
-			timeout_seconds = timeout_seconds,
-			cancel_flag     = cancel_flag,
-		}, allocator)
-		if herr != .None {
-			return {}, .HTTP_Failed
-		}
-
-		if r.status_code == 401 && attempt == 0 {
-			www_hdr, has_www := http_header_get(r.headers[:], "WWW-Authenticate")
-			if !has_www {
-				http_response_destroy(&r, allocator)
-				return {}, .Unauthorized
-			}
-			ch, chok := parse_www_authenticate_bearer(www_hdr, allocator)
-			http_response_destroy(&r, allocator)
-			if !chok {
-				return {}, .Auth_Challenge_Malformed
-			}
-			defer bearer_challenge_destroy(&ch, allocator)
-
-			if shared_auth_has_newer_token(auth, tok_snap) {
-				continue
-			}
-
-			emit_progress(progress_cb, progress_userdata, Progress_Event{
-				phase  = .Authenticating,
-				detail = ch.realm,
-			})
-			new_tok, terr := fetch_bearer_token(client, ch, basic_auth, timeout_seconds, allocator, cancel_flag)
-			if terr != .None {
-				return {}, terr
-			}
-			defer delete(new_tok, allocator)
-			shared_auth_set_token(auth, new_tok)
-			continue
-		}
-
-		return r, .None
+	hdrs: [1]HTTP_Header
+	hdr_slice: []HTTP_Header = nil
+	if len(accept) > 0 {
+		hdrs[0] = HTTP_Header{name = "Accept", value = accept}
+		hdr_slice = hdrs[:1]
 	}
-
-	return {}, .Unauthorized
+	return registry_request_with_auth(client, HTTP_Request{
+		method          = "GET",
+		url             = url,
+		headers         = hdr_slice,
+		timeout_seconds = timeout_seconds,
+		cancel_flag     = cancel_flag,
+	}, auth, basic_auth, timeout_seconds, allocator, progress_cb, progress_userdata, cancel_flag)
 }
 
 @(private)
@@ -1626,6 +1723,15 @@ ensure_blob_present :: proc(
 		total     = blob_total,
 	}
 
+	eff_basic := basic_auth
+	eff_user := ""
+	eff_id_tok := ""
+	if auth != nil {
+		if len(eff_basic) == 0 do eff_basic = auth.basic_auth
+		eff_user = auth.username
+		eff_id_tok = auth.identity_token
+	}
+
 	for attempt := 0; attempt < 2; attempt += 1 {
 		if cancel_flag != nil && sync.atomic_load(cancel_flag) {
 			return "", false, 0, .HTTP_Failed
@@ -1636,13 +1742,15 @@ ensure_blob_present :: proc(
 		defer delete(tok_snap, scratch_alloc)
 		auth_buf := ""
 		defer delete(auth_buf, scratch_alloc)
+		sent_basic := false
 		if len(tok_snap) > 0 {
 			auth_buf = fmt.aprintf("Bearer %s", tok_snap, allocator = scratch_alloc)
 			hdrs[0] = HTTP_Header{name = "Authorization", value = auth_buf}
 			hdr_count = 1
-		} else if len(basic_auth) > 0 {
-			hdrs[0] = HTTP_Header{name = "Authorization", value = basic_auth}
+		} else if shared_auth_should_use_basic(auth) && len(eff_basic) > 0 {
+			hdrs[0] = HTTP_Header{name = "Authorization", value = eff_basic}
 			hdr_count = 1
+			sent_basic = true
 		}
 
 		dl, herr := client.download_to_file(client.user_data, HTTP_Request{
@@ -1665,27 +1773,49 @@ ensure_blob_present :: proc(
 			if !has_www {
 				return "", false, 0, .Unauthorized
 			}
-			ch, chok := parse_www_authenticate_bearer(www_hdr, scratch_alloc)
+			ch, chok := parse_www_authenticate(www_hdr, scratch_alloc)
 			if !chok {
 				return "", false, 0, .Auth_Challenge_Malformed
 			}
-			defer bearer_challenge_destroy(&ch, scratch_alloc)
+			defer auth_challenge_destroy(&ch, scratch_alloc)
 
-			if shared_auth_has_newer_token(auth, tok_snap) {
+			switch ch.kind {
+			case .Bearer:
+				if shared_auth_has_newer_token(auth, tok_snap) {
+					continue
+				}
+
+				emit_progress(progress_cb, progress_userdata, Progress_Event{
+					phase  = .Authenticating,
+					detail = ch.realm,
+				})
+				new_tok, terr := fetch_bearer_token(
+					client,
+					Bearer_Challenge{realm = ch.realm, service = ch.service, scope = ch.scope},
+					eff_basic,
+					timeout_seconds,
+					scratch_alloc,
+					cancel_flag,
+					eff_user,
+					eff_id_tok,
+				)
+				if terr != .None {
+					return "", false, 0, terr
+				}
+				defer delete(new_tok, scratch_alloc)
+				shared_auth_set_token(auth, new_tok)
 				continue
-			}
 
-			emit_progress(progress_cb, progress_userdata, Progress_Event{
-				phase  = .Authenticating,
-				detail = ch.realm,
-			})
-			new_tok, terr := fetch_bearer_token(client, ch, basic_auth, timeout_seconds, scratch_alloc, cancel_flag)
-			if terr != .None {
-				return "", false, 0, terr
+			case .Basic:
+				if sent_basic || len(eff_basic) == 0 {
+					return "", false, 0, .Unauthorized
+				}
+				shared_auth_enable_basic(auth)
+				continue
+
+			case .Unknown:
+				return "", false, 0, .Auth_Challenge_Malformed
 			}
-			defer delete(new_tok, scratch_alloc)
-			shared_auth_set_token(auth, new_tok)
-			continue
 		}
 
 		if dl.status_code == 404 {
@@ -1904,15 +2034,30 @@ pull_image :: proc(
 	scheme := registry_scheme(opts)
 
 	basic_auth := ""
+	creds_username := ""
+	creds_id_token := ""
 	if !opts.disable_docker_config {
-		ba, found := lookup_docker_config_basic_auth(ref.registry, opts.docker_config_path, a)
+		creds, found := resolve_registry_credentials(ref.registry, Auth_Options{
+			config_path        = opts.docker_config_path,
+			disable_config     = opts.disable_docker_config,
+			helper_exec        = opts.helper_exec,
+			helper_userdata    = opts.helper_userdata,
+			helper_search_path = opts.helper_search_path,
+		}, a)
 		if found {
-			basic_auth = ba
+			if ba, bok := credentials_to_basic_auth_header(creds, a); bok {
+				basic_auth = ba
+			}
+			creds_username = creds.username
+			creds_id_token = creds.identity_token
 		}
 	}
 
 	auth := Shared_Auth_State{
 		token_allocator = allocator,
+		basic_auth      = basic_auth,
+		username        = creds_username,
+		identity_token  = creds_id_token,
 	}
 	defer shared_auth_destroy(&auth)
 
