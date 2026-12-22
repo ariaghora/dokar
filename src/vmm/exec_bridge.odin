@@ -823,11 +823,11 @@ exec_bridge_stop :: proc(b: ^Exec_Bridge) {
 		w: u8 = 'S'
 		_ = posix.write(b.wake_pipe[1], &w, 1)
 	}
+	thread.join(b.th)
+	thread.destroy(b.th)
 	if b.docker_handler.on_close != nil {
 		b.docker_handler.on_close(b.docker_handler.ctx)
 	}
-	thread.join(b.th)
-	thread.destroy(b.th)
 	if b.listen_fd >= 0 {
 		posix.close(b.listen_fd)
 		b.listen_fd = -1

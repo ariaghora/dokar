@@ -8,6 +8,7 @@ import "core:strings"
 import "core:sys/posix"
 import "core:time"
 
+import "docker_api"
 import "vmm"
 
 // =============================================================================
@@ -424,6 +425,27 @@ run_saved_container :: proc(
 	no_tty := !attached || (!rec.tty && !interactive)
 	vmm_net_cfg := build_vmm_net_config(ep, rec.id, rec.name, rec.network_aliases, i32(posix.getpid()))
 
+	docker_api_srv: docker_api.Server
+	has_docker_sock, docker_sock_ro := find_docker_sock_mount(canonical_mounts)
+	if has_docker_sock {
+		dokar_home := resolve_data_dir_from_env(env, context.allocator)
+		oci_dir := resolve_oci_store_dir(env, context.allocator)
+		docker_api.server_init(&docker_api_srv, docker_api.Config{
+			dokar_home     = dokar_home,
+			containers_dir = containers_dir,
+			networks_dir   = networks_dir,
+			oci_dir        = oci_dir,
+			read_only      = docker_sock_ro,
+			server_version = DOKAR_VERSION,
+		}, context.allocator)
+		delete(dokar_home)
+		delete(oci_dir)
+	}
+	defer if has_docker_sock {
+		docker_api.server_destroy(&docker_api_srv)
+	}
+	docker_sock_handler := docker_api.server_handler(&docker_api_srv) if has_docker_sock else vmm.Docker_Sock_Handler{}
+
 	cfg := vmm.Boot_Config{
 		kernel_path      = resolved_kernel,
 		initrd_path      = resolved_initrd,
@@ -456,6 +478,7 @@ run_saved_container :: proc(
 		exec_sock_path      = exec_sock_path,
 		on_ports_bound      = on_run_ports_bound,
 		on_ports_bound_data = &ports_ctx,
+		docker_sock_handler = docker_sock_handler,
 	}
 
 	sup := run_supervised_boot(cfg, rec.restart_policy, containers_dir, rec.id, pfs[:], &ports_ctx, rec.healthcheck)

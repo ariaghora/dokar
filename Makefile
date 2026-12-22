@@ -34,6 +34,7 @@ test:
 	$(ODIN) test src/oci
 	$(ODIN) test src/snapshot
 	$(ODIN) test src/build
+	$(ODIN) test src/docker_api
 
 test-desktop:
 	go -C desktop test -count=1 ./...

@@ -39,6 +39,15 @@ is_docker_sock_host_path :: proc(path: string) -> bool {
 	return path == "/var/run/docker.sock" || path == "/run/docker.sock" || path == "/private/var/run/docker.sock"
 }
 
+find_docker_sock_mount :: proc(mounts: []vmm.Bind_Mount) -> (found: bool, read_only: bool) {
+	for m in mounts {
+		if m.kind == .Docker_Sock {
+			return true, m.read_only
+		}
+	}
+	return false, false
+}
+
 @(private)
 resolve_host_bind_path :: proc(
 	host_raw: string,
