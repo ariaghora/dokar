@@ -199,3 +199,46 @@ test_parse_start_and_restart_cli_args :: proc(t: ^testing.T) {
 	defer destroy_restart_cli_options(&r_bad3)
 	testing.expect(t, !rbok3, "restart rejects unknown flag")
 }
+
+@(test)
+test_format_detached_start_failure_extracts_log_errors :: proc(t: ^testing.T) {
+	base_dir := fmt.aprintf("/tmp/dokar_start_err_test_%d_%d", posix.getpid(), time.tick_now()._nsec)
+	defer {
+		_ = os.remove_all(base_dir)
+		delete(base_dir)
+	}
+	testing.expect(t, os.make_directory_all(base_dir) == nil, "mkdir test dir")
+	log_path := fmt.aprintf("%s/abc123.log", base_dir)
+	defer delete(log_path)
+
+	// Missing log falls back cleanly.
+	msg0 := format_detached_start_failure("abc123", log_path, 0)
+	defer delete(msg0)
+	testing.expect_value(t, msg0, "container 'abc123' failed to start (see 'dokar logs abc123')")
+
+	// Single error line with trailing blanks.
+	prior := "old startup line\n"
+	fresh := "\ndokar error: failed to bind host 0.0.0.0:80/tcp -> guest 80\n\n"
+	full := strings.concatenate({prior, fresh})
+	defer delete(full)
+	testing.expect(t, os.write_entire_file(log_path, transmute([]u8)full) == nil, "write log file")
+
+	msg1 := format_detached_start_failure("abc123", log_path, i64(len(prior)))
+	defer delete(msg1)
+	testing.expect_value(
+		t,
+		msg1,
+		"container 'abc123' failed to start: dokar error: failed to bind host 0.0.0.0:80/tcp -> guest 80 (see 'dokar logs abc123')",
+	)
+
+	// Multiple lines from same attempt keep the last two non-empty lines in order.
+	multi := "booting\nerror: mount failed\ndokar error: cannot open rootfs\n"
+	testing.expect(t, os.write_entire_file(log_path, transmute([]u8)multi) == nil, "write multi-line log")
+	msg2 := format_detached_start_failure("abc123", log_path, 0)
+	defer delete(msg2)
+	testing.expect_value(
+		t,
+		msg2,
+		"container 'abc123' failed to start: error: mount failed | dokar error: cannot open rootfs (see 'dokar logs abc123')",
+	)
+}

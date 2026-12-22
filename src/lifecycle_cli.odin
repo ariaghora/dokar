@@ -529,6 +529,12 @@ launch_started_container_detached :: proc(
 		delete(log_path)
 	}
 
+	log_start_offset: i64 = 0
+	if fi, ferr := os.stat(log_path, context.allocator); ferr == nil {
+		log_start_offset = fi.size
+		os.file_info_delete(fi, context.allocator)
+	}
+
 	log_file, lerr := os.open(log_path, {.Write, .Create, .Append})
 	if lerr != nil {
 		return fmt.aprintf("failed to open container log '%s': %v", log_path, lerr), false
@@ -581,7 +587,7 @@ launch_started_container_detached :: proc(
 				// Short-lived container started and exited cleanly before ready_path check.
 				return "", true
 			}
-			return fmt.aprintf("container '%s' failed to start (check 'dokar logs %s')", id, id), false
+			return format_detached_start_failure(id, log_path, log_start_offset, context.allocator), false
 		}
 		if time.duration_milliseconds(time.tick_since(start)) >= 10_000 {
 			_ = os.remove(ready_path)
@@ -589,6 +595,74 @@ launch_started_container_detached :: proc(
 		}
 		time.sleep(5 * time.Millisecond)
 	}
+}
+
+@(private)
+extract_startup_error_from_log :: proc(
+	log_path: string,
+	start_offset: i64 = 0,
+	allocator := context.allocator,
+) -> string {
+	data, rerr := os.read_entire_file(log_path, context.allocator)
+	if rerr != nil {
+		return ""
+	}
+	defer delete(data)
+	view := data
+	if start_offset > 0 && start_offset <= i64(len(data)) {
+		view = data[int(start_offset):]
+	}
+	text := string(view)
+	lines: [2]string
+	count := 0
+	it := text
+	for len(it) > 0 && count < len(lines) {
+		nl := strings.last_index_byte(it, '\n')
+		line: string
+		if nl >= 0 {
+			line = it[nl + 1:]
+			it = it[:nl]
+		} else {
+			line = it
+			it = ""
+		}
+		trimmed := strings.trim_space(line)
+		if len(trimmed) == 0 {
+			continue
+		}
+		lines[count] = trimmed
+		count += 1
+	}
+	if count == 0 {
+		return ""
+	}
+	sb := strings.builder_make(allocator)
+	for i := count - 1; i >= 0; i -= 1 {
+		if i < count - 1 {
+			strings.write_string(&sb, " | ")
+		}
+		seg := lines[i]
+		if len(seg) > 256 {
+			seg = seg[:256]
+		}
+		strings.write_string(&sb, seg)
+	}
+	return strings.to_string(sb)
+}
+
+@(private)
+format_detached_start_failure :: proc(
+	id: string,
+	log_path: string,
+	start_offset: i64 = 0,
+	allocator := context.allocator,
+) -> string {
+	detail := extract_startup_error_from_log(log_path, start_offset, context.allocator)
+	defer delete(detail)
+	if len(detail) > 0 {
+		return fmt.aprintf("container '%s' failed to start: %s (see 'dokar logs %s')", id, detail, id, allocator = allocator)
+	}
+	return fmt.aprintf("container '%s' failed to start (see 'dokar logs %s')", id, id, allocator = allocator)
 }
 
 cmd_start_detached :: proc(args: []string) -> int {
