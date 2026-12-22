@@ -114,8 +114,10 @@ FUSE_ATOMIC_O_TRUNC   :: u32(1 << 3)
 FUSE_BIG_WRITES       :: u32(1 << 5)
 FUSE_DO_READDIRPLUS   :: u32(1 << 13)
 FUSE_READDIRPLUS_AUTO :: u32(1 << 14)
+FUSE_WRITEBACK_CACHE  :: u32(1 << 16)
 FUSE_PARALLEL_DIROPS  :: u32(1 << 18)
 FUSE_MAX_PAGES        :: u32(1 << 22)
+FUSE_CACHE_SYMLINKS   :: u32(1 << 23)
 
 // FUSE SETATTR valid bits
 FATTR_MODE         :: u32(1 << 0)
@@ -971,11 +973,17 @@ fs_lookup_child :: proc(
 	free_slot := int(d.inode_free_head)
 	d.inode_free_head = d.inode_free_next[free_slot]
 
-	fd, ferr := fs_open_inode_anchor_fd(parent_fd, cname, &st)
-	if ferr != 0 {
-		d.inode_free_next[free_slot] = d.inode_free_head
-		d.inode_free_head = i32(free_slot)
-		return -1, {}, ferr
+	// In cache_mode, skip O_EVTONLY anchor FDs for regular files/symlinks: eliminates
+	// tens of thousands of openat/close syscalls on large package caches (e.g. uv/npm).
+	fd := posix.FD(-1)
+	if !d.cache_mode || posix.S_ISDIR(st.st_mode) {
+		ferr: i32
+		fd, ferr = fs_open_inode_anchor_fd(parent_fd, cname, &st)
+		if ferr != 0 {
+			d.inode_free_next[free_slot] = d.inode_free_head
+			d.inode_free_head = i32(free_slot)
+			return -1, {}, ferr
+		}
 	}
 
 	nid := d.next_node_id
@@ -1418,7 +1426,11 @@ fs_handle_init :: proc(d: ^FS_Device, body: []u8) -> (resp_len: int, err: i32) {
 		FUSE_DO_READDIRPLUS |
 		FUSE_READDIRPLUS_AUTO |
 		FUSE_PARALLEL_DIROPS |
-		FUSE_MAX_PAGES
+		FUSE_MAX_PAGES |
+		FUSE_CACHE_SYMLINKS
+	if d.cache_mode && !d.read_only {
+		supported_flags |= FUSE_WRITEBACK_CACHE
+	}
 	out_flags := in_flags & supported_flags
 	neg_minor := min(minor, FUSE_KERNEL_MINOR_VERSION)
 	ra := min(max_readahead, u32(1024 * 1024))
@@ -1528,8 +1540,18 @@ fs_handle_getattr :: proc(d: ^FS_Device, node_id: u64, body: []u8) -> (resp_len:
 		fd = d.inodes.host_fd[slot]
 	}
 	st: posix.stat_t
-	if posix.fstat(fd, &st) != .OK {
-		return 0, -darwin_errno_to_linux(posix.errno())
+	if fd >= 0 {
+		if posix.fstat(fd, &st) != .OK {
+			return 0, -darwin_errno_to_linux(posix.errno())
+		}
+	} else {
+		pslot := fs_find_inode(d, d.inodes.parent_id[slot])
+		if pslot < 0 || d.inodes.name_len[slot] == 0 {
+			return 0, -LINUX_ENOENT
+		}
+		if posix.fstatat(d.inodes.host_fd[pslot], cstring(&d.inodes.name[slot][0]), &st, {.SYMLINK_NOFOLLOW}) != .OK {
+			return 0, -darwin_errno_to_linux(posix.errno())
+		}
 	}
 	fs_encode_attr_out(d, d.resp_buf[:FUSE_ATTR_OUT_SIZE], slot, node_id, &st)
 	return FUSE_ATTR_OUT_SIZE, 0
@@ -1564,11 +1586,28 @@ fs_handle_setattr :: proc(d: ^FS_Device, node_id: u64, body: []u8) -> (resp_len:
 	new_gid, _ := endian.get_u32(body[80:84], .Little)
 
 	target_fd := d.inodes.host_fd[slot]
+	tmp_anchor_fd := posix.FD(-1)
+	defer if tmp_anchor_fd >= 0 {
+		_ = posix.close(tmp_anchor_fd)
+	}
 	if (valid & FATTR_FH) != 0 && fh != 0 {
 		hslot := fs_find_handle(d, fh)
 		if hslot >= 0 && d.handles.host_fd[hslot] >= 0 {
 			target_fd = d.handles.host_fd[hslot]
 		}
+	}
+	if target_fd < 0 && slot > 0 {
+		pslot := fs_find_inode(d, d.inodes.parent_id[slot])
+		if pslot < 0 || d.inodes.name_len[slot] == 0 {
+			return 0, -LINUX_ENOENT
+		}
+		raw_flags := transmute(posix.O_Flags)(DARWIN_O_EVTONLY | DARWIN_O_SYMLINK | DARWIN_O_CLOEXEC)
+		tfd := posix.openat(d.inodes.host_fd[pslot], cstring(&d.inodes.name[slot][0]), raw_flags)
+		if tfd < 0 {
+			return 0, -darwin_errno_to_linux(posix.errno())
+		}
+		tmp_anchor_fd = tfd
+		target_fd = tfd
 	}
 
 	if (valid & FATTR_SIZE) != 0 {
@@ -1794,7 +1833,8 @@ fs_handle_create :: proc(d: ^FS_Device, parent_id: u64, req_uid, req_gid: u32, b
 	}
 
 	fs_encode_entry_out(d, d.resp_buf[0:FUSE_ENTRY_OUT_SIZE], slot, &st)
-	fs_encode_open_out(d.resp_buf[FUSE_ENTRY_OUT_SIZE : FUSE_ENTRY_OUT_SIZE + FUSE_OPEN_OUT_SIZE], fh, 0)
+	oflags := FOPEN_KEEP_CACHE if d.cache_mode else u32(0)
+	fs_encode_open_out(d.resp_buf[FUSE_ENTRY_OUT_SIZE : FUSE_ENTRY_OUT_SIZE + FUSE_OPEN_OUT_SIZE], fh, oflags)
 	return FUSE_ENTRY_OUT_SIZE + FUSE_OPEN_OUT_SIZE, 0
 }
 

@@ -21,7 +21,7 @@ DEFAULT_BUILD_CPUS    :: u32(4)
 // Resolves default vCPU count for standalone `dokar build` RUN microVMs from host online CPUs.
 resolve_default_build_cpus :: proc() -> u32 {
 	host_cpus := detect_compose_cpu_count()
-	return u32(clamp(host_cpus, 2, 6))
+	return u32(clamp(host_cpus, 2, 8))
 }
 
 // =============================================================================

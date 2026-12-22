@@ -48,7 +48,7 @@ VIRTIO_NET_SLOT      :: u8(1)
 VIRTIO_FS_SLOT_BASE  :: u8(2)
 VIRTIO_BALLOON_SLOT  :: u8(VIRTIO_FS_SLOT_BASE + MAX_BIND_MOUNTS) // slot 10
 VIRTIO_BLK1_SLOT     :: u8(VIRTIO_BALLOON_SLOT + 1)                // slot 11 (first extra virtio-blk -> /dev/vdb)
-MAX_EXTRA_BLK_DISKS  :: 8                                          // slots 11..18 (up to 7 RO overlay lower deltas + 1 RW upper)
+MAX_EXTRA_BLK_DISKS  :: 16                                         // slots 11..26 (up to 15 RO overlay lower deltas + 1 RW upper)
 MAX_OVERLAY_LOWER_DISKS :: MAX_EXTRA_BLK_DISKS - 1
 VIRTIO_NET_MMIO_BASE :: VIRTIO_MMIO_BASE + VIRTIO_MMIO_SIZE // 0x0910_1000
 VIRTIO_NET_SPI_IRQ   :: VIRTIO_SPI_BASE + 1                 // GIC SPI 17 -> INTID 49
