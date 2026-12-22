@@ -1,0 +1,601 @@
+package docker_api
+
+import "core:encoding/json"
+import "core:fmt"
+import "core:os"
+import "core:strings"
+import "core:sync"
+import "core:testing"
+import "core:time"
+
+import "../oci"
+import "../vmm"
+
+@(private = "file")
+always_alive :: proc(pid: i32) -> bool {
+	return pid > 0 && pid != 999999
+}
+
+@(private = "file")
+split_http_response :: proc(raw: []u8) -> (status_line: string, headers: string, body: string, ok: bool) {
+	s := string(raw)
+	sep := strings.index(s, "\r\n\r\n")
+	if sep < 0 do return "", "", "", false
+	head := s[:sep]
+	body = s[sep + 4:]
+	nl := strings.index(head, "\r\n")
+	if nl < 0 {
+		return head, "", body, true
+	}
+	return head[:nl], head[nl + 2:], body, true
+}
+
+@(test)
+test_http_parsing_version_prefix_and_framing :: proc(t: ^testing.T) {
+	// Version prefix stripping
+	s1, v1 := strip_api_version_prefix("/v1.44/containers/json")
+	testing.expect_value(t, s1, "/containers/json")
+	testing.expect_value(t, v1, "v1.44")
+
+	s2, v2 := strip_api_version_prefix("/v1.24/_ping")
+	testing.expect_value(t, s2, "/_ping")
+	testing.expect_value(t, v2, "v1.24")
+
+	s3, v3 := strip_api_version_prefix("/v1.50/version")
+	testing.expect_value(t, s3, "/version")
+	testing.expect_value(t, v3, "v1.50")
+
+	s4, v4 := strip_api_version_prefix("/_ping")
+	testing.expect_value(t, s4, "/_ping")
+	testing.expect_value(t, v4, "")
+
+	s5, v5 := strip_api_version_prefix("/v1.23/_ping")
+	testing.expect_value(t, s5, "/v1.23/_ping")
+	testing.expect_value(t, v5, "")
+
+	// Incremental partial request -> Need_More -> Ready
+	partial := "GET /v1.44/containers/json?all=1&filters=%7B%22label%22%3A%5B%22app%3Dweb%22%5D%7D HTTP/1.1\r\nHost: localhost\r\n"
+	_, _, st_part := parse_http_request(transmute([]u8)partial)
+	testing.expect_value(t, st_part, HTTP_Parse_Status.Need_More)
+
+	full := strings.concatenate({partial, "\r\n"})
+	defer delete(full)
+	req, cons, st := parse_http_request(transmute([]u8)full)
+	defer destroy_http_request(&req)
+	testing.expect_value(t, st, HTTP_Parse_Status.Ready)
+	testing.expect_value(t, cons, len(full))
+	testing.expect_value(t, req.method, "GET")
+	testing.expect_value(t, req.path, "/containers/json")
+	testing.expect_value(t, req.version_prefix, "v1.44")
+	testing.expect_value(t, req.keep_alive, true)
+
+	qparams := parse_query_params(req.query)
+	defer destroy_query_params(qparams)
+	testing.expect(t, query_bool(qparams, "all"), "all=1")
+	fraw, has_f := query_get(qparams, "filters")
+	testing.expect(t, has_f, "has filters")
+	testing.expect_value(t, fraw, `{"label":["app=web"]}`)
+
+	// Chunked request body + Connection: close
+	chunked_req := "POST /v1.44/containers/create HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n0\r\n\r\n"
+	creq, ccons, cst := parse_http_request(transmute([]u8)chunked_req)
+	defer destroy_http_request(&creq)
+	testing.expect_value(t, cst, HTTP_Parse_Status.Ready)
+	testing.expect_value(t, ccons, len(chunked_req))
+	testing.expect_value(t, string(creq.body), "hello")
+	testing.expect_value(t, creq.keep_alive, false)
+
+	// Pipelined HTTP/1.1 keep-alive requests in one buffer
+	pipelined := "GET /_ping HTTP/1.1\r\nHost: localhost\r\n\r\nHEAD /_ping HTTP/1.1\r\nHost: localhost\r\n\r\n"
+	r1, c1, st1 := parse_http_request(transmute([]u8)pipelined)
+	defer destroy_http_request(&r1)
+	testing.expect_value(t, st1, HTTP_Parse_Status.Ready)
+	testing.expect_value(t, r1.method, "GET")
+	r2, c2, st2 := parse_http_request(transmute([]u8)pipelined[c1:])
+	defer destroy_http_request(&r2)
+	testing.expect_value(t, st2, HTTP_Parse_Status.Ready)
+	testing.expect_value(t, r2.method, "HEAD")
+	testing.expect_value(t, c1 + c2, len(pipelined))
+}
+
+@(private = "file")
+setup_fixture_home :: proc(t: ^testing.T) -> string {
+	root := fmt.aprintf("/tmp/dokar_api_test_%d_%d", os.get_pid(), time.tick_now()._nsec)
+	cdir := fmt.aprintf("%s/run/containers", root)
+	ndir := fmt.aprintf("%s/networks/appnet", root)
+	pdir := fmt.aprintf("%s/networks/appnet/peers", root)
+	oci_dir := fmt.aprintf("%s/oci", root)
+	defer {
+		delete(cdir)
+		delete(ndir)
+		delete(pdir)
+		delete(oci_dir)
+	}
+	_ = os.make_directory_all(cdir)
+	_ = os.make_directory_all(pdir)
+
+	// Running labeled container on custom network "appnet"
+	c1_json := `{
+  "id": "aabbcc112233",
+  "name": "web-app",
+  "pid": 4242,
+  "image": "nginx:alpine",
+  "command": "nginx -g daemon off;",
+  "created_unix": 1700000100,
+  "finished_unix": 0,
+  "mem_mib": 256,
+  "vcpus": 2,
+  "ports": ["127.0.0.1:8080->80/tcp"],
+  "mounts": [{"type": "bind", "source": "/tmp/html", "destination": "/usr/share/nginx/html", "read_only": true}],
+  "network_mode": "appnet",
+  "read_only": false,
+  "status": "running",
+  "exit_code": 0,
+  "argv": ["nginx", "-g", "daemon off;"],
+  "env": ["ENV=prod"],
+  "workdir": "/app",
+  "hostname": "web-app",
+  "user": "1000:1000",
+  "network_id": "net000000001",
+  "network_ip": "172.20.1.2",
+  "network_gateway": "172.20.1.1",
+  "network_mac": "02:42:ac:14:01:02",
+  "network_aliases": ["web", "frontend"],
+  "labels": {"traefik.enable": "true", "traefik.http.routers.web.rule": "Host(` + "`web.localhost`" + `)", "tier": "frontend"}
+}`
+	c1_path := fmt.aprintf("%s/aabbcc112233.json", cdir)
+	defer delete(c1_path)
+	_ = os.write_entire_file(c1_path, transmute([]u8)c1_json)
+
+	// Exited container on default bridge
+	c2_json := `{
+  "id": "ddeeff445566",
+  "name": "batch-job",
+  "pid": 0,
+  "image": "alpine:3.21",
+  "command": "echo done",
+  "created_unix": 1700000050,
+  "finished_unix": 1700000060,
+  "mem_mib": 128,
+  "vcpus": 1,
+  "ports": [],
+  "mounts": [],
+  "network_mode": "user",
+  "status": "exited",
+  "exit_code": 0,
+  "labels": {"tier": "batch"}
+}`
+	c2_path := fmt.aprintf("%s/ddeeff445566.json", cdir)
+	defer delete(c2_path)
+	_ = os.write_entire_file(c2_path, transmute([]u8)c2_json)
+
+	// Custom network metadata + peer file
+	net_json := `{
+  "id": "net000000001",
+  "name": "appnet",
+  "driver": "bridge",
+  "subnet": "172.20.1.0/24",
+  "gateway": "172.20.1.1",
+  "created_unix": 1700000000,
+  "created_at": "2023-11-14T22:13:20Z",
+  "labels": {"com.docker.compose.project": "demo"}
+}`
+	net_path := fmt.aprintf("%s/meta.json", ndir)
+	defer delete(net_path)
+	_ = os.write_entire_file(net_path, transmute([]u8)net_json)
+
+	peer_txt := "id=aabbcc112233\nname=web-app\nip=172.20.1.9\nmac=02:42:ac:14:01:09\npid=4242\naliases=web,frontend\n"
+	peer_path := fmt.aprintf("%s/aabbcc112233.peer", pdir)
+	defer delete(peer_path)
+	_ = os.write_entire_file(peer_path, transmute([]u8)peer_txt)
+
+	// OCI image store with one labeled image
+	store, serr := oci.store_open(oci_dir)
+	testing.expect_value(t, serr, oci.OCI_Error.None)
+	if serr == .None {
+		defer oci.store_close(&store)
+		blob := []u8{'t', 'e', 's', 't', '-', 'l', 'a', 'y', 'e', 'r'}
+		ldig, lsz, berr := oci.store_put_blob(&store, blob)
+		testing.expect_value(t, berr, oci.OCI_Error.None)
+		defer delete(ldig)
+		icfg := oci.Image_Config{
+			os           = "linux",
+			architecture = "arm64",
+			labels       = []oci.Config_KV{{key = "org.opencontainers.image.title", value = "demo"}},
+		}
+		md, cd, cerr := oci.store_commit_local_image(
+			&store,
+			[]string{"demo/app:v1"},
+			icfg,
+			[]string{ldig},
+			[]i64{lsz},
+			nil,
+			1700000000,
+		)
+		testing.expect_value(t, cerr, oci.OCI_Error.None)
+		delete(md)
+		delete(cd)
+	}
+
+	return root
+}
+
+@(private = "file")
+exec_raw_req :: proc(t: ^testing.T, cfg: Config, raw_http: string) -> (status_line, headers, body: string, raw_buf: []u8) {
+	req, _, st := parse_http_request(transmute([]u8)raw_http)
+	defer destroy_http_request(&req)
+	testing.expect_value(t, st, HTTP_Parse_Status.Ready)
+	resp, is_ev, eopts := handle_request(cfg, req)
+	testing.expect(t, !is_ev, "expected non-events response")
+	destroy_events_options(&eopts)
+	sl, h, b, ok := split_http_response(resp)
+	testing.expect(t, ok, "valid HTTP response framing")
+	return sl, h, b, resp
+}
+
+@(test)
+test_endpoints_ping_version_info_images_and_readonly :: proc(t: ^testing.T) {
+	root := setup_fixture_home(t)
+	defer {
+		_ = os.remove_all(root)
+		delete(root)
+	}
+
+	cfg := Config{
+		dokar_home     = root,
+		read_only      = true,
+		server_version = "0.2.0",
+		alive_fn       = always_alive,
+	}
+
+	// GET /_ping
+	{
+		sl, hdrs, body, raw := exec_raw_req(t, cfg, "GET /_ping HTTP/1.1\r\nHost: localhost\r\n\r\n")
+		defer delete(raw)
+		testing.expect_value(t, sl, "HTTP/1.1 200 OK")
+		testing.expect(t, strings.contains(hdrs, "Api-Version: 1.44"), "Api-Version header")
+		testing.expect(t, strings.contains(hdrs, "Server: dokar"), "Server header")
+		testing.expect_value(t, body, "OK")
+	}
+
+	// HEAD /v1.44/_ping
+	{
+		sl, hdrs, body, raw := exec_raw_req(t, cfg, "HEAD /v1.44/_ping HTTP/1.1\r\nHost: localhost\r\n\r\n")
+		defer delete(raw)
+		testing.expect_value(t, sl, "HTTP/1.1 200 OK")
+		testing.expect(t, strings.contains(hdrs, "Content-Length: 2"), "HEAD preserves Content-Length")
+		testing.expect_value(t, body, "")
+	}
+
+	// GET /v1.44/version
+	{
+		sl, _, body, raw := exec_raw_req(t, cfg, "GET /v1.44/version HTTP/1.1\r\nHost: localhost\r\n\r\n")
+		defer delete(raw)
+		testing.expect_value(t, sl, "HTTP/1.1 200 OK")
+		v, jerr := json.parse(transmute([]u8)body)
+		testing.expect_value(t, jerr, json.Error.None)
+		defer json.destroy_value(v)
+		obj := v.(json.Object)
+		testing.expect_value(t, obj["ApiVersion"].(json.String), "1.44")
+		testing.expect_value(t, obj["MinAPIVersion"].(json.String), "1.24")
+		testing.expect_value(t, obj["Os"].(json.String), "linux")
+		testing.expect_value(t, obj["Arch"].(json.String), "arm64")
+		testing.expect_value(t, obj["Version"].(json.String), "0.2.0")
+	}
+
+	// GET /info
+	{
+		sl, _, body, raw := exec_raw_req(t, cfg, "GET /info HTTP/1.1\r\nHost: localhost\r\n\r\n")
+		defer delete(raw)
+		testing.expect_value(t, sl, "HTTP/1.1 200 OK")
+		v, jerr := json.parse(transmute([]u8)body)
+		testing.expect_value(t, jerr, json.Error.None)
+		defer json.destroy_value(v)
+		obj := v.(json.Object)
+		testing.expect_value(t, obj["Containers"].(json.Integer), 2)
+		testing.expect_value(t, obj["ContainersRunning"].(json.Integer), 1)
+		testing.expect_value(t, obj["ContainersStopped"].(json.Integer), 1)
+		testing.expect_value(t, obj["Images"].(json.Integer), 1)
+		testing.expect_value(t, obj["OSType"].(json.String), "linux")
+		testing.expect_value(t, obj["Architecture"].(json.String), "aarch64")
+	}
+
+	// GET /v1.44/images/json
+	{
+		sl, _, body, raw := exec_raw_req(t, cfg, "GET /v1.44/images/json HTTP/1.1\r\nHost: localhost\r\n\r\n")
+		defer delete(raw)
+		testing.expect_value(t, sl, "HTTP/1.1 200 OK")
+		v, jerr := json.parse(transmute([]u8)body)
+		testing.expect_value(t, jerr, json.Error.None)
+		defer json.destroy_value(v)
+		arr := v.(json.Array)
+		testing.expect_value(t, len(arr), 1)
+		if len(arr) == 1 {
+			img := arr[0].(json.Object)
+			tags := img["RepoTags"].(json.Array)
+			testing.expect_value(t, tags[0].(json.String), "demo/app:v1")
+			labels := img["Labels"].(json.Object)
+			testing.expect_value(t, labels["org.opencontainers.image.title"].(json.String), "demo")
+		}
+	}
+
+	// Mutating methods under read_only=true -> 403 Forbidden
+	for method in ([3]string{"POST", "PUT", "DELETE"}) {
+		raw_req := fmt.aprintf("%s /v1.44/containers/create HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}", method)
+		defer delete(raw_req)
+		sl, _, body, raw := exec_raw_req(t, cfg, raw_req)
+		defer delete(raw)
+		testing.expect_value(t, sl, "HTTP/1.1 403 Forbidden")
+		testing.expect(t, strings.contains(body, "Docker socket is mounted read-only"), "403 message")
+	}
+
+	// Mutating methods under read_only=false -> 501 Not Implemented
+	rw_cfg := cfg
+	rw_cfg.read_only = false
+	{
+		sl, _, body, raw := exec_raw_req(t, rw_cfg, "POST /v1.44/containers/aabbcc112233/stop HTTP/1.1\r\nHost: localhost\r\n\r\n")
+		defer delete(raw)
+		testing.expect_value(t, sl, "HTTP/1.1 501 Not Implemented")
+		testing.expect(t, strings.contains(body, "read-only"), "501 JSON message")
+	}
+}
+
+@(test)
+test_endpoints_containers_and_networks_filters :: proc(t: ^testing.T) {
+	root := setup_fixture_home(t)
+	defer {
+		_ = os.remove_all(root)
+		delete(root)
+	}
+
+	cfg := Config{
+		dokar_home     = root,
+		read_only      = true,
+		server_version = "0.2.0",
+		alive_fn       = always_alive,
+	}
+
+	// Default /containers/json returns running only (1 container) with peer IP override (172.20.1.9)
+	{
+		sl, _, body, raw := exec_raw_req(t, cfg, "GET /v1.44/containers/json HTTP/1.1\r\nHost: localhost\r\n\r\n")
+		defer delete(raw)
+		testing.expect_value(t, sl, "HTTP/1.1 200 OK")
+		v, jerr := json.parse(transmute([]u8)body)
+		testing.expect_value(t, jerr, json.Error.None)
+		defer json.destroy_value(v)
+		arr := v.(json.Array)
+		testing.expect_value(t, len(arr), 1)
+		if len(arr) == 1 {
+			c0 := arr[0].(json.Object)
+			testing.expect_value(t, c0["Id"].(json.String), "aabbcc112233")
+			testing.expect_value(t, c0["Names"].(json.Array)[0].(json.String), "/web-app")
+			testing.expect_value(t, c0["State"].(json.String), "running")
+			labels := c0["Labels"].(json.Object)
+			testing.expect_value(t, labels["traefik.enable"].(json.String), "true")
+			ns := c0["NetworkSettings"].(json.Object)["Networks"].(json.Object)["appnet"].(json.Object)
+			testing.expect_value(t, ns["IPAddress"].(json.String), "172.20.1.9")
+			testing.expect_value(t, ns["MacAddress"].(json.String), "02:42:ac:14:01:09")
+			testing.expect_value(t, ns["Gateway"].(json.String), "172.20.1.1")
+		}
+	}
+
+	// all=true returns both running and exited
+	{
+		sl, _, body, raw := exec_raw_req(t, cfg, "GET /containers/json?all=true HTTP/1.1\r\nHost: localhost\r\n\r\n")
+		defer delete(raw)
+		testing.expect_value(t, sl, "HTTP/1.1 200 OK")
+		v, jerr := json.parse(transmute([]u8)body)
+		testing.expect_value(t, jerr, json.Error.None)
+		defer json.destroy_value(v)
+		testing.expect_value(t, len(v.(json.Array)), 2)
+	}
+
+	// filters={"label":["traefik.enable=true","tier"],"network":["appnet"]}
+	{
+		req_s := "GET /v1.44/containers/json?all=1&filters=%7B%22label%22%3A%5B%22traefik.enable%3Dtrue%22%2C%22tier%22%5D%2C%22network%22%3A%5B%22appnet%22%5D%7D HTTP/1.1\r\nHost: localhost\r\n\r\n"
+		sl, _, body, raw := exec_raw_req(t, cfg, req_s)
+		defer delete(raw)
+		testing.expect_value(t, sl, "HTTP/1.1 200 OK")
+		v, jerr := json.parse(transmute([]u8)body)
+		testing.expect_value(t, jerr, json.Error.None)
+		defer json.destroy_value(v)
+		testing.expect_value(t, len(v.(json.Array)), 1)
+	}
+
+	// Legacy map-of-bool filter format: filters={"status":{"exited":true}}
+	{
+		req_s := "GET /v1.44/containers/json?filters=%7B%22status%22%3A%7B%22exited%22%3Atrue%7D%7D HTTP/1.1\r\nHost: localhost\r\n\r\n"
+		sl, _, body, raw := exec_raw_req(t, cfg, req_s)
+		defer delete(raw)
+		testing.expect_value(t, sl, "HTTP/1.1 200 OK")
+		v, jerr := json.parse(transmute([]u8)body)
+		testing.expect_value(t, jerr, json.Error.None)
+		defer json.destroy_value(v)
+		arr := v.(json.Array)
+		testing.expect_value(t, len(arr), 1)
+		testing.expect_value(t, arr[0].(json.Object)["Id"].(json.String), "ddeeff445566")
+	}
+
+	// GET /containers/{id}/json by prefix and by name
+	for target in ([3]string{"aabbcc112233", "aabbcc", "web-app"}) {
+		req_s := fmt.aprintf("GET /v1.44/containers/%s/json HTTP/1.1\r\nHost: localhost\r\n\r\n", target)
+		defer delete(req_s)
+		sl, _, body, raw := exec_raw_req(t, cfg, req_s)
+		defer delete(raw)
+		testing.expect_value(t, sl, "HTTP/1.1 200 OK")
+		v, jerr := json.parse(transmute([]u8)body)
+		testing.expect_value(t, jerr, json.Error.None)
+		defer json.destroy_value(v)
+		obj := v.(json.Object)
+		testing.expect_value(t, obj["Name"].(json.String), "/web-app")
+		st_obj := obj["State"].(json.Object)
+		testing.expect_value(t, st_obj["Running"].(json.Boolean), true)
+		testing.expect_value(t, st_obj["Pid"].(json.Integer), 4242)
+		cfg_obj := obj["Config"].(json.Object)
+		testing.expect_value(t, cfg_obj["Labels"].(json.Object)["tier"].(json.String), "frontend")
+		_, has_exposed := cfg_obj["ExposedPorts"].(json.Object)["80/tcp"]
+		testing.expect(t, has_exposed, "ExposedPorts includes 80/tcp")
+		ns := obj["NetworkSettings"].(json.Object)
+		testing.expect_value(t, ns["IPAddress"].(json.String), "172.20.1.9")
+		net_ep := ns["Networks"].(json.Object)["appnet"].(json.Object)
+		testing.expect_value(t, net_ep["NetworkID"].(json.String), "net000000001")
+		testing.expect_value(t, net_ep["IPAddress"].(json.String), "172.20.1.9")
+	}
+
+	// 404 on unknown container
+	{
+		sl, _, body, raw := exec_raw_req(t, cfg, "GET /v1.44/containers/does-not-exist/json HTTP/1.1\r\nHost: localhost\r\n\r\n")
+		defer delete(raw)
+		testing.expect_value(t, sl, "HTTP/1.1 404 Not Found")
+		testing.expect(t, strings.contains(body, "No such container"), "404 message")
+	}
+
+	// GET /networks and GET /networks/appnet
+	{
+		sl, _, body, raw := exec_raw_req(t, cfg, "GET /v1.44/networks HTTP/1.1\r\nHost: localhost\r\n\r\n")
+		defer delete(raw)
+		testing.expect_value(t, sl, "HTTP/1.1 200 OK")
+		v, jerr := json.parse(transmute([]u8)body)
+		testing.expect_value(t, jerr, json.Error.None)
+		defer json.destroy_value(v)
+		testing.expect_value(t, len(v.(json.Array)), 3) // bridge, none, appnet
+	}
+	{
+		sl, _, body, raw := exec_raw_req(t, cfg, "GET /v1.44/networks/appnet HTTP/1.1\r\nHost: localhost\r\n\r\n")
+		defer delete(raw)
+		testing.expect_value(t, sl, "HTTP/1.1 200 OK")
+		v, jerr := json.parse(transmute([]u8)body)
+		testing.expect_value(t, jerr, json.Error.None)
+		defer json.destroy_value(v)
+		obj := v.(json.Object)
+		testing.expect_value(t, obj["Id"].(json.String), "net000000001")
+		testing.expect_value(t, obj["Labels"].(json.Object)["com.docker.compose.project"].(json.String), "demo")
+		conts := obj["Containers"].(json.Object)
+		c_ep := conts["aabbcc112233"].(json.Object)
+		testing.expect_value(t, c_ep["IPv4Address"].(json.String), "172.20.1.9/24")
+	}
+}
+
+@(test)
+test_events_diff_and_concurrent_bridge_streaming :: proc(t: ^testing.T) {
+	// 1. Pure diff_container_snaps test
+	prev := []Container_Snap{
+		{id = "c1", name = "alpha", image = "alpine", status = "running", labels = []Label_KV{{key = "app", value = "web"}}},
+		{id = "c2", name = "beta", image = "nginx", status = "exited"},
+	}
+	curr := []Container_Snap{
+		{id = "c1", name = "alpha", image = "alpine", status = "exited", exit_code = 137, labels = []Label_KV{{key = "app", value = "web"}}},
+		{id = "c3", name = "gamma", image = "caddy", status = "running", labels = []Label_KV{{key = "app", value = "proxy"}}},
+	}
+	evs := diff_container_snaps(prev, curr, 1700000500, 1700000500_000_000_000)
+	defer destroy_docker_events(evs)
+	// Expect: start(c3), die(c1), stop(c1), destroy(c2)
+	testing.expect_value(t, len(evs), 4)
+	has_action :: proc(list: []Docker_Event, id, act: string) -> bool {
+		for e in list {
+			if e.id == id && e.action == act do return true
+		}
+		return false
+	}
+	testing.expect(t, has_action(evs, "c3", "start"), "start event for c3")
+	testing.expect(t, has_action(evs, "c1", "die"), "die event for c1")
+	testing.expect(t, has_action(evs, "c1", "stop"), "stop event for c1")
+	testing.expect(t, has_action(evs, "c2", "destroy"), "destroy event for c2")
+
+	// Verify JSON format of event
+	ev_json := marshal_event_json(evs[0])
+	defer delete(ev_json)
+	v, jerr := json.parse(transmute([]u8)ev_json)
+	testing.expect_value(t, jerr, json.Error.None)
+	defer json.destroy_value(v)
+	eobj := v.(json.Object)
+	testing.expect_value(t, eobj["Type"].(json.String), "container")
+	testing.expect_value(t, eobj["Actor"].(json.Object)["Attributes"].(json.Object)["name"].(json.String), evs[0].name)
+
+	// 2. Live concurrent bridge test: conn 1 streams /events while conn 2 queries /_ping + /containers/json
+	root := fmt.aprintf("/tmp/dokar_events_bridge_%d_%d", os.get_pid(), time.tick_now()._nsec)
+	defer {
+		_ = os.remove_all(root)
+		delete(root)
+	}
+	cdir := fmt.aprintf("%s/run/containers", root)
+	defer delete(cdir)
+	_ = os.make_directory_all(cdir)
+
+	Capture :: struct {
+		mu:   sync.Mutex,
+		out1: [dynamic]u8,
+		out2: [dynamic]u8,
+	}
+	cap := Capture{
+		out1 = make([dynamic]u8, 0, 1024),
+		out2 = make([dynamic]u8, 0, 1024),
+	}
+	defer {
+		delete(cap.out1)
+		delete(cap.out2)
+	}
+
+	mock_send :: proc(ctx: rawptr, msg_type: vmm.Exec_Msg_Type, conn_id: u32, payload: []u8) -> bool {
+		c := (^Capture)(ctx)
+		sync.mutex_lock(&c.mu)
+		defer sync.mutex_unlock(&c.mu)
+		if msg_type == .Docker_Data && len(payload) > 0 {
+			if conn_id == 1 {
+				append(&c.out1, ..payload)
+			} else if conn_id == 2 {
+				append(&c.out2, ..payload)
+			}
+		}
+		return true
+	}
+
+	srv: Server
+	server_init(&srv, Config{
+		dokar_home     = root,
+		read_only      = true,
+		alive_fn       = always_alive,
+		events_poll_ms = 40,
+	})
+	defer server_destroy(&srv)
+	h := server_handler(&srv)
+
+	// Open conn 1 -> /v1.44/events
+	h.on_frame(h.ctx, .Docker_Open, 1, nil, mock_send, &cap)
+	ev_req := "GET /v1.44/events HTTP/1.1\r\nHost: localhost\r\n\r\n"
+	h.on_frame(h.ctx, .Docker_Data, 1, transmute([]u8)ev_req, mock_send, &cap)
+	time.sleep(60 * time.Millisecond)
+
+	// Simultaneously open conn 2 -> keep-alive /_ping + /containers/json
+	h.on_frame(h.ctx, .Docker_Open, 2, nil, mock_send, &cap)
+	c2_req := "GET /_ping HTTP/1.1\r\nHost: localhost\r\n\r\nGET /v1.44/containers/json HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+	h.on_frame(h.ctx, .Docker_Data, 2, transmute([]u8)c2_req, mock_send, &cap)
+	h.on_frame(h.ctx, .Docker_EOF, 2, nil, mock_send, &cap)
+
+	// Write a new running container file to trigger a live "start" event on conn 1
+	cfile := fmt.aprintf("%s/live00112233.json", cdir)
+	defer delete(cfile)
+	_ = os.write_entire_file(cfile, transmute([]u8)string(`{"id":"live00112233","name":"livebox","pid":5555,"image":"alpine","status":"running","created_unix":1700000900,"labels":{"role":"worker"}}`))
+	time.sleep(100 * time.Millisecond)
+
+	// Remove the container file to trigger "die" + "destroy"
+	_ = os.remove(cfile)
+	time.sleep(100 * time.Millisecond)
+
+	// Close conn 1 cleanly
+	h.on_frame(h.ctx, .Docker_Close, 1, nil, mock_send, &cap)
+	h.on_close(h.ctx)
+
+	sync.mutex_lock(&cap.mu)
+	out1_s := string(cap.out1[:])
+	out2_s := string(cap.out2[:])
+	sync.mutex_unlock(&cap.mu)
+
+	testing.expect(t, strings.contains(out1_s, "Transfer-Encoding: chunked"), "events uses chunked transfer encoding")
+	testing.expect(t, strings.contains(out1_s, `"Action":"start"`), "events emitted start")
+	testing.expect(t, strings.contains(out1_s, `"role":"worker"`), "events includes container labels")
+	testing.expect(t, strings.contains(out1_s, `"Action":"die"`), "events emitted die")
+	testing.expect(t, strings.contains(out1_s, `"Action":"destroy"`), "events emitted destroy")
+	testing.expect(t, strings.contains(out2_s, "\r\n\r\nOK"), "concurrent conn 2 received /_ping OK")
+	testing.expect(t, strings.contains(out2_s, "HTTP/1.1 200 OK"), "concurrent conn 2 received /containers/json")
+}

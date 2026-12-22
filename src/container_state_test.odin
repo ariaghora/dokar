@@ -871,3 +871,86 @@ test_update_container_ports_and_format :: proc(t: ^testing.T) {
 		testing.expect_value(t, loaded.ports[1], "0.0.0.0:5353->5353/udp")
 	}
 }
+
+@(test)
+test_container_labels_persistence_ps_filter_format_and_inspect :: proc(t: ^testing.T) {
+	root := fmt.aprintf("/tmp/dokar_labels_state_%d_%d", os.get_pid(), time.tick_now()._nsec)
+	defer {
+		_ = os.remove_all(root)
+		delete(root)
+	}
+	env := Env_Paths{dokar_home = root}
+	cdir := resolve_containers_dir(env)
+	defer delete(cdir)
+
+	lbls := []Container_Label{
+		{key = "com.example.role", value = "web"},
+		{key = "traefik.enable", value = "true"},
+		{key = "traefik.http.routers.app.rule", value = "Host(`app.localhost`),PathPrefix(`/`)"},
+	}
+	mounts := []vmm.Bind_Mount{
+		{kind = .Docker_Sock, host_path = "/var/run/docker.sock", guest_path = "/var/run/docker.sock", read_only = true},
+	}
+	replay := Container_Replay_Config{labels = lbls}
+	handle, reg_err, reg_msg := register_container_state(
+		cdir, "labeled-web", i32(posix.getpid()), "nginx:alpine", "nginx", 128,
+		nil, "appnet", false, true, false, context.allocator, mounts, 1, false, false, "", "", "", "", replay,
+	)
+	defer delete(reg_msg)
+	testing.expect_value(t, reg_err, Container_Register_Error.None)
+	defer unregister_container_state(&handle)
+
+	loaded, lok := load_container_record(handle.state_path)
+	testing.expect(t, lok, "load labeled container record")
+	defer destroy_container_record(&loaded)
+	testing.expect_value(t, len(loaded.labels), 3)
+	testing.expect_value(t, len(loaded.mounts), 1)
+	testing.expect_value(t, loaded.mounts[0].kind, vmm.Mount_Kind.Docker_Sock)
+	testing.expect_value(t, loaded.mounts[0].read_only, true)
+
+	// ps --filter label=traefik.enable=true --filter label=com.example.role
+	ps_opts, ps_ok := parse_ps_args([]string{
+		"-f", "label=traefik.enable=true",
+		"-f", "label=com.example.role",
+		"--format", `{{.Names}}|{{.Label "traefik.http.routers.app.rule"}}|{{.Label "missing"}}`,
+	})
+	defer destroy_ps_cli_options(&ps_opts)
+	testing.expectf(t, ps_ok, "parse_ps_args failed: %s", ps_opts.err_msg)
+
+	ps_out, ps_err, fmt_ok := format_ps_output_checked([]Container_Record{loaded}, ps_opts, loaded.created_unix + 5)
+	defer delete(ps_out)
+	defer delete(ps_err)
+	testing.expectf(t, fmt_ok, "format_ps_output_checked failed: %s", ps_err)
+	testing.expect_value(t, ps_out, "labeled-web|Host(`app.localhost`),PathPrefix(`/`)|\n")
+
+	// ps --format '{{.Labels}}'
+	ps_opts2, ps_ok2 := parse_ps_args([]string{"--format", "{{.Labels}}"})
+	defer destroy_ps_cli_options(&ps_opts2)
+	testing.expect(t, ps_ok2, "parse {{.Labels}}")
+	ps_out2, ps_err2, fmt_ok2 := format_ps_output_checked([]Container_Record{loaded}, ps_opts2, loaded.created_unix + 5)
+	defer delete(ps_out2)
+	defer delete(ps_err2)
+	testing.expect(t, fmt_ok2, "format {{.Labels}}")
+	testing.expect(t, strings.contains(ps_out2, "traefik.enable=true"), "ps .Labels contains k=v")
+
+	// ps filter mismatch excludes container (AND semantics across label filters)
+	ps_opts3, _ := parse_ps_args([]string{"-f", "label=traefik.enable=true", "-f", "label=com.example.role=db", "-q"})
+	defer destroy_ps_cli_options(&ps_opts3)
+	ps_out3, ps_err3, fmt_ok3 := format_ps_output_checked([]Container_Record{loaded}, ps_opts3, loaded.created_unix + 5)
+	defer delete(ps_out3)
+	defer delete(ps_err3)
+	testing.expect(t, fmt_ok3 && len(ps_out3) == 0, "mismatched AND label filter excludes container")
+
+	// dokar inspect populates .Config.Labels as JSON object
+	sb := strings.builder_make()
+	defer strings.builder_destroy(&sb)
+	append_container_inspect_json(&sb, loaded)
+	insp_str := strings.to_string(sb)
+	val, jerr := json.parse(transmute([]u8)insp_str)
+	testing.expect_value(t, jerr, json.Error.None)
+	defer json.destroy_value(val)
+	cfg_obj := val.(json.Object)["Config"].(json.Object)
+	lbl_obj := cfg_obj["Labels"].(json.Object)
+	testing.expect_value(t, lbl_obj["traefik.enable"].(json.String), "true")
+	testing.expect_value(t, lbl_obj["com.example.role"].(json.String), "web")
+}

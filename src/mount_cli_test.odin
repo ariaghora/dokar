@@ -416,3 +416,97 @@ test_run_cli_bind_mounts_and_env_file :: proc(t: ^testing.T) {
 	testing.expect(t, !bad_cok, "nonexistent host dir must fail validation")
 	testing.expect(t, strings.contains(bad_cerr, "does not exist"), "nonexistent host dir error message")
 }
+
+@(test)
+test_docker_sock_mount_parsing_and_validation :: proc(t: ^testing.T) {
+	// -v /var/run/docker.sock:/var/run/docker.sock:ro
+	m1, e1, ok1 := parse_volume_spec("/var/run/docker.sock:/var/run/docker.sock:ro", "/tmp")
+	defer destroy_bind_mount(&m1)
+	defer delete(e1)
+	testing.expectf(t, ok1, "parse -v docker.sock:ro failed: %s", e1)
+	testing.expect_value(t, m1.kind, vmm.Mount_Kind.Docker_Sock)
+	testing.expect_value(t, m1.host_path, "/var/run/docker.sock")
+	testing.expect_value(t, m1.guest_path, "/var/run/docker.sock")
+	testing.expect_value(t, m1.read_only, true)
+
+	// -v /run/docker.sock:/custom/docker.sock (default rw)
+	m2, e2, ok2 := parse_volume_spec("/run/docker.sock:/custom/docker.sock", "/tmp")
+	defer destroy_bind_mount(&m2)
+	defer delete(e2)
+	testing.expectf(t, ok2, "parse -v /run/docker.sock failed: %s", e2)
+	testing.expect_value(t, m2.kind, vmm.Mount_Kind.Docker_Sock)
+	testing.expect_value(t, m2.guest_path, "/custom/docker.sock")
+	testing.expect_value(t, m2.read_only, false)
+
+	// --mount type=bind,source=/var/run/docker.sock,target=/var/run/docker.sock,readonly
+	m3, e3, ok3 := parse_mount_spec("type=bind,source=/var/run/docker.sock,target=/var/run/docker.sock,readonly", "/tmp")
+	defer destroy_bind_mount(&m3)
+	defer delete(e3)
+	testing.expectf(t, ok3, "parse --mount docker.sock failed: %s", e3)
+	testing.expect_value(t, m3.kind, vmm.Mount_Kind.Docker_Sock)
+	testing.expect_value(t, m3.read_only, true)
+
+	// Validation succeeds even if /var/run/docker.sock does NOT exist on the host!
+	canon, cerr, cok := validate_and_canonicalize_bind_mounts([]vmm.Bind_Mount{m1})
+	defer {
+		destroy_bind_mounts(canon)
+		delete(canon)
+		delete(cerr)
+	}
+	testing.expectf(t, cok, "docker.sock validation must succeed without host socket: %s", cerr)
+	testing.expect_value(t, len(canon), 1)
+	testing.expect_value(t, canon[0].kind, vmm.Mount_Kind.Docker_Sock)
+	testing.expect_value(t, canon[0].read_only, true)
+
+	// Two docker.sock mounts are rejected
+	dup_canon, dup_err, dup_ok := validate_and_canonicalize_bind_mounts([]vmm.Bind_Mount{m1, m2})
+	defer {
+		destroy_bind_mounts(dup_canon)
+		delete(dup_canon)
+		delete(dup_err)
+	}
+	testing.expect(t, !dup_ok, "multiple docker.sock mounts must be rejected")
+}
+
+@(test)
+test_run_cli_labels_and_label_file :: proc(t: ^testing.T) {
+	base := fmt.aprintf("/tmp/dokar_label_test_%d", os.get_pid())
+	defer {
+		_ = os.remove_all(base)
+		delete(base)
+	}
+	_ = os.make_directory_all(base)
+	lfile := fmt.aprintf("%s/labels.txt", base)
+	defer delete(lfile)
+	_ = os.write_entire_file(lfile, transmute([]u8)string("# comment\n\napp=from_file\ntier=backend\nFROM_ENV\nMISSING_ENV\n"))
+
+	mock_env :: proc(key: string, allocator := context.allocator) -> (string, bool) {
+		if key == "FROM_ENV" do return strings.clone("env_val", allocator), true
+		if key == "CLI_ENV" do return strings.clone("cli_env_val", allocator), true
+		return "", false
+	}
+
+	args := []string{
+		"--label-file", lfile,
+		"-l", "app=from_cli",
+		"--label", "CLI_ENV",
+		"-l", "UNSET_KEY",
+		"alpine", "true",
+	}
+	o, ok := parse_run_args_with_context(args, mock_env, base)
+	defer destroy_run_cli_options(&o)
+	testing.expectf(t, ok, "parse labels failed: %s", o.err_msg)
+
+	find_lbl :: proc(list: []Container_Label, k: string) -> (string, bool) {
+		for l in list {
+			if l.key == k do return l.value, true
+		}
+		return "", false
+	}
+	v_app, ok_app := find_lbl(o.labels[:], "app"); testing.expect(t, ok_app && v_app == "from_cli", "CLI -l overrides --label-file")
+	v_tier, ok_tier := find_lbl(o.labels[:], "tier"); testing.expect(t, ok_tier && v_tier == "backend", "label-file value")
+	v_fe, ok_fe := find_lbl(o.labels[:], "FROM_ENV"); testing.expect(t, ok_fe && v_fe == "env_val", "label-file host env lookup")
+	v_me, ok_me := find_lbl(o.labels[:], "MISSING_ENV"); testing.expect(t, ok_me && v_me == "", "label-file unset env defaults to empty string")
+	v_ce, ok_ce := find_lbl(o.labels[:], "CLI_ENV"); testing.expect(t, ok_ce && v_ce == "cli_env_val", "CLI -l KEY looks up host env")
+	v_uk, ok_uk := find_lbl(o.labels[:], "UNSET_KEY"); testing.expect(t, ok_uk && v_uk == "", "CLI -l KEY defaults to empty string")
+}
