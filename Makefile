@@ -1,6 +1,7 @@
 ODIN      ?= odin
 LD_LLD    ?= $(shell command -v ld.lld 2>/dev/null || for p in /opt/homebrew/bin/ld.lld /opt/homebrew/opt/lld/bin/ld.lld /opt/homebrew/opt/lld@*/bin/ld.lld /usr/local/bin/ld.lld /usr/local/opt/lld/bin/ld.lld /usr/local/opt/lld@*/bin/ld.lld; do if [ -x "$$p" ]; then echo "$$p"; break; fi; done)
 CODESIGN  ?= codesign
+ODIN_MIN_OS ?= 15.0
 
 BUILD_DIR ?= build
 CACHE_DIR ?= .cache
@@ -10,13 +11,13 @@ INIT_BIN  := $(BUILD_DIR)/init
 KERNEL    := $(CACHE_DIR)/Image
 INITRD    := $(CACHE_DIR)/initramfs.cpio
 
-.PHONY: all build test test-desktop kernel kernel-custom init initrd run install install-app install-cli uninstall uninstall-app install-docker-shim uninstall-docker-shim clean clean-all
+.PHONY: all build test test-desktop kernel kernel-custom init initrd run install install-app install-cli release uninstall uninstall-app install-docker-shim uninstall-docker-shim clean clean-all
 
 all: build
 
 build:
 	@mkdir -p $(BUILD_DIR)
-	$(ODIN) build src -out:$(BIN) -o:speed
+	$(ODIN) build src -out:$(BIN) -o:speed -minimum-os-version:$(ODIN_MIN_OS)
 	$(CODESIGN) --entitlements packaging/entitlements.plist --force -s - $(BIN)
 	@ls -lh $(BIN)
 
@@ -72,6 +73,9 @@ install-app:
 
 install-cli:
 	sh scripts/install.sh --cli-only
+
+release:
+	bash scripts/release-app.sh
 
 uninstall:
 	sh scripts/install.sh --uninstall

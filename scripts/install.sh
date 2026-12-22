@@ -421,6 +421,11 @@ fi
 
 if [ "${BUILD_APP}" -eq 1 ]; then
     check_tool go "needed to build Dokar.app (or pass --cli-only); install Go 1.27+"
+    check_tool python3 "needed to read mygo-plugin.json for Dokar.app (or pass --cli-only)"
+    check_tool otool "requires macOS Xcode Command Line Tools: xcode-select --install"
+    check_tool plutil "requires macOS Xcode Command Line Tools: xcode-select --install"
+    check_tool shasum "requires macOS standard tools"
+    check_tool curl "needed to fetch libghostty-vt for Dokar.app (or pass --cli-only)"
 fi
 
 if [ "${missing}" -ne 0 ]; then
@@ -450,8 +455,9 @@ trap cleanup EXIT INT TERM
 # -----------------------------------------------------------------------------
 # 1. Build and codesign Odin dokar CLI binary in temp workspace
 # -----------------------------------------------------------------------------
-echo "Building dokar..."
-odin build "${REPO_ROOT}/src" -out:"${TMP_WORK}/dokar-cli" -o:speed
+MIN_MACOS="${DOKAR_MIN_MACOS:-15.0}"
+echo "Building dokar (minimum macOS ${MIN_MACOS})..."
+odin build "${REPO_ROOT}/src" -out:"${TMP_WORK}/dokar-cli" -o:speed -minimum-os-version:"${MIN_MACOS}"
 chmod 755 "${TMP_WORK}/dokar-cli"
 
 echo "Signing dokar with Hypervisor.framework entitlement..."
@@ -592,9 +598,25 @@ fi
 # 5. Build and bundle self-contained Dokar.app out-of-tree (default)
 # -----------------------------------------------------------------------------
 build_app_bundle() {
+    app_identifier="dev.dokar.desktop"
+    app_version="$(sed -n 's/^DOKAR_VERSION[[:space:]]*::[[:space:]]*"\([^"]*\)".*/\1/p' "${REPO_ROOT}/src/docker_cli.odin" "${REPO_ROOT}/src/main.odin" 2>/dev/null | head -n 1)"
+    if [ -z "${app_version}" ]; then
+        echo "error: could not determine DOKAR_VERSION from src/docker_cli.odin" >&2
+        exit 1
+    fi
+    app_build="${DOKAR_BUILD_NUMBER:-}"
+    if [ -z "${app_build}" ]; then
+        app_build="$(git -C "${REPO_ROOT}" rev-list --count HEAD 2>/dev/null || true)"
+    fi
+    if [ -z "${app_build}" ]; then
+        app_build="1"
+    fi
+    app_built_on="$(date -u +%Y-%m-%d)"
+
     echo "Building Dokar.app desktop GUI..."
     GOCACHE="${TMP_WORK}/go-build-cache" \
-        go -C "${REPO_ROOT}/desktop" build -trimpath -ldflags="-s -w" \
+        go -C "${REPO_ROOT}/desktop" build -trimpath \
+        -ldflags="-s -w -X main.dokarRelease=${app_version} -X main.dokarBuiltOn=${app_built_on}" \
         -o "${TMP_WORK}/dokar-gui" ./cmd/dokar-desktop
 
     app_stage="${TMP_WORK}/Dokar.app"
@@ -607,8 +629,48 @@ build_app_bundle() {
     # (kept outside Contents/MacOS/ because macOS APFS is case-insensitive and would collide with Dokar).
     cp "${TMP_WORK}/dokar-cli" "${app_stage}/Contents/Helpers/dokar"
     chmod 755 "${app_stage}/Contents/Helpers/dokar"
-    codesign --entitlements "${REPO_ROOT}/packaging/entitlements.plist" --force -s - "${app_stage}/Contents/Helpers/dokar"
-    codesign --verify "${app_stage}/Contents/Helpers/dokar"
+
+    # Bundle SHA-256-verified libghostty-vt into Contents/Resources/ so embedded Terminal works offline
+    terminal_plugin="$(cd "${REPO_ROOT}/desktop" && go list -f '{{.Dir}}' github.com/egoist/mygo/plugins/terminal)"
+    terminal_meta="$(python3 -I -c 'import json, sys
+files = [l["files"]["darwin-arm64"] for l in json.load(open(sys.argv[1]))["libraries"] if l["name"] == "libghostty-vt"]
+if len(files) != 1:
+    sys.exit("the terminal plugin names %d darwin-arm64 builds of libghostty-vt" % len(files))
+print(files[0]["name"], files[0]["sha256"], files[0]["url"])' "${terminal_plugin}/mygo-plugin.json")"
+    set -- ${terminal_meta}
+    terminal_name="$1"
+    terminal_sha="$2"
+    terminal_url="$3"
+    terminal_cache="${HOME}/Library/Caches/mygo/natives/${terminal_sha}"
+    terminal_library="${terminal_cache}/${terminal_name}"
+    if [ ! -f "${terminal_library}" ] || [ "$(shasum -a 256 "${terminal_library}" | cut -d' ' -f1)" != "${terminal_sha}" ]; then
+        echo "Fetching ${terminal_name} (SHA-256 verified)..."
+        mkdir -p "${terminal_cache}"
+        curl --fail --silent --show-error --location --output "${terminal_library}.$$" "${terminal_url}"
+        if [ "$(shasum -a 256 "${terminal_library}.$$" | cut -d' ' -f1)" != "${terminal_sha}" ]; then
+            rm -f "${terminal_library}.$$"
+            echo "error: ${terminal_url} does not match expected SHA-256 ${terminal_sha}" >&2
+            exit 1
+        fi
+        mv "${terminal_library}.$$" "${terminal_library}"
+    fi
+    cp "${terminal_library}" "${app_stage}/Contents/Resources/${terminal_name}"
+    chmod 755 "${app_stage}/Contents/Resources/${terminal_name}"
+    if [ "$(shasum -a 256 "${app_stage}/Contents/Resources/${terminal_name}" | cut -d' ' -f1)" != "${terminal_sha}" ]; then
+        echo "error: bundled ${terminal_name} failed SHA-256 verification" >&2
+        exit 1
+    fi
+
+    # Dynamically compute LSMinimumSystemVersion from LC_BUILD_VERSION minos across all Mach-O binaries
+    app_min_os=""
+    for macho in "${app_stage}/Contents/MacOS/Dokar" "${app_stage}/Contents/Helpers/dokar" "${app_stage}/Contents/Resources/${terminal_name}"; do
+        needs="$(otool -l "${macho}" | awk '/cmd LC_BUILD_VERSION/ { found = 1 } found && $1 == "minos" { print $2; exit }')"
+        if [ -z "${needs}" ]; then
+            echo "error: ${macho} names no minimum macOS version (LC_BUILD_VERSION)" >&2
+            exit 1
+        fi
+        app_min_os="$(printf '%s\n%s\n' "${app_min_os}" "${needs}" | sed '/^$/d' | sort -t. -k1,1n -k2,2n -k3,3n | tail -n 1)"
+    done
 
     # Bundle required guest runtime assets inside Contents/Resources/guest
     # (container images pull on demand via OCI; alpine.img is included only with --with-alpine)
@@ -645,7 +707,8 @@ build_app_bundle() {
         iconutil -c icns "${iconset}" -o "${app_stage}/Contents/Resources/AppIcon.icns"
     fi
 
-    cat > "${app_stage}/Contents/Info.plist" <<'PLIST'
+    printf 'APPL????' > "${app_stage}/Contents/PkgInfo"
+    cat > "${app_stage}/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -659,7 +722,7 @@ build_app_bundle() {
     <key>CFBundleIconFile</key>
     <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
-    <string>dev.dokar.desktop</string>
+    <string>${app_identifier}</string>
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>
@@ -667,13 +730,13 @@ build_app_bundle() {
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.2.0</string>
+    <string>${app_version}</string>
     <key>CFBundleVersion</key>
-    <string>0.2.0</string>
+    <string>${app_build}</string>
     <key>LSApplicationCategoryType</key>
     <string>public.app-category.developer-tools</string>
     <key>LSMinimumSystemVersion</key>
-    <string>13.0</string>
+    <string>${app_min_os}</string>
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSPrincipalClass</key>
@@ -683,12 +746,15 @@ build_app_bundle() {
 </dict>
 </plist>
 PLIST
+    plutil -lint -s "${app_stage}/Contents/Info.plist"
 
-    # Sign GUI binary and outer .app bundle without --deep so dokar keeps its Hypervisor entitlement.
+    # Sign inner-to-outer without --deep so dokar keeps its Hypervisor entitlement.
+    codesign --force -s - "${app_stage}/Contents/Resources/${terminal_name}"
+    codesign --entitlements "${REPO_ROOT}/packaging/entitlements.plist" --force --identifier "${app_identifier}.cli" -s - "${app_stage}/Contents/Helpers/dokar"
     codesign --force -s - "${app_stage}/Contents/MacOS/Dokar"
     codesign --force -s - "${app_stage}"
     codesign --verify "${app_stage}/Contents/Helpers/dokar"
-    codesign --verify "${app_stage}"
+    codesign --verify --strict --deep "${app_stage}"
 
     mkdir -p "${APP_DIR}"
     APP_DIR="$(CDPATH= cd -- "${APP_DIR}" && pwd)"
@@ -795,6 +861,9 @@ if [ "${BUILD_APP}" -eq 1 ] && [ -d "${APP_DIR}/Dokar.app" ]; then
     summary_guest="${APP_DIR}/Dokar.app/Contents/Resources/guest"
     printf '  app:       %s\n' "${APP_DIR}/Dokar.app"
     printf '  cli:       %s -> %s (%s)\n' "${BIN_DIR}/dokar" "$(readlink "${BIN_DIR}/dokar")" "$(format_size "${APP_DIR}/Dokar.app/Contents/Helpers/dokar")"
+    if [ -f "${APP_DIR}/Dokar.app/Contents/Resources/libghostty-vt.dylib" ]; then
+        printf '  terminal:  %s (%s)\n' "${APP_DIR}/Dokar.app/Contents/Resources/libghostty-vt.dylib" "$(format_size "${APP_DIR}/Dokar.app/Contents/Resources/libghostty-vt.dylib")"
+    fi
 else
     summary_guest="${DATA_DIR}"
     printf '  binary:    %s (%s)\n' "${BIN_DIR}/dokar" "$(format_size "${BIN_DIR}/dokar")"
