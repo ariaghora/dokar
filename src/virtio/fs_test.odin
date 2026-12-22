@@ -1390,3 +1390,38 @@ test_virtio_fs_concurrent_multiqueue_lookup_open_read_release :: proc(t: ^testin
 	testing.expect_value(t, fs_active_handles(dev), 0)
 	testing.expect_value(t, fs_active_inodes(dev), N_FILES + 1)
 }
+
+@(test)
+test_virtio_fs_cache_mode_flush_returns_enosys :: proc(t: ^testing.T) {
+	dir := fs_make_tmp_dir("cache_flush")
+	defer os.remove_all(dir)
+	fpath := fmt.aprintf("%s/a.txt", dir)
+	defer delete(fpath)
+	testing.expect(t, os.write_entire_file(fpath, transmute([]u8)string("hello")) == nil, "write a.txt")
+
+	rig := new(FS_Test_Rig)
+	defer free(rig)
+	testing.expect(t, fs_rig_init(t, rig, dir), "fs_rig_init")
+	defer fs_rig_destroy(rig)
+	rig.dev.cache_mode = true
+
+	err_l, l_out, _ := fs_call(t, rig, FUSE_LOOKUP, FUSE_ROOT_ID, transmute([]u8)string("a.txt\x00"), 256)
+	testing.expect_value(t, err_l, i32(0))
+	nid, _ := endian.get_u64(l_out[0:8], .Little)
+
+	open_in: [8]u8
+	endian.put_u32(open_in[0:4], .Little, LINUX_O_RDONLY)
+	err_o, o_out, _ := fs_call(t, rig, FUSE_OPEN, nid, open_in[:], 64)
+	testing.expect_value(t, err_o, i32(0))
+	fh, _ := endian.get_u64(o_out[0:8], .Little)
+
+	flush_in: [24]u8
+	endian.put_u64(flush_in[0:8], .Little, fh)
+	err_f, _, _ := fs_call(t, rig, FUSE_FLUSH, nid, flush_in[:], 32)
+	testing.expect_value(t, err_f, -LINUX_ENOSYS)
+
+	rel_in: [24]u8
+	endian.put_u64(rel_in[0:8], .Little, fh)
+	err_r, _, _ := fs_call(t, rig, FUSE_RELEASE, nid, rel_in[:], 32)
+	testing.expect_value(t, err_r, i32(0))
+}

@@ -1058,6 +1058,8 @@ fs_register_child_and_encode :: proc(
 	bump_ref: bool,
 	entry_out: []u8,
 ) -> i32 {
+	need_anchor := !d.cache_mode || posix.S_ISDIR(st.st_mode)
+
 	// Fast path: already tracked by (dev, ino).
 	sync.mutex_lock(&d.table_mu)
 	existing := fs_find_inode_by_dev_ino(d, st.st_dev, st.st_ino)
@@ -1077,11 +1079,13 @@ fs_register_child_and_encode :: proc(
 		sync.mutex_unlock(&d.table_mu)
 		return 0
 	}
-	sync.mutex_unlock(&d.table_mu)
 
-	// Open anchor FD completely unlocked when required (directories, or non-cache_mode).
 	fd := posix.FD(-1)
-	if !d.cache_mode || posix.S_ISDIR(st.st_mode) {
+	if need_anchor {
+		// Release table_mu while opening directory/non-cache anchor FD, then re-lock
+		// and double-check against concurrent lookup races.
+		sync.mutex_unlock(&d.table_mu)
+
 		cbuf: [256]u8
 		cname := fs_name_to_cstr(&cbuf, name)
 		ferr: i32
@@ -1089,28 +1093,27 @@ fs_register_child_and_encode :: proc(
 		if ferr != 0 {
 			return ferr
 		}
-	}
 
-	// Re-lock and insert with double-check against concurrent lookup race.
-	sync.mutex_lock(&d.table_mu)
-	if existing2 := fs_find_inode_by_dev_ino(d, st.st_dev, st.st_ino); existing2 >= 0 {
-		if bump_ref {
-			d.inodes.refcount[existing2] += 1
+		sync.mutex_lock(&d.table_mu)
+		if existing2 := fs_find_inode_by_dev_ino(d, st.st_dev, st.st_ino); existing2 >= 0 {
+			if bump_ref {
+				d.inodes.refcount[existing2] += 1
+			}
+			if existing2 != 0 {
+				d.inodes.parent_id[existing2] = parent_id
+				d.inodes.name_len[existing2] = u16(len(name))
+				copy(d.inodes.name[existing2][:len(name)], name)
+				d.inodes.name[existing2][len(name)] = 0
+			}
+			if len(entry_out) >= FUSE_ENTRY_OUT_SIZE {
+				fs_encode_entry_out(d, entry_out[:FUSE_ENTRY_OUT_SIZE], existing2, st)
+			}
+			sync.mutex_unlock(&d.table_mu)
+			if fd >= 0 {
+				_ = posix.close(fd)
+			}
+			return 0
 		}
-		if existing2 != 0 {
-			d.inodes.parent_id[existing2] = parent_id
-			d.inodes.name_len[existing2] = u16(len(name))
-			copy(d.inodes.name[existing2][:len(name)], name)
-			d.inodes.name[existing2][len(name)] = 0
-		}
-		if len(entry_out) >= FUSE_ENTRY_OUT_SIZE {
-			fs_encode_entry_out(d, entry_out[:FUSE_ENTRY_OUT_SIZE], existing2, st)
-		}
-		sync.mutex_unlock(&d.table_mu)
-		if fd >= 0 {
-			_ = posix.close(fd)
-		}
-		return 0
 	}
 	if d.inode_free_head < 0 {
 		if !fs_grow_inodes(d) {
@@ -1196,18 +1199,23 @@ fs_forget_inode_locked :: proc(d: ^FS_Device, node_id: u64, nlookup: u64) -> pos
 }
 
 @(private)
-fs_unpin_inode_by_id :: proc(d: ^FS_Device, node_id: u64) {
-	close_fd := posix.FD(-1)
-	sync.mutex_lock(&d.table_mu)
+fs_unpin_inode_locked :: proc(d: ^FS_Device, node_id: u64) -> posix.FD {
 	slot := fs_find_inode(d, node_id)
 	if slot >= 0 {
 		if d.inodes.pin[slot] > 0 {
 			d.inodes.pin[slot] -= 1
 		}
 		if slot > 0 && d.inodes.refcount[slot] == 0 && d.inodes.pin[slot] == 0 {
-			close_fd = fs_free_inode_slot_locked(d, slot)
+			return fs_free_inode_slot_locked(d, slot)
 		}
 	}
+	return -1
+}
+
+@(private)
+fs_unpin_inode_by_id :: proc(d: ^FS_Device, node_id: u64) {
+	sync.mutex_lock(&d.table_mu)
+	close_fd := fs_unpin_inode_locked(d, node_id)
 	sync.mutex_unlock(&d.table_mu)
 	if close_fd >= 0 {
 		_ = posix.close(close_fd)
@@ -1423,18 +1431,24 @@ fs_pin_handle :: proc(d: ^FS_Device, fh: u64, want_dir: bool) -> (hslot: int, fd
 }
 
 @(private)
-fs_unpin_handle :: proc(d: ^FS_Device, hslot: int) {
-	close_fd := posix.FD(-1)
-	close_dir: posix.DIR = nil
-	sync.mutex_lock(&d.table_mu)
+fs_unpin_handle_locked :: proc(d: ^FS_Device, hslot: int) -> (close_fd: posix.FD, close_dir: posix.DIR) {
+	close_fd = -1
+	close_dir = nil
 	if hslot >= 0 && hslot < len(d.handles) && d.handles.used[hslot] {
 		if d.handles.in_flight[hslot] > 0 {
 			d.handles.in_flight[hslot] -= 1
 		}
 		if d.handles.closing[hslot] && d.handles.in_flight[hslot] == 0 {
-			close_fd, close_dir = fs_free_handle_slot_locked(d, hslot)
+			return fs_free_handle_slot_locked(d, hslot)
 		}
 	}
+	return close_fd, close_dir
+}
+
+@(private)
+fs_unpin_handle :: proc(d: ^FS_Device, hslot: int) {
+	sync.mutex_lock(&d.table_mu)
+	close_fd, close_dir := fs_unpin_handle_locked(d, hslot)
 	sync.mutex_unlock(&d.table_mu)
 	if close_dir != nil {
 		_ = posix.closedir(close_dir)
@@ -1854,10 +1868,24 @@ fs_handle_getattr :: proc(d: ^FS_Device, qs: ^FS_Queue_State, node_id: u64, body
 		return 0, -LINUX_ENOENT
 	}
 
+	// Coalesce attr encoding + handle/inode unpin into a single table_mu acquisition.
+	close_hfd := posix.FD(-1)
+	close_dir: posix.DIR = nil
+	close_ifd := posix.FD(-1)
 	sync.mutex_lock(&d.table_mu)
 	slot := fs_find_inode(d, node_id)
 	fs_encode_attr_out(d, qs.resp_buf[:FUSE_ATTR_OUT_SIZE], slot, node_id, &st)
+	if pinned_hslot >= 0 {
+		close_hfd, close_dir = fs_unpin_handle_locked(d, pinned_hslot)
+		pinned_hslot = -1
+	}
+	if pinned_node_id != 0 {
+		close_ifd = fs_unpin_inode_locked(d, pinned_node_id)
+		pinned_node_id = 0
+	}
 	sync.mutex_unlock(&d.table_mu)
+	if close_dir != nil { _ = posix.closedir(close_dir) } else if close_hfd >= 0 { _ = posix.close(close_hfd) }
+	if close_ifd >= 0 { _ = posix.close(close_ifd) }
 	return FUSE_ATTR_OUT_SIZE, 0
 }
 
@@ -2096,9 +2124,15 @@ fs_handle_open :: proc(d: ^FS_Device, qs: ^FS_Queue_State, node_id: u64, body: [
 		return 0, -darwin_errno_to_linux(posix.errno())
 	}
 
+	// Coalesce handle allocation + parent unpin into one table_mu acquisition.
 	sync.mutex_lock(&d.table_mu)
 	fh, ok := fs_alloc_handle(d, node_id, fd, nil, false)
+	close_pfd := fs_unpin_inode_locked(d, parent_id)
+	parent_id = 0
 	sync.mutex_unlock(&d.table_mu)
+	if close_pfd >= 0 {
+		_ = posix.close(close_pfd)
+	}
 	if !ok {
 		_ = posix.close(fd)
 		return 0, -LINUX_EMFILE
@@ -2226,7 +2260,25 @@ fs_handle_read :: proc(d: ^FS_Device, qs: ^FS_Queue_State, q: ^Queue, gmem: Gues
 	}
 
 	total_read := 0
-	if iov_cnt > 0 {
+	if iov_cnt == 1 {
+		// Fast path for single contiguous guest buffer: direct pread avoids XNU iovec copyin.
+		cur_off := posix.off_t(offset)
+		base := uintptr(qs.iovecs[0].iov_base)
+		for total_read < iov_total {
+			rn := posix.pread(fd, ([^]u8)(base + uintptr(total_read)), c.size_t(iov_total - total_read), cur_off)
+			if rn < 0 {
+				if posix.errno() == .EINTR {
+					continue
+				}
+				return fs_write_reply(q, gmem, unique, -darwin_errno_to_linux(posix.errno()), nil)
+			}
+			if rn == 0 {
+				break
+			}
+			total_read += int(rn)
+			cur_off += posix.off_t(rn)
+		}
+	} else if iov_cnt > 1 {
 		cur_off := posix.off_t(offset)
 		idx := 0
 		for total_read < iov_total && idx < iov_cnt {
@@ -2335,7 +2387,25 @@ fs_handle_write :: proc(d: ^FS_Device, qs: ^FS_Queue_State, q: ^Queue, gmem: Gue
 	}
 
 	total_written := 0
-	if iov_cnt > 0 {
+	if iov_cnt == 1 {
+		// Fast path for single contiguous guest buffer: direct pwrite avoids XNU iovec copyin.
+		cur_off := posix.off_t(offset)
+		base := uintptr(qs.iovecs[0].iov_base)
+		for total_written < iov_total {
+			wn := posix.pwrite(fd, ([^]u8)(base + uintptr(total_written)), c.size_t(iov_total - total_written), cur_off)
+			if wn < 0 {
+				if posix.errno() == .EINTR {
+					continue
+				}
+				return fs_write_reply(q, gmem, unique, -darwin_errno_to_linux(posix.errno()), nil)
+			}
+			if wn == 0 {
+				break
+			}
+			total_written += int(wn)
+			cur_off += posix.off_t(wn)
+		}
+	} else if iov_cnt > 1 {
 		cur_off := posix.off_t(offset)
 		idx := 0
 		for total_written < iov_total && idx < iov_cnt {
@@ -3136,7 +3206,11 @@ fs_dispatch_request :: proc(
 	case FUSE_CREATE:
 		resp_len, err = fs_handle_create(d, qs, nodeid, req_uid, req_gid, body)
 	case FUSE_FLUSH:
-		if len(body) >= 8 {
+		if d.cache_mode {
+			// Per Linux fs/fuse/file.c, returning -ENOSYS sets fc->no_flush=1 so the kernel
+			// skips FUSE_FLUSH VM-exits on every subsequent close() for cache mounts.
+			err = -LINUX_ENOSYS
+		} else if len(body) >= 8 {
 			fh, _ := endian.get_u64(body[0:8], .Little)
 			sync.mutex_lock(&d.table_mu)
 			found := fs_find_handle(d, fh) >= 0
