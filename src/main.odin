@@ -2528,6 +2528,11 @@ cmd_run_internal :: proc(args: []string, detached_ctx: Detached_Run_Ctx) -> int 
 	eff_healthcheck := resolve_effective_healthcheck(has_img_hc, oci_target.healthcheck, opts.healthcheck, context.allocator)
 	defer destroy_healthcheck_config(&eff_healthcheck, context.allocator)
 
+	// Docker Engine defaults container hostname to the 12-char container ID when --hostname is omitted,
+	// avoiding Linux's default "(none)" which rejects hostname validators (e.g. postfix in pgadmin4).
+	if len(cfg_hostname) == 0 && len(pre_id) > 0 {
+		cfg_hostname = pre_id
+	}
 	replay_cfg := Container_Replay_Config{
 		rootfs_path      = effective_rootfs,
 		rootfs_owned     = rootfs_owned,

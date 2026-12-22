@@ -475,7 +475,7 @@ run_saved_container :: proc(
 		console_log_path = vmm_console_log,
 		no_tty           = no_tty,
 		workdir          = rec.workdir,
-		hostname            = rec.hostname,
+		hostname            = rec.hostname if len(rec.hostname) > 0 else rec.id,
 		entrypoint          = rec.entrypoint,
 		has_entrypoint      = rec.has_entrypoint,
 		user_spec           = rec.user,

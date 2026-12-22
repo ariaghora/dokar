@@ -471,6 +471,12 @@ run_container :: proc "contextless" () -> ! {
 	_ = sys_mount("devtmpfs", "/dev", "devtmpfs", 0, nil)
 	_ = sys_mkdir("/proc", 0o755)
 	_ = sys_mount("proc", "/proc", "proc", 0, nil)
+	// Match Docker Engine >= 20.10 default: allow non-root processes inside the container's
+	// isolated network namespace to bind privileged ports (< 1024), e.g. pgadmin4 binding :80.
+	if ufd := sys_open("/proc/sys/net/ipv4/ip_unprivileged_port_start", O_WRONLY | O_CLOEXEC); ufd >= 0 {
+		write_all_str(ufd, "0\n")
+		_ = sys_close(ufd)
+	}
 	_ = sys_mkdir("/sys", 0o755)
 	_ = sys_mount("sysfs", "/sys", "sysfs", 0, nil)
 	_ = sys_mkdir("/mnt", 0o755)
@@ -888,6 +894,23 @@ run_container :: proc "contextless" () -> ! {
 			}
 			report_exit_and_poweroff(ctrl_fd, 125)
 		}
+		// Match Docker /etc/hosts convention: ensure the container's own hostname resolves.
+		self_ip_buf: [24]u8
+		sp := 0
+		if g_cfg.enable_net {
+			sp = append_u64(self_ip_buf[:], sp, u64(g_cfg.net_ip[0]))
+			sp = append_str(self_ip_buf[:], sp, ".")
+			sp = append_u64(self_ip_buf[:], sp, u64(g_cfg.net_ip[1]))
+			sp = append_str(self_ip_buf[:], sp, ".")
+			sp = append_u64(self_ip_buf[:], sp, u64(g_cfg.net_ip[2]))
+			sp = append_str(self_ip_buf[:], sp, ".")
+			sp = append_u64(self_ip_buf[:], sp, u64(g_cfg.net_ip[3]))
+		} else {
+			sp = append_str(self_ip_buf[:], sp, "127.0.0.1")
+		}
+		self_ip_buf[sp] = 0
+		self_hosts := [1]Extra_Host{{hostname = g_cfg.hostname, ip = cstring(&self_ip_buf[0])}}
+		write_extra_hosts_file(self_hosts[:])
 	}
 
 	resolved_user: Resolved_User
