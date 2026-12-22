@@ -28,8 +28,8 @@ Subcommands:
   rm        Remove one or more saved VM snapshots (aliases: remove, delete)
 
 Create options:
-  --cpus <N>          Number of guest vCPUs for image snapshots, 1..16 (default: 1)
-  --mem, -m <size>    Guest RAM in MiB or with m/g suffix for image snapshots (default: 128)
+  --cpus <N>          Number of guest vCPUs for image snapshots, 1..16 (default: auto up to 8)
+  --mem, -m <size>    Guest RAM in MiB or with m/g suffix for image snapshots (default: auto 2048..4096 MiB)
   --network <mode>    Network mode for image snapshots: bridge/user (default) or none
   --pull <policy>     Pull policy for OCI images: missing (default), always, or never
   --rootfs <path>     Explicit ext2/ext4 rootfs image path
@@ -62,8 +62,8 @@ Snapshot_Create_Options :: struct {
 }
 
 parse_snapshot_create_args :: proc(args: []string) -> (opts: Snapshot_Create_Options, ok: bool) {
-	opts.mem_mib = DEFAULT_MEM_MIB
-	opts.cpus = 1
+	opts.mem_mib = resolve_default_run_mem_mib()
+	opts.cpus = resolve_default_run_cpus()
 	opts.enable_net = true
 
 	pos: [2]string

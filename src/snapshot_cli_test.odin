@@ -11,8 +11,8 @@ test_parse_snapshot_create_args_variants :: proc(t: ^testing.T) {
 	testing.expect(t, ok, "basic image snapshot create should parse")
 	testing.expect_value(t, opts.target, "alpine")
 	testing.expect_value(t, opts.snapshot_name, "warm-alpine")
-	testing.expect_value(t, opts.cpus, u32(1))
-	testing.expect_value(t, opts.mem_mib, DEFAULT_MEM_MIB)
+	testing.expect_value(t, opts.cpus, resolve_default_run_cpus())
+	testing.expect_value(t, opts.mem_mib, resolve_default_run_mem_mib())
 	testing.expect_value(t, opts.enable_net, true)
 	testing.expect_value(t, opts.force, false)
 
@@ -24,6 +24,11 @@ test_parse_snapshot_create_args_variants :: proc(t: ^testing.T) {
 	testing.expect_value(t, opts2.force, true)
 	testing.expect_value(t, opts2.target, "web-1")
 	testing.expect_value(t, opts2.snapshot_name, "snap_v1.2")
+
+	opts3, ok3 := parse_snapshot_create_args([]string{"--cpus", "1", "-m", "128", "alpine", "small-snap"})
+	testing.expect(t, ok3, "explicit small snapshot resources should parse")
+	testing.expect_value(t, opts3.cpus, u32(1))
+	testing.expect_value(t, opts3.mem_mib, u64(128))
 
 	// Invalid snapshot name (path traversal) must fail.
 	_, bad_name := parse_snapshot_create_args([]string{"alpine", "../escape"})

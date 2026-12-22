@@ -656,3 +656,55 @@ test_parse_port_forward_specs :: proc(t: ^testing.T) {
 		testing.expectf(t, !ok, "invalid spec '%s' must be rejected", spec)
 	}
 }
+
+@(test)
+test_host_aware_default_run_resources :: proc(t: ^testing.T) {
+	// Deterministic vCPU clamping: clamp(host_cpus, 1, 8), fallback 4 on <= 0.
+	testing.expect_value(t, compute_default_run_cpus(-1), u32(4))
+	testing.expect_value(t, compute_default_run_cpus(0), u32(4))
+	testing.expect_value(t, compute_default_run_cpus(1), u32(1))
+	testing.expect_value(t, compute_default_run_cpus(4), u32(4))
+	testing.expect_value(t, compute_default_run_cpus(8), u32(8))
+	testing.expect_value(t, compute_default_run_cpus(10), u32(8))
+	testing.expect_value(t, compute_default_run_cpus(16), u32(8))
+	testing.expect_value(t, compute_default_run_cpus(32), u32(8))
+
+	// Deterministic RAM clamping: clamp(host_ram_mib / 4, 2048, 4096), fallback 2048 on 0.
+	GiB :: u64(1024 * 1024 * 1024)
+	testing.expect_value(t, compute_default_run_mem_mib(0), u64(2048))
+	testing.expect_value(t, compute_default_run_mem_mib(4 * GiB), u64(2048))
+	testing.expect_value(t, compute_default_run_mem_mib(8 * GiB), u64(2048))
+	testing.expect_value(t, compute_default_run_mem_mib(12 * GiB), u64(3072))
+	testing.expect_value(t, compute_default_run_mem_mib(16 * GiB), u64(4096))
+	testing.expect_value(t, compute_default_run_mem_mib(24 * GiB), u64(4096))
+	testing.expect_value(t, compute_default_run_mem_mib(64 * GiB), u64(4096))
+
+	// Live host detection stays within valid bounds.
+	live_cpus := resolve_default_run_cpus()
+	live_mem := resolve_default_run_mem_mib()
+	testing.expect(t, live_cpus >= 1 && live_cpus <= 8, "resolved default vCPUs must be in 1..8")
+	testing.expect(t, live_mem >= 2048 && live_mem <= 4096, "resolved default RAM must be in 2048..4096 MiB")
+
+	// Both run and boot inherit host-aware defaults and honor explicit small overrides.
+	run_def, ok_rdef := parse_run_args([]string{"alpine", "true"})
+	defer destroy_run_cli_options(&run_def)
+	testing.expect(t, ok_rdef, "default run args should parse")
+	testing.expect_value(t, run_def.cpus, live_cpus)
+	testing.expect_value(t, run_def.mem_mib, live_mem)
+
+	run_small, ok_rsmall := parse_run_args([]string{"--cpus", "1", "--mem", "128", "alpine", "true"})
+	defer destroy_run_cli_options(&run_small)
+	testing.expect(t, ok_rsmall, "explicit small run args should parse")
+	testing.expect_value(t, run_small.cpus, u32(1))
+	testing.expect_value(t, run_small.mem_mib, u64(128))
+
+	boot_def, ok_bdef := parse_boot_args([]string{})
+	testing.expect(t, ok_bdef, "default boot args should parse")
+	testing.expect_value(t, boot_def.vcpu_count, live_cpus)
+	testing.expect_value(t, boot_def.mem_mib, live_mem)
+
+	boot_small, ok_bsmall := parse_boot_args([]string{"--cpus", "1", "--mem", "128"})
+	testing.expect(t, ok_bsmall, "explicit small boot args should parse")
+	testing.expect_value(t, boot_small.vcpu_count, u32(1))
+	testing.expect_value(t, boot_small.mem_mib, u64(128))
+}

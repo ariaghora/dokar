@@ -429,8 +429,8 @@ run_saved_container :: proc(
 		}
 	}
 
-	eff_mem := rec.mem_mib if rec.mem_mib >= 32 else DEFAULT_MEM_MIB
-	eff_vcpus := rec.vcpus if rec.vcpus > 0 else 1
+	eff_mem := rec.mem_mib if rec.mem_mib >= 32 else resolve_default_run_mem_mib()
+	eff_vcpus := rec.vcpus if rec.vcpus > 0 else resolve_default_run_cpus()
 	enable_net := ep.network_name != "none"
 	no_tty := !attached || (!rec.tty && !interactive)
 	vmm_net_cfg := build_vmm_net_config(ep, rec.id, rec.name, rec.network_aliases, i32(posix.getpid()))

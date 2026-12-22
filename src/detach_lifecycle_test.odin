@@ -60,7 +60,15 @@ test_parse_cpus_memory_detach_and_boot_cli_args :: proc(t: ^testing.T) {
 
 	o3, ok3 := parse_run_args([]string{"-di", "alpine", "true"})
 	defer destroy_run_cli_options(&o3)
-	testing.expect(t, ok3 && o3.detach && o3.cpus == 1, "parse run -di defaults cpus=1")
+	testing.expect(t, ok3 && o3.detach, "parse run -di succeeds")
+	testing.expect_value(t, o3.cpus, resolve_default_run_cpus())
+	testing.expect_value(t, o3.mem_mib, resolve_default_run_mem_mib())
+
+	o4, ok4 := parse_run_args([]string{"--cpus", "1", "--mem", "128", "alpine", "true"})
+	defer destroy_run_cli_options(&o4)
+	testing.expect(t, ok4, "parse run explicit --cpus 1 --mem 128")
+	testing.expect_value(t, o4.cpus, u32(1))
+	testing.expect_value(t, o4.mem_mib, u64(128))
 
 	o_bad_cpu, ok_bad_cpu := parse_run_args([]string{"--cpus", "0", "alpine", "true"})
 	defer destroy_run_cli_options(&o_bad_cpu)

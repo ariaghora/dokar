@@ -26,6 +26,11 @@ RUN_CMDLINE_QUIET   :: "console=ttyAMA1 rdinit=/init panic=-1 quiet loglevel=0 r
 RUN_CMDLINE_VERBOSE :: "console=ttyAMA1 earlycon=pl011,0x09010000 rdinit=/init panic=-1 random.trust_bootloader=on"
 DEFAULT_MARKER      :: "DOKAR_INIT_OK"
 DEFAULT_MEM_MIB     :: u64(2048)
+DEFAULT_RUN_CPUS_FALLBACK :: u32(4)
+DEFAULT_RUN_CPUS_MIN      :: u32(1)
+DEFAULT_RUN_CPUS_MAX      :: u32(8)
+DEFAULT_RUN_MEM_MIN_MIB   :: u64(2048)
+DEFAULT_RUN_MEM_MAX_MIB   :: u64(4096)
 DEFAULT_ROOTFS_MIB  :: u32(64)
 
 print_usage :: proc() {
@@ -88,8 +93,8 @@ Run options:
   --rootfs <path>     Path to custom ext2/ext4 rootfs image
                       (optional; omit to run an OCI image such as 'alpine')
   --from-snapshot <n> Restore a microVM from a saved snapshot into an isolated CoW container
-  --cpus <N>          Number of guest vCPUs, 1..16 (accepts fractional Docker values, default: 1)
-  --mem, --memory, -m <size> Guest RAM in MiB, or with m/g suffix (default: 2048)
+  --cpus <N>          Number of guest vCPUs, 1..16 (accepts fractional Docker values, default: auto up to 8)
+  --mem, --memory, -m <size> Guest RAM in MiB, or with m/g suffix (default: auto 2048..4096 MiB)
   -e, --env <K[=V]>   Set container env var (repeatable; -e KEY inherits from host if set)
   --env-file <path>   Read env vars from a Docker .env file (repeatable; -e overrides)
   -l, --label <K[=V]> Set container metadata label (repeatable; -l KEY inherits from host or "")
@@ -130,8 +135,8 @@ Boot options:
   --initrd <path>     Path to cpio initramfs archive
                       (default: $DOKAR_HOME/initramfs.cpio, $XDG_DATA_HOME/dokar/initramfs.cpio,
                        ~/.local/share/dokar/initramfs.cpio, or .cache/initramfs.cpio)
-  --cpus <N>          Number of guest vCPUs, 1..16 (default: 1)
-  --mem, --memory <size> Guest RAM in MiB, >= 32 (default: 2048)
+  --cpus <N>          Number of guest vCPUs, 1..16 (default: auto up to 8)
+  --mem, --memory <size> Guest RAM in MiB, >= 32 (default: auto 2048..4096 MiB)
   --cmdline <str>     Kernel command line
   --marker <str>      Serial marker string timed for /init (default: DOKAR_INIT_OK)
   --quiet-serial      Suppress guest serial console output
@@ -153,7 +158,57 @@ when ODIN_OS == .Darwin {
 	@(default_calling_convention = "c")
 	foreign libsystem_exec {
 		_NSGetExecutablePath :: proc(buf: [^]u8, bufsize: ^u32) -> c.int ---
+		sysctlbyname         :: proc(name: cstring, oldp: rawptr, oldlenp: ^c.size_t, newp: rawptr, newlen: c.size_t) -> c.int ---
 	}
+}
+
+// Computes default guest vCPU count from host logical CPUs: clamp(host_cpus, 1, 8),
+// falling back to 4 vCPUs when host CPU detection is unavailable.
+compute_default_run_cpus :: proc(host_logical_cpus: int) -> u32 {
+	if host_logical_cpus <= 0 {
+		return DEFAULT_RUN_CPUS_FALLBACK
+	}
+	return u32(clamp(host_logical_cpus, int(DEFAULT_RUN_CPUS_MIN), int(DEFAULT_RUN_CPUS_MAX)))
+}
+
+// Computes default guest RAM ceiling in MiB from host physical memory bytes:
+// clamp(host_ram_mib / 4, 2048, 4096), falling back to 2048 MiB if unavailable.
+compute_default_run_mem_mib :: proc(host_ram_bytes: u64) -> u64 {
+	host_ram_mib := host_ram_bytes / (1024 * 1024)
+	if host_ram_mib == 0 {
+		return DEFAULT_MEM_MIB
+	}
+	return clamp(host_ram_mib / 4, DEFAULT_RUN_MEM_MIN_MIB, DEFAULT_RUN_MEM_MAX_MIB)
+}
+
+detect_host_logical_cpus :: proc() -> int {
+	when ODIN_OS == .Darwin {
+		ncpu: c.int = 0
+		size := c.size_t(size_of(ncpu))
+		if sysctlbyname("hw.logicalcpu", &ncpu, &size, nil, 0) == 0 && size == size_of(ncpu) && ncpu > 0 {
+			return int(ncpu)
+		}
+	}
+	return detect_compose_cpu_count()
+}
+
+detect_host_ram_bytes :: proc() -> u64 {
+	when ODIN_OS == .Darwin {
+		memsize: u64 = 0
+		size := c.size_t(size_of(memsize))
+		if sysctlbyname("hw.memsize", &memsize, &size, nil, 0) == 0 && size == size_of(memsize) && memsize > 0 {
+			return memsize
+		}
+	}
+	return 0
+}
+
+resolve_default_run_cpus :: proc() -> u32 {
+	return compute_default_run_cpus(detect_host_logical_cpus())
+}
+
+resolve_default_run_mem_mib :: proc() -> u64 {
+	return compute_default_run_mem_mib(detect_host_ram_bytes())
 }
 
 Env_Paths :: struct {
@@ -685,8 +740,8 @@ Boot_CLI_Options :: struct {
 
 parse_boot_args :: proc(args: []string) -> (opts: Boot_CLI_Options, ok: bool) {
 	opts.cmdline = DEFAULT_CMDLINE
-	opts.mem_mib = DEFAULT_MEM_MIB
-	opts.vcpu_count = 1
+	opts.mem_mib = resolve_default_run_mem_mib()
+	opts.vcpu_count = resolve_default_run_cpus()
 	opts.init_marker = DEFAULT_MARKER
 
 	for i := 0; i < len(args); i += 1 {
@@ -1189,8 +1244,8 @@ parse_run_args_with_context_impl :: proc(
 	cwd: string,
 	allocator := context.allocator,
 ) -> (opts: Run_CLI_Options, ok: bool) {
-	opts.mem_mib = DEFAULT_MEM_MIB
-	opts.cpus = 1
+	opts.mem_mib = resolve_default_run_mem_mib()
+	opts.cpus = resolve_default_run_cpus()
 	opts.enable_net = true
 	opts.envs = make([dynamic]string, 0, 0, allocator)
 	opts.labels = make([dynamic]Container_Label, 0, 0, allocator)
