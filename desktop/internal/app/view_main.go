@@ -12,9 +12,9 @@ import (
 func (a *App) ViewMain(c *ui.Context) {
 	c.SetTheme(dokarTheme())
 
-	// Command Palette toggle (⌘K) works globally whenever no other modal sheet is open.
-	if !a.anyNonPaletteSheetOpen() && c.Shortcut(ui.Cmd, ui.KeyK) {
-		a.togglePalette()
+	// Command Palette trigger (⌘K) opens whenever no modal sheet is open (closing is handled inside the palette dialog).
+	if !a.anyModalSheetOpen() && c.Shortcut(ui.Cmd, ui.KeyK) {
+		a.openPalette()
 	}
 
 	termActive := a.isTerminalActive(c)

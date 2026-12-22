@@ -852,6 +852,12 @@ func (a *App) viewCommandPalette(c *ui.Context) {
 			Clip().
 			Shadow(0, 24, 64, 0, ui.RGBA(0, 0, 0, 0.64))
 
+		// Pressing ⌘K while the palette is open toggles it closed cleanly.
+		if panel.Shortcut(ui.Cmd, ui.KeyK) || c.Shortcut(ui.Cmd, ui.KeyK) {
+			a.closePalette()
+			return
+		}
+
 		// Reset selection to top when query changes.
 		if a.paletteQuery != a.palettePrevQuery {
 			a.palettePrevQuery = a.paletteQuery
