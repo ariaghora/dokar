@@ -29,8 +29,8 @@ fi
 
 KERNEL_CONFIG="${KERNEL_CONFIG:-${REPO_ROOT}/kernel/dokar_arm64.config}"
 BUILD_IMAGE="${BUILD_IMAGE:-alpine:3.21}"
-BUILD_MEM="${BUILD_MEM:-5120m}"
-BUILD_TMPFS_SIZE="${BUILD_TMPFS_SIZE:-3072m}"
+BUILD_MEM="${BUILD_MEM:-5632m}"
+BUILD_TMPFS_SIZE="${BUILD_TMPFS_SIZE:-3584m}"
 FORCE_BUILD="${FORCE_BUILD:-0}"
 
 if [ -n "${KERNEL_CACHE_DIR:-}" ]; then
@@ -198,6 +198,7 @@ set -eu
 
 KERNEL_VERSION="$1"
 JOBS="$2"
+IN_CHROOT="${3:-}"
 TARBALL="/src/linux-${KERNEL_VERSION}.tar.xz"
 
 if [ ! -f "${TARBALL}" ]; then
@@ -205,10 +206,37 @@ if [ ! -f "${TARBALL}" ]; then
     exit 1
 fi
 
+# Alpine OCI rootfs images in dokar are sized tightly (~32 MiB ext2).
+# When / has <1 GiB free, stage an ephemeral sysroot on the tmpfs /work
+# mount so toolchain packages install cleanly in RAM with zero disk I/O.
+if [ "${IN_CHROOT}" != "--in-chroot" ]; then
+    ROOT_FREE_KB="$(df -k / | awk 'NR==2 {print $4}')"
+    if [ "${ROOT_FREE_KB:-0}" -lt 1048576 ]; then
+        echo "[kbuild] Staging ephemeral build sysroot in tmpfs /work/root..."
+        mkdir -p /work/root /work/build
+        for d in bin etc lib lib64 sbin usr var; do
+            if [ -d "/${d}" ]; then
+                cp -a "/${d}" "/work/root/${d}"
+            fi
+        done
+        mkdir -p /work/root/dev /work/root/proc /work/root/sys /work/root/tmp /work/root/root \
+                 /work/root/work /work/root/src /work/root/cfg /work/root/out
+        chmod 1777 /work/root/tmp
+        mount -o bind /dev /work/root/dev
+        mount -o bind /proc /work/root/proc
+        mount -o bind /sys /work/root/sys
+        mount -o bind /src /work/root/src
+        mount -o bind /cfg /work/root/cfg
+        mount -o bind /out /work/root/out
+        mount -o bind /work/build /work/root/work
+        exec chroot /work/root /bin/sh /cfg/build.sh "${KERNEL_VERSION}" "${JOBS}" --in-chroot
+    fi
+fi
+
 echo "[kbuild] Installing build toolchain inside ARM64 container..."
 if command -v apk >/dev/null 2>&1; then
     apk add --no-cache \
-        build-base bc bison flex perl bash diffutils findutils xz tar grep sed gawk >/dev/null
+        build-base linux-headers bc bison flex perl bash diffutils findutils xz tar grep sed gawk >/dev/null
 elif command -v apt-get >/dev/null 2>&1; then
     export DEBIAN_FRONTEND=noninteractive
     apt-get update -qq >/dev/null
