@@ -63,16 +63,16 @@ func TestViewsInteractiveAndNoPanic(t *testing.T) {
 	}
 	a.selectContainer("a1b2c3d4e5f6")
 
-	// 1. Default view: 3-island layout with real nav items (no Snapshots/Ports/Files) and Info tab open by default
+	// 1. Default view: 3-island layout with all 5 real nav items + Settings (no Files/Ports) and Info tab open by default
 	tt := ui.NewTester(a.ViewMain, 1280, 800)
 	tt.Frame()
 	if a.containerTab != TabInfo {
 		t.Fatalf("expected default container tab to be TabInfo, got %d", a.containerTab)
 	}
-	if !tt.HasText("Containers") || !tt.HasText("Images") || !tt.HasText("Settings") {
+	if !tt.HasText("Containers") || !tt.HasText("Images") || !tt.HasText("Volumes") || !tt.HasText("Networks") || !tt.HasText("Snapshots") || !tt.HasText("Settings") {
 		t.Fatalf("expected 3-island sidebar nav items; got texts: %v", tt.Texts())
 	}
-	if tt.HasText("Snapshots") || tt.HasText("Files") {
+	if tt.HasText("Files") {
 		t.Fatalf("unexpected fake placeholder items in 3-island layout: %v", tt.Texts())
 	}
 	if !tt.HasText("web-api") || !tt.HasText("Ephemeral") || !tt.HasText("localhost:8080 → 80/tcp") || !tt.HasText("10.0.2.15") {
@@ -1419,5 +1419,361 @@ esac
 	}
 	if _, err := render.Still(comp, 0, render.Options{}); err != nil {
 		t.Fatalf("offscreen Settings → Storage render failed: %v", err)
+	}
+}
+
+func TestVolumesNetworksSnapshotsNavigationViewsSheetsAndBulk(t *testing.T) {
+	dataDir := t.TempDir()
+	homeDir := t.TempDir()
+	binDir := t.TempDir()
+	logFile := filepath.Join(t.TempDir(), "cli.log")
+	fakeBin := filepath.Join(binDir, "dokar")
+
+	script := `#!/bin/sh
+printf '%s\n' "$*" >> ` + dokar.ShellQuote(logFile) + `
+if [ "$1" = "volume" ] && [ "$2" = "create" ]; then
+  mkdir -p "$DOKAR_HOME/volumes/$3/_data"
+  echo "$3"
+  exit 0
+fi
+if [ "$1" = "volume" ] && [ "$2" = "rm" ]; then
+  target="$3"
+  if [ "$3" = "-f" ]; then target="$4"; fi
+  rm -rf "$DOKAR_HOME/volumes/$target"
+  echo "$target"
+  exit 0
+fi
+if [ "$1" = "network" ] && [ "$2" = "create" ]; then
+  eval last="\${$#}"
+  mkdir -p "$DOKAR_HOME/networks/$last/peers"
+  printf '{"id":"deadbeef1234","name":"%s","driver":"bridge","subnet":"172.25.0.0/24","gateway":"172.25.0.1"}\n' "$last" > "$DOKAR_HOME/networks/$last/meta.json"
+  echo "deadbeef1234"
+  exit 0
+fi
+if [ "$1" = "network" ] && [ "$2" = "rm" ]; then
+  rm -rf "$DOKAR_HOME/networks/$3"
+  echo "$3"
+  exit 0
+fi
+if [ "$1" = "snapshot" ] && [ "$2" = "create" ]; then
+  mkdir -p "$DOKAR_HOME/snapshots/$4"
+  printf '{"name":"%s","source":"%s","source_kind":"container","image":"alpine:3.21","mem_mib":128,"vcpus":1,"created_unix":1700001000}\n' "$4" "$3" > "$DOKAR_HOME/snapshots/$4/info.json"
+  printf 'meta' > "$DOKAR_HOME/snapshots/$4/meta.snap"
+  printf 'mem' > "$DOKAR_HOME/snapshots/$4/mem.raw"
+  exit 0
+fi
+if [ "$1" = "snapshot" ] && [ "$2" = "rm" ]; then
+  rm -rf "$DOKAR_HOME/snapshots/$3"
+  echo "$3"
+  exit 0
+fi
+if [ "$1" = "run" ]; then
+  echo "restored9999"
+  exit 0
+fi
+`
+	if err := os.WriteFile(fakeBin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed containers, volumes, networks, and snapshots on disk.
+	volUsedData := filepath.Join(dataDir, "volumes", "pgdata", "_data")
+	if err := os.MkdirAll(volUsedData, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(volUsedData, "db.dat"), make([]byte, 16*1024), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(dataDir, "volumes", "scratch", "_data"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(dataDir, "volumes", "extra", "_data"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	netAppDir := filepath.Join(dataDir, "networks", "appnet")
+	if err := os.MkdirAll(filepath.Join(netAppDir, "peers"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(netAppDir, "meta.json"), []byte(`{"id":"112233445566","name":"appnet","driver":"bridge","subnet":"172.20.0.0/24","gateway":"172.20.0.1","dns_ip":"172.20.0.1"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(netAppDir, "peers", "c1.peer"), []byte("id=c1\nip=172.20.0.9\nmac=52:54:00:aa:bb:cc\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	netIdleDir := filepath.Join(dataDir, "networks", "idlenet")
+	if err := os.MkdirAll(netIdleDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(netIdleDir, "meta.json"), []byte(`{"id":"665544332211","name":"idlenet","driver":"bridge","subnet":"172.21.0.0/24","gateway":"172.21.0.1"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	snap1Dir := filepath.Join(dataDir, "snapshots", "warm-alpine")
+	if err := os.MkdirAll(snap1Dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(snap1Dir, "info.json"), []byte(`{"name":"warm-alpine","source":"web-api","source_kind":"container","image":"alpine:3.21","mem_mib":256,"vcpus":2,"created_unix":1700000500}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(snap1Dir, "meta.snap"), make([]byte, 4096), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(snap1Dir, "mem.raw"), make([]byte, 8192), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	snap2Dir := filepath.Join(dataDir, "snapshots", "base-py")
+	if err := os.MkdirAll(snap2Dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(snap2Dir, "info.json"), []byte(`{"name":"base-py","source":"python:3.12","source_kind":"image","image":"python:3.12","mem_mib":128,"vcpus":1,"created_unix":1700000400}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(snap2Dir, "meta.snap"), make([]byte, 4096), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(snap2Dir, "mem.raw"), make([]byte, 4096), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.MkdirAll(dokar.ContainersDir(dataDir), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	c1JSON := fmt.Sprintf(`{"id":"c1","name":"web-api","pid":%d,"image":"alpine:3.21","status":"running","network_mode":"appnet","network_aliases":["api","backend"],"mounts":[{"type":"volume","name":"pgdata","source":%q,"destination":"/var/lib/postgresql/data","read_only":false}]}`, os.Getpid(), volUsedData)
+	if err := os.WriteFile(filepath.Join(dokar.ContainersDir(dataDir), "c1.json"), []byte(c1JSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	a := New(dokar.EnvPaths{DokarHome: dataDir, Home: homeDir, DokarBinDir: binDir})
+	defer a.Stop()
+	a.client.Binary = fakeBin
+
+	// Serialized main-thread dispatch queue for deterministic async tests.
+	mainQueue := make(chan func(), 64)
+	a.dispatchFn = func(fn func()) {
+		mainQueue <- fn
+	}
+	drainUntil := func(cond func() bool) {
+		t.Helper()
+		deadline := time.After(4 * time.Second)
+		for !cond() {
+			select {
+			case fn := <-mainQueue:
+				fn()
+			case <-deadline:
+				t.Fatalf("timed out waiting for async condition")
+			}
+		}
+	}
+
+	tt := ui.NewTester(a.ViewMain, 1280, 800)
+	tt.Frame()
+
+	// 1. Navigate via Cmd+3 (Volumes), Cmd+4 (Networks), Cmd+5 (Snapshots), Cmd+1 (Containers).
+	tt.Key(ui.Cmd, ui.Key3)
+	tt.Frame()
+	if a.page != PageVolumes {
+		t.Fatalf("expected PageVolumes after Cmd+3, got %d", a.page)
+	}
+	if !tt.HasText("Volumes") || !tt.HasText("pgdata") || !tt.HasText("In Use · 1 container") || !tt.HasText("Unused") {
+		t.Fatalf("expected Volumes list & usage rows; got: %v", tt.Texts())
+	}
+
+	// Select pgdata and inspect Overview + Used By + container jump link.
+	a.handleVolumeRowClick("pgdata", 0)
+	tt.Frame()
+	if !tt.HasText("Overview") || !tt.HasText("Used By") || !tt.HasText("Reveal in Finder") || !tt.HasText("/var/lib/postgresql/data") {
+		t.Fatalf("expected Volume inspector sections; got: %v", tt.Texts())
+	}
+	if err := tt.Click("Open container web-api"); err != nil {
+		t.Fatalf("click Used By container jump: %v", err)
+	}
+	tt.Frame()
+	if a.page != PageContainers || a.selectedContainerID != "c1" {
+		t.Fatalf("expected jump to container c1 in PageContainers, got page=%d sel=%q", a.page, a.selectedContainerID)
+	}
+
+	// Back to Volumes -> test Cmd+N Create Volume sheet + submit.
+	tt.Key(ui.Cmd, ui.Key3)
+	tt.Frame()
+	tt.Key(ui.Cmd, ui.KeyN)
+	tt.Frame()
+	if !a.volumeSheetOpen || !tt.HasText("Create Volume") {
+		t.Fatalf("expected Create Volume sheet after Cmd+N on Volumes")
+	}
+	a.volumeSheetName = "newvol"
+	tt.Frame()
+	if !tt.HasText("dokar volume create newvol") {
+		t.Fatalf("expected volume create preview; got: %v", tt.Texts())
+	}
+	a.submitVolumeSheet()
+	drainUntil(func() bool { return !a.volumeSheetSubmitting && !a.volumeSheetOpen })
+	if a.selectedVolumeName != "newvol" {
+		t.Fatalf("expected newly created volume selected, got %q", a.selectedVolumeName)
+	}
+
+	// Inline delete confirmation + Esc cancel + multi-select bulk delete on unused volumes.
+	a.handleVolumeRowClick("scratch", 0)
+	tt.Frame()
+	if err := tt.Click("Remove Volume"); err != nil {
+		t.Fatalf("click Remove Volume: %v", err)
+	}
+	tt.Frame()
+	if !a.volumeDeleteConfirm {
+		t.Fatalf("expected inline volumeDeleteConfirm")
+	}
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+	if a.volumeDeleteConfirm {
+		t.Fatalf("expected Esc to close volumeDeleteConfirm")
+	}
+	a.handleVolumeRowClick("extra", ui.Cmd)
+	tt.Frame()
+	if !a.isVolumeMultiSelect() || !tt.HasText("2 volumes selected") {
+		t.Fatalf("expected 2 volumes multi-selected; got: %v", tt.Texts())
+	}
+	a.bulkRemoveVolumes(a.selectedVolumesInOrder(), false)
+	drainUntil(func() bool { return a.bulk == nil && a.busyAction == "" })
+
+	// 2. Networks (Cmd+4): Built-in protection, Connected Containers IP/aliases + jump, Create Network sheet, Multi-select skipping built-in.
+	tt.Key(ui.Cmd, ui.Key4)
+	tt.Frame()
+	if a.page != PageNetworks {
+		t.Fatalf("expected PageNetworks after Cmd+4, got %d", a.page)
+	}
+	if !tt.HasText("bridge") || !tt.HasText("Built-in") || !tt.HasText("Built-in networks cannot be deleted.") {
+		t.Fatalf("expected bridge built-in protection; got: %v", tt.Texts())
+	}
+	a.handleNetworkRowClick("appnet", 0)
+	tt.Frame()
+	if !tt.HasText("172.20.0.0/24") || !tt.HasText("172.20.0.9 · aliases: api, backend") || !tt.HasText("Stop 1 running container(s) on this network before deleting.") {
+		t.Fatalf("expected appnet details, IP/aliases, and in-use guard; got: %v", tt.Texts())
+	}
+	if err := tt.Click("Open container web-api"); err != nil {
+		t.Fatalf("click Connected Containers jump: %v", err)
+	}
+	tt.Frame()
+	if a.page != PageContainers || a.selectedContainerID != "c1" {
+		t.Fatalf("expected jump to container c1 from Networks")
+	}
+
+	// Back to Networks -> Cmd+N Create Network sheet + multi-select skipping built-in.
+	tt.Key(ui.Cmd, ui.Key4)
+	tt.Frame()
+	tt.Key(ui.Cmd, ui.KeyN)
+	tt.Frame()
+	if !a.networkSheetOpen || !tt.HasText("Create Network") {
+		t.Fatalf("expected Create Network sheet after Cmd+N on Networks")
+	}
+	a.networkSheetName = "meshnet"
+	a.networkSheetSubnet = "172.25.0.0/24"
+	tt.Frame()
+	if !tt.HasText("dokar network create --subnet 172.25.0.0/24 meshnet") {
+		t.Fatalf("expected network create CLI preview; got: %v", tt.Texts())
+	}
+	a.submitNetworkSheet()
+	drainUntil(func() bool { return !a.networkSheetSubmitting && !a.networkSheetOpen })
+
+	a.handleNetworkRowClick("bridge", 0)
+	a.handleNetworkRowClick("idlenet", ui.Cmd)
+	tt.Frame()
+	if !a.isNetworkMultiSelect() || !tt.HasText("1 removable · 1 built-in") {
+		t.Fatalf("expected bulk network breakdown protecting built-in; got: %v", tt.Texts())
+	}
+	a.bulkRemoveNetworks(a.selectedNetworksInOrder())
+	drainUntil(func() bool { return a.bulk == nil && a.busyAction == "" })
+
+	// 3. Snapshots (Cmd+5): List, Inspector, Launch from Snapshot -> Run Sheet --from-snapshot, Create Snapshot sheet, Multi-select bulk delete.
+	tt.Key(ui.Cmd, ui.Key5)
+	tt.Frame()
+	if a.page != PageSnapshots {
+		t.Fatalf("expected PageSnapshots after Cmd+5, got %d", a.page)
+	}
+	if !tt.HasText("warm-alpine") || !tt.HasText("256 MiB RAM · 2 vCPU") || !tt.HasText("Launch from Snapshot") {
+		t.Fatalf("expected Snapshot inspector details; got: %v", tt.Texts())
+	}
+
+	// Click Launch from Snapshot -> opens Run sheet pre-wired to --from-snapshot.
+	if err := tt.Click("Launch from Snapshot"); err != nil {
+		t.Fatalf("click Launch from Snapshot: %v", err)
+	}
+	tt.Frame()
+	if !a.runSheetOpen || a.runFromSnapshot != "warm-alpine" || !tt.HasText("dokar run -d --from-snapshot warm-alpine") {
+		t.Fatalf("expected Run sheet pre-wired to --from-snapshot warm-alpine; got: %v", tt.Texts())
+	}
+	a.submitRunSheet()
+	drainUntil(func() bool { return !a.runSubmitting && !a.runSheetOpen })
+	if a.page != PageContainers {
+		t.Fatalf("expected launch from snapshot to navigate to PageContainers, got %d", a.page)
+	}
+
+	// Back to Snapshots -> Cmd+N Create Snapshot sheet.
+	tt.Key(ui.Cmd, ui.Key5)
+	tt.Frame()
+	tt.Key(ui.Cmd, ui.KeyN)
+	tt.Frame()
+	if !a.snapshotSheetOpen || !tt.HasText("Create Snapshot") || a.snapshotSheetTarget != "web-api" {
+		t.Fatalf("expected Create Snapshot sheet pre-selecting running container web-api; got target=%q", a.snapshotSheetTarget)
+	}
+	a.snapshotSheetName = "snap-live"
+	tt.Frame()
+	if !tt.HasText("dokar snapshot create web-api snap-live") {
+		t.Fatalf("expected snapshot create CLI preview; got: %v", tt.Texts())
+	}
+	a.submitSnapshotSheet()
+	drainUntil(func() bool { return !a.snapshotSheetSubmitting && !a.snapshotSheetOpen })
+
+	// Multi-select snapshots and bulk delete.
+	a.handleSnapshotRowClick("warm-alpine", 0)
+	a.handleSnapshotRowClick("base-py", ui.Cmd)
+	tt.Frame()
+	if !a.isSnapshotMultiSelect() || !tt.HasText("2 snapshots selected") {
+		t.Fatalf("expected 2 snapshots multi-selected; got: %v", tt.Texts())
+	}
+	a.bulkRemoveSnapshots(a.selectedSnapshotsInOrder())
+	drainUntil(func() bool { return a.bulk == nil && a.busyAction == "" })
+
+	// Verify recorded CLI calls (including that built-in 'bridge' was NEVER passed to network rm).
+	rawLog, err := os.ReadFile(logFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	logText := string(rawLog)
+	for _, mustContain := range []string{
+		"volume create newvol",
+		"volume rm scratch",
+		"volume rm extra",
+		"network create --subnet 172.25.0.0/24 meshnet",
+		"network rm idlenet",
+		"run -d --from-snapshot warm-alpine",
+		"snapshot create web-api snap-live",
+		"snapshot rm warm-alpine",
+		"snapshot rm base-py",
+	} {
+		if !strings.Contains(logText, mustContain) {
+			t.Fatalf("expected CLI log to contain %q;\nfull log:\n%s", mustContain, logText)
+		}
+	}
+	if strings.Contains(logText, "network rm bridge") || strings.Contains(logText, "network rm none") {
+		t.Fatalf("built-in network must never be passed to network rm;\nfull log:\n%s", logText)
+	}
+
+	// Offscreen render smoke checks for all 3 new pages.
+	for _, p := range []int{PageVolumes, PageNetworks, PageSnapshots} {
+		a.page = p
+		comp := render.Composition{
+			Width:      1280,
+			Height:     800,
+			Scale:      1,
+			Frames:     1,
+			Dark:       true,
+			Background: colWindow,
+			View: func(c *ui.Context, _ render.Frame) {
+				a.ViewMain(c)
+			},
+		}
+		if _, err := render.Still(comp, 0, render.Options{}); err != nil {
+			t.Fatalf("offscreen render failed for page %d: %v", p, err)
+		}
 	}
 }
