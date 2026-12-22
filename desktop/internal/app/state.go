@@ -79,6 +79,7 @@ type App struct {
 	// Multi-selection state (independent per list page)
 	selectedContainerIDs       map[string]bool
 	containerAnchorID          string
+	collapsedStacks            map[string]bool
 	containerBulkDeleteConfirm bool
 	selectedImageRefs          map[string]bool
 	imageAnchorRef             string
@@ -300,7 +301,16 @@ func (a *App) readSnapshot() snapshot {
 
 	var fp strings.Builder
 	for _, c := range containers {
-		fmt.Fprintf(&fp, "c:%s:%s:%d:%d:%s|", c.ID, c.Status, c.PID, c.ExitCode, c.LogPath)
+		latestHealthTS := ""
+		latestHealthExit := 0
+		if l := c.LatestHealthLog(); l != nil {
+			latestHealthTS = l.End + l.Start
+			latestHealthExit = l.ExitCode
+		}
+		fmt.Fprintf(&fp, "c:%s:%s:%d:%d:%s:%s:%d:%s:%d:%s:%d:%s|",
+			c.ID, c.Status, c.PID, c.ExitCode, c.LogPath,
+			c.HealthStatus(), c.HealthFailingStreak(), latestHealthTS, latestHealthExit,
+			c.RestartPolicyLabel(), c.RestartCount, c.ComposeProject())
 	}
 	for _, img := range imgStore.Images {
 		fmt.Fprintf(&fp, "i:%s:%d:%d:%d|", img.CanonicalRef, img.TotalDiskBytes, img.RunningCount, len(img.UsedBy))
@@ -775,8 +785,37 @@ func (a *App) jumpToContainer(id string) {
 	a.filterOpen = false
 	a.selectedContainerIDs = nil
 	a.containerBulkDeleteConfirm = false
+	for _, rec := range a.containers {
+		if rec.ID == id {
+			if proj := rec.ComposeProject(); proj != "" && a.collapsedStacks != nil {
+				delete(a.collapsedStacks, proj)
+			}
+			break
+		}
+	}
 	a.selectContainer(id)
 	a.containerAnchorID = id
+}
+
+func (a *App) isStackCollapsed(project string) bool {
+	if project == "" || a.collapsedStacks == nil {
+		return false
+	}
+	return a.collapsedStacks[project]
+}
+
+func (a *App) toggleStackCollapsed(project string) {
+	if project == "" {
+		return
+	}
+	if a.collapsedStacks == nil {
+		a.collapsedStacks = make(map[string]bool)
+	}
+	if a.collapsedStacks[project] {
+		delete(a.collapsedStacks, project)
+	} else {
+		a.collapsedStacks[project] = true
+	}
 }
 
 func (a *App) selectedPull() *pullJob {
@@ -1080,6 +1119,97 @@ func (a *App) removeContainer(rec dokar.ContainerRecord) {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 		err := a.client.Remove(ctx, rec.ID, rec.IsRunning())
+		snap := a.readSnapshot()
+		a.dispatch(func() {
+			a.busyAction = ""
+			if err != nil {
+				a.errorBanner = err.Error()
+			}
+			a.applySnapshot(snap)
+			a.invalidateAll()
+		})
+	}()
+}
+
+func (a *App) stackContainers(project string) []dokar.ContainerRecord {
+	if project == "" {
+		return nil
+	}
+	var out []dokar.ContainerRecord
+	for _, rec := range a.orderedContainers() {
+		if rec.ComposeProject() == project {
+			out = append(out, rec)
+		}
+	}
+	return out
+}
+
+func (a *App) startComposeStack(project string) {
+	if a.isBusy() || project == "" {
+		return
+	}
+	recs := a.stackContainers(project)
+	if len(recs) == 0 {
+		return
+	}
+	if dokar.HasComposeProjectState(a.dataDir, project) {
+		a.runComposeStackAction(project, "Starting stack…", false, 2*time.Minute, func(ctx context.Context) error {
+			return a.client.ComposeStart(ctx, project)
+		})
+		return
+	}
+	a.bulkStartContainers(recs)
+}
+
+func (a *App) stopComposeStack(project string) {
+	if a.isBusy() || project == "" {
+		return
+	}
+	recs := a.stackContainers(project)
+	if len(recs) == 0 {
+		return
+	}
+	if dokar.HasComposeProjectState(a.dataDir, project) {
+		a.runComposeStackAction(project, "Stopping stack…", true, 45*time.Second, func(ctx context.Context) error {
+			return a.client.ComposeStop(ctx, project)
+		})
+		return
+	}
+	a.bulkStopContainers(recs)
+}
+
+func (a *App) restartComposeStack(project string) {
+	if a.isBusy() || project == "" {
+		return
+	}
+	recs := a.stackContainers(project)
+	if len(recs) == 0 {
+		return
+	}
+	if dokar.HasComposeProjectState(a.dataDir, project) {
+		a.runComposeStackAction(project, "Restarting stack…", true, 2*time.Minute, func(ctx context.Context) error {
+			return a.client.ComposeRestart(ctx, project)
+		})
+		return
+	}
+	a.bulkRestartContainers(recs)
+}
+
+func (a *App) runComposeStackAction(project, busyLabel string, closeTerm bool, timeout time.Duration, fn func(context.Context) error) {
+	a.busyAction = busyLabel
+	a.errorBanner = ""
+	if closeTerm && a.termContainerID != "" {
+		for _, rec := range a.stackContainers(project) {
+			if rec.ID == a.termContainerID {
+				a.closeTerminal()
+				break
+			}
+		}
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		defer cancel()
+		err := fn(ctx)
 		snap := a.readSnapshot()
 		a.dispatch(func() {
 			a.busyAction = ""

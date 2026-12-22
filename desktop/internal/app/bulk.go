@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"fmt"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -59,12 +60,108 @@ func (a *App) isBusy() bool {
 // Containers ordering & multi-selection
 // =============================================================================
 
-// orderedContainers returns all containers in canonical display order: running first, then exited.
+type composeStackGroup struct {
+	Project      string
+	Containers   []dokar.ContainerRecord
+	RunningCount int
+	TotalCount   int
+	Collapsed    bool
+}
+
+type containerListSections struct {
+	Stacks            []composeStackGroup
+	StandaloneRunning []dokar.ContainerRecord
+	StandaloneExited  []dokar.ContainerRecord
+}
+
+func containerMatchesQuery(rec dokar.ContainerRecord, q string) bool {
+	if q == "" {
+		return true
+	}
+	hay := strings.ToLower(rec.Name + " " + rec.Image + " " + rec.ID + " " + rec.ComposeProject() + " " + rec.ComposeService() + " " + rec.HealthStatus())
+	return strings.Contains(hay, q)
+}
+
+// groupFilteredContainers groups Compose containers by com.docker.compose.project
+// (active stacks first, then alphabetical; services sorted running-first then by service/name)
+// and separates standalone containers into Running and Stopped sections.
+func (a *App) groupFilteredContainers(query string) containerListSections {
+	q := strings.TrimSpace(strings.ToLower(query))
+	stackMap := make(map[string]*composeStackGroup)
+	var out containerListSections
+
+	for _, rec := range a.containers {
+		if !containerMatchesQuery(rec, q) {
+			continue
+		}
+		if proj := rec.ComposeProject(); proj != "" {
+			grp, ok := stackMap[proj]
+			if !ok {
+				grp = &composeStackGroup{
+					Project:   proj,
+					Collapsed: a.isStackCollapsed(proj) && q == "",
+				}
+				stackMap[proj] = grp
+			}
+			grp.Containers = append(grp.Containers, rec)
+			grp.TotalCount++
+			if rec.IsRunning() {
+				grp.RunningCount++
+			}
+			continue
+		}
+		if rec.IsRunning() {
+			out.StandaloneRunning = append(out.StandaloneRunning, rec)
+		} else {
+			out.StandaloneExited = append(out.StandaloneExited, rec)
+		}
+	}
+
+	if len(stackMap) > 0 {
+		out.Stacks = make([]composeStackGroup, 0, len(stackMap))
+		for _, grp := range stackMap {
+			sort.Slice(grp.Containers, func(i, j int) bool {
+				ri, rj := grp.Containers[i].IsRunning(), grp.Containers[j].IsRunning()
+				if ri != rj {
+					return ri
+				}
+				si, sj := strings.ToLower(grp.Containers[i].ComposeService()), strings.ToLower(grp.Containers[j].ComposeService())
+				if si != sj {
+					return si < sj
+				}
+				ni, nj := strings.ToLower(grp.Containers[i].Name), strings.ToLower(grp.Containers[j].Name)
+				if ni != nj {
+					return ni < nj
+				}
+				return grp.Containers[i].ID < grp.Containers[j].ID
+			})
+			out.Stacks = append(out.Stacks, *grp)
+		}
+		sort.Slice(out.Stacks, func(i, j int) bool {
+			ai, aj := out.Stacks[i].RunningCount > 0, out.Stacks[j].RunningCount > 0
+			if ai != aj {
+				return ai
+			}
+			pi, pj := strings.ToLower(out.Stacks[i].Project), strings.ToLower(out.Stacks[j].Project)
+			if pi != pj {
+				return pi < pj
+			}
+			return out.Stacks[i].Project < out.Stacks[j].Project
+		})
+	}
+	return out
+}
+
+// orderedContainers returns all containers in canonical display order:
+// Compose stacks (expanded) first, then standalone running, then standalone exited.
 func (a *App) orderedContainers() []dokar.ContainerRecord {
-	running, exited := a.splitFilteredContainers("")
-	out := make([]dokar.ContainerRecord, 0, len(running)+len(exited))
-	out = append(out, running...)
-	out = append(out, exited...)
+	sections := a.groupFilteredContainers("")
+	out := make([]dokar.ContainerRecord, 0, len(a.containers))
+	for _, stack := range sections.Stacks {
+		out = append(out, stack.Containers...)
+	}
+	out = append(out, sections.StandaloneRunning...)
+	out = append(out, sections.StandaloneExited...)
 	return out
 }
 
@@ -72,11 +169,8 @@ func (a *App) orderedContainers() []dokar.ContainerRecord {
 func (a *App) splitFilteredContainers(query string) (running, exited []dokar.ContainerRecord) {
 	q := strings.TrimSpace(strings.ToLower(query))
 	for _, rec := range a.containers {
-		if q != "" {
-			hay := strings.ToLower(rec.Name + " " + rec.Image + " " + rec.ID)
-			if !strings.Contains(hay, q) {
-				continue
-			}
+		if !containerMatchesQuery(rec, q) {
+			continue
 		}
 		if rec.IsRunning() {
 			running = append(running, rec)
@@ -88,11 +182,19 @@ func (a *App) splitFilteredContainers(query string) (running, exited []dokar.Con
 }
 
 // visibleContainers returns currently visible (filtered) containers in exact list display order.
+// Containers inside collapsed Compose stacks are omitted so keyboard stepping, Shift-range
+// selection, and Cmd+A match the rows visible on screen.
 func (a *App) visibleContainers() []dokar.ContainerRecord {
-	running, exited := a.splitFilteredContainers(a.filterQuery)
-	out := make([]dokar.ContainerRecord, 0, len(running)+len(exited))
-	out = append(out, running...)
-	out = append(out, exited...)
+	sections := a.groupFilteredContainers(a.filterQuery)
+	out := make([]dokar.ContainerRecord, 0, len(a.containers))
+	for _, stack := range sections.Stacks {
+		if stack.Collapsed {
+			continue
+		}
+		out = append(out, stack.Containers...)
+	}
+	out = append(out, sections.StandaloneRunning...)
+	out = append(out, sections.StandaloneExited...)
 	return out
 }
 

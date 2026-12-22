@@ -21,8 +21,9 @@ func (a *App) viewContainersListIsland(c *ui.Context) {
 			totalRunning++
 		}
 	}
-	running, exited := a.splitFilteredContainers(a.filterQuery)
-	visibleCount := len(running) + len(exited)
+	sections := a.groupFilteredContainers(a.filterQuery)
+	visibleCount := len(a.visibleContainers())
+	hasAny := len(sections.Stacks) > 0 || len(sections.StandaloneRunning) > 0 || len(sections.StandaloneExited) > 0
 
 	ui.Column(c).
 		Width(296).
@@ -86,7 +87,7 @@ func (a *App) viewContainersListIsland(c *ui.Context) {
 				a.viewListFilterBar(c, "Filter containers…")
 			}
 
-			if len(running) == 0 && len(exited) == 0 {
+			if !hasAny {
 				ui.Column(c).Grow(1).Center().Padding(24).Gap(6).Children(func() {
 					if q != "" {
 						ui.Text(c, "No matching containers").FontSize(13).TextColor(colMuted)
@@ -118,17 +119,45 @@ func (a *App) viewContainersListIsland(c *ui.Context) {
 				ui.Scroll(c.Key("containers-list")).Grow(1).Padding(8, 8, 12, 8).Children(func() {
 					listCol := ui.Column(c.Key("containers-rows")).FillWidth().Gap(4)
 					a.containersGlide.column(c, listCol, listRowGlideLook(), func(r *rowGlideSet) {
-						for _, rec := range running {
-							a.viewContainerRow(c, r, rec)
+						for si, stack := range sections.Stacks {
+							stackWrap := ui.Column(c.Key("stack-wrap-" + stack.Project)).FillWidth().Gap(2)
+							if si > 0 {
+								stackWrap.Padding(6, 0, 0, 0).BorderWidth(1, 0, 0, 0).BorderColor(colHairline)
+							}
+							stackWrap.Children(func() {
+								a.viewComposeStackHeader(c, stack)
+								if !stack.Collapsed {
+									for _, rec := range stack.Containers {
+										a.viewContainerRow(c, r, rec, true)
+									}
+								}
+							})
 						}
-						if len(exited) > 0 {
-							exitedWrap := ui.Column(c).FillWidth().Gap(4)
-							if len(running) > 0 {
+
+						if len(sections.StandaloneRunning) > 0 {
+							runWrap := ui.Column(c.Key("standalone-running")).FillWidth().Gap(4)
+							if len(sections.Stacks) > 0 {
+								runWrap.Padding(8, 0, 0, 0).BorderWidth(1, 0, 0, 0).BorderColor(colHairline)
+							}
+							runWrap.Children(func() {
+								if len(sections.Stacks) > 0 || len(sections.StandaloneExited) > 0 {
+									viewContainerSectionHeader(c, "Running")
+								}
+								for _, rec := range sections.StandaloneRunning {
+									a.viewContainerRow(c, r, rec, false)
+								}
+							})
+						}
+
+						if len(sections.StandaloneExited) > 0 {
+							exitedWrap := ui.Column(c.Key("standalone-exited")).FillWidth().Gap(4)
+							if len(sections.Stacks) > 0 || len(sections.StandaloneRunning) > 0 {
 								exitedWrap.Padding(8, 0, 0, 0).BorderWidth(1, 0, 0, 0).BorderColor(colHairline)
 							}
 							exitedWrap.Children(func() {
-								for _, rec := range exited {
-									a.viewContainerRow(c, r, rec)
+								viewContainerSectionHeader(c, "Stopped")
+								for _, rec := range sections.StandaloneExited {
+									a.viewContainerRow(c, r, rec, false)
 								}
 							})
 						}
@@ -151,15 +180,149 @@ func (a *App) viewContainersListIsland(c *ui.Context) {
 		})
 }
 
-func (a *App) viewContainerRow(c *ui.Context, r *rowGlideSet, rec dokar.ContainerRecord) {
+func viewContainerSectionHeader(c *ui.Context, title string) {
+	ui.Row(c).FillWidth().Padding(2, 12, 2, 12).AlignItems(ui.Center).Children(func() {
+		ui.Text(c, title).FontSize(11).FontWeight(500).TextColor(colMuted).SingleLine()
+	})
+}
+
+func compactStackIconButton(c *ui.Context, svg *ui.SVG, iconSize float32, iconColor ui.Color, label, tooltip string, disabled bool, spinDeg float32) ui.Element {
+	b := ui.ButtonBase(c).
+		Size(24, 24).
+		Radius(6).
+		AlignItems(ui.Center).
+		Justify(ui.Center).
+		Cursor(ui.CursorPointer).
+		Disabled(disabled).
+		Label(label).
+		Tooltip(tooltip)
+	bg := ui.Transparent
+	ic := iconColor
+	if disabled {
+		ic = colDim
+	} else if b.Pressed() {
+		bg = colRowActive
+		ic = colText
+	} else if b.Hovered() {
+		bg = colRowHover
+		ic = colText
+	}
+	b.Background(b.AnimateColor("bg", bg, buttonColorAnim(b)))
+	icCol := b.AnimateColor("ic", ic, hoverColorAnim)
+	applyButtonPress(c, b, pressSmall, disabled)
+	b.Children(func() {
+		el := ui.Icon(c, svg).Size(iconSize, iconSize).TextColor(icCol)
+		if !c.Preferences().ReduceMotion && spinDeg != 0 {
+			deg := el.AnimateTo("spin", spinDeg, refreshSpinAnim)
+			if deg != 0 {
+				el.Rotate(deg)
+			}
+		}
+	})
+	return b
+}
+
+func (a *App) viewComposeStackHeader(c *ui.Context, stack composeStackGroup) {
+	busy := a.isBusy()
+	ui.Row(c.Key("stack-hdr-"+stack.Project)).
+		FillWidth().
+		Height(34).
+		Padding(0, 4, 0, 4).
+		Gap(4).
+		AlignItems(ui.Center).
+		Children(func() {
+			toggle := ui.ButtonBase(c.Key("stack-toggle-" + stack.Project)).
+				Grow(1).
+				Shrink(1).
+				MinWidth(0).
+				Height(30).
+				Padding(0, 6).
+				Gap(6).
+				Radius(6).
+				AlignItems(ui.Center).
+				Cursor(ui.CursorPointer).
+				Label("Toggle stack " + stack.Project)
+			tBg := ui.Transparent
+			tFg := colSecondary
+			if toggle.Pressed() {
+				tBg = colRowActive
+				tFg = colText
+			} else if toggle.Hovered() {
+				tBg = colRowHover
+				tFg = colText
+			}
+			toggle.Background(toggle.AnimateColor("bg", tBg, buttonColorAnim(toggle)))
+			fgCol := toggle.AnimateColor("fg", tFg, hoverColorAnim)
+			toggle.Children(func() {
+				chevTarget := float32(90)
+				if stack.Collapsed {
+					chevTarget = 0
+				}
+				chev := ui.Icon(c.Key("chev-"+stack.Project), iconChevronR).Size(12, 12).TextColor(fgCol).Shrink(0)
+				if c.Preferences().ReduceMotion {
+					chev.Jump("rot", chevTarget)
+				}
+				if deg := chev.AnimateTo("rot", chevTarget, glideSpring); deg != 0 {
+					chev.Rotate(deg)
+				}
+				nameEl := ui.Text(c, stack.Project).Grow(1).Shrink(1).MinWidth(0).FontSize(12).FontWeight(600).TextColor(fgCol).SingleLine()
+				if nameEl.Truncated() {
+					nameEl.Tooltip(stack.Project)
+				}
+				badgeFg := colMuted
+				if stack.RunningCount > 0 && stack.RunningCount == stack.TotalCount {
+					badgeFg = colSecondary
+				}
+				ui.Row(c).
+					Height(18).
+					Padding(0, 6).
+					Radius(radiusPill).
+					Shrink(0).
+					AlignItems(ui.Center).
+					Background(colChip).
+					Children(func() {
+						ui.Textf(c, "%d/%d", stack.RunningCount, stack.TotalCount).
+							FontSize(10.5).FontWeight(500).TextColor(badgeFg).FontFeatures("tnum").SingleLine()
+					})
+			})
+			if toggle.Clicked() {
+				a.toggleStackCollapsed(stack.Project)
+			}
+
+			// Quick stack-level lifecycle controls
+			ui.Row(c).Gap(2).AlignItems(ui.Center).Shrink(0).Children(func() {
+				if stack.RunningCount < stack.TotalCount {
+					if compactStackIconButton(c.Key("stack-start-"+stack.Project), iconPlay, 11, colMuted, "Start stack "+stack.Project, "Start stack", busy, 0).Clicked() {
+						a.startComposeStack(stack.Project)
+					}
+				}
+				if stack.RunningCount > 0 {
+					if compactStackIconButton(c.Key("stack-restart-"+stack.Project), iconRotateCW, 11, colMuted, "Restart stack "+stack.Project, "Restart stack", busy, a.spinDegrees("stack-restart-"+stack.Project)).Clicked() {
+						a.triggerSpin("stack-restart-" + stack.Project)
+						a.restartComposeStack(stack.Project)
+					}
+					if compactStackIconButton(c.Key("stack-stop-"+stack.Project), iconSquare, 10, colMuted, "Stop stack "+stack.Project, "Stop stack", busy, 0).Clicked() {
+						a.stopComposeStack(stack.Project)
+					}
+				}
+			})
+		})
+}
+
+func (a *App) viewContainerRow(c *ui.Context, r *rowGlideSet, rec dokar.ContainerRecord, inStack bool) {
 	selected := a.isContainerSelected(rec.ID)
 	running := rec.IsRunning()
 	ports := rec.ParsedPorts()
+	healthStatus := rec.HealthStatus()
+	leftPad := float32(12)
+	if inStack {
+		leftPad = 20
+	}
 
 	row := ui.Row(c.Key(rec.ID)).
 		FillWidth().
 		Height(48).
-		Padding(0, 12).
+		Padding(0, 12, 0, leftPad).
 		Gap(8).
 		Justify(ui.SpaceBetween).
 		AlignItems(ui.Center).
@@ -190,7 +353,11 @@ func (a *App) viewContainerRow(c *ui.Context, r *rowGlideSet, rec dokar.Containe
 		ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Gap(1).Children(func() {
 			ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
 				if running {
-					livePulseDot(c.Key("dot-"+rec.ID), colSecondary, 4.5, 9, true)
+					dotCol := colSecondary
+					if healthStatus != "" {
+						dotCol, _, _, _ = healthStatusPalette(healthStatus)
+					}
+					livePulseDot(c.Key("dot-"+rec.ID), dotCol, 4.5, 9, true)
 				}
 				nameEl := ui.Text(c, rec.Name).Grow(1).Shrink(1).MinWidth(0).FontSize(13).FontWeight(fw).TextColor(nameCol).SingleLine()
 				if nameEl.Truncated() {
@@ -202,52 +369,61 @@ func (a *App) viewContainerRow(c *ui.Context, r *rowGlideSet, rec dokar.Containe
 			if imgLabel == "" {
 				imgLabel = "alpine"
 			}
-			ui.Text(c, imgLabel).FontSize(11).FontWeight(400).TextColor(subCol).SingleLine()
+			subLine := imgLabel
+			if svc := rec.ComposeService(); inStack && svc != "" && svc != rec.Name {
+				subLine = svc + " · " + imgLabel
+			}
+			ui.Text(c, subLine).FontSize(11).FontWeight(400).TextColor(subCol).SingleLine()
 		})
 
-		// Right trailing indicator: clickable :port for running/published, or quiet `exit N` for non-zero exits.
-		if running && len(ports) > 0 && ports[0].HostPort > 0 {
-			pm := ports[0]
-			pBtn := ui.ButtonBase(c.Key("port-" + rec.ID)).
-				Padding(2, 5).
-				Radius(5).
-				Cursor(ui.CursorPointer).
-				Label("Open " + pm.URL()).
-				Tooltip("Open " + pm.URL())
-			pBg := ui.Transparent
-			pcTarget := colMuted
-			if selected {
-				pcTarget = colSecondary
+		// Right trailing indicators: quiet health badge (when configured) plus :port or `exit N`.
+		ui.Row(c).Gap(6).AlignItems(ui.Center).Shrink(0).Children(func() {
+			if healthStatus != "" {
+				healthStatusPill(c.Key("row-health-"+rec.ID), healthStatus, true)
 			}
-			if pBtn.Pressed() {
-				pBg = colPaneLine
-				pcTarget = colText
-			} else if pBtn.Hovered() {
-				pBg = colChip
-				pcTarget = colText
-			}
-			pBtn.Background(pBtn.AnimateColor("bg", pBg, buttonColorAnim(pBtn)))
-			pc := pBtn.AnimateColor("fg", pcTarget, hoverColorAnim)
-			applyButtonPress(c, pBtn, pressSmall, false)
-			pBtn.Children(func() {
-				t := ui.Text(c, pm.ShortLabel()).FontSize(11).FontWeight(400).TextColor(pc).FontFeatures("tnum").SingleLine()
-				if pBtn.Hovered() {
-					t.Underline()
+			if running && len(ports) > 0 && ports[0].HostPort > 0 {
+				pm := ports[0]
+				pBtn := ui.ButtonBase(c.Key("port-" + rec.ID)).
+					Padding(2, 5).
+					Radius(5).
+					Cursor(ui.CursorPointer).
+					Label("Open " + pm.URL()).
+					Tooltip("Open " + pm.URL())
+				pBg := ui.Transparent
+				pcTarget := colMuted
+				if selected {
+					pcTarget = colSecondary
 				}
-			})
-			if pBtn.Clicked() {
-				portClicked = true
-				a.openExternalURL(pm.URL())
+				if pBtn.Pressed() {
+					pBg = colPaneLine
+					pcTarget = colText
+				} else if pBtn.Hovered() {
+					pBg = colChip
+					pcTarget = colText
+				}
+				pBtn.Background(pBtn.AnimateColor("bg", pBg, buttonColorAnim(pBtn)))
+				pc := pBtn.AnimateColor("fg", pcTarget, hoverColorAnim)
+				applyButtonPress(c, pBtn, pressSmall, false)
+				pBtn.Children(func() {
+					t := ui.Text(c, pm.ShortLabel()).FontSize(11).FontWeight(400).TextColor(pc).FontFeatures("tnum").SingleLine()
+					if pBtn.Hovered() {
+						t.Underline()
+					}
+				})
+				if pBtn.Clicked() {
+					portClicked = true
+					a.openExternalURL(pm.URL())
+				}
+			} else if !running && rec.ExitCode != 0 {
+				ui.Textf(c, "exit %d", rec.ExitCode).
+					Font(monoFont).
+					FontSize(11).
+					FontWeight(400).
+					TextColor(colDanger).
+					FontFeatures("tnum").
+					SingleLine()
 			}
-		} else if !running && rec.ExitCode != 0 {
-			ui.Textf(c, "exit %d", rec.ExitCode).
-				Font(monoFont).
-				FontSize(11).
-				FontWeight(400).
-				TextColor(colDanger).
-				FontFeatures("tnum").
-				SingleLine()
-		}
+		})
 	})
 
 	if !portClicked && r.clicked(row) {
@@ -302,10 +478,15 @@ func (a *App) viewContainerInspectorIsland(c *ui.Context) {
 				Children(func() {
 					// Left slot (equal grow to keep pill track centered)
 					ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Gap(0).Children(func() {
-						nameEl := ui.Text(c, rec.Name).FontSize(13).FontWeight(600).TextColor(colText).SingleLine()
-						if nameEl.Truncated() {
-							nameEl.Tooltip(rec.Name)
-						}
+						ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
+							nameEl := ui.Text(c, rec.Name).Shrink(1).MinWidth(0).FontSize(13).FontWeight(600).TextColor(colText).SingleLine()
+							if nameEl.Truncated() {
+								nameEl.Tooltip(rec.Name)
+							}
+							if hs := rec.HealthStatus(); hs != "" {
+								healthStatusPill(c.Key("hdr-health-"+rec.ID), hs, false)
+							}
+						})
 						img := rec.Image
 						if img == "" {
 							img = "alpine"
@@ -398,6 +579,7 @@ func (a *App) viewContainerInfo(c *ui.Context, rec dokar.ContainerRecord) {
 	if img == "" {
 		img = "alpine"
 	}
+	healthStatus := rec.HealthStatus()
 
 	ui.Scroll(c.Key("info-"+rec.ID)).Grow(1).Padding(20, 24, 24, 24).Gap(16).Children(func() {
 		// 0. Live Resources Card (running containers only)
@@ -409,11 +591,38 @@ func (a *App) viewContainerInfo(c *ui.Context, rec dokar.ContainerRecord) {
 		groupCard(c, func() {
 			groupKVRow(c, "Image", img, false, false)
 			groupCustomRow(c, "Status", true, func() {
-				ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
+				ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
 					if rec.IsRunning() {
-						livePulseDot(c.Key("info-dot-"+rec.ID), colSecondary, 5, 10, true)
+						dotCol := colSecondary
+						if healthStatus != "" {
+							dotCol, _, _, _ = healthStatusPalette(healthStatus)
+						}
+						livePulseDot(c.Key("info-dot-"+rec.ID), dotCol, 5, 10, true)
 					}
 					ui.Text(c, rec.StatusSummary(now)).FontSize(13).FontWeight(400).TextColor(colText).SingleLine().Selectable()
+					if healthStatus != "" {
+						healthStatusPill(c.Key("info-health-"+rec.ID), healthStatus, false)
+					}
+				})
+			})
+			if proj := rec.ComposeProject(); proj != "" {
+				composeVal := proj
+				if svc := rec.ComposeService(); svc != "" {
+					composeVal = proj + " / " + svc
+				}
+				groupKVRow(c, "Compose", composeVal, false, true)
+			}
+			groupCustomRow(c, "Restart Policy", true, func() {
+				ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+					ui.Text(c, rec.RestartPolicyLabel()).Font(monoFont).FontSize(12).TextColor(colText).SingleLine().Selectable()
+					if rec.RestartCount > 0 {
+						unit := "restarts"
+						if rec.RestartCount == 1 {
+							unit = "restart"
+						}
+						ui.Textf(c, "· %d %s", rec.RestartCount, unit).
+							FontSize(12).TextColor(colMuted).FontFeatures("tnum").SingleLine()
+					}
 				})
 			})
 			groupKVRow(c, "Rootfs", rec.RootfsModeLabel(), false, true)
@@ -425,6 +634,94 @@ func (a *App) viewContainerInfo(c *ui.Context, rec dokar.ContainerRecord) {
 			groupKVRow(c, "Host PID", pidVal, true, true)
 			groupKVRow(c, "Container ID", rec.ID, true, true)
 		})
+
+		// 1b. Healthcheck Section (shown whenever a healthcheck is configured or recorded)
+		if rec.HasHealthcheck() {
+			groupSection(c, "Healthcheck", func() {
+				rowIdx := 0
+				if healthStatus != "" {
+					groupCustomRow(c, "State", false, func() {
+						ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+							healthStatusPill(c.Key("hc-pill-"+rec.ID), healthStatus, false)
+							if streak := rec.HealthFailingStreak(); streak > 0 {
+								unit := "failures"
+								if streak == 1 {
+									unit = "failure"
+								}
+								ui.Textf(c, "%d consecutive %s", streak, unit).
+									FontSize(12).TextColor(colDanger).FontFeatures("tnum").SingleLine()
+							}
+						})
+					})
+					rowIdx++
+				}
+				if rec.Healthcheck != nil {
+					if cmdSummary := rec.Healthcheck.CommandSummary(); cmdSummary != "" {
+						groupKVRow(c, "Probe", cmdSummary, true, rowIdx > 0)
+						rowIdx++
+					}
+					if sched := rec.Healthcheck.ScheduleSummary(); sched != "" {
+						groupKVRow(c, "Schedule", sched, false, rowIdx > 0)
+						rowIdx++
+					}
+				}
+				if latest := rec.LatestHealthLog(); latest != nil {
+					groupCustomRow(c, "Latest Probe", rowIdx > 0, func() {
+						ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
+							exitCol := colHealthHealthy
+							if latest.ExitCode != 0 {
+								exitCol = colDanger
+							}
+							ui.Textf(c, "exit %d", latest.ExitCode).
+								Font(monoFont).FontSize(12).FontWeight(500).TextColor(exitCol).FontFeatures("tnum").SingleLine()
+							if tsLabel, tsRaw := formatHealthProbeTime(*latest, now); tsLabel != "" {
+								tsEl := ui.Text(c, tsLabel).FontSize(12).TextColor(colMuted).FontFeatures("tnum").SingleLine()
+								if tsRaw != "" && tsRaw != tsLabel {
+									tsEl.Tooltip(tsRaw)
+								}
+							}
+						})
+					})
+					rowIdx++
+					if out := strings.TrimSpace(latest.Output); out != "" {
+						displayOut := out
+						if len(displayOut) > 600 {
+							displayOut = displayOut[:600] + "…"
+						}
+						outRow := ui.Row(c).
+							FillWidth().
+							Padding(10, 16).
+							Gap(12).
+							AlignItems(ui.Center).
+							Background(colTerminal).
+							BorderWidth(1, 0, 0, 0).
+							BorderColor(colHairline)
+						outRow.Children(func() {
+							ui.Text(c, displayOut).Grow(1).Font(monoFont).FontSize(11.5).LineHeight(1.45).TextColor(colSecondary).Selectable()
+							ic := iconCopy
+							icCol := colMuted
+							tip := "Copy probe output"
+							if a.isCopied("health-out-" + rec.ID) {
+								ic = iconCheck
+								icCol = colText
+								tip = "Copied"
+							}
+							if iconButton(c.Key("copy-health-out-"+rec.ID), ic, 14, icCol, tip).Clicked() {
+								a.copyWithFeedback("health-out-"+rec.ID, out)
+							}
+						})
+					}
+				} else {
+					waitRow := ui.Row(c).FillWidth().Height(40).Padding(0, 16).AlignItems(ui.Center)
+					if rowIdx > 0 {
+						waitRow.BorderWidth(1, 0, 0, 0).BorderColor(colHairline)
+					}
+					waitRow.Children(func() {
+						ui.Text(c, "Waiting for first probe…").FontSize(12.5).TextColor(colDim)
+					})
+				}
+			})
+		}
 
 		// 2. Network Info Group (Ports + IP + Network)
 		groupCard(c, func() {
@@ -479,7 +776,10 @@ func (a *App) viewContainerInfo(c *ui.Context, rec dokar.ContainerRecord) {
 				}
 			}
 
-			ipVal := "10.0.2.15"
+			ipVal := rec.NetworkIP
+			if ipVal == "" {
+				ipVal = "10.0.2.15"
+			}
 			if netMode == "none" {
 				ipVal = "None"
 			}
@@ -550,6 +850,11 @@ func (a *App) viewContainerInfo(c *ui.Context, rec dokar.ContainerRecord) {
 			}
 		})
 
+		// 3b. Labels Section (highlighting Compose project/service with click-to-copy values)
+		if len(rec.Labels) > 0 {
+			a.viewContainerLabelsSection(c, rec)
+		}
+
 		// 4. Command & Log File Section
 		groupSection(c, "Command", func() {
 			rowIdx := 0
@@ -614,6 +919,133 @@ func (a *App) viewContainerInfo(c *ui.Context, rec dokar.ContainerRecord) {
 				}
 			})
 		})
+	})
+}
+
+func formatHealthProbeTime(entry dokar.HealthLogEntry, now time.Time) (label, raw string) {
+	raw = strings.TrimSpace(entry.End)
+	if raw == "" {
+		raw = strings.TrimSpace(entry.Start)
+	}
+	if ts, ok := entry.Timestamp(); ok {
+		if now.After(ts) {
+			return dokar.FormatDurationShort(now.Sub(ts)) + " ago", raw
+		}
+		return ts.Local().Format("15:04:05"), raw
+	}
+	return raw, raw
+}
+
+func orderedLabelsForDisplay(rec dokar.ContainerRecord) []dokar.LabelEntry {
+	sorted := rec.SortedLabels()
+	if len(sorted) <= 1 {
+		return sorted
+	}
+	priority := func(k string) int {
+		switch k {
+		case dokar.LabelComposeProject:
+			return 0
+		case dokar.LabelComposeService:
+			return 1
+		default:
+			if strings.HasPrefix(k, "com.docker.compose.") {
+				return 2
+			}
+			return 3
+		}
+	}
+	out := make([]dokar.LabelEntry, 0, len(sorted))
+	for tier := 0; tier <= 3; tier++ {
+		for _, entry := range sorted {
+			if priority(entry.Key) == tier {
+				out = append(out, entry)
+			}
+		}
+	}
+	return out
+}
+
+func (a *App) viewContainerLabelsSection(c *ui.Context, rec dokar.ContainerRecord) {
+	entries := orderedLabelsForDisplay(rec)
+	groupSection(c, "Labels", func() {
+		for i, entry := range entries {
+			lbl := entry
+			isPrimaryCompose := lbl.Key == dokar.LabelComposeProject || lbl.Key == dokar.LabelComposeService
+			row := ui.Row(c.Key(fmt.Sprintf("label-row-%d", i))).
+				FillWidth().
+				MinHeight(40).
+				Padding(6, 16).
+				Gap(12).
+				Justify(ui.SpaceBetween).
+				AlignItems(ui.Center)
+			if i > 0 {
+				row.BorderWidth(1, 0, 0, 0).BorderColor(colHairline)
+			}
+			row.Children(func() {
+				ui.Row(c).Gap(6).AlignItems(ui.Center).Shrink(0).Children(func() {
+					keyCol := colMuted
+					if isPrimaryCompose {
+						keyCol = colSecondary
+					}
+					ui.Text(c, lbl.Key).Font(monoFont).FontSize(12).TextColor(keyCol).SingleLine()
+					if isPrimaryCompose {
+						ui.Row(c).Height(17).Padding(0, 5).Radius(4).Background(colChip).Border(1, colChipLine).AlignItems(ui.Center).Children(func() {
+							ui.Text(c, "Compose").FontSize(10).FontWeight(500).TextColor(colSecondary).SingleLine()
+						})
+					}
+				})
+
+				copyKey := "label-" + rec.ID + "-" + lbl.Key
+				copied := a.isCopied(copyKey)
+				valDisplay := lbl.Value
+				if valDisplay == "" {
+					valDisplay = "—"
+				}
+				tip := "Copy " + lbl.Key
+				if copied {
+					tip = "Copied"
+				}
+				valBtn := ui.ButtonBase(c.Key("copy-lbl-" + lbl.Key)).
+					Shrink(1).
+					MinWidth(0).
+					Padding(3, 6).
+					Gap(6).
+					Radius(6).
+					AlignItems(ui.Center).
+					Cursor(ui.CursorPointer).
+					Label("Copy label " + lbl.Key).
+					Tooltip(tip)
+				vBg := ui.Transparent
+				vFg := colText
+				icColTarget := colDim
+				if copied {
+					icColTarget = colHealthHealthy
+				} else if valBtn.Pressed() {
+					vBg = colRowActive
+					icColTarget = colText
+				} else if valBtn.Hovered() {
+					vBg = colRowHover
+					icColTarget = colSecondary
+				}
+				valBtn.Background(valBtn.AnimateColor("bg", vBg, buttonColorAnim(valBtn)))
+				icCol := valBtn.AnimateColor("ic", icColTarget, hoverColorAnim)
+				applyButtonPress(c, valBtn, pressChip, false)
+				valBtn.Children(func() {
+					valEl := ui.Text(c, valDisplay).Shrink(1).MinWidth(0).Font(monoFont).FontSize(12).TextColor(vFg).SingleLine()
+					if valEl.Truncated() {
+						valEl.Tooltip(lbl.Value)
+					}
+					ic := iconCopy
+					if copied {
+						ic = iconCheck
+					}
+					ui.Icon(c, ic).Size(12, 12).TextColor(icCol).Shrink(0)
+				})
+				if valBtn.Clicked() && lbl.Value != "" {
+					a.copyWithFeedback(copyKey, lbl.Value)
+				}
+			})
+		}
 	})
 }
 

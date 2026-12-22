@@ -6,6 +6,7 @@ import (
 	"image/color"
 	"image/draw"
 	"image/png"
+	"strings"
 
 	"github.com/egoist/mygo/ui"
 )
@@ -50,6 +51,14 @@ var (
 	colLayerVerify   = ui.Hex("#9494A2") // Verifying layer bar
 	colMetricCPU     = ui.Hex("#9EA3B4") // Cool silver-slate (Live CPU % bar & sparkline)
 	colMetricMem     = ui.Hex("#6B939B") // Muted slate-teal (Live Physical RAM bar & sparkline)
+	colHealthHealthy        = ui.Hex("#6FBF8F") // Muted sage-emerald (healthy)
+	colHealthHealthyBg      = ui.Hex("#18241E")
+	colHealthHealthyBorder  = ui.Hex("#284033")
+	colHealthStarting       = ui.Hex("#D4A857") // Muted warm amber (health starting)
+	colHealthStartingBg     = ui.Hex("#241F16")
+	colHealthStartingBorder = ui.Hex("#3E3422")
+	colHealthUnhealthyBg    = ui.Hex("#24171A")
+	colHealthUnhealthyLine  = ui.Hex("#42262C")
 )
 
 const (
@@ -394,6 +403,58 @@ func groupCustomRow(c *ui.Context, label string, topDivider bool, right func()) 
 		ui.Text(c, label).FontSize(13).FontWeight(400).TextColor(colMuted).SingleLine().Shrink(0)
 		right()
 	})
+}
+
+// healthStatusPalette maps normalized health status ("healthy", "starting", "unhealthy")
+// to restrained warm-obsidian foreground, fill, border, and display title.
+func healthStatusPalette(status string) (fg, bg, border ui.Color, title string) {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "healthy":
+		return colHealthHealthy, colHealthHealthyBg, colHealthHealthyBorder, "Healthy"
+	case "starting":
+		return colHealthStarting, colHealthStartingBg, colHealthStartingBorder, "Starting"
+	case "unhealthy":
+		return colDanger, colHealthUnhealthyBg, colHealthUnhealthyLine, "Unhealthy"
+	default:
+		return colMuted, colChip, colChipLine, ""
+	}
+}
+
+// healthStatusPill renders a quiet healthcheck status badge.
+// compact=true renders a subtle row badge ("healthy"/"starting"/"unhealthy");
+// compact=false renders an inspector pill with a leading status dot ("Healthy"/"Starting"/"Unhealthy").
+func healthStatusPill(c *ui.Context, status string, compact bool) {
+	fg, bg, border, title := healthStatusPalette(status)
+	if title == "" {
+		return
+	}
+	if compact {
+		ui.Row(c).
+			Height(17).
+			Padding(0, 5).
+			Radius(4).
+			Shrink(0).
+			AlignItems(ui.Center).
+			Background(bg).
+			Border(1, border).
+			Children(func() {
+				ui.Text(c, strings.ToLower(title)).FontSize(10).FontWeight(500).TextColor(fg).SingleLine()
+			})
+		return
+	}
+	ui.Row(c).
+		Height(22).
+		Padding(0, 8).
+		Gap(5).
+		Radius(radiusPill).
+		Shrink(0).
+		AlignItems(ui.Center).
+		Background(bg).
+		Border(1, border).
+		Children(func() {
+			ui.Box(c).Size(5, 5).Radius(3).Background(fg).Shrink(0)
+			ui.Text(c, title).FontSize(11.5).FontWeight(500).TextColor(fg).SingleLine()
+		})
 }
 
 // progressBar renders a rounded graphical progress bar (#25252B track, radius 4)
