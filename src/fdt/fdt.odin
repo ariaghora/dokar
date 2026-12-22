@@ -68,6 +68,7 @@ Virt_Config :: struct {
 	vtimer_ppi:     u32, // PPI index (INTID - 16), e.g., 11 for INTID 27
 	ptimer_ppi:     u32, // PPI index (INTID - 16), e.g., 14 for INTID 30
 	virtio_devices: []Virtio_FDT_Device,
+	rng_seed:       []u8, // Optional bootloader entropy seed for /chosen/rng-seed (avoids CRNG boot stall)
 }
 
 builder_init :: proc(b: ^Builder, allocator := context.allocator) {
@@ -282,6 +283,9 @@ build_virt_dtb :: proc(cfg: Virt_Config, allocator := context.allocator) -> ([]u
 	if cfg.initrd_end > cfg.initrd_start {
 		prop_u64(&b, "linux,initrd-start", cfg.initrd_start)
 		prop_u64(&b, "linux,initrd-end", cfg.initrd_end)
+	}
+	if len(cfg.rng_seed) > 0 {
+		prop_bytes(&b, "rng-seed", cfg.rng_seed)
 	}
 	end_node(&b)
 

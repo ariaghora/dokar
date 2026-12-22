@@ -19,6 +19,13 @@ import "../net"
 import "../snapshot"
 import "../virtio"
 
+foreign import libsystem_rng "system:System"
+
+@(default_calling_convention = "c")
+foreign libsystem_rng {
+	arc4random_buf :: proc(buf: rawptr, nbytes: c.size_t) ---
+}
+
 // Guest Physical Address (IPA) layout — stays comfortably below 4 GiB.
 GIC_DIST_BASE    :: u64(0x0800_0000)
 UART0_BASE       :: u64(0x0900_0000)
@@ -1511,6 +1518,11 @@ boot :: proc(cfg: Boot_Config) -> (res: Boot_Result) {
 		cpu_mpidrs[i] = rt.smp.vcpus[i].mpidr_aff
 	}
 
+	// Seed guest Linux CRNG via /chosen/rng-seed so early getrandom() calls
+	// (python3, node, openssl, apt, apk) never block 4-5s in try_to_generate_entropy().
+	rng_seed: [64]u8
+	arc4random_buf(&rng_seed[0], len(rng_seed))
+
 	dtb, dtb_ok := fdt.build_virt_dtb(fdt.Virt_Config{
 		ram_base       = RAM_BASE,
 		ram_size       = ram_size,
@@ -1536,6 +1548,7 @@ boot :: proc(cfg: Boot_Config) -> (res: Boot_Result) {
 		vtimer_ppi     = vtimer_intid - 16,
 		ptimer_ppi     = ptimer_intid - 16,
 		virtio_devices = virtio_fdt_buf[:virtio_fdt_cnt],
+		rng_seed       = rng_seed[:],
 	}, fdt_alloc)
 	if !dtb_ok || u64(len(dtb)) > DTB_SLOT_SIZE {
 		res.stop_reason = .Error

@@ -21,9 +21,9 @@ LOCAL_CACHE_DIR     :: ".cache"
 LOCAL_CACHE_KERNEL  :: ".cache/Image"
 LOCAL_CACHE_INITRD  :: ".cache/initramfs.cpio"
 LOCAL_CACHE_ROOTFS  :: ".cache/alpine.img"
-DEFAULT_CMDLINE     :: "console=ttyAMA0 earlycon=pl011,0x09000000 rdinit=/init panic=-1"
-RUN_CMDLINE_QUIET   :: "console=ttyAMA1 rdinit=/init panic=-1 quiet loglevel=0"
-RUN_CMDLINE_VERBOSE :: "console=ttyAMA1 earlycon=pl011,0x09010000 rdinit=/init panic=-1"
+DEFAULT_CMDLINE     :: "console=ttyAMA0 earlycon=pl011,0x09000000 rdinit=/init panic=-1 random.trust_bootloader=on"
+RUN_CMDLINE_QUIET   :: "console=ttyAMA1 rdinit=/init panic=-1 quiet loglevel=0 random.trust_bootloader=on"
+RUN_CMDLINE_VERBOSE :: "console=ttyAMA1 earlycon=pl011,0x09010000 rdinit=/init panic=-1 random.trust_bootloader=on"
 DEFAULT_MARKER      :: "DOKAR_INIT_OK"
 DEFAULT_MEM_MIB     :: u64(2048)
 DEFAULT_ROOTFS_MIB  :: u32(64)

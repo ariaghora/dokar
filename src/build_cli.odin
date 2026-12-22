@@ -1546,6 +1546,7 @@ build_microvm_run_step :: proc(
 		read_only         = false,
 		use_overlay       = use_overlay_upper, // Dual-blk OverlayFS upperdir capture when upper_rootfs_path is set
 		enable_net        = !req.disable_net,
+		disable_balloon   = true, // Ephemeral build RUN VMs do not need background balloon stats polling
 		mounts            = vmm_mounts[:],
 		tmpfs_mounts      = vmm_tmpfs[:],
 		no_tty            = true,

@@ -82,6 +82,7 @@ test_fdt_virt_dtb_structure_and_properties :: proc(t: ^testing.T) {
 	seen_end := false
 	current_node := ""
 	found_bootargs := false
+	found_rng_seed := false
 	found_initrd_start := false
 	found_gic := false
 	found_pl011 := false
@@ -122,6 +123,10 @@ test_fdt_virt_dtb_structure_and_properties :: proc(t: ^testing.T) {
 				testing.expect_value(t, cstr_at(val_slice, 0), cfg.cmdline)
 				found_bootargs = true
 			}
+			if current_node == "chosen" && prop_name == "rng-seed" {
+				testing.expect_value(t, prop_len, len(cfg.rng_seed))
+				found_rng_seed = true
+			}
 			if current_node == "chosen" && prop_name == "linux,initrd-start" {
 				testing.expect_value(t, prop_len, 8)
 				testing.expect_value(t, read_u64be(val_slice, 0), cfg.initrd_start)
@@ -152,11 +157,76 @@ test_fdt_virt_dtb_structure_and_properties :: proc(t: ^testing.T) {
 	testing.expect(t, seen_end, "must terminate with FDT_END")
 	testing.expect(t, found_bootargs, "missing /chosen bootargs")
 	testing.expect(t, found_initrd_start, "missing /chosen linux,initrd-start")
+	testing.expect(t, !found_rng_seed || len(cfg.rng_seed) > 0, "rng-seed only present when configured")
 	testing.expect(t, found_gic, "missing /intc GICv3 node")
 	testing.expect(t, found_pl011, "missing /pl011 node")
 	testing.expect(t, found_psci, "missing /psci node")
 	testing.expect(t, found_timer, "missing /timer node")
 	testing.expect(t, found_memory, "missing /memory node")
+}
+
+@(test)
+test_fdt_emits_chosen_rng_seed :: proc(t: ^testing.T) {
+	seed := [32]u8{
+		0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF,
+		0xFE, 0xDC, 0xBA, 0x98, 0x76, 0x54, 0x32, 0x10,
+		0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88,
+		0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x42,
+	}
+	cfg := Virt_Config{
+		ram_base       = 0x4000_0000,
+		ram_size       = 0x1000_0000,
+		num_cpus       = 1,
+		cmdline        = "rdinit=/init",
+		gic_dist_base  = 0x0800_0000,
+		gic_dist_size  = 0x10000,
+		gic_rdist_base = 0x0A00_0000,
+		gic_rdist_size = 0x20000,
+		uart_base      = 0x0900_0000,
+		uart_size      = 0x1000,
+		uart_spi_irq   = 1,
+		vtimer_ppi     = 11,
+		ptimer_ppi     = 14,
+		rng_seed       = seed[:],
+	}
+	dtb, ok := build_virt_dtb(cfg)
+	testing.expect(t, ok, "build_virt_dtb with rng_seed should succeed")
+	defer delete(dtb)
+
+	off_struct := int(read_u32be(dtb, 8))
+	off_strings := int(read_u32be(dtb, 12))
+	size_struct := int(read_u32be(dtb, 36))
+	pos := off_struct
+	current_node := ""
+	matched := false
+	for pos < off_struct + size_struct {
+		token := read_u32be(dtb, pos)
+		pos += 4
+		switch token {
+		case FDT_BEGIN_NODE:
+			name := cstr_at(dtb, pos)
+			pos = (pos + len(name) + 1 + 3) & ~int(3)
+			current_node = name
+		case FDT_PROP:
+			prop_len := int(read_u32be(dtb, pos))
+			name_off := int(read_u32be(dtb, pos + 4))
+			pos += 8
+			prop_name := cstr_at(dtb, off_strings + name_off)
+			val := dtb[pos : pos + prop_len]
+			pos = (pos + prop_len + 3) & ~int(3)
+			if current_node == "chosen" && prop_name == "rng-seed" && prop_len == len(seed) {
+				same := true
+				for i in 0 ..< len(seed) {
+					if val[i] != seed[i] {
+						same = false
+						break
+					}
+				}
+				matched = same
+			}
+		}
+	}
+	testing.expect(t, matched, "/chosen/rng-seed must match configured seed bytes")
 }
 
 @(test)
