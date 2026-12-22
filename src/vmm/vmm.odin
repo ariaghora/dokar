@@ -1034,13 +1034,17 @@ boot :: proc(cfg: Boot_Config) -> (res: Boot_Result) {
 	}
 	defer hv.hv_vm_destroy()
 
-	ram_ptr: rawptr
-	if r := hv.hv_vm_allocate(&ram_ptr, c.size_t(ram_size), hv.ALLOCATE_DEFAULT); r != .Success {
+	// Allocate guest RAM via anonymous MAP_PRIVATE mmap (16 KiB page-aligned on
+	// Apple Silicon) rather than hv_vm_allocate: XNU ignores madvise() on
+	// hv_vm_allocate objects, whereas mmap-backed hv_vm_map memory immediately
+	// reclaims host phys_footprint on virtio-balloon madvise(MADV_DONTNEED / MADV_FREE_REUSABLE).
+	ram_ptr := posix.mmap(nil, c.size_t(ram_size), {.READ, .WRITE}, {.PRIVATE, .ANONYMOUS}, -1, 0)
+	if ram_ptr == nil || ram_ptr == posix.MAP_FAILED {
 		res.stop_reason = .Error
-		res.err_msg = fmt.tprintf("hv_vm_allocate(%d bytes) failed: %s", ram_size, hv.return_string(r))
+		res.err_msg = fmt.tprintf("mmap(%d bytes) for guest RAM failed (errno=%d)", ram_size, posix.errno())
 		return
 	}
-	defer hv.hv_vm_deallocate(ram_ptr, c.size_t(ram_size))
+	defer _ = posix.munmap(ram_ptr, c.size_t(ram_size))
 
 	if r := hv.hv_vm_map(ram_ptr, hv.IPA(RAM_BASE), c.size_t(ram_size), hv.MEMORY_RWX); r != .Success {
 		res.stop_reason = .Error
