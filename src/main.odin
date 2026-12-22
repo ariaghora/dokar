@@ -2873,6 +2873,8 @@ main :: proc() {
 		code = cmd_run(args[2:])
 	case "build":
 		code = cmd_build(args[2:])
+	case "_build-run":
+		code = cmd_build_run_internal(args[2:])
 	case "tag":
 		code = cmd_tag(args[2:])
 	case "_run-detached":

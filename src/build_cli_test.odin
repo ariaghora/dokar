@@ -320,3 +320,114 @@ test_build_progress_tty_rolling_viewport_clamp_collapse_and_failure :: proc(t: ^
 	testing.expect(t, strings.contains(out_fail, "  | fatal: package not found\n"), "Step_Failed must retain recent output lines")
 	testing.expect(t, strings.contains(out_fail, "[app 4/4] FAILED (320.0ms)\n"), "Step_Failed must print FAILED line below output")
 }
+
+@(test)
+test_build_progress_concurrent_multistage_tty_and_plain :: proc(t: ^testing.T) {
+	// 1. Concurrent TTY multi-stage live rolling viewport.
+	tty_sink := Test_Build_Render_Sink{
+		buf    = make([dynamic]u8, 0, 4096),
+		now_ns = 1_000_000_000,
+	}
+	defer delete(tty_sink.buf)
+
+	rt := Build_Progress_Renderer{
+		is_tty             = true,
+		term_cols          = 80,
+		max_viewport_lines = 6,
+		draw_interval_ns   = 50_000_000,
+		write_fn           = test_build_render_write,
+		write_userdata     = &tty_sink,
+		clock_fn           = test_build_render_clock,
+		clock_userdata     = &tty_sink,
+	}
+
+	build_progress_cb(&rt, build.Build_Progress_Event{
+		kind        = .Step_Start,
+		stage_name  = "frontend",
+		stage_index = 0,
+		step_num    = 2,
+		step_total  = 3,
+		instruction = "RUN npm run build",
+	})
+	build_progress_cb(&rt, build.Build_Progress_Event{
+		kind        = .Step_Start,
+		stage_name  = "backend",
+		stage_index = 1,
+		step_num    = 2,
+		step_total  = 3,
+		instruction = "RUN cargo build",
+	})
+	testing.expect_value(t, rt.active_count, 2)
+	testing.expect_value(t, rt.viewport_drawn_lines, 2) // 2 active stage headers
+
+	tty_sink.now_ns += 100_000_000
+	build_progress_cb(&rt, build.Build_Progress_Event{
+		kind        = .Step_Output,
+		stage_name  = "frontend",
+		stage_index = 0,
+		output      = transmute([]u8)string("vite bundle ready\n"),
+	})
+	tty_sink.now_ns += 100_000_000
+	build_progress_cb(&rt, build.Build_Progress_Event{
+		kind        = .Step_Output,
+		stage_name  = "backend",
+		stage_index = 1,
+		output      = transmute([]u8)string("Compiling server v0.1\n"),
+	})
+	testing.expect_value(t, rt.viewport_drawn_lines, 4) // 2 headers + 2 output lines
+
+	// Finish frontend while backend is still running -> frontend freezes cleanly above live backend viewport.
+	clear(&tty_sink.buf)
+	build_progress_cb(&rt, build.Build_Progress_Event{
+		kind        = .Step_Done,
+		stage_name  = "frontend",
+		stage_index = 0,
+		step_num    = 2,
+		step_total  = 3,
+		instruction = "RUN npm run build",
+		duration_ms = 510.0,
+	})
+	out_fe_done := string(tty_sink.buf[:])
+	testing.expect_value(t, rt.active_count, 1)
+	testing.expect_value(t, rt.viewport_drawn_lines, 2) // backend header + 1 line still live
+	testing.expect(t, strings.contains(out_fe_done, "[frontend 2/3] DONE (510.0ms)"), "completed stage frozen above viewport")
+	testing.expect(t, strings.contains(out_fe_done, "[backend 2/3] RUN cargo build"), "sibling stage stays live below")
+
+	// Finish backend -> viewport clears cleanly to 0 lines.
+	build_progress_cb(&rt, build.Build_Progress_Event{
+		kind        = .Step_Done,
+		stage_name  = "backend",
+		stage_index = 1,
+		step_num    = 2,
+		step_total  = 3,
+		instruction = "RUN cargo build",
+		duration_ms = 920.0,
+	})
+	testing.expect_value(t, rt.active_count, 0)
+	testing.expect_value(t, rt.viewport_drawn_lines, 0)
+
+	// 2. Concurrent plain mode: per-stage line buffers prevent partial-line interleaving!
+	plain_sink := Test_Build_Render_Sink{buf = make([dynamic]u8, 0, 2048)}
+	defer delete(plain_sink.buf)
+	rp := Build_Progress_Renderer{
+		is_tty         = false,
+		term_cols      = 80,
+		write_fn       = test_build_render_write,
+		write_userdata = &plain_sink,
+		clock_fn       = test_build_render_clock,
+		clock_userdata = &plain_sink,
+	}
+	build_progress_cb(&rp, build.Build_Progress_Event{kind = .Step_Start, stage_name = "fe", stage_index = 0, step_num = 1, step_total = 2, instruction = "RUN fe"})
+	build_progress_cb(&rp, build.Build_Progress_Event{kind = .Step_Start, stage_name = "be", stage_index = 1, step_num = 1, step_total = 2, instruction = "RUN be"})
+	// Interleave partial chunks from both stages!
+	build_progress_cb(&rp, build.Build_Progress_Event{kind = .Step_Output, stage_name = "fe", stage_index = 0, output = transmute([]u8)string("front-")})
+	build_progress_cb(&rp, build.Build_Progress_Event{kind = .Step_Output, stage_name = "be", stage_index = 1, output = transmute([]u8)string("back-")})
+	build_progress_cb(&rp, build.Build_Progress_Event{kind = .Step_Output, stage_name = "fe", stage_index = 0, output = transmute([]u8)string("end\n")})
+	build_progress_cb(&rp, build.Build_Progress_Event{kind = .Step_Output, stage_name = "be", stage_index = 1, output = transmute([]u8)string("end\n")})
+	build_progress_cb(&rp, build.Build_Progress_Event{kind = .Step_Done, stage_name = "fe", stage_index = 0, step_num = 1, step_total = 2, duration_ms = 10.0})
+	build_progress_cb(&rp, build.Build_Progress_Event{kind = .Step_Done, stage_name = "be", stage_index = 1, step_num = 1, step_total = 2, duration_ms = 20.0})
+
+	pout := string(plain_sink.buf[:])
+	testing.expect(t, strings.contains(pout, "[fe] | front-end\n"), "fe line assembled intact without mid-line interleaving")
+	testing.expect(t, strings.contains(pout, "[be] | back-end\n"), "be line assembled intact without mid-line interleaving")
+}
