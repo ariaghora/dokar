@@ -209,7 +209,8 @@ func TestViewsInteractiveAndNoPanic(t *testing.T) {
 	}
 	tt.Frame()
 	for _, want := range []string{
-		"2 pulling · 1 local",
+		"2 pulling",
+		"1 local",
 		"Pulling",
 		"Local",
 		"python:latest",
@@ -222,11 +223,14 @@ func TestViewsInteractiveAndNoPanic(t *testing.T) {
 		"40.5 of 63.2 MB",
 		"14.2 MB/s",
 		"Layer 4 of 5",
-		"Cached · 3.4 MB",
-		"Done · 12.6 MB",
-		"Verifying · 6.2 MB",
+		"Cached",
+		"3.4 MB",
+		"Done",
+		"12.6 MB",
+		"Verifying",
+		"6.2 MB",
 		"18.3 / 28.4 MB",
-		"Queued · 12.6 MB",
+		"Queued",
 	} {
 		if !tt.HasText(want) {
 			t.Fatalf("05 Images Pulling missing %q; got texts: %v", want, tt.Texts())
@@ -243,7 +247,7 @@ func TestViewsInteractiveAndNoPanic(t *testing.T) {
 	a.selectedPullID = ""
 	a.selectedImageRef = a.imageStore.Images[0].CanonicalRef
 	tt.Frame()
-	if !tt.HasText("Disk breakdown") || !tt.HasText("1 pulling · 1 local") {
+	if !tt.HasText("Disk breakdown") || !tt.HasText("1 pulling") || !tt.HasText("1 local") {
 		t.Fatalf("expected local image inspector while pull runs; got texts: %v", tt.Texts())
 	}
 	a.pulls = nil
@@ -270,7 +274,7 @@ func TestViewsInteractiveAndNoPanic(t *testing.T) {
 	a.runPullProgress = &runProg
 	a.runCancel = func() { runCanceled = true }
 	tt.Frame()
-	if !tt.HasText("Pulling python:3.12-slim · Layer 3 of 5") || !tt.HasText("28.4 / 45.0 MB · 63%") {
+	if !tt.HasText("Pulling python:3.12-slim") || !tt.HasText("Layer 3 of 5") || !tt.HasText("28.4 / 45.0 MB") || !tt.HasText("63%") {
 		t.Fatalf("expected 07 Run Container live pull footer; got texts: %v", tt.Texts())
 	}
 	if err := tt.Click("Cancel"); err != nil {
@@ -542,7 +546,7 @@ func TestMultiSelectContainersInteractionsAndInspector(t *testing.T) {
 	if a.selectedContainerCount() != 2 || !a.isContainerMultiSelect() {
 		t.Fatalf("expected 2 containers selected after Cmd-click, got %d", a.selectedContainerCount())
 	}
-	for _, want := range []string{"2 selected", "2 containers selected", "1 running · 1 stopped", "Start (1)", "Stop (1)", "Restart (2)", "Delete (2)"} {
+	for _, want := range []string{"2 selected", "2 containers selected", "1 running", "1 stopped", "Start (1)", "Stop (1)", "Restart (2)", "Delete (2)"} {
 		if !tt.HasText(want) {
 			t.Fatalf("containers bulk inspector missing %q; texts: %v", want, tt.Texts())
 		}
@@ -585,7 +589,7 @@ func TestMultiSelectContainersInteractionsAndInspector(t *testing.T) {
 	if a.selectedContainerCount() != 3 || !a.isContainerSelected("c-api") || !a.isContainerSelected("c-web") || !a.isContainerSelected("c-migrate") || a.isContainerSelected("c-worker") {
 		t.Fatalf("unexpected Shift-click range selection: %+v", a.selectedContainerIDs)
 	}
-	for _, want := range []string{"3 selected", "3 containers selected", "2 running · 1 stopped", "Start (1)", "Stop (2)", "Restart (3)", "Delete (3)"} {
+	for _, want := range []string{"3 selected", "3 containers selected", "2 running", "1 stopped", "Start (1)", "Stop (2)", "Restart (3)", "Delete (3)"} {
 		if !tt.HasText(want) {
 			t.Fatalf("shift-range bulk inspector missing %q; texts: %v", want, tt.Texts())
 		}
@@ -1575,7 +1579,7 @@ fi
 	if a.page != PageVolumes {
 		t.Fatalf("expected PageVolumes after Cmd+3, got %d", a.page)
 	}
-	if !tt.HasText("Volumes") || !tt.HasText("pgdata") || !tt.HasText("In Use · 1 container") || !tt.HasText("Unused") {
+	if !tt.HasText("Volumes") || !tt.HasText("pgdata") || !tt.HasText("In Use") || !tt.HasText("1 container") || !tt.HasText("Unused") {
 		t.Fatalf("expected Volumes list & usage rows; got: %v", tt.Texts())
 	}
 
@@ -1646,7 +1650,7 @@ fi
 	}
 	a.handleNetworkRowClick("appnet", 0)
 	tt.Frame()
-	if !tt.HasText("172.20.0.0/24") || !tt.HasText("172.20.0.9 · aliases: api, backend") || !tt.HasText("Stop 1 running container(s) on this network before deleting.") {
+	if !tt.HasText("172.20.0.0/24") || !tt.HasText("172.20.0.9") || !tt.HasText("aliases: api, backend") || !tt.HasText("Stop 1 running container(s) on this network before deleting.") {
 		t.Fatalf("expected appnet details, IP/aliases, and in-use guard; got: %v", tt.Texts())
 	}
 	if err := tt.Click("Open container web-api"); err != nil {
@@ -1677,7 +1681,7 @@ fi
 	a.handleNetworkRowClick("bridge", 0)
 	a.handleNetworkRowClick("idlenet", ui.Cmd)
 	tt.Frame()
-	if !a.isNetworkMultiSelect() || !tt.HasText("1 removable · 1 built-in") {
+	if !a.isNetworkMultiSelect() || !tt.HasText("1 removable") || !tt.HasText("1 built-in") {
 		t.Fatalf("expected bulk network breakdown protecting built-in; got: %v", tt.Texts())
 	}
 	a.bulkRemoveNetworks(a.selectedNetworksInOrder())
@@ -1689,7 +1693,7 @@ fi
 	if a.page != PageSnapshots {
 		t.Fatalf("expected PageSnapshots after Cmd+5, got %d", a.page)
 	}
-	if !tt.HasText("warm-alpine") || !tt.HasText("256 MiB RAM · 2 vCPU") || !tt.HasText("Launch from Snapshot") {
+	if !tt.HasText("warm-alpine") || !tt.HasText("256 MB") || !tt.HasText("2 vCPU") || !tt.HasText("Launch from Snapshot") {
 		t.Fatalf("expected Snapshot inspector details; got: %v", tt.Texts())
 	}
 
@@ -2140,9 +2144,9 @@ func TestLiveResourcesCardAndSparklineLayout(t *testing.T) {
 		"Peak 22.8%",
 		"Physical RAM",
 		"66 MB",
-		"/ 4.0 GB · 1.6%",
+		"/ 4.0 GB",
 		"Peak 74 MB",
-		"alpine:3.21 · 66 MB · 14.2% CPU",
+		"alpine:3.21",
 	} {
 		if !tt.HasText(want) {
 			t.Fatalf("expected Live Resources text %q; got texts: %v", want, tt.Texts())
@@ -2214,9 +2218,13 @@ func TestPopoverLiveTelemetryGlanceAndAlignment(t *testing.T) {
 	pt.Frame()
 
 	for _, want := range []string{
-		"2 running · 142 MB · 14.6% CPU",
+		"Dokar",
+		"2 running",
+		"142 MB",
+		"14.6% CPU",
 		"web-front",
-		"nginx:alpine · :8080",
+		"nginx:alpine",
+		":8080",
 		"14.2%",
 		"66 MB",
 		"redis-cache",
@@ -2374,11 +2382,14 @@ func TestComposeStacksGroupingCollapseMultiSelectAndStackActions(t *testing.T) {
 	tt.Frame()
 	tt.Advance(20 * time.Millisecond)
 
-	// 1. Both Compose stacks, counts, standalone sections, and row health badges are rendered.
-	for _, want := range []string{"shop", "1/2", "analytics", "0/1", "Running", "Stopped", "shop-web-1", "shop-worker-1", "analytics-etl-1", "solo-redis", "solo-job", "healthy", "unhealthy", "starting"} {
+	// 1. Both Compose stacks, counts, standalone sections, and exception-only health indicators are rendered (never a "healthy" row pill).
+	for _, want := range []string{"shop", "1/2", "analytics", "0/1", "Running", "Stopped", "shop-web-1", "shop-worker-1", "analytics-etl-1", "solo-redis", "solo-job", "unhealthy", "starting"} {
 		if !tt.HasText(want) {
 			t.Fatalf("expected %q in Compose-grouped container list; got texts: %v", want, tt.Texts())
 		}
+	}
+	if tt.HasText("healthy") {
+		t.Fatalf("healthy containers must not render a 'healthy' pill on list rows; got texts: %v", tt.Texts())
 	}
 
 	// 2. Collapse "shop" stack via header toggle button: child rows hide and visibleContainers() updates.
@@ -2555,10 +2566,20 @@ func TestContainerInspectorHealthcheckRestartPolicyAndLabels(t *testing.T) {
 		"shop / api",
 		"Restart Policy",
 		"on-failure:5",
-		"· 2 restarts",
+		"2 restarts",
+		"2 vCPU",
+		"512 MB",
 		"Healthcheck",
 		"3 consecutive failures",
 		"curl -fsS http://127.0.0.1:8080/health",
+		"Interval",
+		"15s",
+		"Timeout",
+		"5s",
+		"Start Period",
+		"—",
+		"Retries",
+		"3",
 		"Latest Probe",
 		"exit 1",
 		"connection refused",
@@ -2596,4 +2617,218 @@ func TestContainerInspectorHealthcheckRestartPolicyAndLabels(t *testing.T) {
 	if tt.HasText("Healthcheck") || tt.HasText("Labels") {
 		t.Fatalf("expected Healthcheck and Labels sections omitted for plain container; got texts: %v", tt.Texts())
 	}
+}
+
+func TestExceptionOnlyHealthAndZeroMiddotsAcrossViews(t *testing.T) {
+	const mb = 1024 * 1024
+	a := New(dokar.EnvPaths{DokarHome: t.TempDir(), Home: t.TempDir()})
+	defer a.Stop()
+
+	now := time.Now()
+	probeTS := now.Add(-6 * time.Second).UTC().Format(time.RFC3339)
+	a.containers = []dokar.ContainerRecord{
+		{
+			ID:                "healthy-1",
+			Name:              "backend-api",
+			PID:               os.Getpid(),
+			Image:             "alabs-local-backend:latest",
+			CreatedUnix:       now.Add(-2 * time.Minute).Unix(),
+			MemMiB:            4096,
+			VCPUs:             8,
+			Status:            "running",
+			Ports:             []string{"127.0.0.1:8080->8080/tcp"},
+			RestartPolicy:     "unless-stopped",
+			RestartCount:      1,
+			Labels: map[string]string{
+				dokar.LabelComposeProject: "alabs",
+				dokar.LabelComposeService: "backend",
+			},
+			Healthcheck: &dokar.HealthcheckConfig{
+				Test:          []string{"CMD-SHELL", "curl -fsS http://127.0.0.1:8080/health"},
+				IntervalNS:    int64(10 * time.Second),
+				TimeoutNS:     int64(5 * time.Second),
+				StartPeriodNS: int64(30 * time.Second),
+				Retries:       5,
+			},
+			Health: &dokar.HealthState{
+				Status: "healthy",
+				Log: []dokar.HealthLogEntry{
+					{Start: probeTS, End: probeTS, ExitCode: 0, Output: "ok"},
+				},
+			},
+		},
+		{
+			ID:          "starting-1",
+			Name:        "db-primary",
+			PID:         os.Getpid(),
+			Image:       "postgres:16-alpine",
+			CreatedUnix: now.Add(-10 * time.Second).Unix(),
+			MemMiB:      2048,
+			VCPUs:       4,
+			Status:      "running",
+			Health:      &dokar.HealthState{Status: "starting"},
+		},
+		{
+			ID:           "broken-1",
+			Name:         "worker-queue",
+			PID:          os.Getpid(),
+			Image:        "python:3.12-alpine",
+			CreatedUnix:  now.Add(-5 * time.Minute).Unix(),
+			MemMiB:       1024,
+			VCPUs:        2,
+			Status:       "running",
+			Health:       &dokar.HealthState{Status: "unhealthy", FailingStreak: 4},
+		},
+		{
+			ID:           "stopped-1",
+			Name:         "oneoff-migrate",
+			Image:        "alpine:3.21",
+			CreatedUnix:  now.Add(-15 * time.Minute).Unix(),
+			FinishedUnix: now.Add(-4 * time.Minute).Unix(),
+			Status:       "exited",
+			ExitCode:     2,
+		},
+	}
+	a.metrics = dokar.MetricsSnapshot{
+		ByContainer: map[string]dokar.ContainerMetrics{
+			"healthy-1": {ContainerID: "healthy-1", PID: os.Getpid(), VCPUs: 8, MemLimit: 4096 * mb, HasSample: true, HasCPUDelta: true, CPUPercent: 1.3, MemBytes: 1331 * mb, MemPercent: 32.5},
+		},
+		Aggregate: dokar.AggregateMetrics{
+			RunningCount:  3,
+			SampledCount:  1,
+			TotalCPUPct:   1.3,
+			TotalMemBytes: 1331 * mb,
+			TotalMemLimit: 4096 * mb,
+		},
+	}
+	a.imageStore = dokar.ImageStoreSummary{
+		Images: []dokar.ImageRecord{
+			{CanonicalRef: "docker.io/library/alpine:3.21", DisplayName: "alpine", DisplayRef: "alpine:3.21", Tag: "3.21", TotalDiskBytes: 8_000_000, RunningCount: 1, UsedBy: []dokar.ContainerRecord{a.containers[0]}},
+			{CanonicalRef: "docker.io/library/nginx:alpine", DisplayName: "nginx", DisplayRef: "nginx:alpine", Tag: "alpine", TotalDiskBytes: 24_000_000},
+		},
+		TotalDiskBytes: 32_000_000,
+		UnusedCount:    1,
+	}
+	a.selectedImageRef = a.imageStore.Images[0].CanonicalRef
+	a.volumes = []dokar.VolumeRecord{
+		{Name: "pgdata", Driver: "local", DiskBytes: 48_000_000, UsedBy: []dokar.VolumeUsageRef{{Container: a.containers[1], Destination: "/var/lib/postgresql/data"}}},
+		{Name: "unused-vol", Driver: "local", DiskBytes: 4_000_000},
+	}
+	a.selectedVolumeName = "pgdata"
+	a.networks = []dokar.NetworkRecord{
+		{ID: "bridge", Name: "bridge", Driver: "bridge", Builtin: true},
+		{ID: "appnet", Name: "appnet", Driver: "bridge", Subnet: "172.20.0.0/16", Gateway: "172.20.0.1", Containers: []dokar.NetworkContainerEndpoint{{Container: a.containers[0], IPv4Address: "172.20.0.2", Aliases: []string{"api", "backend"}}}},
+	}
+	a.selectedNetworkName = "appnet"
+	a.snapshots = []dokar.SnapshotRecord{
+		{Info: dokar.SnapshotInfo{Name: "warm-backend", Source: "alabs-local-backend:latest", MemMiB: 4096, VCPUs: 8}, DiskBytes: 120_000_000},
+		{Info: dokar.SnapshotInfo{Name: "warm-db", Source: "postgres:16-alpine", MemMiB: 2048, VCPUs: 4}, DiskBytes: 90_000_000},
+	}
+	a.selectedSnapshotName = "warm-backend"
+	a.storageScanning = true
+	a.storageScanned = true
+	a.storageUsage = dokar.StorageUsage{
+		TotalBytes: 256_000_000,
+		Images:     dokar.StorageCategory{Bytes: 128_000_000, ItemCount: 2},
+		Volumes:    dokar.StorageCategory{Bytes: 52_000_000, ItemCount: 2},
+	}
+
+	assertZeroMiddots := func(label string, texts []string) {
+		t.Helper()
+		for _, txt := range texts {
+			if strings.Contains(txt, "\u00b7") {
+				t.Fatalf("%s rendered forbidden middot separator in %q (all texts: %v)", label, txt, texts)
+			}
+		}
+	}
+
+	a.selectContainer("healthy-1")
+	tt := ui.NewTester(a.ViewMain, 1280, 1200)
+	tt.Frame()
+	assertZeroMiddots("containers-healthy", tt.Texts())
+
+	// 1. Healthy container has zero lowercase "healthy" row pills, renders "Running (healthy)" in Status,
+	// and renders structured 4-column Healthcheck schedule + plain "Healthy" text ONLY in Healthcheck State.
+	if tt.HasText("healthy") {
+		t.Fatalf("healthy container must not render 'healthy' row pill; texts: %v", tt.Texts())
+	}
+	healthyCount := 0
+	for _, txt := range tt.Texts() {
+		if txt == "Healthy" {
+			healthyCount++
+		}
+	}
+	if healthyCount != 1 {
+		t.Fatalf("expected 'Healthy' exactly once (plain text in Healthcheck card State, zero pills in header/overview); got %d in %v", healthyCount, tt.Texts())
+	}
+	for _, want := range []string{"Running (healthy)", "8 vCPU", "4.0 GB", "Interval", "10s", "Timeout", "5s", "Start Period", "30s", "Retries", "5", "unhealthy", "starting", "exit 2"} {
+		if !tt.HasText(want) {
+			t.Fatalf("expected %q in healthy container view; got texts: %v", want, tt.Texts())
+		}
+	}
+
+	// 2. Check all pages, bulk views, Command Palette, Run sheet, and Menu Bar popover for zero middots.
+	for _, pg := range []struct {
+		name string
+		page int
+	}{
+		{"images", PageImages},
+		{"volumes", PageVolumes},
+		{"networks", PageNetworks},
+		{"snapshots", PageSnapshots},
+		{"settings", PageSettings},
+	} {
+		a.page = pg.page
+		tt.Frame()
+		assertZeroMiddots("page-"+pg.name, tt.Texts())
+	}
+
+	// Bulk selection across containers, images, volumes, networks, snapshots.
+	a.page = PageContainers
+	a.selectAllVisibleContainers()
+	tt.Frame()
+	assertZeroMiddots("bulk-containers", tt.Texts())
+	a.exitContainerMultiSelect()
+
+	a.page = PageImages
+	a.selectAllVisibleImages()
+	tt.Frame()
+	assertZeroMiddots("bulk-images", tt.Texts())
+	a.exitImageMultiSelect()
+
+	a.page = PageVolumes
+	a.selectAllVisibleVolumes()
+	tt.Frame()
+	assertZeroMiddots("bulk-volumes", tt.Texts())
+	a.exitVolumeMultiSelect()
+
+	a.page = PageNetworks
+	a.selectAllVisibleNetworks()
+	tt.Frame()
+	assertZeroMiddots("bulk-networks", tt.Texts())
+	a.exitNetworkMultiSelect()
+
+	a.page = PageSnapshots
+	a.selectAllVisibleSnapshots()
+	tt.Frame()
+	assertZeroMiddots("bulk-snapshots", tt.Texts())
+	a.exitSnapshotMultiSelect()
+
+	// Command Palette
+	a.page = PageContainers
+	a.openPalette()
+	tt.Frame()
+	assertZeroMiddots("command-palette", tt.Texts())
+	a.closePalette()
+
+	// Run sheet from snapshot
+	a.openRunFromSnapshotSheet(a.snapshots[0])
+	tt.Frame()
+	assertZeroMiddots("run-sheet-snapshot", tt.Texts())
+	a.runSheetOpen = false
+
+	// Menu Bar Popover
+	pt := ui.NewTester(a.ViewPopover, 344, 300)
+	pt.Frame()
+	assertZeroMiddots("popover", pt.Texts())
 }

@@ -163,6 +163,21 @@ func TestCommandPaletteFuzzySearchAndRanking(t *testing.T) {
 			t.Fatalf("expected category %q in empty palette index", wantCat.label())
 		}
 	}
+	for _, cmd := range all {
+		for _, field := range append([]string{cmd.Title, cmd.Subtitle, cmd.Badge}, cmd.Meta...) {
+			if strings.Contains(field, "\u00b7") {
+				t.Fatalf("palette command %q contains middot separator in %q", cmd.ID, field)
+			}
+		}
+		if cmd.ID == "container-info-c-web-111111" {
+			if cmd.Subtitle != "alpine:3.21" || cmd.Badge != "Info" {
+				t.Fatalf("expected container-info subtitle to be pure image and Info in trailing badge; got sub=%q badge=%q", cmd.Subtitle, cmd.Badge)
+			}
+			if len(cmd.Meta) != 0 {
+				t.Fatalf("expected quiet running container palette entry with zero noise meta; got %v", cmd.Meta)
+			}
+		}
+	}
 
 	// 3. Targeted fuzzy & multi-token ranking checks across all resource domains
 	cases := []struct {
