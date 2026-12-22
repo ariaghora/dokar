@@ -36,6 +36,7 @@ VIRTIO_VENDOR_DOKAR :: u32(0x444F4B52) // "DOKR"
 VIRTIO_ID_NET     :: u32(1)
 VIRTIO_ID_BLOCK   :: u32(2)
 VIRTIO_ID_CONSOLE :: u32(3)
+VIRTIO_ID_BALLOON :: u32(5)
 
 // Device status bits
 STATUS_ACKNOWLEDGE        :: u32(1)
@@ -49,7 +50,7 @@ STATUS_FAILED             :: u32(128)
 IRQ_USED_BUFFER   :: u32(1 << 0)
 IRQ_CONFIG_CHANGE :: u32(1 << 1)
 
-MAX_VIRTIO_QUEUES :: 2
+MAX_VIRTIO_QUEUES :: 4
 MAX_CONFIG_SPACE  :: 64
 
 MMIO_Transport :: struct {
@@ -193,7 +194,29 @@ mmio_read :: proc(t: ^MMIO_Transport, offset: u64, access_bytes: u64) -> u64 {
 // Handles an MMIO write to the VirtIO v2 transport.
 // Returns (kicked_queue, true) when the guest writes QueueNotify for a ready queue.
 mmio_write :: proc(t: ^MMIO_Transport, offset: u64, value: u64, access_bytes: u64) -> (kicked_queue: int, did_kick: bool) {
-	_ = access_bytes
+	if offset >= MMIO_CONFIG_SPACE {
+		cfg_off := offset - MMIO_CONFIG_SPACE
+		if cfg_off >= u64(t.config_len) {
+			return 0, false
+		}
+		n := min(access_bytes, u64(t.config_len) - cfg_off)
+		switch n {
+		case 1:
+			t.config[cfg_off] = u8(value)
+		case 2:
+			endian.put_u16(t.config[cfg_off : cfg_off + 2], .Little, u16(value))
+		case 4:
+			endian.put_u32(t.config[cfg_off : cfg_off + 4], .Little, u32(value))
+		case 8:
+			endian.put_u64(t.config[cfg_off : cfg_off + 8], .Little, value)
+		case:
+			for i in u64(0) ..< n {
+				t.config[cfg_off + i] = u8(value >> (i * 8))
+			}
+		}
+		return 0, false
+	}
+
 	v := u32(value)
 
 	switch offset {
