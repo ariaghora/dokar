@@ -4,7 +4,7 @@ import "core:crypto/sha2"
 import "core:encoding/endian"
 
 SNAPSHOT_MAGIC      :: [8]u8{'D', 'O', 'K', 'A', 'R', 'S', 'N', 'P'}
-SNAPSHOT_VERSION    :: u32(2)
+SNAPSHOT_VERSION    :: u32(3)
 MAX_SNAPSHOT_VCPUS  :: 16
 NUM_GP_REGS         :: 35
 NUM_SIMD_REGS       :: 32
@@ -13,7 +13,7 @@ MAX_ICC_REGS        :: 16
 MAX_GIC_STATE_SIZE  :: 2 * 1024 * 1024
 
 PL011_SNAP_RX_CAP      :: 256
-MAX_SNAP_VIRTIO_QUEUES :: 2
+MAX_SNAP_VIRTIO_QUEUES :: 4
 
 SNAP_FLAG_RUN_MODE    :: u64(1 << 0)
 SNAP_FLAG_IMAGE_IDLE  :: u64(1 << 1)
@@ -22,15 +22,16 @@ SNAP_FLAG_BLK_RO      :: u64(1 << 3)
 SNAP_FLAG_BLK_OVERLAY :: u64(1 << 4)
 SNAP_FLAG_HAS_NET     :: u64(1 << 5)
 SNAP_FLAG_HAS_EXEC    :: u64(1 << 6)
+SNAP_FLAG_HAS_BALLOON :: u64(1 << 7)
 
 PL011_SNAP_WIRE_SIZE         :: 48 + PL011_SNAP_RX_CAP
 VIRTIO_QUEUE_SNAP_WIRE_SIZE  :: 40
 VIRTIO_MMIO_SNAP_WIRE_SIZE   :: 56 + MAX_SNAP_VIRTIO_QUEUES * VIRTIO_QUEUE_SNAP_WIRE_SIZE
-DEVICE_META_HEADER_WIRE_SIZE :: 128
+DEVICE_META_HEADER_WIRE_SIZE :: 160
 
 SNAPSHOT_HEADER_WIRE_SIZE :: 120
 VCPU_SNAPSHOT_WIRE_SIZE   :: 16 + NUM_GP_REGS * 8 + NUM_SIMD_REGS * 16 + 8 + MAX_SYS_REGS * 16 + MAX_ICC_REGS * 16
-DEVICE_META_WIRE_SIZE     :: DEVICE_META_HEADER_WIRE_SIZE + 3 * PL011_SNAP_WIRE_SIZE + 2 * VIRTIO_MMIO_SNAP_WIRE_SIZE
+DEVICE_META_WIRE_SIZE     :: DEVICE_META_HEADER_WIRE_SIZE + 3 * PL011_SNAP_WIRE_SIZE + 3 * VIRTIO_MMIO_SNAP_WIRE_SIZE
 
 Snapshot_Error :: enum {
 	None,
@@ -113,26 +114,32 @@ Virtio_MMIO_Snapshot :: struct {
 }
 
 Device_Snapshot_Meta :: struct {
-	ram_base:         u64,
-	dtb_gpa:          u64,
-	gic_dist_base:    u64,
-	gic_rdist_base:   u64,
-	guest_ctrl_base:  u64,
-	uart0_base:       u64,
-	uart1_base:       u64,
-	uart2_base:       u64,
-	virtio_blk_base:  u64,
-	virtio_net_base:  u64,
-	host_cnt_capture: u64,
-	blk_image_size:   u64,
-	flags:            u64,
-	guest_ctrl_exit:  u32,
-	guest_ctrl_has:   u8,
-	net_mac:          [6]u8,
-	net_mtu:          u16,
-	uarts:            [3]PL011_Snapshot,
-	virtio_blk:       Virtio_MMIO_Snapshot,
-	virtio_net:       Virtio_MMIO_Snapshot,
+	ram_base:               u64,
+	dtb_gpa:                u64,
+	gic_dist_base:          u64,
+	gic_rdist_base:         u64,
+	guest_ctrl_base:        u64,
+	uart0_base:             u64,
+	uart1_base:             u64,
+	uart2_base:             u64,
+	virtio_blk_base:        u64,
+	virtio_net_base:        u64,
+	host_cnt_capture:       u64,
+	blk_image_size:         u64,
+	flags:                  u64,
+	guest_ctrl_exit:        u32,
+	guest_ctrl_has:         u8,
+	net_mac:                [6]u8,
+	net_mtu:                u16,
+	virtio_balloon_base:    u64,
+	balloon_target_pages:   u32,
+	balloon_actual_pages:   u32,
+	balloon_stats_head_idx: u16,
+	balloon_has_stats_buf:  u8,
+	uarts:                  [3]PL011_Snapshot,
+	virtio_blk:             Virtio_MMIO_Snapshot,
+	virtio_net:             Virtio_MMIO_Snapshot,
+	virtio_balloon:         Virtio_MMIO_Snapshot,
 }
 
 Snapshot_Header :: struct {
@@ -309,6 +316,11 @@ write_device_meta_wire :: proc(dst: []u8, d: ^Device_Snapshot_Meta) {
 	dst[108] = d.guest_ctrl_has
 	copy(dst[109:115], d.net_mac[:])
 	endian.put_u16(dst[116:118], .Little, d.net_mtu)
+	endian.put_u64(dst[120:128], .Little, d.virtio_balloon_base)
+	endian.put_u32(dst[128:132], .Little, d.balloon_target_pages)
+	endian.put_u32(dst[132:136], .Little, d.balloon_actual_pages)
+	endian.put_u16(dst[136:138], .Little, d.balloon_stats_head_idx)
+	dst[138] = d.balloon_has_stats_buf
 
 	pos := DEVICE_META_HEADER_WIRE_SIZE
 	for i in 0 ..< 3 {
@@ -318,6 +330,8 @@ write_device_meta_wire :: proc(dst: []u8, d: ^Device_Snapshot_Meta) {
 	write_virtio_mmio_wire(dst[pos : pos + VIRTIO_MMIO_SNAP_WIRE_SIZE], &d.virtio_blk)
 	pos += VIRTIO_MMIO_SNAP_WIRE_SIZE
 	write_virtio_mmio_wire(dst[pos : pos + VIRTIO_MMIO_SNAP_WIRE_SIZE], &d.virtio_net)
+	pos += VIRTIO_MMIO_SNAP_WIRE_SIZE
+	write_virtio_mmio_wire(dst[pos : pos + VIRTIO_MMIO_SNAP_WIRE_SIZE], &d.virtio_balloon)
 }
 
 @(private)
@@ -340,6 +354,11 @@ read_device_meta_wire :: proc(src: []u8, d: ^Device_Snapshot_Meta) -> Snapshot_E
 	d.guest_ctrl_has = src[108]
 	copy(d.net_mac[:], src[109:115])
 	d.net_mtu, _ = endian.get_u16(src[116:118], .Little)
+	d.virtio_balloon_base, _ = endian.get_u64(src[120:128], .Little)
+	d.balloon_target_pages, _ = endian.get_u32(src[128:132], .Little)
+	d.balloon_actual_pages, _ = endian.get_u32(src[132:136], .Little)
+	d.balloon_stats_head_idx, _ = endian.get_u16(src[136:138], .Little)
+	d.balloon_has_stats_buf = src[138]
 
 	pos := DEVICE_META_HEADER_WIRE_SIZE
 	for i in 0 ..< 3 {
@@ -353,6 +372,10 @@ read_device_meta_wire :: proc(src: []u8, d: ^Device_Snapshot_Meta) -> Snapshot_E
 	}
 	pos += VIRTIO_MMIO_SNAP_WIRE_SIZE
 	if err := read_virtio_mmio_wire(src[pos : pos + VIRTIO_MMIO_SNAP_WIRE_SIZE], &d.virtio_net); err != .None {
+		return err
+	}
+	pos += VIRTIO_MMIO_SNAP_WIRE_SIZE
+	if err := read_virtio_mmio_wire(src[pos : pos + VIRTIO_MMIO_SNAP_WIRE_SIZE], &d.virtio_balloon); err != .None {
 		return err
 	}
 	return .None
