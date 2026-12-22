@@ -11,6 +11,7 @@
 
 ## What is Dokar?
 
+<!-- dowel:claim key=readme-highlights-architecture kind=derived_fact supports=entity-425e6b973f5fe660,entity-1f99d61648b9e4be,entity-c7517b8bedc1e42d,entity-8ed910fc5f07cb1a,entity-bbdff5ce8d57140e,entity-fafa509f976262cf,entity-74f0fa2c30ca917f,entity-382d62a870611837,entity-bfa0164a7e699201,entity-2fed6a4cfe743961,entity-1efa81ced2f7d64a,entity-7a5cc9b590723bb5 relies=behavior tests=entity-151a32242a33da82,entity-42e11b002655b77c,entity-a45e04afb6687258 -->
 Running Linux containers on a Mac usually means keeping a heavyweight Linux VM and background daemon alive all day, quietly burning memory even when nothing is running. Dokar takes a different approach: every container runs in its own lightweight ARM64 Linux microVM directly on Apple's `Hypervisor.framework`. Containers boot in milliseconds, leave nothing behind when they exit (`0 B` idle RAM), and work with the Docker commands you already use.
 
 ## Why Dokar?
@@ -25,6 +26,7 @@ Running Linux containers on a Mac usually means keeping a heavyweight Linux VM a
 
 ### Requirements
 
+<!-- dowel:claim key=readme-requirements-and-install kind=derived_fact supports=entity-4e2b9c3353f2a22f,entity-5d5a2356b2955fdf,entity-59c00905373921b6,entity-8d78cc4bf581423f,entity-1b1da42ab888764c -->
 - **Mac:** Apple Silicon (`darwin/arm64`) running macOS 15+ with Xcode Command Line Tools
 - **Odin & linker:** `brew install odin lld`
 - **Desktop app only:** Go 1.27+ and `python3` *(not needed for CLI-only installs)*
@@ -110,6 +112,7 @@ dokar snapshot ls
 
 Run `dokar --help` for full flag details.
 
+<!-- dowel:claim key=readme-cli-subcommands kind=derived_fact supports=entity-c4c6056d283a213b,entity-8e8c15e191376c91,entity-fb208ccd40b343c4,entity-f2422556445eb9b6,entity-74f0fa2c30ca917f,entity-c5e42bec914f9954,entity-b0863dc5fabb7803,entity-52d40b32e620be77,entity-382d62a870611837,entity-bfa0164a7e699201,entity-2fed6a4cfe743961,entity-4acf268e3130bf2b,entity-9a7ed24c7825a780,entity-ce0e504afe5183d6,entity-618acd6e19df8917,entity-62205a5e87c7a0f1,entity-90bf7080ffbae0a2,entity-8efeb66f068a0f90 relies=behavior tests=entity-a867329511b6ea9e,entity-9d10b474e6465169,entity-4550057b0b5a7c8e,entity-4668e22229081715,entity-fc424482ab8018aa -->
 | Area | Commands |
 | :--- | :--- |
 | **Containers** | `run`, `start`, `restart`, `stop`, `kill`, `rm`, `ps`, `exec`, `cp`, `logs`, `wait`, `stats`, `inspect`, `container <ls\|ps\|start\|restart\|exec\|cp\|logs\|wait\|rm\|stop\|kill\|stats\|inspect\|prune>` |
@@ -159,6 +162,7 @@ Prefer `make install` or `scripts/install.sh` for day-to-day local installation 
 
 ## Current Scope
 
+<!-- dowel:claim key=readme-current-scope kind=derived_fact supports=entity-c4c6056d283a213b,entity-8e8c15e191376c91,entity-74f0fa2c30ca917f,entity-c5e42bec914f9954,entity-b0863dc5fabb7803,entity-382d62a870611837,entity-bfa0164a7e699201,entity-2fed6a4cfe743961,entity-4acf268e3130bf2b,entity-9a7ed24c7825a780,entity-1efa81ced2f7d64a,entity-7a5cc9b590723bb5,entity-a0072b89fac1fe9e,entity-ce0e504afe5183d6,entity-618acd6e19df8917,entity-62205a5e87c7a0f1,entity-90bf7080ffbae0a2,entity-8efeb66f068a0f90 relies=behavior tests=entity-9d10b474e6465169,entity-42e11b002655b77c,entity-a45e04afb6687258,entity-4550057b0b5a7c8e,entity-4668e22229081715,entity-fc424482ab8018aa -->
 - **Platform:** Apple Silicon Macs (`darwin/arm64`) running `linux/arm64` images only — no `linux/amd64` / Rosetta 2 translation, Intel Macs, Linux, or Windows hosts.
 - **Resources:** Per-container memory ceiling is set at launch (host-aware default 2–4 GiB) with automatic downward memory reclaim via `virtio-balloon`, and `1–16` vCPUs per microVM.
 - **Networking:** IPv4 user-space NAT (with TCP/UDP port publishing and `host.docker.internal`) and daemonless user-defined bridge networks with peer DNS; no IPv6, `--network=host`, or attaching a container to multiple networks (`network connect`/`disconnect`) yet.
