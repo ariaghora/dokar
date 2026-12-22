@@ -58,7 +58,8 @@ func (a *App) viewSettingsIsland(c *ui.Context) {
 
 					if quietButton(c.Key("settings-recheck"), "Re-check").Clicked() {
 						a.envStatus = dokar.CheckEnvironment(a.env)
-						a.settingsNotice = "Checked CLI and guest assets."
+						a.refreshStorageUsageAsync()
+						a.settingsNotice = "Checked CLI, guest assets, and storage usage."
 					}
 				})
 
@@ -278,17 +279,8 @@ func (a *App) viewSettingsIsland(c *ui.Context) {
 							})
 						})
 
-						// 4. Storage ($DOKAR_HOME + Reveal in Finder)
-						groupSection(c, "Storage", func() {
-							groupCustomRow(c, "$DOKAR_HOME", false, func() {
-								ui.Row(c).Gap(12).AlignItems(ui.Center).Children(func() {
-									ui.Text(c, a.dataDir).Font(monoFont).FontSize(12).TextColor(colText).Selectable().SingleLine()
-									if quietButton(c, "Reveal in Finder").Clicked() {
-										a.revealInFinder(a.dataDir)
-									}
-								})
-							})
-						})
+						// 4. Storage ($DOKAR_HOME breakdown + cleanup controls)
+						a.viewSettingsStorageSection(c)
 
 						if a.settingsNotice != "" {
 							ui.Text(c, a.settingsNotice).FontSize(12).TextColor(colSecondary)
@@ -296,4 +288,346 @@ func (a *App) viewSettingsIsland(c *ui.Context) {
 					})
 				})
 		})
+}
+
+type storageRowSpec struct {
+	key         string
+	label       string
+	subtitle    string
+	countText   string
+	bytes       int64
+	swatch      ui.Color
+	actionKind  storageCleanupKind
+	actionText  string
+	actionLabel string
+}
+
+type storageBarSegment struct {
+	key   string
+	bytes int64
+	color ui.Color
+}
+
+func (a *App) viewSettingsStorageSection(c *ui.Context) {
+	if !a.storageScanned && !a.storageScanning {
+		a.refreshStorageUsageAsync()
+	}
+
+	usage := a.storageUsage
+	busy := a.isBusy()
+
+	imageCount := usage.Images.ItemCount
+	if imageCount == 0 && len(a.imageStore.Images) > 0 {
+		imageCount = len(a.imageStore.Images)
+	}
+
+	rows := []storageRowSpec{
+		{
+			key:         "images",
+			label:       "Images",
+			subtitle:    "Local OCI images & rootfs",
+			countText:   formatStorageCount(imageCount, "image", "images"),
+			bytes:       usage.Images.Bytes,
+			swatch:      colStorageImages,
+			actionKind:  storageCleanupImages,
+			actionText:  "Prune Unused…",
+			actionLabel: "Prune Unused Images",
+		},
+		{
+			key:         "build-cache",
+			label:       "Build Cache",
+			subtitle:    "Cached layer mounts & build steps",
+			countText:   formatStorageCount(usage.BuildCache.ItemCount, "item", "items"),
+			bytes:       usage.BuildCache.Bytes,
+			swatch:      colStorageBuildCache,
+			actionKind:  storageCleanupBuildCache,
+			actionText:  "Clear…",
+			actionLabel: "Clear Build Cache",
+		},
+		{
+			key:         "volumes",
+			label:       "Volumes",
+			subtitle:    "Persistent named volumes",
+			countText:   formatStorageCount(usage.Volumes.ItemCount, "volume", "volumes"),
+			bytes:       usage.Volumes.Bytes,
+			swatch:      colStorageVolumes,
+			actionKind:  storageCleanupVolumes,
+			actionText:  "Prune Unused…",
+			actionLabel: "Prune Unused Volumes",
+		},
+		{
+			key:         "containers",
+			label:       "Containers",
+			subtitle:    "Stopped & persistent container data",
+			countText:   formatStorageCount(usage.Containers.ItemCount, "container", "containers"),
+			bytes:       usage.Containers.Bytes,
+			swatch:      colStorageContainers,
+			actionKind:  storageCleanupContainers,
+			actionText:  "Prune Stopped…",
+			actionLabel: "Prune Stopped Containers",
+		},
+	}
+	if usage.Snapshots.Bytes > 0 || usage.Snapshots.ItemCount > 0 {
+		rows = append(rows, storageRowSpec{
+			key:       "snapshots",
+			label:     "Snapshots",
+			subtitle:  "Saved VM state snapshots",
+			countText: formatStorageCount(usage.Snapshots.ItemCount, "snapshot", "snapshots"),
+			bytes:     usage.Snapshots.Bytes,
+			swatch:    colStorageSnapshots,
+		})
+	}
+	if usage.Other.Bytes > 0 {
+		rows = append(rows, storageRowSpec{
+			key:      "other",
+			label:    "Other",
+			subtitle: "Networks, preferences, and local files",
+			bytes:    usage.Other.Bytes,
+			swatch:   colStorageOther,
+		})
+	}
+
+	groupSection(c, "Storage", func() {
+		// Top row: $DOKAR_HOME location, total allocated usage, and Reveal in Finder
+		ui.Row(c).
+			FillWidth().
+			MinHeight(52).
+			Padding(10, 16).
+			Gap(12).
+			Justify(ui.SpaceBetween).
+			AlignItems(ui.Center).
+			Children(func() {
+				ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
+					ui.Text(c, "$DOKAR_HOME").FontSize(13).FontWeight(500).TextColor(colText).SingleLine()
+					pathTxt := ui.Text(c, a.dataDir).Font(monoFont).FontSize(11.5).TextColor(colMuted).Selectable().SingleLine()
+					if pathTxt.Truncated() {
+						pathTxt.Tooltip(a.dataDir)
+					}
+				})
+
+				ui.Row(c).Gap(12).AlignItems(ui.Center).Shrink(0).Children(func() {
+					switch {
+					case a.storageScanning && !a.storageScanned:
+						ui.Text(c, "Calculating…").FontSize(12).TextColor(colMuted).SingleLine()
+					case a.storageScanning:
+						ui.Text(c, dokar.FormatStorageBytes(usage.TotalBytes)+" · Calculating…").
+							Font(monoFont).FontSize(12).TextColor(colMuted).FontFeatures("tnum").SingleLine()
+					default:
+						ui.Text(c, dokar.FormatStorageBytes(usage.TotalBytes)).
+							Font(monoFont).FontSize(13).FontWeight(600).TextColor(colText).FontFeatures("tnum").SingleLine()
+					}
+					if quietButton(c.Key("storage-reveal"), "Reveal in Finder").Clicked() {
+						a.revealInFinder(a.dataDir)
+					}
+				})
+			})
+
+		// Subtle segmented storage usage bar
+		ui.Box(c).
+			FillWidth().
+			Padding(10, 16).
+			BorderWidth(1, 0, 0, 0).
+			BorderColor(colHairline).
+			Children(func() {
+				renderStorageSegmentedBar(c, usage)
+			})
+
+		// Category breakdown rows
+		for _, row := range rows {
+			r := row
+			ui.Row(c.Key("storage-row-"+r.key)).
+				FillWidth().
+				MinHeight(52).
+				Padding(9, 16).
+				Gap(12).
+				Justify(ui.SpaceBetween).
+				AlignItems(ui.Center).
+				BorderWidth(1, 0, 0, 0).
+				BorderColor(colHairline).
+				Children(func() {
+					ui.Row(c).Grow(1).MinWidth(0).Gap(10).AlignItems(ui.Center).Children(func() {
+						ui.Box(c).Size(7, 7).Radius(2).Background(r.swatch).Shrink(0)
+						ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
+							ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
+								ui.Text(c, r.label).FontSize(13).FontWeight(500).TextColor(colText).SingleLine()
+								if r.countText != "" {
+									ui.Text(c, "· "+r.countText).FontSize(11.5).TextColor(colDim).SingleLine()
+								}
+							})
+							ui.Text(c, r.subtitle).FontSize(11.5).TextColor(colMuted).SingleLine()
+						})
+					})
+
+					ui.Row(c).Gap(12).AlignItems(ui.Center).Shrink(0).Children(func() {
+						szCol := colText
+						if r.bytes == 0 {
+							szCol = colDim
+						}
+						ui.Text(c, dokar.FormatStorageBytes(r.bytes)).
+							Font(monoFont).FontSize(12).TextColor(szCol).FontFeatures("tnum").SingleLine()
+
+						if r.actionKind != storageCleanupNone {
+							disabled := r.bytes == 0 || busy
+							if quietActionButton(c.Key("storage-act-"+r.key), r.actionText, r.actionLabel, disabled).Clicked() {
+								a.storageConfirm = r.actionKind
+							}
+						}
+					})
+				})
+
+			if r.actionKind != storageCleanupNone && a.storageConfirm == r.actionKind {
+				a.viewStorageConfirmStrip(c, r.actionKind, busy)
+			}
+		}
+
+		// Footer row: Prune Unused Data… (dokar system prune -f; preserves named volumes)
+		ui.Row(c).
+			FillWidth().
+			MinHeight(48).
+			Padding(10, 16).
+			Gap(12).
+			Justify(ui.SpaceBetween).
+			AlignItems(ui.Center).
+			BorderWidth(1, 0, 0, 0).
+			BorderColor(colHairline).
+			Children(func() {
+				if a.storageBusyAction != "" {
+					ui.Text(c, a.storageBusyAction).FontSize(12).TextColor(colSecondary).Grow(1).SingleLine()
+				} else {
+					ui.Text(c, "Stopped containers, unused images, and build cache. Named volumes are preserved.").
+						FontSize(11.5).TextColor(colMuted).Grow(1)
+				}
+				disabled := busy || (a.storageScanned && usage.TotalBytes == 0)
+				if quietActionButton(c.Key("storage-prune-system"), "Prune Unused Data…", "Prune Unused Data", disabled).Clicked() {
+					a.storageConfirm = storageCleanupSystem
+				}
+			})
+
+		if a.storageConfirm == storageCleanupSystem {
+			a.viewStorageConfirmStrip(c, storageCleanupSystem, busy)
+		}
+	})
+}
+
+func (a *App) viewStorageConfirmStrip(c *ui.Context, kind storageCleanupKind, busy bool) {
+	msg, confirmLabel := storageCleanupConfirmationCopy(kind)
+	ui.Column(c.Key("storage-confirm-strip-"+string(kind))).
+		FillWidth().
+		Padding(12, 16).
+		Gap(8).
+		Background(ui.Hex("#20181A")).
+		BorderWidth(1, 0, 0, 0).
+		BorderColor(ui.Hex("#3F282E")).
+		Children(func() {
+			ui.Text(c, msg).FontSize(12).TextColor(colSecondary)
+			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+				if primaryCTA(c.Key("storage-confirm-"+string(kind)), confirmLabel).Height(28).Disabled(busy).Clicked() {
+					a.startStorageCleanup(kind)
+				}
+				if quietButton(c.Key("storage-cancel-"+string(kind)), "Cancel").Disabled(busy).Clicked() {
+					a.storageConfirm = storageCleanupNone
+				}
+			})
+		})
+}
+
+func storageCleanupConfirmationCopy(kind storageCleanupKind) (msg, confirmLabel string) {
+	switch kind {
+	case storageCleanupImages:
+		return "Removes dangling OCI images and orphaned image cache artifacts via dokar image prune -f. Images referenced by containers are preserved.", "Confirm Prune"
+	case storageCleanupBuildCache:
+		return "Clears build step cache metadata and persistent RUN --mount=type=cache directories via dokar builder prune -a -f. Images and named volumes are preserved.", "Confirm Clear"
+	case storageCleanupVolumes:
+		return "Permanently deletes local named volumes not mounted by any container via dokar volume prune -f. Volumes currently used by containers are preserved.", "Confirm Prune Volumes"
+	case storageCleanupContainers:
+		return "Removes all stopped containers along with their writable layers and logs via dokar container prune -f. Running containers and named volumes are preserved.", "Confirm Prune"
+	case storageCleanupSystem:
+		return "Removes stopped containers, dangling image artifacts, and build step cache via dokar system prune -f. Named volumes are preserved.", "Confirm Prune"
+	default:
+		return "", "Confirm"
+	}
+}
+
+func renderStorageSegmentedBar(c *ui.Context, usage dokar.StorageUsage) {
+	raw := []storageBarSegment{
+		{key: "images", bytes: usage.Images.Bytes, color: colStorageImages},
+		{key: "build-cache", bytes: usage.BuildCache.Bytes, color: colStorageBuildCache},
+		{key: "volumes", bytes: usage.Volumes.Bytes, color: colStorageVolumes},
+		{key: "containers", bytes: usage.Containers.Bytes, color: colStorageContainers},
+		{key: "snapshots", bytes: usage.Snapshots.Bytes, color: colStorageSnapshots},
+		{key: "other", bytes: usage.Other.Bytes, color: colStorageOther},
+	}
+
+	var active []storageBarSegment
+	var total int64
+	for _, seg := range raw {
+		if seg.bytes > 0 {
+			active = append(active, seg)
+			total += seg.bytes
+		}
+	}
+
+	ui.Row(c).FillWidth().Height(6).Radius(3).Clip().Background(colHairline).Gap(1).Children(func() {
+		if total <= 0 || len(active) == 0 {
+			return
+		}
+		const minPct = 1.5
+		pcts := make([]float64, len(active))
+		var sum float64
+		for i, seg := range active {
+			p := float64(seg.bytes) * 100.0 / float64(total)
+			if p < minPct {
+				p = minPct
+			}
+			pcts[i] = p
+			sum += p
+		}
+		scale := 100.0 / sum
+		for i, seg := range active {
+			ui.Box(c.Key("storage-seg-"+seg.key)).
+				WidthPercent(float32(pcts[i] * scale)).
+				FillHeight().
+				Background(seg.color)
+		}
+	})
+}
+
+func formatStorageCount(n int, singular, plural string) string {
+	if n <= 0 {
+		return ""
+	}
+	if n == 1 {
+		return "1 " + singular
+	}
+	return fmt.Sprintf("%d %s", n, plural)
+}
+
+func quietActionButton(c *ui.Context, text, a11yLabel string, disabled bool) ui.Element {
+	b := ui.ButtonBase(c).
+		Height(26).
+		Padding(0, 10).
+		Radius(radiusSm).
+		AlignItems(ui.Center).
+		Justify(ui.Center).
+		Background(colChip).
+		Border(1, colChipLine).
+		Disabled(disabled).
+		Label(a11yLabel)
+	if !disabled {
+		b.Cursor(ui.CursorPointer)
+		if b.Hovered() {
+			b.Background(colChipHover)
+		}
+		if b.Pressed() {
+			b.Background(colPaneLine)
+		}
+	}
+	tc := colText
+	if disabled {
+		tc = colDim
+	}
+	b.Children(func() {
+		ui.Text(c, text).FontSize(12).FontWeight(500).TextColor(tc).SingleLine()
+	})
+	return b
 }

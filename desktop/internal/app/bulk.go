@@ -52,7 +52,7 @@ type bulkItemError struct {
 }
 
 func (a *App) isBusy() bool {
-	return a.busyAction != "" || a.bulk != nil
+	return a.busyAction != "" || a.bulk != nil || a.storageBusyAction != ""
 }
 
 // =============================================================================

@@ -28,6 +28,17 @@ const (
 	TabTerminal = 2
 )
 
+type storageCleanupKind string
+
+const (
+	storageCleanupNone       storageCleanupKind = ""
+	storageCleanupImages     storageCleanupKind = "images"
+	storageCleanupBuildCache storageCleanupKind = "build-cache"
+	storageCleanupVolumes    storageCleanupKind = "volumes"
+	storageCleanupContainers storageCleanupKind = "containers"
+	storageCleanupSystem     storageCleanupKind = "system"
+)
+
 // pullJob represents one concurrent in-flight or failed OCI image pull.
 type pullJob struct {
 	id       string
@@ -138,6 +149,15 @@ type App struct {
 	settingsVCPUsText           string
 	settingsMemText             string
 
+	// Settings → Storage
+	storageUsage      dokar.StorageUsage
+	storageScanned    bool
+	storageScanning   bool
+	storageScanSeq    int
+	storageConfirm    storageCleanupKind
+	storageBusyAction string
+	storageOpCancel   context.CancelFunc
+
 	refreshCh chan struct{}
 	stopOnce  sync.Once
 	stopCh    chan struct{}
@@ -186,6 +206,9 @@ func (a *App) Stop() {
 		}
 		if a.bulkCancel != nil {
 			a.bulkCancel()
+		}
+		if a.storageOpCancel != nil {
+			a.storageOpCancel()
 		}
 		a.closeTerminal()
 	})
@@ -988,11 +1011,173 @@ func (a *App) showSettingsWindow() {
 	a.settingsNotice = ""
 	a.settingsShimConflictConfirm = false
 	a.settingsCLIConflictConfirm = false
+	a.storageConfirm = storageCleanupNone
 	a.settingsVCPUsText = strconv.Itoa(a.prefs.DefaultVCPUs)
 	a.settingsMemText = strconv.Itoa(a.prefs.DefaultMemoryMiB)
 	a.page = PageSettings
+	a.refreshStorageUsageAsync()
 	a.showMainWindow()
 	a.invalidateMain()
+}
+
+func (a *App) canDispatchAsync() bool {
+	return a.dispatchFn != nil || a.mainWin != nil
+}
+
+// refreshStorageUsageAsync scans $DOKAR_HOME disk usage off the UI thread and
+// delivers results back via the main-thread dispatcher.
+func (a *App) refreshStorageUsageAsync() {
+	a.storageScanSeq++
+	seq := a.storageScanSeq
+	dataDir := a.dataDir
+
+	if !a.canDispatchAsync() {
+		a.storageUsage = dokar.ScanStorageUsage(dataDir)
+		a.storageScanned = true
+		a.storageScanning = false
+		return
+	}
+
+	a.storageScanning = true
+	a.invalidateAll()
+	go func() {
+		usage := dokar.ScanStorageUsage(dataDir)
+		a.dispatch(func() {
+			if seq != a.storageScanSeq {
+				return
+			}
+			a.storageUsage = usage
+			a.storageScanned = true
+			a.storageScanning = false
+			a.invalidateAll()
+		})
+	}()
+}
+
+// startStorageCleanup runs a storage prune command asynchronously via the dokar
+// CLI, then re-scans storage usage and refreshes live container/image state.
+func (a *App) startStorageCleanup(kind storageCleanupKind) {
+	if kind == storageCleanupNone || a.isBusy() {
+		return
+	}
+
+	beforeBytes := a.storageUsage.TotalBytes
+	dataDir := a.dataDir
+	client := a.client
+
+	a.storageConfirm = storageCleanupNone
+	a.settingsNotice = ""
+	a.storageBusyAction = storageCleanupBusyLabel(kind)
+	a.invalidateAll()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	a.storageOpCancel = cancel
+
+	runOp := func() (string, error, dokar.StorageUsage, snapshot) {
+		var (
+			out string
+			err error
+		)
+		switch kind {
+		case storageCleanupImages:
+			out, err = client.PruneImages(ctx)
+		case storageCleanupBuildCache:
+			out, err = client.PruneBuildCache(ctx)
+		case storageCleanupVolumes:
+			out, err = client.PruneVolumes(ctx)
+		case storageCleanupContainers:
+			out, err = client.PruneContainers(ctx)
+		case storageCleanupSystem:
+			out, err = client.PruneSystem(ctx)
+		}
+		usage := dokar.ScanStorageUsage(dataDir)
+		snap := a.readSnapshot()
+		return out, err, usage, snap
+	}
+
+	finish := func(out string, err error, usage dokar.StorageUsage, snap snapshot) {
+		a.storageBusyAction = ""
+		a.storageOpCancel = nil
+		a.storageScanSeq++
+		a.storageUsage = usage
+		a.storageScanned = true
+		a.storageScanning = false
+		a.applySnapshot(snap)
+		if err != nil {
+			a.settingsNotice = fmt.Sprintf("%s failed: %s", storageCleanupTitle(kind), err.Error())
+		} else {
+			a.settingsNotice = formatStorageCleanupNotice(kind, beforeBytes, usage.TotalBytes, out)
+		}
+		a.invalidateAll()
+	}
+
+	go func() {
+		defer cancel()
+		out, err, usage, snap := runOp()
+		a.dispatch(func() {
+			finish(out, err, usage, snap)
+		})
+	}()
+}
+
+func storageCleanupBusyLabel(kind storageCleanupKind) string {
+	switch kind {
+	case storageCleanupImages:
+		return "Pruning unused images…"
+	case storageCleanupBuildCache:
+		return "Clearing build cache…"
+	case storageCleanupVolumes:
+		return "Pruning unused volumes…"
+	case storageCleanupContainers:
+		return "Pruning stopped containers…"
+	case storageCleanupSystem:
+		return "Pruning unused data…"
+	default:
+		return "Cleaning storage…"
+	}
+}
+
+func storageCleanupTitle(kind storageCleanupKind) string {
+	switch kind {
+	case storageCleanupImages:
+		return "Pruned unused images"
+	case storageCleanupBuildCache:
+		return "Cleared build cache"
+	case storageCleanupVolumes:
+		return "Pruned unused volumes"
+	case storageCleanupContainers:
+		return "Pruned stopped containers"
+	case storageCleanupSystem:
+		return "Pruned unused data"
+	default:
+		return "Cleaned storage"
+	}
+}
+
+func parseReclaimedFromCLIOutput(out string) string {
+	for _, line := range strings.Split(out, "\n") {
+		trimmed := strings.TrimSpace(line)
+		lower := strings.ToLower(trimmed)
+		const prefix = "total reclaimed space:"
+		if strings.HasPrefix(lower, prefix) {
+			val := strings.TrimSpace(trimmed[len(prefix):])
+			if val != "" && val != "0 B" && val != "0B" {
+				return val
+			}
+		}
+	}
+	return ""
+}
+
+func formatStorageCleanupNotice(kind storageCleanupKind, beforeBytes, afterBytes int64, cliOut string) string {
+	title := storageCleanupTitle(kind)
+	if freed := beforeBytes - afterBytes; freed > 0 {
+		return fmt.Sprintf("%s — freed %s.", title, dokar.FormatStorageBytes(freed))
+	}
+	if reclaimed := parseReclaimedFromCLIOutput(cliOut); reclaimed != "" {
+		return fmt.Sprintf("%s — reclaimed %s.", title, reclaimed)
+	}
+	return fmt.Sprintf("%s — no unused space to reclaim.", title)
 }
 
 func (a *App) openExternalURL(u string) {

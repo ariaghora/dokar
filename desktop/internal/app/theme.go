@@ -39,6 +39,12 @@ var (
 	colDanger        = ui.Hex("#D96B6B") // Quiet error / non-zero exit text
 	colBarBlobs      = ui.Hex("#5B5B6B")
 	colBarRootfs     = ui.Hex("#8E8E9E")
+	colStorageImages     = ui.Hex("#8E8E9E") // Warm silver-slate (OCI images & rootfs)
+	colStorageBuildCache = ui.Hex("#9A7D62") // Muted warm bronze (build cache)
+	colStorageVolumes    = ui.Hex("#5F838A") // Muted slate-teal (named volumes)
+	colStorageContainers = ui.Hex("#746B96") // Muted slate-indigo (container layers & state)
+	colStorageSnapshots  = ui.Hex("#7B8A72") // Muted sage-stone (VM snapshots)
+	colStorageOther      = ui.Hex("#525260") // Quiet charcoal-slate (other data)
 	colLayerCached   = ui.Hex("#484854") // Cached layer bar & indeterminate pulse
 	colLayerDone     = ui.Hex("#6E6E7C") // Completed layer bar
 	colLayerVerify   = ui.Hex("#9494A2") // Verifying layer bar

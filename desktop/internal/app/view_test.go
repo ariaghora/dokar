@@ -1183,3 +1183,241 @@ func TestMultiSelectLayoutGeometryAndOffscreenRender(t *testing.T) {
 	a.imageBulkDeleteConfirm = false
 	a.imageBulkDeleteForce = false
 }
+
+func TestSettingsStorageBreakdownConfirmBusyAndPostPruneRefresh(t *testing.T) {
+	dataDir := t.TempDir()
+	binDir := filepath.Join(dataDir, "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	writeChunk := func(rel string, n int) {
+		t.Helper()
+		p := filepath.Join(dataDir, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		buf := make([]byte, n)
+		for i := range buf {
+			buf[i] = 0x42
+		}
+		if err := os.WriteFile(p, buf, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Seed realistic $DOKAR_HOME categories (including a stopped container JSON).
+	writeChunk("oci/blobs/sha256/blob1", 64*1024)
+	writeChunk("build-cache/step1.json", 32*1024)
+	writeChunk("build-cache/mounts/pip/wheel.bin", 64*1024)
+	writeChunk("volumes/pgdata/_data/table.dat", 48*1024)
+	writeChunk("run/logs/c-stopped.log", 24*1024)
+	if err := os.MkdirAll(dokar.ContainersDir(dataDir), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(
+		filepath.Join(dokar.ContainersDir(dataDir), "c-stopped.json"),
+		[]byte(`{"id":"c-stopped","name":"old-job","pid":0,"image":"alpine:3.21","status":"exited","detached":true,"mem_mib":128,"vcpus":1}`),
+		0o644,
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	logFile := filepath.Join(dataDir, "storage-cli.log")
+	fakeBin := filepath.Join(binDir, "dokar")
+	script := `#!/bin/sh
+printf '%s\n' "$*" >> ` + dokar.ShellQuote(logFile) + `
+case "$1" in
+  builder)
+    rm -rf ` + dokar.ShellQuote(filepath.Join(dataDir, "build-cache")) + `
+    echo "Total reclaimed space: 96.0 KB"
+    ;;
+  container)
+    rm -f ` + dokar.ShellQuote(filepath.Join(dokar.ContainersDir(dataDir), "c-stopped.json")) + `
+    rm -f ` + dokar.ShellQuote(filepath.Join(dataDir, "run", "logs", "c-stopped.log")) + `
+    echo "Total reclaimed space: 24.0 KB"
+    ;;
+  system)
+    echo "Total reclaimed space: 12.0 KB"
+    ;;
+esac
+`
+	if err := os.WriteFile(fakeBin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	a := New(dokar.EnvPaths{DokarHome: dataDir, Home: t.TempDir(), DokarBinDir: binDir, PathEnv: binDir})
+	defer a.Stop()
+	a.client.Binary = fakeBin
+
+	// Channel-backed main-thread dispatcher for deterministic race-free async testing.
+	mainQ := make(chan func(), 64)
+	a.dispatchFn = func(fn func()) {
+		mainQ <- fn
+	}
+	drainUntil := func(t *testing.T, cond func() bool, what string) {
+		t.Helper()
+		deadline := time.After(5 * time.Second)
+		for !cond() {
+			select {
+			case fn := <-mainQ:
+				fn()
+			case <-deadline:
+				t.Fatalf("timed out waiting for %s", what)
+			}
+		}
+	}
+
+	// Navigate to Settings -> triggers async storage scan.
+	a.showSettingsWindow()
+	if !a.storageScanning {
+		t.Fatalf("expected showSettingsWindow to start async storage scan")
+	}
+
+	st := ui.NewTester(a.ViewSettings, 840, 1280)
+	st.Frame()
+	if !st.HasText("Calculating…") {
+		t.Fatalf("expected Calculating… while initial scan is in flight; texts: %v", st.Texts())
+	}
+
+	drainUntil(t, func() bool { return a.storageScanned && !a.storageScanning }, "initial storage scan")
+	st.Frame()
+	for _, want := range []string{
+		"Storage",
+		"$DOKAR_HOME",
+		"Images",
+		"Build Cache",
+		"Volumes",
+		"Containers",
+		"Prune Unused Data…",
+		"Local OCI images & rootfs",
+		"Cached layer mounts & build steps",
+		"Persistent named volumes",
+		"Stopped & persistent container data",
+	} {
+		if !st.HasText(want) {
+			t.Fatalf("expected Settings → Storage text %q; got: %v", want, st.Texts())
+		}
+	}
+	if a.storageUsage.BuildCache.Bytes <= 0 || a.storageUsage.Volumes.Bytes <= 0 {
+		t.Fatalf("expected positive BuildCache and Volumes bytes, got %+v", a.storageUsage)
+	}
+
+	// 1. Inline confirmation open + cancel flow (Volumes — must mention named volumes).
+	if err := st.Click("Prune Unused Volumes"); err != nil {
+		t.Fatalf("click Prune Unused Volumes: %v", err)
+	}
+	st.Frame()
+	if a.storageConfirm != storageCleanupVolumes {
+		t.Fatalf("expected volumes inline confirmation open, got %q", a.storageConfirm)
+	}
+	if !st.HasText("Confirm Prune Volumes") || !st.HasText("Cancel") {
+		t.Fatalf("expected volumes inline confirmation controls; texts: %v", st.Texts())
+	}
+	if err := st.Click("Cancel"); err != nil {
+		t.Fatalf("click Cancel: %v", err)
+	}
+	st.Frame()
+	if a.storageConfirm != storageCleanupNone {
+		t.Fatalf("expected Cancel to close inline confirmation, got %q", a.storageConfirm)
+	}
+
+	// 2. Confirm Build Cache clear -> busy state disables actions -> re-scans & updates notice.
+	if err := st.Click("Clear Build Cache"); err != nil {
+		t.Fatalf("click Clear Build Cache: %v", err)
+	}
+	st.Frame()
+	if !st.HasText("Confirm Clear") {
+		t.Fatalf("expected Confirm Clear button; texts: %v", st.Texts())
+	}
+	if err := st.Click("Confirm Clear"); err != nil {
+		t.Fatalf("click Confirm Clear: %v", err)
+	}
+	if a.storageBusyAction != "Clearing build cache…" {
+		t.Fatalf("expected busy status while clearing build cache, got %q", a.storageBusyAction)
+	}
+	// Render while busy: busy status visible and clicks on other cleanup buttons must not open confirms.
+	st.Frame()
+	if !st.HasText("Clearing build cache…") {
+		t.Fatalf("expected busy text rendered while clearing build cache; texts: %v", st.Texts())
+	}
+	_ = st.Click("Prune Unused Volumes")
+	st.Frame()
+	if a.storageConfirm != storageCleanupNone {
+		t.Fatalf("cleanup buttons must stay disabled while busy; got confirm=%q", a.storageConfirm)
+	}
+
+	drainUntil(t, func() bool { return a.storageBusyAction == "" }, "build cache clear")
+	st.Frame()
+	if a.storageUsage.BuildCache.Bytes != 0 {
+		t.Fatalf("expected BuildCache rescan to report 0 B after clear, got %d", a.storageUsage.BuildCache.Bytes)
+	}
+	if !strings.Contains(a.settingsNotice, "Cleared build cache") || !strings.Contains(a.settingsNotice, "freed") {
+		t.Fatalf("expected freed-space notice after clearing build cache, got %q", a.settingsNotice)
+	}
+
+	// 3. Prune Stopped Containers -> updates containers list & notice.
+	if len(a.containers) != 1 {
+		t.Fatalf("expected 1 stopped container before prune, got %d", len(a.containers))
+	}
+	if err := st.Click("Prune Stopped Containers"); err != nil {
+		t.Fatalf("click Prune Stopped Containers: %v", err)
+	}
+	st.Frame()
+	if err := st.Click("Confirm Prune"); err != nil {
+		t.Fatalf("click Confirm Prune: %v", err)
+	}
+	drainUntil(t, func() bool { return a.storageBusyAction == "" }, "container prune")
+	if len(a.containers) != 0 {
+		t.Fatalf("expected post-prune snapshot refresh to clear pruned stopped container, got %+v", a.containers)
+	}
+
+	// 4. Prune Unused Data… confirmation explicitly states named volumes are preserved.
+	if err := st.Click("Prune Unused Data"); err != nil {
+		t.Fatalf("click Prune Unused Data: %v", err)
+	}
+	st.Frame()
+	if !st.HasText("Named volumes are preserved.") {
+		t.Fatalf("expected system prune confirmation to note named volumes are preserved; texts: %v", st.Texts())
+	}
+	if err := st.Click("Confirm Prune"); err != nil {
+		t.Fatalf("click Confirm Prune (system): %v", err)
+	}
+	drainUntil(t, func() bool { return a.storageBusyAction == "" }, "system prune")
+
+	// 5. Verify recorded CLI commands match exact dokar subcommands.
+	rawLog, err := os.ReadFile(logFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(rawLog)), "\n")
+	wantLines := []string{
+		"builder prune -a -f",
+		"container prune -f",
+		"system prune -f",
+	}
+	if len(lines) != len(wantLines) {
+		t.Fatalf("unexpected CLI log lines:\ngot:  %#v\nwant: %#v", lines, wantLines)
+	}
+	for i := range wantLines {
+		if lines[i] != wantLines[i] {
+			t.Fatalf("CLI log line %d = %q, want %q", i, lines[i], wantLines[i])
+		}
+	}
+
+	// 6. Offscreen render smoke check via MyGo render plugin.
+	comp := render.Composition{
+		Width:      1280,
+		Height:     900,
+		Scale:      1,
+		Frames:     1,
+		Dark:       true,
+		Background: colWindow,
+		View: func(c *ui.Context, _ render.Frame) {
+			a.ViewMain(c)
+		},
+	}
+	if _, err := render.Still(comp, 0, render.Options{}); err != nil {
+		t.Fatalf("offscreen Settings → Storage render failed: %v", err)
+	}
+}
