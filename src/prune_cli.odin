@@ -5,10 +5,11 @@ import "core:os"
 import "core:strings"
 import "core:sys/posix"
 
+import "build"
 import "oci"
 
 // =============================================================================
-// Bulk Cleanup: dokar container prune, dokar image prune, dokar system prune
+// Bulk Cleanup: container/image/builder/system prune
 // =============================================================================
 
 Container_Prune_CLI_Options :: struct {
@@ -18,6 +19,13 @@ Container_Prune_CLI_Options :: struct {
 }
 
 Image_Prune_CLI_Options :: struct {
+	all:       bool,
+	force:     bool,
+	show_help: bool,
+	err_msg:   string,
+}
+
+Builder_Prune_CLI_Options :: struct {
 	all:       bool,
 	force:     bool,
 	show_help: bool,
@@ -45,10 +53,17 @@ Image_Prune_Result :: struct {
 	bytes_reclaimed: u64,
 }
 
+Build_Cache_Prune_Result :: struct {
+	entries_removed: int,
+	mounts_removed:  int,
+	bytes_reclaimed: u64,
+}
+
 System_Prune_Result :: struct {
 	containers:            Container_Prune_Result,
 	volumes:               Volume_Prune_Result,
 	images:                Image_Prune_Result,
+	build_cache:           Build_Cache_Prune_Result,
 	total_bytes_reclaimed: u64,
 }
 
@@ -98,6 +113,12 @@ file_size_bytes :: proc(path: string, allocator := context.allocator) -> u64 {
 	return u64(st.st_size)
 }
 
+resolve_build_cache_dir :: proc(env: Env_Paths, allocator := context.allocator) -> string {
+	data_dir := resolve_data_dir_from_env(env, allocator)
+	defer delete(data_dir, allocator)
+	return join_dir_file(data_dir, "build-cache", allocator)
+}
+
 // =============================================================================
 // CLI Argument Parsers
 // =============================================================================
@@ -119,6 +140,27 @@ parse_container_prune_args :: proc(args: []string) -> (opts: Container_Prune_CLI
 }
 
 parse_image_prune_args :: proc(args: []string) -> (opts: Image_Prune_CLI_Options, ok: bool) {
+	for arg in args {
+		switch arg {
+		case "-h", "--help":
+			opts.show_help = true
+			return opts, true
+		case "-a", "--all":
+			opts.all = true
+		case "-f", "--force":
+			opts.force = true
+		case "-af", "-fa":
+			opts.all = true
+			opts.force = true
+		case:
+			opts.err_msg = arg
+			return opts, false
+		}
+	}
+	return opts, true
+}
+
+parse_builder_prune_args :: proc(args: []string) -> (opts: Builder_Prune_CLI_Options, ok: bool) {
 	for arg in args {
 		switch arg {
 		case "-h", "--help":
@@ -281,6 +323,7 @@ prune_images_in_dir :: proc(
 	reclaimed: u64 = 0
 	blobs_removed := 0
 	rootfs_removed := 0
+	tmp_removed := 0
 	had_err := false
 
 	for s in summaries {
@@ -291,34 +334,51 @@ prune_images_in_dir :: proc(
 		if is_image_referenced_by_containers(&store, s, containers, allocator) {
 			continue
 		}
-		rres, rerr := oci.remove_image(&store, s.canonical_ref)
+		rres, rerr := oci.remove_image(&store, s.canonical_ref, protected_rootfs[:], alive_fn)
 		if rerr != .None {
 			had_err = true
 			continue
 		}
 		reclaimed += rres.bytes_freed
 		blobs_removed += rres.blobs_removed
-		if rres.rootfs_removed {
-			rootfs_removed += 1
-		}
+		rootfs_removed += rres.rootfs_removed_count
+		tmp_removed += rres.tmp_removed
 		append(&deleted, fmt.aprintf("untagged: %s", s.canonical_ref, allocator = allocator))
 		if len(s.manifest_digest) > 0 {
 			append(&deleted, fmt.aprintf("deleted: %s", s.manifest_digest, allocator = allocator))
 		}
 	}
 
-	sw := oci.sweep_unreferenced_artifacts(&store, protected_rootfs[:])
+	sw := oci.sweep_unreferenced_artifacts(&store, protected_rootfs[:], alive_fn)
 	reclaimed += sw.bytes_freed
 	blobs_removed += sw.blobs_removed
 	rootfs_removed += sw.rootfs_removed
+	tmp_removed += sw.tmp_removed
 
 	return Image_Prune_Result{
 		deleted         = deleted[:],
 		blobs_removed   = blobs_removed,
 		rootfs_removed  = rootfs_removed,
-		tmp_removed     = sw.tmp_removed,
+		tmp_removed     = tmp_removed,
 		bytes_reclaimed = reclaimed,
 	}, 1 if had_err else 0
+}
+
+// Reclaims `$DOKAR_HOME/build-cache/`:
+// - Without `-a`/`--all`: removes all step cache metadata (`<hash>.json` and leftover `.tmp-*.json`),
+//   preserving persistent `RUN --mount=type=cache` directories under `mounts/`.
+// - With `-a`/`--all`: removes both step cache metadata and all persistent `mounts/*` cache directories.
+prune_build_cache_in_dir :: proc(
+	cache_dir: string,
+	all: bool,
+	allocator := context.allocator,
+) -> (res: Build_Cache_Prune_Result, exit_code: int) {
+	b_res := build.prune_build_cache(cache_dir, all, allocator)
+	return Build_Cache_Prune_Result{
+		entries_removed = b_res.entries_removed,
+		mounts_removed  = b_res.mounts_removed,
+		bytes_reclaimed = b_res.bytes_reclaimed,
+	}, 0
 }
 
 prune_system_in_dir :: proc(
@@ -329,6 +389,7 @@ prune_system_in_dir :: proc(
 	include_volumes: bool,
 	alive_fn: PID_Alive_Fn = is_pid_alive,
 	allocator := context.allocator,
+	build_cache_dir: string = "",
 ) -> (res: System_Prune_Result, exit_code: int) {
 	c_res, c_code := prune_containers_in_dir(containers_dir, alive_fn, allocator)
 	res.containers = c_res
@@ -343,8 +404,27 @@ prune_system_in_dir :: proc(
 	i_res, i_code := prune_images_in_dir(store_dir, containers_dir, all, alive_fn, allocator)
 	res.images = i_res
 
-	res.total_bytes_reclaimed = res.containers.bytes_reclaimed + res.volumes.bytes_reclaimed + res.images.bytes_reclaimed
-	code := 1 if (c_code != 0 || v_code != 0 || i_code != 0) else 0
+	eff_cache_dir := build_cache_dir
+	derived_cache_dir := ""
+	if len(eff_cache_dir) == 0 && len(store_dir) > 0 {
+		trimmed_store := strings.trim_right(store_dir, "/")
+		if strings.has_suffix(trimmed_store, "/oci") && len(trimmed_store) > 4 {
+			parent := trimmed_store[:len(trimmed_store) - 4]
+			derived_cache_dir = join_dir_file(parent, "build-cache", allocator)
+			eff_cache_dir = derived_cache_dir
+		}
+	}
+	defer if len(derived_cache_dir) > 0 do delete(derived_cache_dir, allocator)
+
+	b_res, b_code := prune_build_cache_in_dir(eff_cache_dir, all, allocator)
+	res.build_cache = b_res
+
+	res.total_bytes_reclaimed =
+		res.containers.bytes_reclaimed +
+		res.volumes.bytes_reclaimed +
+		res.images.bytes_reclaimed +
+		res.build_cache.bytes_reclaimed
+	code := 1 if (c_code != 0 || v_code != 0 || i_code != 0 || b_code != 0) else 0
 	return res, code
 }
 
@@ -435,6 +515,60 @@ cmd_image_prune :: proc(args: []string) -> int {
 	return code
 }
 
+cmd_builder_prune :: proc(args: []string) -> int {
+	opts, ok := parse_builder_prune_args(args)
+	if !ok {
+		fmt.eprintf("error: unknown builder prune option '%s'\n", opts.err_msg)
+		fmt.eprintln("Usage: dokar builder prune [-a|--all] [-f|--force]")
+		return 2
+	}
+	if opts.show_help {
+		fmt.println("Usage: dokar builder prune [-a|--all] [-f|--force]")
+		fmt.println("Remove build step cache metadata under $DOKAR_HOME/build-cache/ (with -a/--all, also remove persistent RUN --mount=type=cache directories).")
+		return 0
+	}
+
+	if !opts.force {
+		warn := "WARNING! This will remove all build step cache metadata and persistent cache mount directories." if opts.all else "WARNING! This will remove all build step cache metadata."
+		if !confirm_prune_prompt(warn) {
+			return 0
+		}
+	}
+
+	env := read_env_paths(context.allocator)
+	defer destroy_env_paths(env, context.allocator)
+	bdir := resolve_build_cache_dir(env, context.allocator)
+	defer delete(bdir)
+
+	res, code := prune_build_cache_in_dir(bdir, opts.all, context.allocator)
+	if res.entries_removed > 0 || res.mounts_removed > 0 {
+		if res.mounts_removed > 0 {
+			fmt.printf("Deleted build cache: %d step entries, %d cache mounts\n", res.entries_removed, res.mounts_removed)
+		} else {
+			fmt.printf("Deleted build cache: %d step entries\n", res.entries_removed)
+		}
+	}
+	reclaimed_str := format_human_size(res.bytes_reclaimed, context.allocator)
+	defer delete(reclaimed_str)
+	fmt.printf("Total reclaimed space: %s\n", reclaimed_str)
+	return code
+}
+
+cmd_builder :: proc(args: []string) -> int {
+	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" {
+		fmt.println("Usage: dokar builder <prune> [options]")
+		fmt.println("  dokar builder prune [-a|--all] [-f|--force]")
+		return 0
+	}
+	switch args[0] {
+	case "prune":
+		return cmd_builder_prune(args[1:])
+	case:
+		fmt.eprintf("error: unknown builder subcommand '%s' (supported: prune)\n", args[0])
+		return 2
+	}
+}
+
 cmd_system_prune :: proc(args: []string) -> int {
 	opts, ok := parse_system_prune_args(args)
 	if !ok {
@@ -444,7 +578,7 @@ cmd_system_prune :: proc(args: []string) -> int {
 	}
 	if opts.show_help {
 		fmt.println("Usage: dokar system prune [-a|--all] [--volumes] [-f|--force]")
-		fmt.println("Remove all stopped containers, unused images (all with -a), and optionally unused volumes (--volumes).")
+		fmt.println("Remove all stopped containers, unused images (all with -a), build cache (including cache mounts with -a), and optionally unused volumes (--volumes).")
 		return 0
 	}
 
@@ -457,8 +591,10 @@ cmd_system_prune :: proc(args: []string) -> int {
 		}
 		if opts.all {
 			strings.write_string(&sb, "\n  - all images without at least one container associated to them")
+			strings.write_string(&sb, "\n  - all build cache (step metadata and persistent cache mounts)")
 		} else {
 			strings.write_string(&sb, "\n  - all dangling images and orphaned cache artifacts")
+			strings.write_string(&sb, "\n  - all build step cache metadata")
 		}
 		if !confirm_prune_prompt(strings.to_string(sb)) {
 			return 0
@@ -473,8 +609,10 @@ cmd_system_prune :: proc(args: []string) -> int {
 	defer delete(vdir)
 	sdir := resolve_oci_store_dir(env, context.allocator)
 	defer delete(sdir)
+	bdir := resolve_build_cache_dir(env, context.allocator)
+	defer delete(bdir)
 
-	res, code := prune_system_in_dir(cdir, vdir, sdir, opts.all, opts.volumes, is_pid_alive, context.allocator)
+	res, code := prune_system_in_dir(cdir, vdir, sdir, opts.all, opts.volumes, is_pid_alive, context.allocator, bdir)
 	defer destroy_system_prune_result(&res, context.allocator)
 
 	if len(res.containers.deleted) > 0 {
@@ -497,6 +635,13 @@ cmd_system_prune :: proc(args: []string) -> int {
 			fmt.println(d)
 		}
 		fmt.println()
+	}
+	if res.build_cache.entries_removed > 0 || res.build_cache.mounts_removed > 0 {
+		if res.build_cache.mounts_removed > 0 {
+			fmt.printf("Deleted build cache: %d step entries, %d cache mounts\n\n", res.build_cache.entries_removed, res.build_cache.mounts_removed)
+		} else {
+			fmt.printf("Deleted build cache: %d step entries\n\n", res.build_cache.entries_removed)
+		}
 	}
 	reclaimed_str := format_human_size(res.total_bytes_reclaimed, context.allocator)
 	defer delete(reclaimed_str)

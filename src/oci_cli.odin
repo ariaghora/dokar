@@ -44,13 +44,15 @@ Rmi_CLI_Options :: struct {
 }
 
 Rmi_Item_Outcome :: struct {
-	ref_str:        string,
-	removed:        bool,
-	blobs_removed:  int,
-	bytes_freed:    u64,
-	rootfs_removed: bool,
-	err:            oci.OCI_Error,
-	err_msg:        string,
+	ref_str:              string,
+	removed:              bool,
+	blobs_removed:        int,
+	bytes_freed:          u64,
+	rootfs_removed:       bool,
+	rootfs_removed_count: int,
+	tmp_removed:          int,
+	err:                  oci.OCI_Error,
+	err_msg:              string,
 }
 
 OCI_Run_Target :: struct {
@@ -106,6 +108,32 @@ resolve_oci_store_dir :: proc(env: Env_Paths, allocator := context.allocator) ->
 	data_dir := resolve_data_dir_from_env(env, allocator)
 	defer delete(data_dir, allocator)
 	return join_dir_file(data_dir, "oci", allocator)
+}
+
+// Collects all rootfs paths referenced by existing containers (running or stopped)
+// so automatic GC / `dokar rmi` / tag overwrites never delete a rootfs still needed by a container.
+collect_protected_rootfs_paths :: proc(
+	containers_dir: string,
+	alive_fn: PID_Alive_Fn = is_pid_alive,
+	allocator := context.allocator,
+) -> []string {
+	if len(containers_dir) == 0 || !os.is_dir(containers_dir) {
+		return nil
+	}
+	containers := list_all_containers_with(containers_dir, alive_fn, allocator)
+	defer destroy_container_records(containers, allocator)
+
+	out := make([dynamic]string, 0, len(containers) * 2, allocator)
+	for c in containers {
+		if len(c.base_rootfs_path) > 0 do append(&out, strings.clone(c.base_rootfs_path, allocator))
+		if len(c.rootfs_path) > 0 do append(&out, strings.clone(c.rootfs_path, allocator))
+	}
+	return out[:]
+}
+
+destroy_protected_rootfs_paths :: proc(paths: []string, allocator := context.allocator) {
+	for p in paths do delete(p, allocator)
+	delete(paths, allocator)
 }
 
 parse_pull_policy :: proc(s: string) -> (Pull_Policy, bool) {
@@ -780,6 +808,8 @@ remove_images_from_store :: proc(
 	refs: []string,
 	force: bool,
 	allocator := context.allocator,
+	protected_rootfs_paths: []string = nil,
+	alive_fn: oci.PID_Alive_Fn = oci.oci_is_pid_alive,
 ) -> (
 	outcomes: []Rmi_Item_Outcome,
 	exit_code: int,
@@ -800,7 +830,7 @@ remove_images_from_store :: proc(
 		}
 		oci.destroy_image_ref(&parsed, allocator)
 
-		res, rerr := oci.remove_image(store, ref_str)
+		res, rerr := oci.remove_image(store, ref_str, protected_rootfs_paths, alive_fn)
 		if rerr != .None {
 			msg := ""
 			if rerr == .Image_Not_Cached {
@@ -818,12 +848,14 @@ remove_images_from_store :: proc(
 		}
 
 		out[i] = Rmi_Item_Outcome{
-			ref_str        = ref_str,
-			removed        = res.removed_ref,
-			blobs_removed  = res.blobs_removed,
-			bytes_freed    = res.bytes_freed,
-			rootfs_removed = res.rootfs_removed,
-			err            = .None,
+			ref_str              = ref_str,
+			removed              = res.removed_ref,
+			blobs_removed        = res.blobs_removed,
+			bytes_freed          = res.bytes_freed,
+			rootfs_removed       = res.rootfs_removed,
+			rootfs_removed_count = res.rootfs_removed_count,
+			tmp_removed          = res.tmp_removed,
+			err                  = .None,
 		}
 	}
 	return out, 1 if had_error else 0
@@ -943,17 +975,45 @@ resolve_oci_run_target :: proc(
 			img = looked
 			have_img = true
 
-		case .Missing:
-			looked, lerr := oci.lookup_image(&store, opts.image_ref, allocator)
-			if lerr == .None {
-				img = looked
-				have_img = true
-			} else if lerr == .Image_Not_Cached || lerr == .Missing_Blob {
-				oci.emit_progress(pull_opts.progress_cb, pull_opts.progress_userdata, oci.Progress_Event{
-					phase     = .Image_Not_Found_Locally,
-					ref_input = opts.image_ref,
-				})
-				pulled, perr := oci.pull_image(&store, opts.image_ref, pull_opts, allocator)
+		case .Missing, .Always:
+			eff_pull_opts := pull_opts
+			owned_protected: []string
+			if len(eff_pull_opts.protected_rootfs_paths) == 0 {
+				cdir := resolve_containers_dir(env, allocator)
+				owned_protected = collect_protected_rootfs_paths(cdir, is_pid_alive, allocator)
+				delete(cdir, allocator)
+				eff_pull_opts.protected_rootfs_paths = owned_protected
+			}
+			defer destroy_protected_rootfs_paths(owned_protected, allocator)
+
+			if opts.pull_policy == .Missing {
+				looked, lerr := oci.lookup_image(&store, opts.image_ref, allocator)
+				if lerr == .None {
+					img = looked
+					have_img = true
+				} else if lerr == .Image_Not_Cached || lerr == .Missing_Blob {
+					oci.emit_progress(eff_pull_opts.progress_cb, eff_pull_opts.progress_userdata, oci.Progress_Event{
+						phase     = .Image_Not_Found_Locally,
+						ref_input = opts.image_ref,
+					})
+					pulled, perr := oci.pull_image(&store, opts.image_ref, eff_pull_opts, allocator)
+					if perr != .None {
+						target.err_msg = fmt.aprintf("failed to pull '%s': %s", opts.image_ref, oci.oci_error_string(perr), allocator = allocator)
+						target.err_hint = oci_actionable_hint(perr, opts.image_ref, allocator)
+						target.exit_code = 1
+						return target, false
+					}
+					img = pulled
+					have_img = true
+					target.pulled_now = true
+				} else {
+					target.err_msg = fmt.aprintf("failed to load cached image '%s': %s", opts.image_ref, oci.oci_error_string(lerr), allocator = allocator)
+					target.err_hint = oci_actionable_hint(lerr, opts.image_ref, allocator)
+					target.exit_code = 1
+					return target, false
+				}
+			} else {
+				pulled, perr := oci.pull_image(&store, opts.image_ref, eff_pull_opts, allocator)
 				if perr != .None {
 					target.err_msg = fmt.aprintf("failed to pull '%s': %s", opts.image_ref, oci.oci_error_string(perr), allocator = allocator)
 					target.err_hint = oci_actionable_hint(perr, opts.image_ref, allocator)
@@ -963,24 +1023,7 @@ resolve_oci_run_target :: proc(
 				img = pulled
 				have_img = true
 				target.pulled_now = true
-			} else {
-				target.err_msg = fmt.aprintf("failed to load cached image '%s': %s", opts.image_ref, oci.oci_error_string(lerr), allocator = allocator)
-				target.err_hint = oci_actionable_hint(lerr, opts.image_ref, allocator)
-				target.exit_code = 1
-				return target, false
 			}
-
-		case .Always:
-			pulled, perr := oci.pull_image(&store, opts.image_ref, pull_opts, allocator)
-			if perr != .None {
-				target.err_msg = fmt.aprintf("failed to pull '%s': %s", opts.image_ref, oci.oci_error_string(perr), allocator = allocator)
-				target.err_hint = oci_actionable_hint(perr, opts.image_ref, allocator)
-				target.exit_code = 1
-				return target, false
-			}
-			img = pulled
-			have_img = true
-			target.pulled_now = true
 		}
 	}
 
@@ -1125,9 +1168,15 @@ cmd_pull :: proc(args: []string) -> int {
 	}
 	defer oci.store_close(&store)
 
+	cdir := resolve_containers_dir(env, context.allocator)
+	defer delete(cdir)
+	protected := collect_protected_rootfs_paths(cdir, is_pid_alive, context.allocator)
+	defer destroy_protected_rootfs_paths(protected, context.allocator)
+
 	eff_progress := resolve_progress_mode(opts.progress_mode, opts.has_progress_mode)
 	reporter := progress_reporter_init_stdout(opts.quiet, eff_progress)
 	pull_opts := progress_pull_options(&reporter)
+	pull_opts.protected_rootfs_paths = protected
 	pulled, rres, perr := pull_and_materialize(&store, opts.image_ref, pull_opts)
 	progress_reporter_finish(&reporter)
 	if perr != .None {
@@ -1266,7 +1315,12 @@ cmd_rmi :: proc(args: []string) -> int {
 	}
 	defer oci.store_close(&store)
 
-	outcomes, code := remove_images_from_store(&store, opts.refs[:], opts.force, context.allocator)
+	cdir := resolve_containers_dir(env, context.allocator)
+	defer delete(cdir)
+	protected := collect_protected_rootfs_paths(cdir, is_pid_alive, context.allocator)
+	defer destroy_protected_rootfs_paths(protected, context.allocator)
+
+	outcomes, code := remove_images_from_store(&store, opts.refs[:], opts.force, context.allocator, protected)
 	defer destroy_rmi_outcomes(outcomes, context.allocator)
 
 	for o in outcomes {
@@ -1275,7 +1329,7 @@ cmd_rmi :: proc(args: []string) -> int {
 			continue
 		}
 		fmt.printf("Untagged: %s\n", o.ref_str)
-		if o.blobs_removed > 0 || o.rootfs_removed || o.bytes_freed > 0 {
+		if o.blobs_removed > 0 || o.rootfs_removed || o.tmp_removed > 0 || o.bytes_freed > 0 {
 			freed_str := format_human_size(o.bytes_freed)
 			defer delete(freed_str)
 			if o.rootfs_removed {

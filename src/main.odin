@@ -34,6 +34,7 @@ print_usage :: proc() {
 Usage:
   dokar run [options] [image] [--] [command args...]
   dokar build [options] <context_path>
+  dokar builder prune [-a|--all] [-f|--force]
   dokar tag <source_image> <target_image>
   dokar pull [-q|--quiet] [--platform linux/arm64] <image>
   dokar images [-q|--quiet] [--no-trunc] [-f|--filter <k=v>] [--format <tpl>] [repository]
@@ -2887,6 +2888,8 @@ main :: proc() {
 		code = cmd_run(args[2:])
 	case "build":
 		code = cmd_build(args[2:])
+	case "builder":
+		code = cmd_builder(args[2:])
 	case "_build-run":
 		code = cmd_build_run_internal(args[2:])
 	case "tag":

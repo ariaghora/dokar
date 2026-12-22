@@ -89,7 +89,12 @@ cmd_tag :: proc(args: []string) -> int {
 	}
 	defer oci.store_close(&store)
 
-	terr := oci.tag_image(&store, opts.source_ref, opts.target_ref)
+	cdir := resolve_containers_dir(env, context.allocator)
+	defer delete(cdir)
+	protected := collect_protected_rootfs_paths(cdir, is_pid_alive, context.allocator)
+	defer destroy_protected_rootfs_paths(protected, context.allocator)
+
+	terr := oci.tag_image(&store, opts.source_ref, opts.target_ref, protected)
 	if terr != .None {
 		if terr == .Image_Not_Cached {
 			fmt.eprintf("error: No such image: %s\n", opts.source_ref)
@@ -1804,6 +1809,11 @@ cmd_build :: proc(args: []string) -> int {
 		progress_mode = eff_progress,
 	}
 
+	cdir := resolve_containers_dir(env, context.allocator)
+	defer delete(cdir)
+	protected := collect_protected_rootfs_paths(cdir, is_pid_alive, context.allocator)
+	defer destroy_protected_rootfs_paths(protected, context.allocator)
+
 	bopts := build.Build_Options{
 		dockerfile_content = string(dockerfile_bytes),
 		dockerfile_name    = dockerfile_name,
@@ -1822,6 +1832,7 @@ cmd_build :: proc(args: []string) -> int {
 		pull_userdata      = &pull_ctx,
 		progress_cb        = build_progress_cb,
 		progress_userdata  = &renderer,
+		protected_rootfs_paths = protected,
 	}
 
 	res := build.execute_build(&store, bopts, context.allocator)
