@@ -763,14 +763,14 @@ func TestMultiSelectImagesInteractionsAndInspector(t *testing.T) {
 	}
 
 	// 2. Cmd-click mixes in-use (nginx:alpine) and unused (alpine:3.21) images.
-	if err := tt.ClickWith(ui.Cmd, "alpine"); err != nil {
+	if err := tt.ClickWith(ui.Cmd, "3.21"); err != nil {
 		t.Fatalf("cmd-click alpine image: %v", err)
 	}
 	tt.Frame()
 	if a.selectedImageCount() != 2 || !a.isImageMultiSelect() {
 		t.Fatalf("expected 2 images selected, got %d", a.selectedImageCount())
 	}
-	for _, want := range []string{"2 selected", "2 images selected", "1 unused, 1 in use", "Delete Unused (1)", "Force Delete All (2)", "Prune"} {
+	for _, want := range []string{"2 selected", "2 images selected", "1 unused", "1 in use", "Delete Unused (1)", "Force Delete All (2)", "Prune"} {
 		if !tt.HasText(want) {
 			t.Fatalf("images bulk inspector missing %q; texts: %v", want, tt.Texts())
 		}
@@ -790,7 +790,7 @@ func TestMultiSelectImagesInteractionsAndInspector(t *testing.T) {
 	if a.selectedImageCount() != 4 || a.selectedPullID != "" {
 		t.Fatalf("Cmd+A should select all 4 local images only; got count=%d pullID=%q", a.selectedImageCount(), a.selectedPullID)
 	}
-	if !tt.HasText("4 images selected") || !tt.HasText("2 unused, 2 in use") {
+	if !tt.HasText("4 images selected") || !tt.HasText("2 unused") || !tt.HasText("2 in use") {
 		t.Fatalf("expected 4 images summary; texts: %v", tt.Texts())
 	}
 
@@ -2388,8 +2388,10 @@ func TestComposeStacksGroupingCollapseMultiSelectAndStackActions(t *testing.T) {
 			t.Fatalf("expected %q in Compose-grouped container list; got texts: %v", want, tt.Texts())
 		}
 	}
-	if tt.HasText("healthy") {
-		t.Fatalf("healthy containers must not render a 'healthy' pill on list rows; got texts: %v", tt.Texts())
+	for _, txt := range tt.Texts() {
+		if txt == "healthy" {
+			t.Fatalf("healthy containers must not render a 'healthy' pill on list rows; got texts: %v", tt.Texts())
+		}
 	}
 
 	// 2. Collapse "shop" stack via header toggle button: child rows hide and visibleContainers() updates.
@@ -2749,11 +2751,11 @@ func TestExceptionOnlyHealthAndZeroMiddotsAcrossViews(t *testing.T) {
 
 	// 1. Healthy container has zero lowercase "healthy" row pills, renders "Running (healthy)" in Status,
 	// and renders structured 4-column Healthcheck schedule + plain "Healthy" text ONLY in Healthcheck State.
-	if tt.HasText("healthy") {
-		t.Fatalf("healthy container must not render 'healthy' row pill; texts: %v", tt.Texts())
-	}
 	healthyCount := 0
 	for _, txt := range tt.Texts() {
+		if txt == "healthy" {
+			t.Fatalf("healthy container must not render 'healthy' row pill; texts: %v", tt.Texts())
+		}
 		if txt == "Healthy" {
 			healthyCount++
 		}
