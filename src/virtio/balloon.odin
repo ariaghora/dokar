@@ -632,7 +632,14 @@ balloon_controller_step :: proc(b: ^Balloon_Device) {
 
 	avail := gs.mem_avail if has_avail else gs.mem_free
 	mem_free := gs.mem_free if has_free else avail
-	used_bytes := gs.mem_total - avail if gs.mem_total > avail else 0
+	// With F_DEFLATE_ON_OOM negotiated, Linux keeps MemTotal unchanged as balloon
+	// pages are allocated; exclude ballooned pages so they aren't counted as guest working set.
+	effective_total := gs.mem_total
+	if mmio_has_feature(&b.transport, VIRTIO_BALLOON_F_DEFLATE_ON_OOM) {
+		balloon_bytes := u64(b.actual_pages) << BALLOON_GUEST_PAGE_SHIFT
+		effective_total = gs.mem_total - balloon_bytes if gs.mem_total > balloon_bytes else 0
+	}
+	used_bytes := effective_total - avail if effective_total > avail else 0
 
 	eff_min_guest_ram := min(p.min_guest_ram_bytes, b.ram_size / 2)
 	eff_min_headroom := min(p.min_headroom_bytes, eff_min_guest_ram)
@@ -651,8 +658,8 @@ balloon_controller_step :: proc(b: ^Balloon_Device) {
 		b.has_prev_majflt = true
 	}
 
-	// 1. Immediate backoff / deflate on low AVAIL or rising MAJFLT.
-	if avail < desired_avail || majflt_rose {
+	// 1. Immediate backoff / deflate on low AVAIL or rising MAJFLT while inflated.
+	if avail < desired_avail || (majflt_rose && b.target_pages > 0) {
 		b.stable_ticks = 0
 		if majflt_rose {
 			b.majflt_cooldown = p.majflt_cooldown_ticks

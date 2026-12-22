@@ -408,7 +408,9 @@ test_balloon_statsq_handshake_parsing_and_adaptive_controller :: proc(t: ^testin
 	balloon_controller_step(&b)
 	testing.expect_value(t, b.target_pages, prev_target)
 
-	// Once guest catches up and mem_free is down to headroom, controller switches to gentle 32 MiB step over cache.
+	// Once guest catches up (actual = 1500 MiB) with F_DEFLATE_ON_OOM, Linux keeps mem_total = 2000 MiB.
+	// Real working set is only (2000 - 1500) - 450 = 50 MiB (not 1550 MiB!), so desired_avail stays 64 MiB
+	// and controller continues squeezing stale page cache in gentle 32 MiB steps.
 	b.actual_pages = u32((1500 * MIB) / BALLOON_GUEST_PAGE_SIZE)
 	b.target_pages = b.actual_pages
 	b.guest_stats.mem_free = 50 * MIB
@@ -417,11 +419,13 @@ test_balloon_statsq_handshake_parsing_and_adaptive_controller :: proc(t: ^testin
 	balloon_controller_step(&b)
 	testing.expect_value(t, b.target_pages, b.actual_pages + u32((32 * MIB) / BALLOON_GUEST_PAGE_SIZE))
 
-	// 3. Working set grows (used=600 MiB -> desired_avail = 25% = 150 MiB), AVAIL drops to 100 MiB -> immediate deflate!
-	b.actual_pages = b.target_pages
+	// 3. Working set grows (mem_total=2000 MiB, actual=1300 MiB -> effective_total=700 MiB;
+	//    avail=100 MiB -> used=600 MiB -> desired_avail = 25% = 150 MiB), AVAIL drops below floor -> immediate deflate!
+	b.actual_pages = u32((1300 * MIB) / BALLOON_GUEST_PAGE_SIZE)
+	b.target_pages = b.actual_pages
 	before_deflate := b.target_pages
-	b.guest_stats.mem_total = 700 * MIB
-	b.guest_stats.mem_avail = 100 * MIB // used = 600 MiB -> desired_avail = 150 MiB -> deficit = 50 MiB
+	b.guest_stats.mem_total = 2000 * MIB
+	b.guest_stats.mem_avail = 100 * MIB
 	b.guest_stats.mem_free = 40 * MIB
 	balloon_controller_step(&b)
 	testing.expect_value(t, b.target_pages, before_deflate - u32((50 * MIB) / BALLOON_GUEST_PAGE_SIZE))
@@ -430,7 +434,7 @@ test_balloon_statsq_handshake_parsing_and_adaptive_controller :: proc(t: ^testin
 	// 4. MAJFLT spike triggers immediate backoff AND cooldown preventing re-inflation.
 	b.actual_pages = b.target_pages
 	before_majflt := b.target_pages
-	b.guest_stats.mem_total = 700 * MIB
+	b.guest_stats.mem_total = 2000 * MIB
 	b.guest_stats.mem_avail = 400 * MIB
 	b.guest_stats.mem_free = 100 * MIB
 	b.guest_stats.disk_caches = 300 * MIB
