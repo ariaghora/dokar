@@ -326,7 +326,6 @@ test_balloon_statsq_handshake_parsing_and_adaptive_controller :: proc(t: ^testin
 	negotiate_balloon_features(t, &b, VIRTIO_F_VERSION_1 | VIRTIO_BALLOON_F_STATS_VQ | VIRTIO_BALLOON_F_DEFLATE_ON_OOM | VIRTIO_BALLOON_F_REPORTING)
 	QSIZE :: u16(16)
 	setup_balloon_queue(&b, gmem, 2, QSIZE, 0x1000, 0x2000, 0x3000) // statsq = 2
-	_, _ = mmio_write(&b.transport, MMIO_STATUS, u64(STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_FEATURES_OK | STATUS_DRIVER_OK), 4)
 
 	put_stat :: proc(dst: []u8, idx: int, tag: u16, val: u64) {
 		off := idx * VIRTIO_BALLOON_STAT_SIZE
@@ -334,10 +333,32 @@ test_balloon_statsq_handshake_parsing_and_adaptive_controller :: proc(t: ^testin
 		endian.put_u64(dst[off + 2 : off + 10], .Little, val)
 	}
 
-	// 1. Idle guest with small disk_caches (12 MiB < 32 MiB threshold):
-	//    - statsq buffer MUST be held (used_idx stays 0 -> zero spin!).
-	//    - target_pages MUST stay 0 (no needless churn on fresh idle VM!).
+	// 0. Linux virtio_balloon.c init_vqs() posts and kicks an uninitialized priming
+	//    buffer to stats_vq BEFORE setting STATUS_DRIVER_OK. Verify that setting
+	//    STATUS_DRIVER_OK drains & holds it without parsing its payload (VirtIO 1.2 §5.5.6.3).
 	STATS_OFF :: 0x4000
+	put_stat(ring_ram[STATS_OFF:], 0, VIRTIO_BALLOON_S_MEMTOT, 123 * MIB)
+	put_desc(ring_ram, 0x1000, 0, GPA_BASE + STATS_OFF, VIRTIO_BALLOON_STAT_SIZE, 0, 0)
+	put_avail(ring_ram, 0x2000, QSIZE, 0, 0, 1)
+	balloon_mmio_write(&b, MMIO_QUEUE_NOTIFY, 2, 4, gmem)
+	testing.expect_value(t, b.has_stats_buf, false)
+
+	balloon_mmio_write(&b, MMIO_STATUS, u64(STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_FEATURES_OK | STATUS_DRIVER_OK), 4, gmem)
+	testing.expect_value(t, b.has_stats_buf, true)
+	testing.expect_value(t, b.stats_primed, true)
+	testing.expect_value(t, b.guest_stats.samples, u64(0))
+	testing.expect_value(t, b.guest_stats.mem_total, u64(0))
+
+	// Host requests first real stats sample -> returns priming buffer to used ring.
+	testing.expect(t, balloon_request_stats(&b, gmem), "balloon_request_stats must return priming buffer")
+	used_idx0, prime_id, _ := get_used(ring_ram, 0x3000, QSIZE, 0)
+	testing.expect_value(t, used_idx0, u16(1))
+	testing.expect_value(t, prime_id, u32(0))
+	testing.expect_value(t, b.has_stats_buf, false)
+
+	// 1. Idle guest replies with real stats and small disk_caches (12 MiB < 32 MiB threshold):
+	//    - statsq buffer MUST be held (used_idx stays 1 -> zero spin!).
+	//    - target_pages MUST stay 0 (no needless churn on fresh idle VM!).
 	put_stat(ring_ram[STATS_OFF:], 0, VIRTIO_BALLOON_S_MEMTOT, 2000 * MIB)
 	put_stat(ring_ram[STATS_OFF:], 1, VIRTIO_BALLOON_S_MEMFREE, 1940 * MIB)
 	put_stat(ring_ram[STATS_OFF:], 2, VIRTIO_BALLOON_S_AVAIL, 1952 * MIB)
@@ -346,14 +367,14 @@ test_balloon_statsq_handshake_parsing_and_adaptive_controller :: proc(t: ^testin
 	put_stat(ring_ram[STATS_OFF:], 5, 999, 12345) // unknown tag safely ignored
 
 	// Split across 2 descriptors mid-entry (15 bytes + 47 bytes including 2 trailing partial bytes) to test SG carry.
-	put_desc(ring_ram, 0x1000, 0, GPA_BASE + STATS_OFF, 15, VRING_DESC_F_NEXT, 1)
-	put_desc(ring_ram, 0x1000, 1, GPA_BASE + STATS_OFF + 15, 47, 0, 0)
-	put_avail(ring_ram, 0x2000, QSIZE, 0, 0, 1)
+	put_desc(ring_ram, 0x1000, 1, GPA_BASE + STATS_OFF, 15, VRING_DESC_F_NEXT, 2)
+	put_desc(ring_ram, 0x1000, 2, GPA_BASE + STATS_OFF + 15, 47, 0, 0)
+	put_avail(ring_ram, 0x2000, QSIZE, 1, 1, 2)
 
 	balloon_mmio_write(&b, MMIO_QUEUE_NOTIFY, 2, 4, gmem)
 
-	used_idx, _, _ := get_used(ring_ram, 0x3000, QSIZE, 0)
-	testing.expect_value(t, used_idx, u16(0))
+	used_idx, _, _ := get_used(ring_ram, 0x3000, QSIZE, 1)
+	testing.expect_value(t, used_idx, u16(1))
 	testing.expect_value(t, b.has_stats_buf, true)
 	testing.expect(t, balloon_can_request_stats(&b), "stats buffer ready to return on next timer tick")
 	testing.expect_value(t, b.guest_stats.mem_total, 2000 * MIB)
@@ -363,9 +384,9 @@ test_balloon_statsq_handshake_parsing_and_adaptive_controller :: proc(t: ^testin
 
 	// Host requests next stats sample -> pushes held buffer to used ring & raises IRQ_USED_BUFFER.
 	testing.expect(t, balloon_request_stats(&b, gmem), "balloon_request_stats must return held buffer")
-	used_idx2, id0, _ := get_used(ring_ram, 0x3000, QSIZE, 0)
-	testing.expect_value(t, used_idx2, u16(1))
-	testing.expect_value(t, id0, u32(0))
+	used_idx2, id1, _ := get_used(ring_ram, 0x3000, QSIZE, 1)
+	testing.expect_value(t, used_idx2, u16(2))
+	testing.expect_value(t, id1, u32(1))
 	testing.expect_value(t, b.has_stats_buf, false)
 	testing.expect(t, !balloon_request_stats(&b, gmem), "second request before guest replies must be a no-op")
 

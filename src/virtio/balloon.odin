@@ -16,7 +16,9 @@ when ODIN_OS == .Darwin {
 	@(private)
 	DARWIN_MADV_DONTNEED :: c.int(4)
 	@(private)
-	DARWIN_MADV_FREE     :: c.int(5)
+	DARWIN_MADV_FREE_REUSABLE :: c.int(7)
+	@(private)
+	DARWIN_MADV_FREE_REUSE    :: c.int(8)
 }
 
 // VirtIO 1.2 §5.5.3 Traditional Memory Balloon feature bits
@@ -138,6 +140,7 @@ Balloon_Device :: struct {
 	// Held statsq descriptor (VirtIO 1.2 §5.5.6.3 request/response handshake).
 	has_stats_buf:   bool,
 	stats_head_idx:  u16,
+	stats_primed:    bool,
 
 	// Adaptive page-cache reclaim controller state.
 	guest_stats:     Balloon_Guest_Stats,
@@ -252,6 +255,7 @@ balloon_reset_runtime :: proc(b: ^Balloon_Device) {
 	b.actual_pages = 0
 	b.has_stats_buf = false
 	b.stats_head_idx = 0
+	b.stats_primed = false
 	b.guest_stats = {}
 	b.prev_majflt = 0
 	b.has_prev_majflt = false
@@ -314,6 +318,7 @@ balloon_restore_state :: proc(
 	b.actual_pages = actual_pages
 	b.has_stats_buf = has_stats_buf
 	b.stats_head_idx = stats_head_idx
+	b.stats_primed = has_stats_buf || target_pages > 0 || actual_pages > 0
 	b.stats.target_pages = target_pages
 	b.stats.actual_pages = actual_pages
 	endian.put_u32(b.transport.config[0:4], .Little, target_pages)
@@ -327,10 +332,11 @@ default_reclaim_madvise :: proc(ptr: rawptr, length: u64) -> bool {
 	}
 	when ODIN_OS == .Darwin {
 		rc := madvise(ptr, c.size_t(length), DARWIN_MADV_DONTNEED)
-		// On macOS XNU, MADV_DONTNEED deactivates pages while MADV_FREE clears
-		// dirty bits on anonymous pages so XNU can discard them cleanly without
-		// swap/compression while remaining 100% safe on subsequent guest writes.
-		_ = madvise(ptr, c.size_t(length), DARWIN_MADV_FREE)
+		// On macOS XNU, MADV_DONTNEED deactivates pages while MADV_FREE_REUSABLE
+		// clears dirty bits and drops phys_footprint immediately so XNU can discard
+		// anonymous pages cleanly without swap/compression while remaining safe on
+		// subsequent guest writes via hardware dirty-bit tracking.
+		_ = madvise(ptr, c.size_t(length), DARWIN_MADV_FREE_REUSABLE)
 		return rc == 0
 	} else {
 		return posix.posix_madvise(ptr, c.size_t(length), .DONTNEED) == .NONE
@@ -499,8 +505,18 @@ balloon_deflate_pfn :: proc(b: ^Balloon_Device, gmem: Guest_Mem, pfn: u32) {
 	if b.stats.current_inflated_guest_pages > 0 {
 		b.stats.current_inflated_guest_pages -= 1
 	}
-	if was_full && b.stats.current_reclaimed_host_pages > 0 {
-		b.stats.current_reclaimed_host_pages -= 1
+	if was_full {
+		if b.stats.current_reclaimed_host_pages > 0 {
+			b.stats.current_reclaimed_host_pages -= 1
+		}
+		when ODIN_OS == .Darwin {
+			if b.reclaim_fn == nil && gmem.ptr != nil {
+				h_off := hpage << BALLOON_HOST_PAGE_SHIFT
+				if h_off + BALLOON_HOST_PAGE_SIZE <= gmem.size {
+					_ = madvise(rawptr(uintptr(gmem.ptr) + uintptr(h_off)), c.size_t(BALLOON_HOST_PAGE_SIZE), DARWIN_MADV_FREE_REUSE)
+				}
+			}
+		}
 	}
 }
 
@@ -721,7 +737,7 @@ balloon_controller_step :: proc(b: ^Balloon_Device) {
 }
 
 @(private)
-balloon_process_stats :: proc(b: ^Balloon_Device, queue_idx: int, gmem: Guest_Mem) {
+balloon_process_stats :: proc(b: ^Balloon_Device, queue_idx: int, gmem: Guest_Mem, count_empty_kick := true) {
 	if queue_idx < 0 || u32(queue_idx) >= b.transport.num_queues {
 		return
 	}
@@ -729,15 +745,22 @@ balloon_process_stats :: proc(b: ^Balloon_Device, queue_idx: int, gmem: Guest_Me
 	if !q.ready {
 		return
 	}
-	b.stats.stats_kicks += 1
+	if count_empty_kick {
+		b.stats.stats_kicks += 1
+	}
 	event_idx := mmio_has_feature(&b.transport, VIRTIO_RING_F_EVENT_IDX)
 	old_used := q.last_used_idx
+	popped_any := false
 
 	for {
 		has_item, valid := queue_pop(q, gmem, event_idx)
 		if !has_item {
 			break
 		}
+		if !count_empty_kick && !popped_any {
+			b.stats.stats_kicks += 1
+		}
+		popped_any = true
 		if !valid {
 			_ = queue_push_used(q, gmem, q.chain.head_idx, 0)
 			continue
@@ -795,6 +818,13 @@ balloon_process_stats :: proc(b: ^Balloon_Device, queue_idx: int, gmem: Guest_Me
 		}
 		b.has_stats_buf = true
 		b.stats_head_idx = q.chain.head_idx
+
+		// VirtIO 1.2 §5.5.6.3: the very first buffer sent by the driver only primes
+		// the stats queue and MUST NOT be parsed as memory statistics.
+		if !b.stats_primed {
+			b.stats_primed = true
+			continue
+		}
 
 		if fresh.present_mask != 0 {
 			b.guest_stats = fresh
@@ -917,8 +947,19 @@ balloon_mmio_write :: proc(b: ^Balloon_Device, offset: u64, value: u64, access_b
 		return
 	}
 
+	prev_status := b.transport.status
 	if q_idx, kicked := mmio_write(&b.transport, offset, value, access_bytes); kicked {
 		balloon_handle_kick(b, q_idx, gmem)
+	} else if offset == MMIO_STATUS &&
+		(prev_status & STATUS_DRIVER_OK) == 0 &&
+		(b.transport.status & STATUS_DRIVER_OK) != 0 {
+		// Linux drivers/virtio/virtio_balloon.c (init_vqs) posts and kicks the initial
+		// stats_vq priming buffer BEFORE calling virtio_device_ready() (STATUS_DRIVER_OK).
+		// Drain any pending priming descriptor once DRIVER_OK is set.
+		_, _, stats_idx, _ := balloon_queue_indices(b.transport.driver_features)
+		if stats_idx >= 0 {
+			balloon_process_stats(b, stats_idx, gmem, false)
+		}
 	}
 }
 
