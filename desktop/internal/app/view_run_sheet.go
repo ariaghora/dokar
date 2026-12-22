@@ -25,6 +25,8 @@ func (a *App) viewRunSheet(c *ui.Context) {
 			Clip().
 			Shadow(0, 20, 56, 0, ui.RGBA(0, 0, 0, 0.58))
 
+		fromSnap := strings.TrimSpace(a.runFromSnapshot) != ""
+
 		// 48px Sheet Header
 		ui.Row(c).
 			FillWidth().
@@ -35,7 +37,11 @@ func (a *App) viewRunSheet(c *ui.Context) {
 			BorderWidth(0, 0, 1, 0).
 			BorderColor(colHairline).
 			Children(func() {
-				ui.Text(c, "Run Container").FontSize(15).FontWeight(600).TextColor(colText)
+				title := "Run Container"
+				if fromSnap {
+					title = "Launch from Snapshot"
+				}
+				ui.Text(c, title).FontSize(15).FontWeight(600).TextColor(colText)
 				if iconButton(c.Key("sheet-close"), iconClose, 16, colMuted, "Close").Clicked() {
 					if a.runSubmitting {
 						a.cancelRunSheet()
@@ -45,70 +51,85 @@ func (a *App) viewRunSheet(c *ui.Context) {
 			})
 
 		trimmedImg := strings.TrimSpace(a.runImage)
-		imgUncached := trimmedImg != "" && !dokar.IsImageCached(trimmedImg, a.imageStore)
+		imgUncached := !fromSnap && trimmedImg != "" && !dokar.IsImageCached(trimmedImg, a.imageStore)
 
 		// Sheet Body
 		ui.Scroll(c.Key("run-sheet-body")).Shrink(1).Padding(16, 20, 16, 20).Gap(12).Children(func() {
-			// Group 1: Image & Command
+			// Group 1: Snapshot / Image & Command
 			groupCard(c, func() {
-				// Image row (focused immediately, with quiet "Not cached" hint when absent locally)
-				sheetFieldRow(c, "Image", false, func() {
-					ui.Row(c).Grow(1).Gap(8).AlignItems(ui.Center).Children(func() {
-						imgIn := sheetTextInput(c, "run-image", &a.runImage, "alpine, alpine:3.21, nginx:alpine…", false, true).
-							Disabled(a.runSubmitting)
-						if imgIn.Submitted() && !a.runSubmitting {
-							a.submitRunSheet()
-						}
-						if imgUncached {
-							ui.Text(c, "Not cached").FontSize(11).FontWeight(400).TextColor(colDim).SingleLine().Shrink(0)
-						}
-					})
-				})
-
-				// Quick-pick local cached images (quiet inline chips if available)
-				suggestions := a.localImageSuggestions()
-				if len(suggestions) > 0 {
-					ui.Row(c).
-						FillWidth().
-						Padding(0, 16, 10, 124).
-						Gap(6).
-						Wrap().
-						Children(func() {
-							maxShow := min(len(suggestions), 6)
-							for _, ref := range suggestions[:maxShow] {
-								r := ref
-								active := strings.TrimSpace(a.runImage) == r
-								chip := ui.ButtonBase(c.Key("pick-" + r)).
-									Height(22).
-									Padding(0, 8).
-									Radius(6).
-									Border(1, colChipLine).
-									Cursor(ui.CursorPointer).
-									Label("Use " + r)
-								if active {
-									chip.Background(colRowActive)
-								} else if chip.Hovered() {
-									chip.Background(colRowHover)
-								} else {
-									chip.Background(colPane)
-								}
-								chip.Children(func() {
-									tc := colMuted
-									if active || chip.Hovered() {
-										tc = colText
-									}
-									ui.Text(c, r).Font(monoFont).FontSize(11).TextColor(tc).SingleLine()
-								})
-								if chip.Clicked() {
-									a.runImage = r
-								}
+				if fromSnap {
+					sheetFieldRow(c, "Snapshot", false, func() {
+						ui.Row(c).Grow(1).Gap(8).Justify(ui.SpaceBetween).AlignItems(ui.Center).Children(func() {
+							ui.Text(c, a.runFromSnapshot).Font(monoFont).FontSize(12.5).FontWeight(500).TextColor(colText).SingleLine()
+							if a.runFromSnapshotMeta != nil {
+								ui.Textf(c, "%s · %d MiB · %d vCPU",
+									a.runFromSnapshotMeta.EffectiveSource(),
+									a.runFromSnapshotMeta.EffectiveMemMiB(),
+									a.runFromSnapshotMeta.EffectiveVCPUs()).
+									FontSize(11).TextColor(colMuted).FontFeatures("tnum").SingleLine().Shrink(0)
 							}
 						})
+					})
+				} else {
+					// Image row (focused immediately, with quiet "Not cached" hint when absent locally)
+					sheetFieldRow(c, "Image", false, func() {
+						ui.Row(c).Grow(1).Gap(8).AlignItems(ui.Center).Children(func() {
+							imgIn := sheetTextInput(c, "run-image", &a.runImage, "alpine, alpine:3.21, nginx:alpine…", false, true).
+								Disabled(a.runSubmitting)
+							if imgIn.Submitted() && !a.runSubmitting {
+								a.submitRunSheet()
+							}
+							if imgUncached {
+								ui.Text(c, "Not cached").FontSize(11).FontWeight(400).TextColor(colDim).SingleLine().Shrink(0)
+							}
+						})
+					})
+
+					// Quick-pick local cached images (quiet inline chips if available)
+					suggestions := a.localImageSuggestions()
+					if len(suggestions) > 0 {
+						ui.Row(c).
+							FillWidth().
+							Padding(0, 16, 10, 124).
+							Gap(6).
+							Wrap().
+							Children(func() {
+								maxShow := min(len(suggestions), 6)
+								for _, ref := range suggestions[:maxShow] {
+									r := ref
+									active := strings.TrimSpace(a.runImage) == r
+									chip := ui.ButtonBase(c.Key("pick-" + r)).
+										Height(22).
+										Padding(0, 8).
+										Radius(6).
+										Border(1, colChipLine).
+										Cursor(ui.CursorPointer).
+										Label("Use " + r)
+									if active {
+										chip.Background(colRowActive)
+									} else if chip.Hovered() {
+										chip.Background(colRowHover)
+									} else {
+										chip.Background(colPane)
+									}
+									chip.Children(func() {
+										tc := colMuted
+										if active || chip.Hovered() {
+											tc = colText
+										}
+										ui.Text(c, r).Font(monoFont).FontSize(11).TextColor(tc).SingleLine()
+									})
+									if chip.Clicked() {
+										a.runImage = r
+									}
+								}
+							})
+					}
 				}
 
 				// Command row
 				sheetFieldRow(c, "Command", true, func() {
-					cmdIn := sheetTextInput(c, "run-cmd", &a.runCommand, "Optional (e.g. httpd -f -p 80)", false, false).
+					cmdIn := sheetTextInput(c, "run-cmd", &a.runCommand, "Optional (e.g. httpd -f -p 80)", false, fromSnap).
 						Disabled(a.runSubmitting)
 					if cmdIn.Submitted() && !a.runSubmitting {
 						a.submitRunSheet()
@@ -116,46 +137,52 @@ func (a *App) viewRunSheet(c *ui.Context) {
 				})
 			})
 
-			// Group 2: Runtime (Rootfs white-pill selector)
-			groupCard(c, func() {
-				ui.Row(c).
-					FillWidth().
-					MinHeight(48).
-					Padding(8, 16).
-					Gap(12).
-					AlignItems(ui.Center).
-					Children(func() {
-						ui.Text(c, "Rootfs").Width(96).Shrink(0).FontSize(13).TextColor(colMuted).SingleLine()
-						pillTabTrack(c.Key("run-rootfs"), colPane, &a.runRootfsMode, "Ephemeral", "Read-only", "Persistent")
-					})
-			})
+			// Group 2: Runtime (Rootfs white-pill selector; hidden for snapshots which always restore isolated CoW)
+			if !fromSnap {
+				groupCard(c, func() {
+					ui.Row(c).
+						FillWidth().
+						MinHeight(48).
+						Padding(8, 16).
+						Gap(12).
+						AlignItems(ui.Center).
+						Children(func() {
+							ui.Text(c, "Rootfs").Width(96).Shrink(0).FontSize(13).TextColor(colMuted).SingleLine()
+							pillTabTrack(c.Key("run-rootfs"), colPane, &a.runRootfsMode, "Ephemeral", "Read-only", "Persistent")
+						})
+				})
+			}
 
 			// Group 3: Ports & Mount
 			groupCard(c, func() {
 				sheetFieldRow(c, "Ports", false, func() {
 					sheetTextInput(c, "run-ports", &a.runPorts, "8080:80", false, false).Disabled(a.runSubmitting)
 				})
-				sheetFieldRow(c, "Mount", true, func() {
-					sheetTextInput(c, "run-mount", &a.runMounts, "/host/dir:/workspace", false, false).Disabled(a.runSubmitting)
-				})
+				if !fromSnap {
+					sheetFieldRow(c, "Mount", true, func() {
+						sheetTextInput(c, "run-mount", &a.runMounts, "/host/dir:/workspace", false, false).Disabled(a.runSubmitting)
+					})
+				}
 			})
 
-			// More options disclosure (Name, vCPU, Memory, Env)
+			// More options disclosure (Name, vCPU/Memory for image runs, Env)
 			ui.Collapsible(c.Key("run-more"), "More options", &a.runMoreOpen, func() {
 				ui.Box(c).FillWidth().Padding(8, 0, 0, 0).Children(func() {
 					groupCard(c, func() {
 						sheetFieldRow(c, "Name", false, func() {
 							sheetTextInput(c, "run-name", &a.runName, "auto-generated", false, false)
 						})
-						sheetFieldRow(c, "vCPU", true, func() {
-							sheetTextInput(c, "run-vcpus", &a.runVCPUs, "1", true, false)
-						})
-						sheetFieldRow(c, "Memory", true, func() {
-							ui.Row(c).Grow(1).Gap(8).AlignItems(ui.Center).Children(func() {
-								sheetTextInput(c, "run-mem", &a.runMemMiB, "128", true, false)
-								ui.Text(c, "MiB").FontSize(12).TextColor(colMuted).Shrink(0)
+						if !fromSnap {
+							sheetFieldRow(c, "vCPU", true, func() {
+								sheetTextInput(c, "run-vcpus", &a.runVCPUs, "1", true, false)
 							})
-						})
+							sheetFieldRow(c, "Memory", true, func() {
+								ui.Row(c).Grow(1).Gap(8).AlignItems(ui.Center).Children(func() {
+									sheetTextInput(c, "run-mem", &a.runMemMiB, "128", true, false)
+									ui.Text(c, "MiB").FontSize(12).TextColor(colMuted).Shrink(0)
+								})
+							})
+						}
 						ui.Row(c).
 							FillWidth().
 							Padding(10, 16).
@@ -302,10 +329,16 @@ func (a *App) viewRunSheet(c *ui.Context) {
 					}
 
 					runLbl := "Run"
+					if fromSnap {
+						runLbl = "Launch"
+					}
 					if a.runSubmitting {
 						runLbl = "Starting…"
+						if fromSnap {
+							runLbl = "Launching…"
+						}
 					}
-					if primaryCTA(c.Key("sheet-run"), runLbl).Disabled(a.runSubmitting || trimmedImg == "").Clicked() {
+					if primaryCTA(c.Key("sheet-run"), runLbl).Disabled(a.runSubmitting || (!fromSnap && trimmedImg == "")).Clicked() {
 						a.submitRunSheet()
 					}
 				})

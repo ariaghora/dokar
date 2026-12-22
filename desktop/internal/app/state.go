@@ -19,7 +19,10 @@ import (
 const (
 	PageContainers = 0
 	PageImages     = 1
-	PageSettings   = 2
+	PageVolumes    = 2
+	PageNetworks   = 3
+	PageSnapshots  = 4
+	PageSettings   = 5
 )
 
 const (
@@ -69,8 +72,11 @@ type App struct {
 	selectedContainerID string
 	containerTab        int
 	selectedImageRef    string
+	selectedVolumeName  string
+	selectedNetworkName string
+	selectedSnapshotName string
 
-	// Multi-selection state (independent for Containers and Images)
+	// Multi-selection state (independent per list page)
 	selectedContainerIDs       map[string]bool
 	containerAnchorID          string
 	containerBulkDeleteConfirm bool
@@ -78,6 +84,21 @@ type App struct {
 	imageAnchorRef             string
 	imageBulkDeleteConfirm     bool
 	imageBulkDeleteForce       bool
+	selectedVolumeNames        map[string]bool
+	volumeAnchorName           string
+	volumeDeleteConfirm        bool
+	volumePruneConfirm         bool
+	volumeBulkDeleteConfirm    bool
+	volumeBulkDeleteForce      bool
+	selectedNetworkNames       map[string]bool
+	networkAnchorName          string
+	networkDeleteConfirm       bool
+	networkPruneConfirm        bool
+	networkBulkDeleteConfirm   bool
+	selectedSnapshotNames      map[string]bool
+	snapshotAnchorName         string
+	snapshotDeleteConfirm      bool
+	snapshotBulkDeleteConfirm  bool
 
 	// Live async bulk operation state
 	bulk       *bulkOp
@@ -87,9 +108,13 @@ type App struct {
 	dispatchFn func(func())
 
 	// Live backend snapshot
-	containers       []dokar.ContainerRecord
-	imageStore       dokar.ImageStoreSummary
-	lastFingerprint  string
+	containers         []dokar.ContainerRecord
+	imageStore         dokar.ImageStoreSummary
+	volumes            []dokar.VolumeRecord
+	networks           []dokar.NetworkRecord
+	snapshots          []dokar.SnapshotRecord
+	resourceRefreshSeq int
+	lastFingerprint    string
 
 	// Feedback
 	busyAction   string
@@ -125,14 +150,37 @@ type App struct {
 	pullSeq        int
 	animTick       int
 
+	// Create Volume Sheet
+	volumeSheetOpen       bool
+	volumeSheetName       string
+	volumeSheetError      string
+	volumeSheetSubmitting bool
+
+	// Create Network Sheet
+	networkSheetOpen       bool
+	networkSheetName       string
+	networkSheetSubnet     string
+	networkSheetGateway    string
+	networkSheetError      string
+	networkSheetSubmitting bool
+
+	// Create Snapshot Sheet
+	snapshotSheetOpen       bool
+	snapshotSheetTarget     string
+	snapshotSheetName       string
+	snapshotSheetError      string
+	snapshotSheetSubmitting bool
+
 	// Run Container Sheet (04 & 07)
-	runSheetOpen    bool
-	runMoreOpen     bool
-	runSubmitting   bool
-	runCancel       context.CancelFunc
-	runPullProgress *dokar.PullProgress
-	runError        string
-	runImage        string
+	runSheetOpen        bool
+	runMoreOpen         bool
+	runSubmitting       bool
+	runCancel           context.CancelFunc
+	runPullProgress     *dokar.PullProgress
+	runError            string
+	runImage            string
+	runFromSnapshot     string
+	runFromSnapshotMeta *dokar.SnapshotRecord
 	runCommand      string
 	runPorts        string
 	runMounts       string
@@ -217,6 +265,9 @@ func (a *App) Stop() {
 type snapshot struct {
 	containers  []dokar.ContainerRecord
 	imageStore  dokar.ImageStoreSummary
+	volumes     []dokar.VolumeRecord
+	networks    []dokar.NetworkRecord
+	snapshots   []dokar.SnapshotRecord
 	envStatus   dokar.EnvironmentStatus
 	fingerprint string
 }
@@ -224,6 +275,9 @@ type snapshot struct {
 func (a *App) readSnapshot() snapshot {
 	containers, _ := dokar.ListContainers(a.dataDir)
 	imgStore, _ := dokar.LoadImageStore(a.dataDir, containers)
+	volumes, _ := dokar.LoadVolumes(a.dataDir, containers)
+	networks, _ := dokar.LoadNetworks(a.dataDir, containers)
+	snapshots, _ := dokar.LoadSnapshots(a.dataDir)
 	envStatus := dokar.CheckEnvironment(a.env)
 
 	var fp strings.Builder
@@ -233,11 +287,23 @@ func (a *App) readSnapshot() snapshot {
 	for _, img := range imgStore.Images {
 		fmt.Fprintf(&fp, "i:%s:%d:%d:%d|", img.CanonicalRef, img.TotalDiskBytes, img.RunningCount, len(img.UsedBy))
 	}
+	for _, v := range volumes {
+		fmt.Fprintf(&fp, "v:%s:%d:%d:%d|", v.Name, v.DiskBytes, v.RunningCount, len(v.UsedBy))
+	}
+	for _, n := range networks {
+		fmt.Fprintf(&fp, "n:%s:%s:%s:%d:%d|", n.ID, n.Name, n.Subnet, n.RunningCount, len(n.Containers))
+	}
+	for _, s := range snapshots {
+		fmt.Fprintf(&fp, "s:%s:%d:%d:%d|", s.Info.Name, s.DiskBytes, s.Info.CreatedUnix, s.Info.MemMiB)
+	}
 	fmt.Fprintf(&fp, "e:%v:%v:%d:%d", envStatus.HasKernel, envStatus.HasInitrd, envStatus.Shim.State, envStatus.CLILink)
 
 	return snapshot{
 		containers:  containers,
 		imageStore:  imgStore,
+		volumes:     volumes,
+		networks:    networks,
+		snapshots:   snapshots,
 		envStatus:   envStatus,
 		fingerprint: fp.String(),
 	}
@@ -251,6 +317,9 @@ func (a *App) syncRefreshNow() {
 func (a *App) applySnapshot(snap snapshot) {
 	a.containers = snap.containers
 	a.imageStore = snap.imageStore
+	a.volumes = snap.volumes
+	a.networks = snap.networks
+	a.snapshots = snap.snapshots
 	a.envStatus = snap.envStatus
 	a.lastFingerprint = snap.fingerprint
 	a.client.Binary = snap.envStatus.BinaryPath
@@ -346,6 +415,143 @@ func (a *App) applySnapshot(snap snapshot) {
 	}
 	if a.selectedImageRef == "" && len(a.imageStore.Images) > 0 {
 		a.selectedImageRef = a.imageStore.Images[0].CanonicalRef
+	}
+
+	// Keep volume selection valid.
+	validVolumes := make(map[string]struct{}, len(a.volumes))
+	for _, v := range a.volumes {
+		validVolumes[v.Name] = struct{}{}
+	}
+	if len(a.selectedVolumeNames) > 0 {
+		for name := range a.selectedVolumeNames {
+			if _, ok := validVolumes[name]; !ok {
+				delete(a.selectedVolumeNames, name)
+			}
+		}
+		if len(a.selectedVolumeNames) == 0 {
+			a.selectedVolumeNames = nil
+			a.volumeBulkDeleteConfirm = false
+			a.volumeBulkDeleteForce = false
+		} else if len(a.selectedVolumeNames) == 1 {
+			for name := range a.selectedVolumeNames {
+				a.selectedVolumeName = name
+			}
+			a.selectedVolumeNames = nil
+			a.volumeBulkDeleteConfirm = false
+			a.volumeBulkDeleteForce = false
+		}
+	}
+	if a.volumeAnchorName != "" {
+		if _, ok := validVolumes[a.volumeAnchorName]; !ok {
+			a.volumeAnchorName = ""
+		}
+	}
+	if a.selectedVolumeName != "" {
+		if _, ok := validVolumes[a.selectedVolumeName]; !ok {
+			a.selectedVolumeName = ""
+			a.volumeDeleteConfirm = false
+		}
+	}
+	if a.selectedVolumeName == "" && len(a.selectedVolumeNames) > 0 {
+		for _, v := range a.volumes {
+			if a.selectedVolumeNames[v.Name] {
+				a.selectedVolumeName = v.Name
+				break
+			}
+		}
+	}
+	if a.selectedVolumeName == "" && len(a.volumes) > 0 {
+		a.selectedVolumeName = a.volumes[0].Name
+	}
+
+	// Keep network selection valid.
+	validNetworks := make(map[string]struct{}, len(a.networks))
+	for _, n := range a.networks {
+		validNetworks[n.Name] = struct{}{}
+	}
+	if len(a.selectedNetworkNames) > 0 {
+		for name := range a.selectedNetworkNames {
+			if _, ok := validNetworks[name]; !ok {
+				delete(a.selectedNetworkNames, name)
+			}
+		}
+		if len(a.selectedNetworkNames) == 0 {
+			a.selectedNetworkNames = nil
+			a.networkBulkDeleteConfirm = false
+		} else if len(a.selectedNetworkNames) == 1 {
+			for name := range a.selectedNetworkNames {
+				a.selectedNetworkName = name
+			}
+			a.selectedNetworkNames = nil
+			a.networkBulkDeleteConfirm = false
+		}
+	}
+	if a.networkAnchorName != "" {
+		if _, ok := validNetworks[a.networkAnchorName]; !ok {
+			a.networkAnchorName = ""
+		}
+	}
+	if a.selectedNetworkName != "" {
+		if _, ok := validNetworks[a.selectedNetworkName]; !ok {
+			a.selectedNetworkName = ""
+			a.networkDeleteConfirm = false
+		}
+	}
+	if a.selectedNetworkName == "" && len(a.selectedNetworkNames) > 0 {
+		for _, n := range a.networks {
+			if a.selectedNetworkNames[n.Name] {
+				a.selectedNetworkName = n.Name
+				break
+			}
+		}
+	}
+	if a.selectedNetworkName == "" && len(a.networks) > 0 {
+		a.selectedNetworkName = a.networks[0].Name
+	}
+
+	// Keep snapshot selection valid.
+	validSnapshots := make(map[string]struct{}, len(a.snapshots))
+	for _, s := range a.snapshots {
+		validSnapshots[s.Info.Name] = struct{}{}
+	}
+	if len(a.selectedSnapshotNames) > 0 {
+		for name := range a.selectedSnapshotNames {
+			if _, ok := validSnapshots[name]; !ok {
+				delete(a.selectedSnapshotNames, name)
+			}
+		}
+		if len(a.selectedSnapshotNames) == 0 {
+			a.selectedSnapshotNames = nil
+			a.snapshotBulkDeleteConfirm = false
+		} else if len(a.selectedSnapshotNames) == 1 {
+			for name := range a.selectedSnapshotNames {
+				a.selectedSnapshotName = name
+			}
+			a.selectedSnapshotNames = nil
+			a.snapshotBulkDeleteConfirm = false
+		}
+	}
+	if a.snapshotAnchorName != "" {
+		if _, ok := validSnapshots[a.snapshotAnchorName]; !ok {
+			a.snapshotAnchorName = ""
+		}
+	}
+	if a.selectedSnapshotName != "" {
+		if _, ok := validSnapshots[a.selectedSnapshotName]; !ok {
+			a.selectedSnapshotName = ""
+			a.snapshotDeleteConfirm = false
+		}
+	}
+	if a.selectedSnapshotName == "" && len(a.selectedSnapshotNames) > 0 {
+		for _, s := range a.snapshots {
+			if a.selectedSnapshotNames[s.Info.Name] {
+				a.selectedSnapshotName = s.Info.Name
+				break
+			}
+		}
+	}
+	if a.selectedSnapshotName == "" && len(a.snapshots) > 0 {
+		a.selectedSnapshotName = a.snapshots[0].Info.Name
 	}
 }
 
@@ -461,6 +667,85 @@ func (a *App) selectedImage() *dokar.ImageRecord {
 	return nil
 }
 
+func (a *App) selectedVolume() *dokar.VolumeRecord {
+	for i := range a.volumes {
+		if a.volumes[i].Name == a.selectedVolumeName {
+			return &a.volumes[i]
+		}
+	}
+	return nil
+}
+
+func (a *App) selectedNetwork() *dokar.NetworkRecord {
+	for i := range a.networks {
+		if a.networks[i].Name == a.selectedNetworkName {
+			return &a.networks[i]
+		}
+	}
+	return nil
+}
+
+func (a *App) selectedSnapshot() *dokar.SnapshotRecord {
+	for i := range a.snapshots {
+		if a.snapshots[i].Info.Name == a.selectedSnapshotName {
+			return &a.snapshots[i]
+		}
+	}
+	return nil
+}
+
+func (a *App) anyModalSheetOpen() bool {
+	return a.runSheetOpen || a.pullSheetOpen || a.volumeSheetOpen || a.networkSheetOpen || a.snapshotSheetOpen
+}
+
+// switchPage transitions to a sidebar section, resets transient filters/confirmations,
+// and triggers an async background refresh so disk sizes and live metadata stay fresh.
+func (a *App) switchPage(page int) {
+	a.page = page
+	a.filterQuery = ""
+	a.filterOpen = false
+	a.volumeDeleteConfirm = false
+	a.volumePruneConfirm = false
+	a.networkDeleteConfirm = false
+	a.networkPruneConfirm = false
+	a.snapshotDeleteConfirm = false
+	a.refreshResourcesAsync()
+}
+
+// refreshResourcesAsync reloads volumes/networks/snapshots/containers off the UI thread
+// with sequence-guarded main-thread delivery.
+func (a *App) refreshResourcesAsync() {
+	a.resourceRefreshSeq++
+	seq := a.resourceRefreshSeq
+	if !a.canDispatchAsync() {
+		return
+	}
+	go func() {
+		snap := a.readSnapshot()
+		a.dispatch(func() {
+			if seq != a.resourceRefreshSeq {
+				return
+			}
+			a.applySnapshot(snap)
+			a.invalidateAll()
+		})
+	}()
+}
+
+// jumpToContainer navigates directly from Volumes/Networks/Images to a container in Containers.
+func (a *App) jumpToContainer(id string) {
+	if id == "" {
+		return
+	}
+	a.page = PageContainers
+	a.filterQuery = ""
+	a.filterOpen = false
+	a.selectedContainerIDs = nil
+	a.containerBulkDeleteConfirm = false
+	a.selectContainer(id)
+	a.containerAnchorID = id
+}
+
 func (a *App) selectedPull() *pullJob {
 	if a.selectedPullID == "" {
 		return nil
@@ -538,6 +823,8 @@ func (a *App) openRunSheet(prefillImage string) {
 	a.runPullProgress = nil
 	a.runError = ""
 	a.runImage = prefillImage
+	a.runFromSnapshot = ""
+	a.runFromSnapshotMeta = nil
 	a.runCommand = ""
 	a.runPorts = ""
 	a.runMounts = ""
@@ -548,12 +835,38 @@ func (a *App) openRunSheet(prefillImage string) {
 	a.runEnv = ""
 }
 
+// openRunFromSnapshotSheet opens the Run Container sheet pre-wired to `--from-snapshot`.
+func (a *App) openRunFromSnapshotSheet(snap dokar.SnapshotRecord) {
+	if a.runCancel != nil {
+		a.runCancel()
+		a.runCancel = nil
+	}
+	snapCopy := snap
+	a.runSheetOpen = true
+	a.runMoreOpen = false
+	a.runSubmitting = false
+	a.runPullProgress = nil
+	a.runError = ""
+	a.runFromSnapshot = snap.Info.Name
+	a.runFromSnapshotMeta = &snapCopy
+	a.runImage = snap.EffectiveSource()
+	a.runCommand = ""
+	a.runPorts = ""
+	a.runMounts = ""
+	a.runRootfsMode = int(dokar.RootfsEphemeral)
+	a.runName = ""
+	a.runVCPUs = strconv.Itoa(int(snap.EffectiveVCPUs()))
+	a.runMemMiB = strconv.Itoa(int(snap.EffectiveMemMiB()))
+	a.runEnv = ""
+}
+
 func (a *App) currentRunSpec() dokar.RunSpec {
 	vcpus, _ := strconv.Atoi(strings.TrimSpace(a.runVCPUs))
 	mem, _ := strconv.Atoi(strings.TrimSpace(a.runMemMiB))
 	return dokar.RunSpec{
-		Image:      strings.TrimSpace(a.runImage),
-		Command:    strings.TrimSpace(a.runCommand),
+		Image:        strings.TrimSpace(a.runImage),
+		FromSnapshot: strings.TrimSpace(a.runFromSnapshot),
+		Command:      strings.TrimSpace(a.runCommand),
 		Ports:      strings.TrimSpace(a.runPorts),
 		Mounts:     strings.TrimSpace(a.runMounts),
 		RootfsMode: dokar.RootfsMode(a.runRootfsMode),
@@ -567,7 +880,8 @@ func (a *App) currentRunSpec() dokar.RunSpec {
 
 func (a *App) submitRunSheet() {
 	spec := a.currentRunSpec()
-	if spec.Image == "" {
+	fromSnap := spec.FromSnapshot != ""
+	if !fromSnap && spec.Image == "" {
 		a.runError = "Enter an image name or OCI reference (for example, alpine)."
 		return
 	}
@@ -575,7 +889,7 @@ func (a *App) submitRunSheet() {
 	a.runError = ""
 	a.errorBanner = ""
 
-	if !dokar.IsImageCached(spec.Image, a.imageStore) {
+	if !fromSnap && !dokar.IsImageCached(spec.Image, a.imageStore) {
 		prog := dokar.NewPullProgress("run-pull", spec.Image, time.Now())
 		a.runPullProgress = &prog
 	} else {
@@ -587,20 +901,28 @@ func (a *App) submitRunSheet() {
 
 	go func() {
 		defer cancel()
-		id, err := a.client.RunDetachedWithProgress(ctx, spec, func(ev dokar.PullEvent) {
-			now := time.Now()
-			a.dispatch(func() {
-				if !a.runSubmitting {
-					return
-				}
-				if a.runPullProgress == nil {
-					prog := dokar.NewPullProgress("run-pull", spec.Image, now)
-					a.runPullProgress = &prog
-				}
-				a.runPullProgress.Apply(ev, now)
-				a.invalidateMain()
+		var (
+			id  string
+			err error
+		)
+		if fromSnap {
+			id, err = a.client.RunDetached(ctx, spec)
+		} else {
+			id, err = a.client.RunDetachedWithProgress(ctx, spec, func(ev dokar.PullEvent) {
+				now := time.Now()
+				a.dispatch(func() {
+					if !a.runSubmitting {
+						return
+					}
+					if a.runPullProgress == nil {
+						prog := dokar.NewPullProgress("run-pull", spec.Image, now)
+						a.runPullProgress = &prog
+					}
+					a.runPullProgress.Apply(ev, now)
+					a.invalidateMain()
+				})
 			})
-		})
+		}
 		snap := a.readSnapshot()
 		a.dispatch(func() {
 			a.runSubmitting = false
@@ -616,6 +938,8 @@ func (a *App) submitRunSheet() {
 				return
 			}
 			a.runSheetOpen = false
+			a.runFromSnapshot = ""
+			a.runFromSnapshotMeta = nil
 			a.page = PageContainers
 			a.applySnapshot(snap)
 			if id != "" {
@@ -895,6 +1219,302 @@ func (a *App) pruneUnusedImages() {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
 		_, err := a.client.PruneUnusedImages(ctx, summary)
+		snap := a.readSnapshot()
+		a.dispatch(func() {
+			a.busyAction = ""
+			if err != nil {
+				a.errorBanner = err.Error()
+			}
+			a.applySnapshot(snap)
+			a.invalidateAll()
+		})
+	}()
+}
+
+// =============================================================================
+// Volumes, Networks, and Snapshots mutations
+// =============================================================================
+
+func (a *App) openVolumeSheet() {
+	a.volumeSheetOpen = true
+	a.volumeSheetName = ""
+	a.volumeSheetError = ""
+	a.volumeSheetSubmitting = false
+}
+
+func (a *App) submitVolumeSheet() {
+	if a.volumeSheetSubmitting {
+		return
+	}
+	name := strings.TrimSpace(a.volumeSheetName)
+	if name == "" {
+		a.volumeSheetError = "Enter a volume name (for example, pgdata)."
+		return
+	}
+	if !dokar.IsValidVolumeName(name) {
+		a.volumeSheetError = "Use letters, numbers, '.', '_', or '-' starting with a letter or number."
+		return
+	}
+	a.volumeSheetSubmitting = true
+	a.volumeSheetError = ""
+	a.errorBanner = ""
+
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		created, err := a.client.CreateVolume(ctx, name)
+		snap := a.readSnapshot()
+		a.dispatch(func() {
+			a.volumeSheetSubmitting = false
+			if err != nil {
+				a.volumeSheetError = err.Error()
+				a.invalidateMain()
+				return
+			}
+			a.volumeSheetOpen = false
+			a.volumeSheetName = ""
+			a.applySnapshot(snap)
+			if created != "" {
+				a.selectedVolumeNames = nil
+				a.selectedVolumeName = created
+				a.volumeAnchorName = created
+			}
+			a.invalidateAll()
+		})
+	}()
+}
+
+func (a *App) removeVolume(name string, force bool) {
+	if name == "" || a.isBusy() {
+		return
+	}
+	a.volumeDeleteConfirm = false
+	a.busyAction = "Removing volume…"
+	a.errorBanner = ""
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		err := a.client.RemoveVolume(ctx, name, force)
+		snap := a.readSnapshot()
+		a.dispatch(func() {
+			a.busyAction = ""
+			if err != nil {
+				a.errorBanner = err.Error()
+			}
+			a.applySnapshot(snap)
+			a.invalidateAll()
+		})
+	}()
+}
+
+func (a *App) pruneUnusedVolumes() {
+	if a.isBusy() {
+		return
+	}
+	a.volumePruneConfirm = false
+	a.busyAction = "Pruning unused volumes…"
+	a.errorBanner = ""
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+		_, err := a.client.PruneVolumes(ctx)
+		snap := a.readSnapshot()
+		a.dispatch(func() {
+			a.busyAction = ""
+			if err != nil {
+				a.errorBanner = err.Error()
+			}
+			a.applySnapshot(snap)
+			a.invalidateAll()
+		})
+	}()
+}
+
+func (a *App) openNetworkSheet() {
+	a.networkSheetOpen = true
+	a.networkSheetName = ""
+	a.networkSheetSubnet = ""
+	a.networkSheetGateway = ""
+	a.networkSheetError = ""
+	a.networkSheetSubmitting = false
+}
+
+func (a *App) submitNetworkSheet() {
+	if a.networkSheetSubmitting {
+		return
+	}
+	name := strings.TrimSpace(a.networkSheetName)
+	subnet := strings.TrimSpace(a.networkSheetSubnet)
+	gateway := strings.TrimSpace(a.networkSheetGateway)
+	if name == "" {
+		a.networkSheetError = "Enter a network name (for example, appnet)."
+		return
+	}
+	if !dokar.IsValidNetworkName(name) {
+		a.networkSheetError = "Use letters, numbers, '.', '_', or '-' starting with a letter or number."
+		return
+	}
+	if dokar.IsBuiltinNetworkName(name) {
+		a.networkSheetError = fmt.Sprintf("'%s' is a built-in network name.", name)
+		return
+	}
+	if gateway != "" && subnet == "" {
+		a.networkSheetError = "Gateway requires a subnet CIDR (for example, 172.20.0.0/24)."
+		return
+	}
+	a.networkSheetSubmitting = true
+	a.networkSheetError = ""
+	a.errorBanner = ""
+
+	opts := dokar.NetworkCreateOptions{
+		Name:    name,
+		Subnet:  subnet,
+		Gateway: gateway,
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		_, err := a.client.CreateNetwork(ctx, opts)
+		snap := a.readSnapshot()
+		a.dispatch(func() {
+			a.networkSheetSubmitting = false
+			if err != nil {
+				a.networkSheetError = err.Error()
+				a.invalidateMain()
+				return
+			}
+			a.networkSheetOpen = false
+			a.networkSheetName = ""
+			a.networkSheetSubnet = ""
+			a.networkSheetGateway = ""
+			a.applySnapshot(snap)
+			a.selectedNetworkNames = nil
+			a.selectedNetworkName = name
+			a.networkAnchorName = name
+			a.invalidateAll()
+		})
+	}()
+}
+
+func (a *App) removeNetwork(name string) {
+	if name == "" || dokar.IsBuiltinNetworkName(name) || a.isBusy() {
+		return
+	}
+	a.networkDeleteConfirm = false
+	a.busyAction = "Deleting network…"
+	a.errorBanner = ""
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		err := a.client.RemoveNetwork(ctx, name)
+		snap := a.readSnapshot()
+		a.dispatch(func() {
+			a.busyAction = ""
+			if err != nil {
+				a.errorBanner = err.Error()
+			}
+			a.applySnapshot(snap)
+			a.invalidateAll()
+		})
+	}()
+}
+
+func (a *App) pruneUnusedNetworks() {
+	if a.isBusy() {
+		return
+	}
+	a.networkPruneConfirm = false
+	a.busyAction = "Pruning unused networks…"
+	a.errorBanner = ""
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+		_, err := a.client.PruneNetworks(ctx)
+		snap := a.readSnapshot()
+		a.dispatch(func() {
+			a.busyAction = ""
+			if err != nil {
+				a.errorBanner = err.Error()
+			}
+			a.applySnapshot(snap)
+			a.invalidateAll()
+		})
+	}()
+}
+
+func (a *App) openSnapshotSheet(prefillTarget string) {
+	a.snapshotSheetOpen = true
+	a.snapshotSheetError = ""
+	a.snapshotSheetSubmitting = false
+	if prefillTarget != "" {
+		a.snapshotSheetTarget = prefillTarget
+	} else {
+		running := a.runningContainers()
+		if len(running) > 0 {
+			a.snapshotSheetTarget = running[0].Name
+		} else {
+			a.snapshotSheetTarget = ""
+		}
+	}
+	a.snapshotSheetName = ""
+}
+
+func (a *App) submitSnapshotSheet() {
+	if a.snapshotSheetSubmitting {
+		return
+	}
+	target := strings.TrimSpace(a.snapshotSheetTarget)
+	name := strings.TrimSpace(a.snapshotSheetName)
+	if target == "" {
+		a.snapshotSheetError = "Select a running container or enter an image reference."
+		return
+	}
+	if name == "" {
+		a.snapshotSheetError = "Enter a snapshot name (for example, warm-alpine)."
+		return
+	}
+	if !dokar.IsValidSnapshotName(name) {
+		a.snapshotSheetError = "Use letters, numbers, '.', '_', or '-' (no '..'), starting with a letter or number."
+		return
+	}
+	a.snapshotSheetSubmitting = true
+	a.snapshotSheetError = ""
+	a.errorBanner = ""
+
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+		defer cancel()
+		_, err := a.client.CreateSnapshot(ctx, target, name, false)
+		snap := a.readSnapshot()
+		a.dispatch(func() {
+			a.snapshotSheetSubmitting = false
+			if err != nil {
+				a.snapshotSheetError = err.Error()
+				a.invalidateMain()
+				return
+			}
+			a.snapshotSheetOpen = false
+			a.snapshotSheetName = ""
+			a.applySnapshot(snap)
+			a.selectedSnapshotNames = nil
+			a.selectedSnapshotName = name
+			a.snapshotAnchorName = name
+			a.invalidateAll()
+		})
+	}()
+}
+
+func (a *App) removeSnapshot(name string) {
+	if name == "" || a.isBusy() {
+		return
+	}
+	a.snapshotDeleteConfirm = false
+	a.busyAction = "Deleting snapshot…"
+	a.errorBanner = ""
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		err := a.client.RemoveSnapshot(ctx, name)
 		snap := a.readSnapshot()
 		a.dispatch(func() {
 			a.busyAction = ""

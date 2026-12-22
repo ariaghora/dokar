@@ -886,6 +886,1019 @@ func (a *App) bulkRemoveImages(imgs []dokar.ImageRecord, includeInUse bool) {
 	})
 }
 
+// =============================================================================
+// Volumes ordering & multi-selection
+// =============================================================================
+
+func (a *App) filteredVolumes(query string) []dokar.VolumeRecord {
+	q := strings.TrimSpace(strings.ToLower(query))
+	if q == "" {
+		return a.volumes
+	}
+	var out []dokar.VolumeRecord
+	for _, v := range a.volumes {
+		hay := strings.ToLower(v.Name + " " + v.Driver + " " + v.Mountpoint)
+		if strings.Contains(hay, q) {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+func (a *App) visibleVolumes() []dokar.VolumeRecord {
+	return a.filteredVolumes(a.filterQuery)
+}
+
+func (a *App) isVolumeSelected(name string) bool {
+	if name == "" {
+		return false
+	}
+	if a.selectedVolumeNames != nil {
+		return a.selectedVolumeNames[name]
+	}
+	return name == a.selectedVolumeName
+}
+
+func (a *App) selectedVolumeCount() int {
+	if a.selectedVolumeNames != nil {
+		return len(a.selectedVolumeNames)
+	}
+	if a.selectedVolumeName != "" {
+		return 1
+	}
+	return 0
+}
+
+func (a *App) isVolumeMultiSelect() bool {
+	return a.selectedVolumeCount() >= 2
+}
+
+func (a *App) allVisibleVolumesSelected() bool {
+	visible := a.visibleVolumes()
+	if len(visible) == 0 {
+		return false
+	}
+	for _, v := range visible {
+		if !a.isVolumeSelected(v.Name) {
+			return false
+		}
+	}
+	return true
+}
+
+func (a *App) selectedVolumesInOrder() []dokar.VolumeRecord {
+	if a.selectedVolumeNames == nil {
+		if sel := a.selectedVolume(); sel != nil {
+			return []dokar.VolumeRecord{*sel}
+		}
+		return nil
+	}
+	out := make([]dokar.VolumeRecord, 0, len(a.selectedVolumeNames))
+	for _, v := range a.volumes {
+		if a.selectedVolumeNames[v.Name] {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+func (a *App) handleVolumeRowClick(name string, mods ui.Modifiers) {
+	if name == "" {
+		return
+	}
+	a.volumeDeleteConfirm = false
+	a.volumeBulkDeleteConfirm = false
+	a.volumeBulkDeleteForce = false
+
+	if mods&ui.Shift != 0 {
+		visible := a.visibleVolumes()
+		anchor := a.volumeAnchorName
+		if anchor == "" {
+			anchor = a.selectedVolumeName
+		}
+		anchorIdx, clickIdx := -1, -1
+		for i, v := range visible {
+			if v.Name == anchor {
+				anchorIdx = i
+			}
+			if v.Name == name {
+				clickIdx = i
+			}
+		}
+		if clickIdx < 0 {
+			return
+		}
+		if anchorIdx < 0 {
+			anchorIdx = clickIdx
+			a.volumeAnchorName = name
+		}
+		lo, hi := anchorIdx, clickIdx
+		if lo > hi {
+			lo, hi = hi, lo
+		}
+		var next map[string]bool
+		if mods&ui.Cmd != 0 {
+			next = make(map[string]bool, len(a.selectedVolumeNames)+(hi-lo+1))
+			for k, v := range a.selectedVolumeNames {
+				if v {
+					next[k] = true
+				}
+			}
+			if len(next) == 0 && a.selectedVolumeName != "" {
+				next[a.selectedVolumeName] = true
+			}
+		} else {
+			next = make(map[string]bool, hi-lo+1)
+		}
+		for i := lo; i <= hi; i++ {
+			next[visible[i].Name] = true
+		}
+		if a.volumeAnchorName == "" {
+			a.volumeAnchorName = visible[anchorIdx].Name
+		}
+		if len(next) == 1 {
+			a.selectedVolumeNames = nil
+			a.selectedVolumeName = name
+			return
+		}
+		a.selectedVolumeNames = next
+		a.selectedVolumeName = name
+		return
+	}
+
+	if mods&ui.Cmd != 0 {
+		if a.selectedVolumeNames == nil {
+			if a.selectedVolumeName == name {
+				a.volumeAnchorName = name
+				return
+			}
+			a.selectedVolumeNames = make(map[string]bool, 2)
+			if a.selectedVolumeName != "" {
+				a.selectedVolumeNames[a.selectedVolumeName] = true
+			}
+		}
+		if a.selectedVolumeNames[name] {
+			if len(a.selectedVolumeNames) > 1 {
+				delete(a.selectedVolumeNames, name)
+			}
+		} else {
+			a.selectedVolumeNames[name] = true
+			a.selectedVolumeName = name
+			a.volumeAnchorName = name
+		}
+		a.syncVolumePrimaryAfterToggle()
+		return
+	}
+
+	a.selectedVolumeNames = nil
+	a.selectedVolumeName = name
+	a.volumeAnchorName = name
+}
+
+func (a *App) syncVolumePrimaryAfterToggle() {
+	switch len(a.selectedVolumeNames) {
+	case 0:
+		a.selectedVolumeName = ""
+		a.selectedVolumeNames = nil
+	case 1:
+		for k := range a.selectedVolumeNames {
+			a.selectedVolumeName = k
+			a.volumeAnchorName = k
+		}
+		a.selectedVolumeNames = nil
+	default:
+		if !a.selectedVolumeNames[a.selectedVolumeName] {
+			for _, v := range a.volumes {
+				if a.selectedVolumeNames[v.Name] {
+					a.selectedVolumeName = v.Name
+					break
+				}
+			}
+		}
+		if !a.selectedVolumeNames[a.volumeAnchorName] {
+			a.volumeAnchorName = a.selectedVolumeName
+		}
+	}
+}
+
+func (a *App) stepVolumeSelection(delta int, extend bool) {
+	visible := a.visibleVolumes()
+	if len(visible) == 0 {
+		return
+	}
+	a.volumeDeleteConfirm = false
+	a.volumeBulkDeleteConfirm = false
+	a.volumeBulkDeleteForce = false
+
+	curIdx := -1
+	for i, v := range visible {
+		if v.Name == a.selectedVolumeName {
+			curIdx = i
+			break
+		}
+	}
+	var nextIdx int
+	if curIdx < 0 {
+		if delta > 0 {
+			nextIdx = 0
+		} else {
+			nextIdx = len(visible) - 1
+		}
+	} else {
+		nextIdx = curIdx + delta
+		if nextIdx < 0 {
+			nextIdx = 0
+		} else if nextIdx >= len(visible) {
+			nextIdx = len(visible) - 1
+		}
+	}
+	nextName := visible[nextIdx].Name
+	if !extend {
+		a.selectedVolumeNames = nil
+		a.selectedVolumeName = nextName
+		a.volumeAnchorName = nextName
+		return
+	}
+	anchor := a.volumeAnchorName
+	if anchor == "" {
+		anchor = a.selectedVolumeName
+	}
+	anchorIdx := -1
+	for i, v := range visible {
+		if v.Name == anchor {
+			anchorIdx = i
+			break
+		}
+	}
+	if anchorIdx < 0 {
+		anchorIdx = nextIdx
+		a.volumeAnchorName = nextName
+	}
+	lo, hi := anchorIdx, nextIdx
+	if lo > hi {
+		lo, hi = hi, lo
+	}
+	if lo == hi {
+		a.selectedVolumeNames = nil
+		a.selectedVolumeName = nextName
+		return
+	}
+	next := make(map[string]bool, hi-lo+1)
+	for i := lo; i <= hi; i++ {
+		next[visible[i].Name] = true
+	}
+	a.selectedVolumeNames = next
+	a.selectedVolumeName = nextName
+}
+
+func (a *App) selectAllVisibleVolumes() {
+	visible := a.visibleVolumes()
+	if len(visible) == 0 {
+		return
+	}
+	a.volumeDeleteConfirm = false
+	a.volumeBulkDeleteConfirm = false
+	a.volumeBulkDeleteForce = false
+	if len(visible) == 1 {
+		a.selectedVolumeNames = nil
+		a.selectedVolumeName = visible[0].Name
+		a.volumeAnchorName = visible[0].Name
+		return
+	}
+	next := make(map[string]bool, len(visible))
+	for _, v := range visible {
+		next[v.Name] = true
+	}
+	a.selectedVolumeNames = next
+	if !next[a.selectedVolumeName] {
+		a.selectedVolumeName = visible[0].Name
+	}
+	if !next[a.volumeAnchorName] {
+		a.volumeAnchorName = visible[0].Name
+	}
+}
+
+func (a *App) exitVolumeMultiSelect() {
+	a.volumeBulkDeleteConfirm = false
+	a.volumeBulkDeleteForce = false
+	target := a.selectedVolumeName
+	if target != "" && len(a.selectedVolumeNames) > 0 && !a.selectedVolumeNames[target] {
+		target = ""
+	}
+	if target == "" && len(a.selectedVolumeNames) > 0 {
+		for _, v := range a.volumes {
+			if a.selectedVolumeNames[v.Name] {
+				target = v.Name
+				break
+			}
+		}
+	}
+	if target == "" && len(a.volumes) > 0 {
+		target = a.volumes[0].Name
+	}
+	a.selectedVolumeNames = nil
+	a.selectedVolumeName = target
+	a.volumeAnchorName = target
+}
+
+func (a *App) deselectVolume(name string) {
+	if a.selectedVolumeNames == nil {
+		return
+	}
+	delete(a.selectedVolumeNames, name)
+	a.volumeBulkDeleteConfirm = false
+	a.volumeBulkDeleteForce = false
+	a.syncVolumePrimaryAfterToggle()
+}
+
+func (a *App) bulkRemoveVolumes(vols []dokar.VolumeRecord, includeInUse bool) {
+	targets := make([]bulkItem, 0, len(vols))
+	forceByName := make(map[string]bool, len(vols))
+	for _, v := range vols {
+		if v.InUse() && !includeInUse {
+			continue
+		}
+		targets = append(targets, bulkItem{id: v.Name, label: v.Name})
+		forceByName[v.Name] = v.RunningCount > 0 || includeInUse
+	}
+	if len(targets) == 0 {
+		return
+	}
+	a.runBulkItems(PageVolumes, "Deleting", targets, 1, 30*time.Second, func(ctx context.Context, item bulkItem) error {
+		return a.client.RemoveVolume(ctx, item.id, forceByName[item.id])
+	})
+}
+
+// =============================================================================
+// Networks ordering & multi-selection
+// =============================================================================
+
+func (a *App) filteredNetworks(query string) []dokar.NetworkRecord {
+	q := strings.TrimSpace(strings.ToLower(query))
+	if q == "" {
+		return a.networks
+	}
+	var out []dokar.NetworkRecord
+	for _, n := range a.networks {
+		hay := strings.ToLower(n.Name + " " + n.ID + " " + n.Driver + " " + n.Subnet)
+		if strings.Contains(hay, q) {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
+func (a *App) visibleNetworks() []dokar.NetworkRecord {
+	return a.filteredNetworks(a.filterQuery)
+}
+
+func (a *App) isNetworkSelected(name string) bool {
+	if name == "" {
+		return false
+	}
+	if a.selectedNetworkNames != nil {
+		return a.selectedNetworkNames[name]
+	}
+	return name == a.selectedNetworkName
+}
+
+func (a *App) selectedNetworkCount() int {
+	if a.selectedNetworkNames != nil {
+		return len(a.selectedNetworkNames)
+	}
+	if a.selectedNetworkName != "" {
+		return 1
+	}
+	return 0
+}
+
+func (a *App) isNetworkMultiSelect() bool {
+	return a.selectedNetworkCount() >= 2
+}
+
+func (a *App) allVisibleNetworksSelected() bool {
+	visible := a.visibleNetworks()
+	if len(visible) == 0 {
+		return false
+	}
+	for _, n := range visible {
+		if !a.isNetworkSelected(n.Name) {
+			return false
+		}
+	}
+	return true
+}
+
+func (a *App) selectedNetworksInOrder() []dokar.NetworkRecord {
+	if a.selectedNetworkNames == nil {
+		if sel := a.selectedNetwork(); sel != nil {
+			return []dokar.NetworkRecord{*sel}
+		}
+		return nil
+	}
+	out := make([]dokar.NetworkRecord, 0, len(a.selectedNetworkNames))
+	for _, n := range a.networks {
+		if a.selectedNetworkNames[n.Name] {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
+func (a *App) handleNetworkRowClick(name string, mods ui.Modifiers) {
+	if name == "" {
+		return
+	}
+	a.networkDeleteConfirm = false
+	a.networkBulkDeleteConfirm = false
+
+	if mods&ui.Shift != 0 {
+		visible := a.visibleNetworks()
+		anchor := a.networkAnchorName
+		if anchor == "" {
+			anchor = a.selectedNetworkName
+		}
+		anchorIdx, clickIdx := -1, -1
+		for i, n := range visible {
+			if n.Name == anchor {
+				anchorIdx = i
+			}
+			if n.Name == name {
+				clickIdx = i
+			}
+		}
+		if clickIdx < 0 {
+			return
+		}
+		if anchorIdx < 0 {
+			anchorIdx = clickIdx
+			a.networkAnchorName = name
+		}
+		lo, hi := anchorIdx, clickIdx
+		if lo > hi {
+			lo, hi = hi, lo
+		}
+		var next map[string]bool
+		if mods&ui.Cmd != 0 {
+			next = make(map[string]bool, len(a.selectedNetworkNames)+(hi-lo+1))
+			for k, v := range a.selectedNetworkNames {
+				if v {
+					next[k] = true
+				}
+			}
+			if len(next) == 0 && a.selectedNetworkName != "" {
+				next[a.selectedNetworkName] = true
+			}
+		} else {
+			next = make(map[string]bool, hi-lo+1)
+		}
+		for i := lo; i <= hi; i++ {
+			next[visible[i].Name] = true
+		}
+		if a.networkAnchorName == "" {
+			a.networkAnchorName = visible[anchorIdx].Name
+		}
+		if len(next) == 1 {
+			a.selectedNetworkNames = nil
+			a.selectedNetworkName = name
+			return
+		}
+		a.selectedNetworkNames = next
+		a.selectedNetworkName = name
+		return
+	}
+
+	if mods&ui.Cmd != 0 {
+		if a.selectedNetworkNames == nil {
+			if a.selectedNetworkName == name {
+				a.networkAnchorName = name
+				return
+			}
+			a.selectedNetworkNames = make(map[string]bool, 2)
+			if a.selectedNetworkName != "" {
+				a.selectedNetworkNames[a.selectedNetworkName] = true
+			}
+		}
+		if a.selectedNetworkNames[name] {
+			if len(a.selectedNetworkNames) > 1 {
+				delete(a.selectedNetworkNames, name)
+			}
+		} else {
+			a.selectedNetworkNames[name] = true
+			a.selectedNetworkName = name
+			a.networkAnchorName = name
+		}
+		a.syncNetworkPrimaryAfterToggle()
+		return
+	}
+
+	a.selectedNetworkNames = nil
+	a.selectedNetworkName = name
+	a.networkAnchorName = name
+}
+
+func (a *App) syncNetworkPrimaryAfterToggle() {
+	switch len(a.selectedNetworkNames) {
+	case 0:
+		a.selectedNetworkName = ""
+		a.selectedNetworkNames = nil
+	case 1:
+		for k := range a.selectedNetworkNames {
+			a.selectedNetworkName = k
+			a.networkAnchorName = k
+		}
+		a.selectedNetworkNames = nil
+	default:
+		if !a.selectedNetworkNames[a.selectedNetworkName] {
+			for _, n := range a.networks {
+				if a.selectedNetworkNames[n.Name] {
+					a.selectedNetworkName = n.Name
+					break
+				}
+			}
+		}
+		if !a.selectedNetworkNames[a.networkAnchorName] {
+			a.networkAnchorName = a.selectedNetworkName
+		}
+	}
+}
+
+func (a *App) stepNetworkSelection(delta int, extend bool) {
+	visible := a.visibleNetworks()
+	if len(visible) == 0 {
+		return
+	}
+	a.networkDeleteConfirm = false
+	a.networkBulkDeleteConfirm = false
+
+	curIdx := -1
+	for i, n := range visible {
+		if n.Name == a.selectedNetworkName {
+			curIdx = i
+			break
+		}
+	}
+	var nextIdx int
+	if curIdx < 0 {
+		if delta > 0 {
+			nextIdx = 0
+		} else {
+			nextIdx = len(visible) - 1
+		}
+	} else {
+		nextIdx = curIdx + delta
+		if nextIdx < 0 {
+			nextIdx = 0
+		} else if nextIdx >= len(visible) {
+			nextIdx = len(visible) - 1
+		}
+	}
+	nextName := visible[nextIdx].Name
+	if !extend {
+		a.selectedNetworkNames = nil
+		a.selectedNetworkName = nextName
+		a.networkAnchorName = nextName
+		return
+	}
+	anchor := a.networkAnchorName
+	if anchor == "" {
+		anchor = a.selectedNetworkName
+	}
+	anchorIdx := -1
+	for i, n := range visible {
+		if n.Name == anchor {
+			anchorIdx = i
+			break
+		}
+	}
+	if anchorIdx < 0 {
+		anchorIdx = nextIdx
+		a.networkAnchorName = nextName
+	}
+	lo, hi := anchorIdx, nextIdx
+	if lo > hi {
+		lo, hi = hi, lo
+	}
+	if lo == hi {
+		a.selectedNetworkNames = nil
+		a.selectedNetworkName = nextName
+		return
+	}
+	next := make(map[string]bool, hi-lo+1)
+	for i := lo; i <= hi; i++ {
+		next[visible[i].Name] = true
+	}
+	a.selectedNetworkNames = next
+	a.selectedNetworkName = nextName
+}
+
+func (a *App) selectAllVisibleNetworks() {
+	visible := a.visibleNetworks()
+	if len(visible) == 0 {
+		return
+	}
+	a.networkDeleteConfirm = false
+	a.networkBulkDeleteConfirm = false
+	if len(visible) == 1 {
+		a.selectedNetworkNames = nil
+		a.selectedNetworkName = visible[0].Name
+		a.networkAnchorName = visible[0].Name
+		return
+	}
+	next := make(map[string]bool, len(visible))
+	for _, n := range visible {
+		next[n.Name] = true
+	}
+	a.selectedNetworkNames = next
+	if !next[a.selectedNetworkName] {
+		a.selectedNetworkName = visible[0].Name
+	}
+	if !next[a.networkAnchorName] {
+		a.networkAnchorName = visible[0].Name
+	}
+}
+
+func (a *App) exitNetworkMultiSelect() {
+	a.networkBulkDeleteConfirm = false
+	target := a.selectedNetworkName
+	if target != "" && len(a.selectedNetworkNames) > 0 && !a.selectedNetworkNames[target] {
+		target = ""
+	}
+	if target == "" && len(a.selectedNetworkNames) > 0 {
+		for _, n := range a.networks {
+			if a.selectedNetworkNames[n.Name] {
+				target = n.Name
+				break
+			}
+		}
+	}
+	if target == "" && len(a.networks) > 0 {
+		target = a.networks[0].Name
+	}
+	a.selectedNetworkNames = nil
+	a.selectedNetworkName = target
+	a.networkAnchorName = target
+}
+
+func (a *App) deselectNetwork(name string) {
+	if a.selectedNetworkNames == nil {
+		return
+	}
+	delete(a.selectedNetworkNames, name)
+	a.networkBulkDeleteConfirm = false
+	a.syncNetworkPrimaryAfterToggle()
+}
+
+// bulkRemoveNetworks deletes only removable (non-built-in, no running containers) networks.
+func (a *App) bulkRemoveNetworks(nets []dokar.NetworkRecord) {
+	targets := make([]bulkItem, 0, len(nets))
+	for _, n := range nets {
+		if n.Builtin || n.RunningCount > 0 {
+			continue
+		}
+		targets = append(targets, bulkItem{id: n.Name, label: n.Name})
+	}
+	if len(targets) == 0 {
+		return
+	}
+	a.runBulkItems(PageNetworks, "Deleting", targets, 1, 30*time.Second, func(ctx context.Context, item bulkItem) error {
+		return a.client.RemoveNetwork(ctx, item.id)
+	})
+}
+
+// =============================================================================
+// Snapshots ordering & multi-selection
+// =============================================================================
+
+func (a *App) filteredSnapshots(query string) []dokar.SnapshotRecord {
+	q := strings.TrimSpace(strings.ToLower(query))
+	if q == "" {
+		return a.snapshots
+	}
+	var out []dokar.SnapshotRecord
+	for _, s := range a.snapshots {
+		hay := strings.ToLower(s.Info.Name + " " + s.Info.Source + " " + s.Info.Image)
+		if strings.Contains(hay, q) {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func (a *App) visibleSnapshots() []dokar.SnapshotRecord {
+	return a.filteredSnapshots(a.filterQuery)
+}
+
+func (a *App) isSnapshotSelected(name string) bool {
+	if name == "" {
+		return false
+	}
+	if a.selectedSnapshotNames != nil {
+		return a.selectedSnapshotNames[name]
+	}
+	return name == a.selectedSnapshotName
+}
+
+func (a *App) selectedSnapshotCount() int {
+	if a.selectedSnapshotNames != nil {
+		return len(a.selectedSnapshotNames)
+	}
+	if a.selectedSnapshotName != "" {
+		return 1
+	}
+	return 0
+}
+
+func (a *App) isSnapshotMultiSelect() bool {
+	return a.selectedSnapshotCount() >= 2
+}
+
+func (a *App) allVisibleSnapshotsSelected() bool {
+	visible := a.visibleSnapshots()
+	if len(visible) == 0 {
+		return false
+	}
+	for _, s := range visible {
+		if !a.isSnapshotSelected(s.Info.Name) {
+			return false
+		}
+	}
+	return true
+}
+
+func (a *App) selectedSnapshotsInOrder() []dokar.SnapshotRecord {
+	if a.selectedSnapshotNames == nil {
+		if sel := a.selectedSnapshot(); sel != nil {
+			return []dokar.SnapshotRecord{*sel}
+		}
+		return nil
+	}
+	out := make([]dokar.SnapshotRecord, 0, len(a.selectedSnapshotNames))
+	for _, s := range a.snapshots {
+		if a.selectedSnapshotNames[s.Info.Name] {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func (a *App) handleSnapshotRowClick(name string, mods ui.Modifiers) {
+	if name == "" {
+		return
+	}
+	a.snapshotDeleteConfirm = false
+	a.snapshotBulkDeleteConfirm = false
+
+	if mods&ui.Shift != 0 {
+		visible := a.visibleSnapshots()
+		anchor := a.snapshotAnchorName
+		if anchor == "" {
+			anchor = a.selectedSnapshotName
+		}
+		anchorIdx, clickIdx := -1, -1
+		for i, s := range visible {
+			if s.Info.Name == anchor {
+				anchorIdx = i
+			}
+			if s.Info.Name == name {
+				clickIdx = i
+			}
+		}
+		if clickIdx < 0 {
+			return
+		}
+		if anchorIdx < 0 {
+			anchorIdx = clickIdx
+			a.snapshotAnchorName = name
+		}
+		lo, hi := anchorIdx, clickIdx
+		if lo > hi {
+			lo, hi = hi, lo
+		}
+		var next map[string]bool
+		if mods&ui.Cmd != 0 {
+			next = make(map[string]bool, len(a.selectedSnapshotNames)+(hi-lo+1))
+			for k, v := range a.selectedSnapshotNames {
+				if v {
+					next[k] = true
+				}
+			}
+			if len(next) == 0 && a.selectedSnapshotName != "" {
+				next[a.selectedSnapshotName] = true
+			}
+		} else {
+			next = make(map[string]bool, hi-lo+1)
+		}
+		for i := lo; i <= hi; i++ {
+			next[visible[i].Info.Name] = true
+		}
+		if a.snapshotAnchorName == "" {
+			a.snapshotAnchorName = visible[anchorIdx].Info.Name
+		}
+		if len(next) == 1 {
+			a.selectedSnapshotNames = nil
+			a.selectedSnapshotName = name
+			return
+		}
+		a.selectedSnapshotNames = next
+		a.selectedSnapshotName = name
+		return
+	}
+
+	if mods&ui.Cmd != 0 {
+		if a.selectedSnapshotNames == nil {
+			if a.selectedSnapshotName == name {
+				a.snapshotAnchorName = name
+				return
+			}
+			a.selectedSnapshotNames = make(map[string]bool, 2)
+			if a.selectedSnapshotName != "" {
+				a.selectedSnapshotNames[a.selectedSnapshotName] = true
+			}
+		}
+		if a.selectedSnapshotNames[name] {
+			if len(a.selectedSnapshotNames) > 1 {
+				delete(a.selectedSnapshotNames, name)
+			}
+		} else {
+			a.selectedSnapshotNames[name] = true
+			a.selectedSnapshotName = name
+			a.snapshotAnchorName = name
+		}
+		a.syncSnapshotPrimaryAfterToggle()
+		return
+	}
+
+	a.selectedSnapshotNames = nil
+	a.selectedSnapshotName = name
+	a.snapshotAnchorName = name
+}
+
+func (a *App) syncSnapshotPrimaryAfterToggle() {
+	switch len(a.selectedSnapshotNames) {
+	case 0:
+		a.selectedSnapshotName = ""
+		a.selectedSnapshotNames = nil
+	case 1:
+		for k := range a.selectedSnapshotNames {
+			a.selectedSnapshotName = k
+			a.snapshotAnchorName = k
+		}
+		a.selectedSnapshotNames = nil
+	default:
+		if !a.selectedSnapshotNames[a.selectedSnapshotName] {
+			for _, s := range a.snapshots {
+				if a.selectedSnapshotNames[s.Info.Name] {
+					a.selectedSnapshotName = s.Info.Name
+					break
+				}
+			}
+		}
+		if !a.selectedSnapshotNames[a.snapshotAnchorName] {
+			a.snapshotAnchorName = a.selectedSnapshotName
+		}
+	}
+}
+
+func (a *App) stepSnapshotSelection(delta int, extend bool) {
+	visible := a.visibleSnapshots()
+	if len(visible) == 0 {
+		return
+	}
+	a.snapshotDeleteConfirm = false
+	a.snapshotBulkDeleteConfirm = false
+
+	curIdx := -1
+	for i, s := range visible {
+		if s.Info.Name == a.selectedSnapshotName {
+			curIdx = i
+			break
+		}
+	}
+	var nextIdx int
+	if curIdx < 0 {
+		if delta > 0 {
+			nextIdx = 0
+		} else {
+			nextIdx = len(visible) - 1
+		}
+	} else {
+		nextIdx = curIdx + delta
+		if nextIdx < 0 {
+			nextIdx = 0
+		} else if nextIdx >= len(visible) {
+			nextIdx = len(visible) - 1
+		}
+	}
+	nextName := visible[nextIdx].Info.Name
+	if !extend {
+		a.selectedSnapshotNames = nil
+		a.selectedSnapshotName = nextName
+		a.snapshotAnchorName = nextName
+		return
+	}
+	anchor := a.snapshotAnchorName
+	if anchor == "" {
+		anchor = a.selectedSnapshotName
+	}
+	anchorIdx := -1
+	for i, s := range visible {
+		if s.Info.Name == anchor {
+			anchorIdx = i
+			break
+		}
+	}
+	if anchorIdx < 0 {
+		anchorIdx = nextIdx
+		a.snapshotAnchorName = nextName
+	}
+	lo, hi := anchorIdx, nextIdx
+	if lo > hi {
+		lo, hi = hi, lo
+	}
+	if lo == hi {
+		a.selectedSnapshotNames = nil
+		a.selectedSnapshotName = nextName
+		return
+	}
+	next := make(map[string]bool, hi-lo+1)
+	for i := lo; i <= hi; i++ {
+		next[visible[i].Info.Name] = true
+	}
+	a.selectedSnapshotNames = next
+	a.selectedSnapshotName = nextName
+}
+
+func (a *App) selectAllVisibleSnapshots() {
+	visible := a.visibleSnapshots()
+	if len(visible) == 0 {
+		return
+	}
+	a.snapshotDeleteConfirm = false
+	a.snapshotBulkDeleteConfirm = false
+	if len(visible) == 1 {
+		a.selectedSnapshotNames = nil
+		a.selectedSnapshotName = visible[0].Info.Name
+		a.snapshotAnchorName = visible[0].Info.Name
+		return
+	}
+	next := make(map[string]bool, len(visible))
+	for _, s := range visible {
+		next[s.Info.Name] = true
+	}
+	a.selectedSnapshotNames = next
+	if !next[a.selectedSnapshotName] {
+		a.selectedSnapshotName = visible[0].Info.Name
+	}
+	if !next[a.snapshotAnchorName] {
+		a.snapshotAnchorName = visible[0].Info.Name
+	}
+}
+
+func (a *App) exitSnapshotMultiSelect() {
+	a.snapshotBulkDeleteConfirm = false
+	target := a.selectedSnapshotName
+	if target != "" && len(a.selectedSnapshotNames) > 0 && !a.selectedSnapshotNames[target] {
+		target = ""
+	}
+	if target == "" && len(a.selectedSnapshotNames) > 0 {
+		for _, s := range a.snapshots {
+			if a.selectedSnapshotNames[s.Info.Name] {
+				target = s.Info.Name
+				break
+			}
+		}
+	}
+	if target == "" && len(a.snapshots) > 0 {
+		target = a.snapshots[0].Info.Name
+	}
+	a.selectedSnapshotNames = nil
+	a.selectedSnapshotName = target
+	a.snapshotAnchorName = target
+}
+
+func (a *App) deselectSnapshot(name string) {
+	if a.selectedSnapshotNames == nil {
+		return
+	}
+	delete(a.selectedSnapshotNames, name)
+	a.snapshotBulkDeleteConfirm = false
+	a.syncSnapshotPrimaryAfterToggle()
+}
+
+func (a *App) bulkRemoveSnapshots(snaps []dokar.SnapshotRecord) {
+	targets := make([]bulkItem, 0, len(snaps))
+	for _, s := range snaps {
+		targets = append(targets, bulkItem{id: s.Info.Name, label: s.Info.Name})
+	}
+	if len(targets) == 0 {
+		return
+	}
+	a.runBulkItems(PageSnapshots, "Deleting", targets, 1, 30*time.Second, func(ctx context.Context, item bulkItem) error {
+		return a.client.RemoveSnapshot(ctx, item.id)
+	})
+}
+
 func (a *App) runBulkItems(
 	page int,
 	verb string,
@@ -908,6 +1921,10 @@ func (a *App) runBulkItems(
 	a.containerBulkDeleteConfirm = false
 	a.imageBulkDeleteConfirm = false
 	a.imageBulkDeleteForce = false
+	a.volumeBulkDeleteConfirm = false
+	a.volumeBulkDeleteForce = false
+	a.networkBulkDeleteConfirm = false
+	a.snapshotBulkDeleteConfirm = false
 
 	b := &bulkOp{
 		page:      page,

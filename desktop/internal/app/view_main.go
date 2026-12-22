@@ -12,12 +12,19 @@ import (
 func (a *App) ViewMain(c *ui.Context) {
 	c.SetTheme(dokarTheme())
 
-	// Global keyboard shortcuts (when Run modal sheet is closed)
-	if !a.runSheetOpen && !a.pullSheetOpen {
+	// Global keyboard shortcuts (when no modal sheet is open)
+	if !a.anyModalSheetOpen() {
 		if c.Shortcut(ui.Cmd, ui.KeyN) {
-			if a.page == PageImages {
+			switch a.page {
+			case PageImages:
 				a.openPullSheet("")
-			} else {
+			case PageVolumes:
+				a.openVolumeSheet()
+			case PageNetworks:
+				a.openNetworkSheet()
+			case PageSnapshots:
+				a.openSnapshotSheet("")
+			default:
 				a.openRunSheet("")
 			}
 		}
@@ -33,10 +40,19 @@ func (a *App) ViewMain(c *ui.Context) {
 			a.showSettingsWindow()
 		}
 		if c.Shortcut(ui.Cmd, ui.Key1) {
-			a.page = PageContainers
+			a.switchPage(PageContainers)
 		}
 		if c.Shortcut(ui.Cmd, ui.Key2) {
-			a.page = PageImages
+			a.switchPage(PageImages)
+		}
+		if c.Shortcut(ui.Cmd, ui.Key3) {
+			a.switchPage(PageVolumes)
+		}
+		if c.Shortcut(ui.Cmd, ui.Key4) {
+			a.switchPage(PageNetworks)
+		}
+		if c.Shortcut(ui.Cmd, ui.Key5) {
+			a.switchPage(PageSnapshots)
 		}
 		if c.Shortcut(ui.Cmd, ui.KeyBackslash) {
 			a.sidebarCollapsed = !a.sidebarCollapsed
@@ -44,40 +60,78 @@ func (a *App) ViewMain(c *ui.Context) {
 		if !c.FocusTakesText() {
 			onContainersList := a.page == PageContainers && (a.isContainerMultiSelect() || a.containerTab != TabTerminal)
 			onImagesList := a.page == PageImages
+			onVolumesList := a.page == PageVolumes
+			onNetworksList := a.page == PageNetworks
+			onSnapshotsList := a.page == PageSnapshots
 
 			if c.Shortcut(ui.Cmd, ui.KeyA) {
-				if onContainersList {
+				switch {
+				case onContainersList:
 					a.selectAllVisibleContainers()
-				} else if onImagesList {
+				case onImagesList:
 					a.selectAllVisibleImages()
+				case onVolumesList:
+					a.selectAllVisibleVolumes()
+				case onNetworksList:
+					a.selectAllVisibleNetworks()
+				case onSnapshotsList:
+					a.selectAllVisibleSnapshots()
 				}
 			}
 			if c.Shortcut(0, ui.KeyUp) {
-				if onContainersList {
+				switch {
+				case onContainersList:
 					a.stepContainerSelection(-1, false)
-				} else if onImagesList {
+				case onImagesList:
 					a.stepImageSelection(-1, false)
+				case onVolumesList:
+					a.stepVolumeSelection(-1, false)
+				case onNetworksList:
+					a.stepNetworkSelection(-1, false)
+				case onSnapshotsList:
+					a.stepSnapshotSelection(-1, false)
 				}
 			}
 			if c.Shortcut(0, ui.KeyDown) {
-				if onContainersList {
+				switch {
+				case onContainersList:
 					a.stepContainerSelection(1, false)
-				} else if onImagesList {
+				case onImagesList:
 					a.stepImageSelection(1, false)
+				case onVolumesList:
+					a.stepVolumeSelection(1, false)
+				case onNetworksList:
+					a.stepNetworkSelection(1, false)
+				case onSnapshotsList:
+					a.stepSnapshotSelection(1, false)
 				}
 			}
 			if c.Shortcut(ui.Shift, ui.KeyUp) {
-				if onContainersList {
+				switch {
+				case onContainersList:
 					a.stepContainerSelection(-1, true)
-				} else if onImagesList {
+				case onImagesList:
 					a.stepImageSelection(-1, true)
+				case onVolumesList:
+					a.stepVolumeSelection(-1, true)
+				case onNetworksList:
+					a.stepNetworkSelection(-1, true)
+				case onSnapshotsList:
+					a.stepSnapshotSelection(-1, true)
 				}
 			}
 			if c.Shortcut(ui.Shift, ui.KeyDown) {
-				if onContainersList {
+				switch {
+				case onContainersList:
 					a.stepContainerSelection(1, true)
-				} else if onImagesList {
+				case onImagesList:
 					a.stepImageSelection(1, true)
+				case onVolumesList:
+					a.stepVolumeSelection(1, true)
+				case onNetworksList:
+					a.stepNetworkSelection(1, true)
+				case onSnapshotsList:
+					a.stepSnapshotSelection(1, true)
 				}
 			}
 		}
@@ -94,6 +148,24 @@ func (a *App) ViewMain(c *ui.Context) {
 				a.imageBulkDeleteForce = false
 			} else if a.page == PageImages && a.isImageMultiSelect() {
 				a.exitImageMultiSelect()
+			} else if a.page == PageVolumes && (a.volumeDeleteConfirm || a.volumePruneConfirm || a.volumeBulkDeleteConfirm) {
+				a.volumeDeleteConfirm = false
+				a.volumePruneConfirm = false
+				a.volumeBulkDeleteConfirm = false
+				a.volumeBulkDeleteForce = false
+			} else if a.page == PageVolumes && a.isVolumeMultiSelect() {
+				a.exitVolumeMultiSelect()
+			} else if a.page == PageNetworks && (a.networkDeleteConfirm || a.networkPruneConfirm || a.networkBulkDeleteConfirm) {
+				a.networkDeleteConfirm = false
+				a.networkPruneConfirm = false
+				a.networkBulkDeleteConfirm = false
+			} else if a.page == PageNetworks && a.isNetworkMultiSelect() {
+				a.exitNetworkMultiSelect()
+			} else if a.page == PageSnapshots && (a.snapshotDeleteConfirm || a.snapshotBulkDeleteConfirm) {
+				a.snapshotDeleteConfirm = false
+				a.snapshotBulkDeleteConfirm = false
+			} else if a.page == PageSnapshots && a.isSnapshotMultiSelect() {
+				a.exitSnapshotMultiSelect()
 			} else if a.filterOpen {
 				a.filterOpen = false
 				a.filterQuery = ""
@@ -112,7 +184,7 @@ func (a *App) ViewMain(c *ui.Context) {
 	// Type-to-filter: typing printable characters while no text input/terminal is focused
 	// opens the quiet list filter without requiring a permanent noisy search box.
 	root.HandleInput(func(ev ui.InputEvent) bool {
-		if a.runSheetOpen || a.pullSheetOpen || a.page == PageSettings {
+		if a.anyModalSheetOpen() || a.page == PageSettings {
 			return false
 		}
 		if a.page == PageContainers && a.containerTab == TabTerminal {
@@ -141,18 +213,30 @@ func (a *App) ViewMain(c *ui.Context) {
 		case PageImages:
 			a.viewImagesListIsland(c)
 			a.viewImageInspectorIsland(c)
+		case PageVolumes:
+			a.viewVolumesListIsland(c)
+			a.viewVolumeInspectorIsland(c)
+		case PageNetworks:
+			a.viewNetworksListIsland(c)
+			a.viewNetworkInspectorIsland(c)
+		case PageSnapshots:
+			a.viewSnapshotsListIsland(c)
+			a.viewSnapshotInspectorIsland(c)
 		case PageSettings:
 			a.viewSettingsIsland(c)
 		}
 	})
 
-	// Modal sheets (04/07 Run Container, 06 Pull Image)
+	// Modal sheets
 	a.viewRunSheet(c)
 	a.viewPullSheet(c)
+	a.viewVolumeSheet(c)
+	a.viewNetworkSheet(c)
+	a.viewSnapshotSheet(c)
 }
 
 // viewSidebarIsland renders Island 1 (180px left navigation rail) matching design/dokar-desktop.design.json.
-// Trimmed strictly to real dokar features: Containers, Images, and Settings.
+// Covers all real dokar features: Containers, Images, Volumes, Networks, Snapshots, and Settings.
 func (a *App) viewSidebarIsland(c *ui.Context) {
 	ui.Column(c).
 		Width(180).
@@ -189,14 +273,19 @@ func (a *App) viewSidebarIsland(c *ui.Context) {
 					badge = fmt.Sprintf("%d", runningCount)
 				}
 				a.viewNavItem(c.Key("nav-containers"), "Containers", iconBox, iconBoxBold, badge, a.page == PageContainers, func() {
-					a.page = PageContainers
-					a.filterQuery = ""
-					a.filterOpen = false
+					a.switchPage(PageContainers)
 				})
 				a.viewNavItem(c.Key("nav-images"), "Images", iconLayers, iconLayersB, "", a.page == PageImages, func() {
-					a.page = PageImages
-					a.filterQuery = ""
-					a.filterOpen = false
+					a.switchPage(PageImages)
+				})
+				a.viewNavItem(c.Key("nav-volumes"), "Volumes", iconDatabase, iconDatabaseB, "", a.page == PageVolumes, func() {
+					a.switchPage(PageVolumes)
+				})
+				a.viewNavItem(c.Key("nav-networks"), "Networks", iconNetwork, iconNetworkB, "", a.page == PageNetworks, func() {
+					a.switchPage(PageNetworks)
+				})
+				a.viewNavItem(c.Key("nav-snapshots"), "Snapshots", iconCamera, iconCameraB, "", a.page == PageSnapshots, func() {
+					a.switchPage(PageSnapshots)
 				})
 			})
 
@@ -320,11 +409,22 @@ func (a *App) buildAppMenu() *mygo.Menu {
 			Label: "File",
 			Submenu: []*mygo.MenuItem{
 				{
-					Label:       "New Container…",
+					Label:       "New…",
 					Accelerator: "CmdOrCtrl+N",
 					Click: func(*mygo.MenuItem, *mygo.Window) {
 						a.showMainWindow()
-						a.openRunSheet("")
+						switch a.page {
+						case PageImages:
+							a.openPullSheet("")
+						case PageVolumes:
+							a.openVolumeSheet()
+						case PageNetworks:
+							a.openNetworkSheet()
+						case PageSnapshots:
+							a.openSnapshotSheet("")
+						default:
+							a.openRunSheet("")
+						}
 						a.invalidateMain()
 					},
 				},
@@ -341,7 +441,7 @@ func (a *App) buildAppMenu() *mygo.Menu {
 					Accelerator: "CmdOrCtrl+1",
 					Click: func(*mygo.MenuItem, *mygo.Window) {
 						a.showMainWindow()
-						a.page = PageContainers
+						a.switchPage(PageContainers)
 						a.invalidateMain()
 					},
 				},
@@ -350,7 +450,34 @@ func (a *App) buildAppMenu() *mygo.Menu {
 					Accelerator: "CmdOrCtrl+2",
 					Click: func(*mygo.MenuItem, *mygo.Window) {
 						a.showMainWindow()
-						a.page = PageImages
+						a.switchPage(PageImages)
+						a.invalidateMain()
+					},
+				},
+				{
+					Label:       "Volumes",
+					Accelerator: "CmdOrCtrl+3",
+					Click: func(*mygo.MenuItem, *mygo.Window) {
+						a.showMainWindow()
+						a.switchPage(PageVolumes)
+						a.invalidateMain()
+					},
+				},
+				{
+					Label:       "Networks",
+					Accelerator: "CmdOrCtrl+4",
+					Click: func(*mygo.MenuItem, *mygo.Window) {
+						a.showMainWindow()
+						a.switchPage(PageNetworks)
+						a.invalidateMain()
+					},
+				},
+				{
+					Label:       "Snapshots",
+					Accelerator: "CmdOrCtrl+5",
+					Click: func(*mygo.MenuItem, *mygo.Window) {
+						a.showMainWindow()
+						a.switchPage(PageSnapshots)
 						a.invalidateMain()
 					},
 				},
