@@ -398,8 +398,7 @@ func groupCustomRow(c *ui.Context, label string, topDivider bool, right func()) 
 // matching frames 05 and 07 in design/dokar-desktop.design.json.
 // When indeterminate is true, renders a continuous smooth 30fps gliding segment
 // (gated on ReduceMotion). Determinate widths interpolate smoothly via progressBarAnim.
-func progressBar(c *ui.Context, height float32, pct float64, indeterminate bool, fillColor ui.Color, animTick int) {
-	_ = animTick
+func progressBar(c *ui.Context, height float32, pct float64, indeterminate bool, fillColor ui.Color) {
 	if indeterminate {
 		indeterminateGlideBar(c, height, colLayerCached)
 		return

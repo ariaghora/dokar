@@ -102,7 +102,7 @@ func viewBulkProgressCard(c *ui.Context, op *bulkOp) {
 				})
 				ui.Textf(c, "%d / %d", op.completed, op.total).FontSize(11).FontWeight(400).TextColor(colMuted).FontFeatures("tnum").SingleLine()
 			})
-			progressBar(c, 4, op.progressPct(), false, colAccent, 0)
+			progressBar(c, 4, op.progressPct(), false, colAccent)
 			if op.current != "" {
 				ui.Text(c, op.current).FontSize(11).FontWeight(400).TextColor(colMuted).SingleLine()
 			}

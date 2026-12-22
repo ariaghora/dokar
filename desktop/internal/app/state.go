@@ -148,7 +148,6 @@ type App struct {
 	pulls          []*pullJob
 	selectedPullID string
 	pullSeq        int
-	animTick       int
 
 	// Create Volume Sheet
 	volumeSheetOpen       bool

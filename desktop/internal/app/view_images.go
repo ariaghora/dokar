@@ -308,11 +308,11 @@ func (a *App) viewPullingRow(c *ui.Context, r *rowGlideSet, job *pullJob) {
 
 		// 4px rounded graphical progress bar
 		if p.Phase == dokar.PullPhaseError {
-			progressBar(c, 4, max(p.OverallPct, 8), false, colDanger, 0)
+			progressBar(c, 4, max(p.OverallPct, 8), false, colDanger)
 		} else if !p.HasDeterminate {
-			progressBar(c, 4, 0, true, colLayerCached, a.animTick)
+			progressBar(c, 4, 0, true, colLayerCached)
 		} else {
-			progressBar(c, 4, p.OverallPct, false, colAccent, 0)
+			progressBar(c, 4, p.OverallPct, false, colAccent)
 		}
 
 		// Single non-clipping status line
@@ -743,11 +743,11 @@ func (a *App) viewPullInspectorContent(c *ui.Context, job *pullJob) {
 
 				// 8px Overall Progress Track
 				if isErr {
-					progressBar(c, 8, max(p.OverallPct, 6), false, colDanger, 0)
+					progressBar(c, 8, max(p.OverallPct, 6), false, colDanger)
 				} else if !p.HasDeterminate {
-					progressBar(c, 8, 0, true, colLayerCached, a.animTick)
+					progressBar(c, 8, 0, true, colLayerCached)
 				} else {
-					progressBar(c, 8, p.OverallPct, false, colAccent, 0)
+					progressBar(c, 8, p.OverallPct, false, colAccent)
 				}
 
 				// 3-Phase Stepper: 1. Resolve > 2. Download > 3. Build rootfs
@@ -867,15 +867,15 @@ func (a *App) viewPullInspectorContent(c *ui.Context, job *pullJob) {
 						ui.Box(c).Grow(1).Shrink(1).MinWidth(0).Children(func() {
 							switch layer.Status {
 							case dokar.LayerCached:
-								progressBar(c, 4, 100, false, colLayerCached, 0)
+								progressBar(c, 4, 100, false, colLayerCached)
 							case dokar.LayerDone:
-								progressBar(c, 4, 100, false, colLayerDone, 0)
+								progressBar(c, 4, 100, false, colLayerDone)
 							case dokar.LayerVerifying:
-								progressBar(c, 4, 100, false, colLayerVerify, 0)
+								progressBar(c, 4, 100, false, colLayerVerify)
 							case dokar.LayerDownloading:
-								progressBar(c, 4, layer.Fraction()*100, false, colAccent, 0)
+								progressBar(c, 4, layer.Fraction()*100, false, colAccent)
 							default: // LayerQueued
-								progressBar(c, 4, 0, false, colAccent, 0)
+								progressBar(c, 4, 0, false, colAccent)
 							}
 						})
 

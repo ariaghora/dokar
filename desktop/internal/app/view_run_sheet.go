@@ -269,9 +269,9 @@ func (a *App) viewRunSheet(c *ui.Context) {
 							}
 						})
 						if !p.HasDeterminate {
-							progressBar(c, 4, 0, true, colLayerCached, a.animTick)
+							progressBar(c, 4, 0, true, colLayerCached)
 						} else {
-							progressBar(c, 4, p.OverallPct, false, colAccent, 0)
+							progressBar(c, 4, p.OverallPct, false, colAccent)
 						}
 					})
 

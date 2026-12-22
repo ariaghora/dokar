@@ -390,7 +390,6 @@ func TestCaptureLiveScreenshots(t *testing.T) {
 		{id: "shot-pull-2", progress: p2},
 	}
 	a.selectedPullID = "shot-pull-1"
-	a.animTick = 0
 	save("07-images-pulling.png", 1280, 800, a.ViewMain)
 
 	// 8. 06 — Pull Image Modal Sheet
@@ -1780,5 +1779,287 @@ fi
 		if _, err := render.Still(comp, 0, render.Options{}); err != nil {
 			t.Fatalf("offscreen render failed for page %d: %v", p, err)
 		}
+	}
+}
+
+func TestMotionTokensRestrainedCharacter(t *testing.T) {
+	// Verify near-critically damped, slightly-serious developer tool tuning (no rubbery bounce).
+	if glideSpring.Spring.Duration < 180*time.Millisecond || glideSpring.Spring.Duration > 200*time.Millisecond {
+		t.Fatalf("expected glideSpring duration in 180-200ms, got %v", glideSpring.Spring.Duration)
+	}
+	if glideSpring.Spring.Bounce < 0.04 || glideSpring.Spring.Bounce > 0.06 {
+		t.Fatalf("expected glideSpring bounce in 0.04-0.06, got %v", glideSpring.Spring.Bounce)
+	}
+	if pillSpring.Spring.Duration < 200*time.Millisecond || pillSpring.Spring.Duration > 220*time.Millisecond {
+		t.Fatalf("expected pillSpring duration in 200-220ms, got %v", pillSpring.Spring.Duration)
+	}
+	if pillSpring.Spring.Bounce < 0.06 || pillSpring.Spring.Bounce > 0.08 {
+		t.Fatalf("expected pillSpring bounce in 0.06-0.08, got %v", pillSpring.Spring.Bounce)
+	}
+	if pressOutAnim.Spring.Duration < 160*time.Millisecond || pressOutAnim.Spring.Duration > 180*time.Millisecond {
+		t.Fatalf("expected pressOutAnim duration in 160-180ms, got %v", pressOutAnim.Spring.Duration)
+	}
+	if pressOutAnim.Spring.Bounce < 0.06 || pressOutAnim.Spring.Bounce > 0.08 {
+		t.Fatalf("expected pressOutAnim bounce in 0.06-0.08, got %v", pressOutAnim.Spring.Bounce)
+	}
+	if sheetSpring.Spring.Duration < 220*time.Millisecond || sheetSpring.Spring.Duration > 240*time.Millisecond {
+		t.Fatalf("expected sheetSpring duration in 220-240ms, got %v", sheetSpring.Spring.Duration)
+	}
+	if sheetSpring.Spring.Bounce < 0.05 || sheetSpring.Spring.Bounce > 0.07 {
+		t.Fatalf("expected sheetSpring bounce in 0.05-0.07, got %v", sheetSpring.Spring.Bounce)
+	}
+	if hoverColorAnim.Duration < 120*time.Millisecond || hoverColorAnim.Duration > 140*time.Millisecond {
+		t.Fatalf("expected hoverColorAnim duration in 120-140ms, got %v", hoverColorAnim.Duration)
+	}
+	if pressScaleSmall < 0.98 || pressScaleSmall > 0.99 || pressScaleChip < 0.985 || pressScaleChip > 0.995 {
+		t.Fatalf("expected restrained press scales, got small=%v chip=%v", pressScaleSmall, pressScaleChip)
+	}
+
+	// Sub-0.5 DIP jitter suppression.
+	base := ui.Rect{X: 10, Y: 20, W: 200, H: 48}
+	if rectApart(base, ui.Rect{X: 10.49, Y: 19.51, W: 200.3, H: 47.7}) {
+		t.Fatalf("rectApart should ignore sub-0.5 DIP deltas")
+	}
+	if !rectApart(base, ui.Rect{X: 10, Y: 20.51, W: 200, H: 48}) {
+		t.Fatalf("rectApart should detect >0.5 DIP movement")
+	}
+}
+
+func TestGlidingBackdropTrackerSidebarAndLists(t *testing.T) {
+	a := New(dokar.EnvPaths{DokarHome: t.TempDir(), Home: t.TempDir()})
+	defer a.Stop()
+	a.containers = []dokar.ContainerRecord{
+		{ID: "c1", Name: "alpha-srv", Image: "alpine:3.21", Status: "exited", ExitCode: 0},
+		{ID: "c2", Name: "beta-worker", Image: "alpine:3.21", Status: "exited", ExitCode: 0},
+		{ID: "c3", Name: "gamma-cron", Image: "alpine:3.21", Status: "exited", ExitCode: 0},
+	}
+	a.selectContainer("c1")
+
+	tt := ui.NewTester(a.ViewMain, 1280, 800)
+	tt.Frame()
+	tt.Advance(20 * time.Millisecond)
+
+	// 1. Sidebar active marker is placed on Containers; hovering Images tracks Images' rect.
+	if len(a.sidebarGlide.marks) != 1 {
+		t.Fatalf("expected 1 sidebar active marker, got %d", len(a.sidebarGlide.marks))
+	}
+	initialSidebarBox := a.sidebarGlide.marks[PageContainers].box
+
+	imgRect, ok := tt.Find("Images")
+	if !ok {
+		t.Fatalf("could not locate Images sidebar row")
+	}
+	tt.Move(imgRect.X+imgRect.W/2, imgRect.Y+imgRect.H/2)
+	tt.Advance(40 * time.Millisecond)
+	if !a.sidebarGlide.hover.shown || a.sidebarGlide.hover.at.H <= 0 {
+		t.Fatalf("expected sidebar hover glide to track Images row, got %+v", a.sidebarGlide.hover)
+	}
+	imagesHoverY := a.sidebarGlide.hover.at.Y
+
+	// Glide to Volumes and verify target Y advances smoothly downward.
+	volRect, ok := tt.Find("Volumes")
+	if !ok {
+		t.Fatalf("could not locate Volumes sidebar row")
+	}
+	tt.Move(volRect.X+volRect.W/2, volRect.Y+volRect.H/2)
+	tt.Advance(40 * time.Millisecond)
+	if a.sidebarGlide.hover.at.Y <= imagesHoverY {
+		t.Fatalf("expected sidebar hover glide Y to move down from Images (%v) to Volumes (%v)", imagesHoverY, a.sidebarGlide.hover.at.Y)
+	}
+
+	// Clicking Images hands off the single active marker box so the active indicator glides on pillSpring.
+	if err := tt.Click("Images"); err != nil {
+		t.Fatalf("click Images: %v", err)
+	}
+	tt.Advance(40 * time.Millisecond)
+	if a.page != PageImages {
+		t.Fatalf("expected PageImages, got %d", a.page)
+	}
+	m, exists := a.sidebarGlide.marks[PageImages]
+	if !exists || m.box != initialSidebarBox {
+		t.Fatalf("expected single active sidebar marker handoff reusing %q, got %+v", initialSidebarBox, a.sidebarGlide.marks)
+	}
+
+	// 2. Return to Containers: verify row hover gliding + single-select marker handoff + multi-select additive marker.
+	if err := tt.Click("Containers"); err != nil {
+		t.Fatalf("click Containers: %v", err)
+	}
+	tt.Advance(250 * time.Millisecond)
+
+	betaRect, ok := tt.Find("beta-worker")
+	if !ok {
+		t.Fatalf("could not locate beta-worker row")
+	}
+	tt.Move(betaRect.X+betaRect.W/2, betaRect.Y+betaRect.H/2)
+	tt.Advance(40 * time.Millisecond)
+	if !a.containersGlide.hover.shown || a.containersGlide.hover.at.H <= 0 {
+		t.Fatalf("expected containers hover glide to track beta-worker, got %+v", a.containersGlide.hover)
+	}
+	betaY := a.containersGlide.hover.at.Y
+
+	gammaRect, ok := tt.Find("gamma-cron")
+	if !ok {
+		t.Fatalf("could not locate gamma-cron row")
+	}
+	tt.Move(gammaRect.X+gammaRect.W/2, gammaRect.Y+gammaRect.H/2)
+	tt.Advance(40 * time.Millisecond)
+	if a.containersGlide.hover.at.Y <= betaY {
+		t.Fatalf("expected containers hover glide to move from beta (%v) to gamma (%v)", betaY, a.containersGlide.hover.at.Y)
+	}
+
+	// Single-select handoff from c1 -> c2 reuses active marker box.
+	c1Box := a.containersGlide.marks["c1"].box
+	a.handleContainerRowClick("c2", 0)
+	tt.Frame()
+	if m2, ok := a.containersGlide.marks["c2"]; !ok || m2.box != c1Box {
+		t.Fatalf("expected single-select container marker handoff reusing %q, got %+v", c1Box, a.containersGlide.marks)
+	}
+
+	// Multi-select (Cmd+click c3) adds a second active marker while keeping c2's marker.
+	a.handleContainerRowClick("c3", ui.Cmd)
+	tt.Frame()
+	if len(a.containersGlide.marks) != 2 {
+		t.Fatalf("expected 2 active container markers in multi-select, got %d", len(a.containersGlide.marks))
+	}
+}
+
+func TestSegmentedPillTrackGlidesAndSettles(t *testing.T) {
+	a := New(dokar.EnvPaths{DokarHome: t.TempDir(), Home: t.TempDir()})
+	defer a.Stop()
+	a.containers = []dokar.ContainerRecord{
+		{ID: "stopped-1", Name: "idle-box", Image: "alpine:3.21", Status: "exited", ExitCode: 0},
+	}
+	a.selectContainer("stopped-1")
+
+	tt := ui.NewTester(a.ViewMain, 1280, 800)
+	tt.Frame()
+	tt.Advance(300 * time.Millisecond)
+
+	if err := tt.Click("Logs"); err != nil {
+		t.Fatalf("click Logs: %v", err)
+	}
+	if a.containerTab != TabLogs {
+		t.Fatalf("expected TabLogs, got %d", a.containerTab)
+	}
+	tt.Advance(500 * time.Millisecond)
+
+	if err := tt.Click("Terminal"); err != nil {
+		t.Fatalf("click Terminal: %v", err)
+	}
+	if a.containerTab != TabTerminal {
+		t.Fatalf("expected TabTerminal, got %d", a.containerTab)
+	}
+	tt.Advance(500 * time.Millisecond)
+
+	if err := tt.Click("Info"); err != nil {
+		t.Fatalf("click Info: %v", err)
+	}
+	if a.containerTab != TabInfo {
+		t.Fatalf("expected TabInfo, got %d", a.containerTab)
+	}
+	tt.Advance(600 * time.Millisecond)
+	if tt.FramePending() {
+		t.Fatalf("expected segmented pill and inspector transitions on stopped container to settle completely")
+	}
+}
+
+func TestReduceMotionFallback(t *testing.T) {
+	a := New(dokar.EnvPaths{DokarHome: t.TempDir(), Home: t.TempDir()})
+	defer a.Stop()
+	a.containers = []dokar.ContainerRecord{
+		{ID: "run-1", Name: "live-api", PID: os.Getpid(), Image: "alpine:3.21", Status: "running", Ports: []string{"127.0.0.1:8080->80/tcp"}},
+		{ID: "run-2", Name: "live-db", PID: os.Getpid(), Image: "postgres:16", Status: "running"},
+	}
+	a.selectContainer("run-1")
+
+	var checkedTransitions bool
+	tt := ui.NewTester(func(c *ui.Context) {
+		if c.Preferences().ReduceMotion && !checkedTransitions {
+			checkedTransitions = true
+			for name, tr := range map[string]ui.ElementTransition{
+				"sheet":     sheetPanelTransition(c),
+				"footer":    selectionFooterTransition(c),
+				"filter":    filterBarTransition(c),
+				"inspector": inspectorEnterTransition(c),
+				"confirm":   confirmStripTransition(c),
+				"popover":   attachedPopoverTransition(c),
+			} {
+				if tr.Enter != nil && (tr.Enter.Y != 0 || tr.Enter.X != 0 || tr.Enter.Scale != 0) {
+					t.Errorf("%s transition kept spatial Enter motion under ReduceMotion: %+v", name, tr.Enter)
+				}
+				if tr.Exit != nil && (tr.Exit.Y != 0 || tr.Exit.X != 0 || tr.Exit.Scale != 0) {
+					t.Errorf("%s transition kept spatial Exit motion under ReduceMotion: %+v", name, tr.Exit)
+				}
+			}
+		}
+		a.ViewMain(c)
+	}, 1280, 800)
+
+	tt.SetPreferences(ui.Preferences{ReduceMotion: true})
+	tt.Frame()
+	tt.Advance(400 * time.Millisecond)
+
+	if !checkedTransitions {
+		t.Fatalf("expected ReduceMotion transition assertions to run")
+	}
+
+	// Running containers (livePulseDot) must NOT schedule continuous 30fps frames under ReduceMotion.
+	if tt.FramePending() {
+		t.Fatalf("expected zero continuous animation frames on running containers under ReduceMotion")
+	}
+
+	// Active indeterminate pull (liveSpinner + indeterminateGlideBar) must also stay still under ReduceMotion.
+	a.page = PageImages
+	p := dokar.NewPullProgress("rm-pull", "alpine:3.21", time.Now())
+	a.pulls = []*pullJob{{id: "rm-pull", progress: p}}
+	a.selectedPullID = "rm-pull"
+	tt.Frame()
+	tt.Advance(400 * time.Millisecond)
+	if tt.FramePending() {
+		t.Fatalf("expected zero continuous animation frames for indeterminate pull/spinner under ReduceMotion")
+	}
+
+	// Modal sheets render cleanly and settle under ReduceMotion.
+	a.openPullSheet("alpine")
+	tt.Frame()
+	tt.Advance(300 * time.Millisecond)
+	if !tt.HasText("Pull Image") {
+		t.Fatalf("expected Pull Image sheet visible under ReduceMotion")
+	}
+	a.pullSheetOpen = false
+	tt.Frame()
+	tt.Advance(300 * time.Millisecond)
+}
+
+func TestPopoverGlidingHoverAndActions(t *testing.T) {
+	a := New(dokar.EnvPaths{DokarHome: t.TempDir(), Home: t.TempDir()})
+	defer a.Stop()
+	a.containers = []dokar.ContainerRecord{
+		{ID: "p1", Name: "web-front", PID: os.Getpid(), Image: "nginx:alpine", Status: "running", Ports: []string{"127.0.0.1:8080->80/tcp"}},
+		{ID: "p2", Name: "redis-cache", PID: os.Getpid(), Image: "redis:alpine", Status: "running"},
+	}
+
+	pt := ui.NewTester(a.ViewPopover, 344, 280)
+	pt.Frame()
+	pt.Advance(20 * time.Millisecond)
+
+	rowRect, ok := pt.Find("web-front")
+	if !ok {
+		t.Fatalf("could not locate web-front in popover")
+	}
+	pt.Move(rowRect.X+rowRect.W/2, rowRect.Y+rowRect.H/2)
+	pt.Advance(40 * time.Millisecond)
+	if !a.popoverListGlide.hover.shown || a.popoverListGlide.hover.at.H <= 0 {
+		t.Fatalf("expected popover list hover glide to track web-front, got %+v", a.popoverListGlide.hover)
+	}
+
+	menuRect, ok := pt.Find("Run Container…")
+	if !ok {
+		t.Fatalf("could not locate Run Container… in popover")
+	}
+	pt.Move(menuRect.X+menuRect.W/2, menuRect.Y+menuRect.H/2)
+	pt.Advance(40 * time.Millisecond)
+	if !a.popoverMenuGlide.hover.shown || a.popoverMenuGlide.hover.at.H <= 0 {
+		t.Fatalf("expected popover menu hover glide to track Run Container…, got %+v", a.popoverMenuGlide.hover)
 	}
 }

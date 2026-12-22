@@ -98,6 +98,7 @@ func (a *App) viewSettingsIsland(c *ui.Context) {
 				Grow(1).
 				Padding(20, 24, 28, 24).
 				Gap(16).
+				Transition(inspectorEnterTransition(c)).
 				Children(func() {
 					ui.Column(c).FillWidth().MaxWidth(760).Gap(16).Children(func() {
 						// 1. Docker CLI Shim (strict non-clobber guardrails)
