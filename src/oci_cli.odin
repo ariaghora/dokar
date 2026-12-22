@@ -5,6 +5,7 @@ import "core:fmt"
 import "core:mem"
 import "core:os"
 import "core:strings"
+import "core:sys/posix"
 import "core:time"
 
 import "ext2"
@@ -24,6 +25,32 @@ Pull_CLI_Options :: struct {
 	has_progress_mode: bool,
 	show_help:         bool,
 	err_msg:           string,
+}
+
+Push_CLI_Options :: struct {
+	image_ref:         string,
+	quiet:             bool,
+	progress_mode:     Progress_Mode,
+	has_progress_mode: bool,
+	show_help:         bool,
+	err_msg:           string,
+}
+
+Login_CLI_Options :: struct {
+	server:         string,
+	username:       string,
+	has_username:   bool,
+	password:       string,
+	has_password:   bool,
+	password_stdin: bool,
+	show_help:      bool,
+	err_msg:        string,
+}
+
+Logout_CLI_Options :: struct {
+	server:    string,
+	show_help: bool,
+	err_msg:   string,
 }
 
 Images_CLI_Options :: struct {
@@ -208,6 +235,141 @@ parse_pull_args :: proc(args: []string) -> (opts: Pull_CLI_Options, ok: bool) {
 	if len(opts.image_ref) == 0 {
 		opts.err_msg = "pull requires an image reference (e.g. 'dokar pull alpine:3.21')"
 		return opts, false
+	}
+	return opts, true
+}
+
+parse_push_args :: proc(args: []string) -> (opts: Push_CLI_Options, ok: bool) {
+	for i := 0; i < len(args); i += 1 {
+		arg := args[i]
+		if arg == "-h" || arg == "--help" {
+			opts.show_help = true
+			return opts, true
+		}
+		if strings.has_prefix(arg, "-") {
+			flag, inline_val, has_eq := split_flag_eq(arg)
+			switch flag {
+			case "-q", "--quiet":
+				if has_eq {
+					opts.err_msg = arg
+					return opts, false
+				}
+				opts.quiet = true
+			case "--progress":
+				val := inline_val
+				if !has_eq {
+					if i + 1 >= len(args) {
+						opts.err_msg = "--progress requires a mode (auto, plain, json, or quiet)"
+						return opts, false
+					}
+					i += 1
+					val = args[i]
+				}
+				pm, pm_ok := parse_progress_mode(val)
+				if !pm_ok {
+					opts.err_msg = "invalid --progress mode (expected auto, plain, json, or quiet)"
+					return opts, false
+				}
+				opts.progress_mode = pm
+				opts.has_progress_mode = true
+			case:
+				opts.err_msg = arg
+				return opts, false
+			}
+			continue
+		}
+		if len(opts.image_ref) > 0 {
+			opts.err_msg = "push accepts exactly 1 image reference"
+			return opts, false
+		}
+		opts.image_ref = arg
+	}
+	if len(opts.image_ref) == 0 {
+		opts.err_msg = "push requires an image reference (e.g. 'dokar push ghcr.io/org/app:v1')"
+		return opts, false
+	}
+	return opts, true
+}
+
+parse_login_args :: proc(args: []string) -> (opts: Login_CLI_Options, ok: bool) {
+	for i := 0; i < len(args); i += 1 {
+		arg := args[i]
+		if arg == "-h" || arg == "--help" {
+			opts.show_help = true
+			return opts, true
+		}
+		if strings.has_prefix(arg, "-") {
+			flag, inline_val, has_eq := split_flag_eq(arg)
+			switch flag {
+			case "-u", "--username":
+				val := inline_val
+				if !has_eq {
+					if i + 1 >= len(args) {
+						opts.err_msg = "--username (-u) requires a value"
+						return opts, false
+					}
+					i += 1
+					val = args[i]
+				}
+				opts.username = val
+				opts.has_username = true
+			case "-p", "--password":
+				val := inline_val
+				if !has_eq {
+					if i + 1 >= len(args) {
+						opts.err_msg = "--password (-p) requires a value"
+						return opts, false
+					}
+					i += 1
+					val = args[i]
+				}
+				opts.password = val
+				opts.has_password = true
+			case "--password-stdin":
+				if has_eq {
+					opts.err_msg = arg
+					return opts, false
+				}
+				opts.password_stdin = true
+			case:
+				opts.err_msg = arg
+				return opts, false
+			}
+			continue
+		}
+		if len(opts.server) > 0 {
+			opts.err_msg = "login accepts at most 1 registry server argument"
+			return opts, false
+		}
+		opts.server = arg
+	}
+	if opts.password_stdin && opts.has_password {
+		opts.err_msg = "--password and --password-stdin are mutually exclusive"
+		return opts, false
+	}
+	if opts.password_stdin && !opts.has_username {
+		opts.err_msg = "must provide --username with --password-stdin"
+		return opts, false
+	}
+	return opts, true
+}
+
+parse_logout_args :: proc(args: []string) -> (opts: Logout_CLI_Options, ok: bool) {
+	for i := 0; i < len(args); i += 1 {
+		arg := args[i]
+		if arg == "-h" || arg == "--help" {
+			opts.show_help = true
+			return opts, true
+		}
+		if strings.has_prefix(arg, "-") {
+			opts.err_msg = arg
+			return opts, false
+		}
+		if len(opts.server) > 0 {
+			opts.err_msg = "logout accepts at most 1 registry server argument"
+			return opts, false
+		}
+		opts.server = arg
 	}
 	return opts, true
 }
@@ -765,7 +927,7 @@ format_images_output :: proc(
 oci_actionable_hint :: proc(err: oci.OCI_Error, image_ref: string, allocator := context.allocator) -> string {
 	#partial switch err {
 	case .Unauthorized, .Auth_Failed:
-		return strings.clone("check registry credentials in ~/.docker/config.json (e.g. 'docker login')", allocator)
+		return strings.clone("authenticate with 'dokar login' or verify credentials in ~/.docker/config.json", allocator)
 	case .Not_Found:
 		return fmt.aprintf("verify that '%s' exists and its tag/digest is spelled correctly", image_ref, allocator = allocator)
 	case .No_Matching_Platform:
@@ -1345,10 +1507,11 @@ cmd_rmi :: proc(args: []string) -> int {
 
 cmd_image :: proc(args: []string) -> int {
 	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" {
-		fmt.println("Usage: dokar image <ls|rm|tag|inspect|prune> [options]")
+		fmt.println("Usage: dokar image <ls|rm|tag|push|inspect|prune> [options]")
 		fmt.println("  dokar image ls [-q|--quiet] [--no-trunc] [-f|--filter <k=v>] [--format <tpl>] [repository]")
 		fmt.println("  dokar image rm [-f|--force] <image...>")
 		fmt.println("  dokar image tag <source_image> <target_image>")
+		fmt.println("  dokar image push [-q|--quiet] [--progress auto|plain|json|quiet] <image>")
 		fmt.println("  dokar image inspect [-f|--format <tpl>] <image...>")
 		fmt.println("  dokar image prune [-a|--all] [-f|--force]")
 		return 0
@@ -1360,12 +1523,305 @@ cmd_image :: proc(args: []string) -> int {
 		return cmd_rmi(args[1:])
 	case "tag":
 		return cmd_tag(args[1:])
+	case "push":
+		return cmd_push(args[1:])
 	case "inspect":
 		return cmd_inspect(args[1:], .Image_Only)
 	case "prune":
 		return cmd_image_prune(args[1:])
 	case:
-		fmt.eprintf("error: unknown image subcommand '%s' (supported: ls, rm, tag, inspect, prune)\n", args[0])
+		fmt.eprintf("error: unknown image subcommand '%s' (supported: ls, rm, tag, push, inspect, prune)\n", args[0])
 		return 2
 	}
+}
+
+// =============================================================================
+// CLI Subcommands: dokar login, dokar logout, dokar push
+// =============================================================================
+
+@(private)
+read_line_from_stdin :: proc(allocator := context.allocator) -> (line: string, ok: bool) {
+	buf := make([dynamic]u8, 0, 128, allocator)
+	b: [1]u8
+	read_any := false
+	for {
+		n, rerr := os.read(os.stdin, b[:])
+		if n > 0 {
+			read_any = true
+			if b[0] == '\n' {
+				break
+			}
+			append(&buf, b[0])
+			if len(buf) >= 64 * 1024 {
+				break
+			}
+		} else {
+			if rerr != nil && !read_any {
+				delete(buf)
+				return "", false
+			}
+			break
+		}
+	}
+	for len(buf) > 0 && buf[len(buf) - 1] == '\r' {
+		pop(&buf)
+	}
+	return string(buf[:]), read_any || len(buf) > 0
+}
+
+@(private)
+read_all_stdin_trimmed_eol :: proc(allocator := context.allocator) -> (data: string, ok: bool) {
+	buf := make([dynamic]u8, 0, 256, allocator)
+	chunk: [1024]u8
+	for {
+		n, rerr := os.read(os.stdin, chunk[:])
+		if n > 0 {
+			append(&buf, ..chunk[:n])
+			if len(buf) >= 64 * 1024 {
+				break
+			}
+		}
+		if n <= 0 || rerr != nil {
+			break
+		}
+	}
+	for len(buf) > 0 && (buf[len(buf) - 1] == '\n' || buf[len(buf) - 1] == '\r') {
+		pop(&buf)
+	}
+	return string(buf[:]), true
+}
+
+@(private)
+read_password_noecho :: proc(allocator := context.allocator) -> (pass: string, ok: bool) {
+	orig: posix.termios
+	restored := false
+	is_tty := bool(posix.isatty(posix.STDIN_FILENO))
+	if is_tty && posix.tcgetattr(posix.STDIN_FILENO, &orig) == .OK {
+		noecho := orig
+		noecho.c_lflag -= {.ECHO}
+		if posix.tcsetattr(posix.STDIN_FILENO, .TCSANOW, &noecho) == .OK {
+			restored = true
+		}
+	}
+	defer if restored {
+		_ = posix.tcsetattr(posix.STDIN_FILENO, .TCSANOW, &orig)
+		fmt.eprintln("")
+	}
+	return read_line_from_stdin(allocator)
+}
+
+cmd_login :: proc(args: []string) -> int {
+	opts, ok := parse_login_args(args)
+	if !ok {
+		if strings.has_prefix(opts.err_msg, "-") && !strings.contains(opts.err_msg, " ") {
+			fmt.eprintf("error: unknown login option '%s'\n", opts.err_msg)
+		} else {
+			fmt.eprintf("error: %s\n", opts.err_msg)
+		}
+		fmt.eprintln("Usage: dokar login [-u|--username <user>] [-p|--password <pass> | --password-stdin] [SERVER]")
+		return 2
+	}
+	if opts.show_help {
+		fmt.println("Usage: dokar login [-u|--username <user>] [-p|--password <pass> | --password-stdin] [SERVER]")
+		fmt.println("Authenticate with an OCI/Docker container registry (defaults to Docker Hub).")
+		return 0
+	}
+
+	scheme, host, cfg_key, sok := oci.parse_login_server(opts.server, false, context.allocator)
+	if !sok {
+		fmt.eprintf("error: invalid registry server '%s'\n", opts.server)
+		return 2
+	}
+	defer delete(scheme)
+	defer delete(host)
+	defer delete(cfg_key)
+
+	username := opts.username
+	owned_username := false
+	defer if owned_username do delete(username)
+
+	password := opts.password
+	owned_password := false
+	defer if owned_password do delete(password)
+
+	if opts.has_password {
+		fmt.eprintln("WARNING! Using --password via the CLI is insecure. Use --password-stdin.")
+	}
+
+	if !opts.has_username {
+		if !bool(posix.isatty(posix.STDIN_FILENO)) {
+			fmt.eprintln("error: cannot perform an interactive login from a non-TTY device (pass -u and --password-stdin)")
+			return 1
+		}
+		fmt.eprint("Username: ")
+		u_in, u_ok := read_line_from_stdin(context.allocator)
+		if !u_ok || len(strings.trim_space(u_in)) == 0 {
+			delete(u_in)
+			fmt.eprintln("error: username cannot be empty")
+			return 1
+		}
+		username = strings.trim_space(u_in)
+		if username != u_in {
+			trimmed := strings.clone(username)
+			delete(u_in)
+			username = trimmed
+		}
+		owned_username = true
+	}
+
+	if opts.password_stdin {
+		p_in, p_ok := read_all_stdin_trimmed_eol(context.allocator)
+		if !p_ok || len(p_in) == 0 {
+			delete(p_in)
+			fmt.eprintln("error: password read from stdin is empty")
+			return 1
+		}
+		password = p_in
+		owned_password = true
+	} else if !opts.has_password {
+		if !bool(posix.isatty(posix.STDIN_FILENO)) {
+			fmt.eprintln("error: cannot read password interactively from a non-TTY device (use --password-stdin)")
+			return 1
+		}
+		fmt.eprint("Password: ")
+		p_in, p_ok := read_password_noecho(context.allocator)
+		if !p_ok || len(p_in) == 0 {
+			delete(p_in)
+			fmt.eprintln("error: password cannot be empty")
+			return 1
+		}
+		password = p_in
+		owned_password = true
+	}
+
+	verr := oci.verify_registry_login(opts.server, username, password, oci.Login_Options{
+		insecure_http = scheme == "http",
+	})
+	if verr != .None {
+		fmt.eprintf("error: login to %s failed: %s\n", cfg_key, oci.oci_error_string(verr))
+		return 1
+	}
+
+	serr := oci.save_docker_config_credentials(host, username, password)
+	if serr != .None {
+		fmt.eprintf("error: failed to save credentials for %s: %s\n", cfg_key, oci.oci_error_string(serr))
+		return 1
+	}
+
+	fmt.println("Login Succeeded")
+	return 0
+}
+
+cmd_logout :: proc(args: []string) -> int {
+	opts, ok := parse_logout_args(args)
+	if !ok {
+		if strings.has_prefix(opts.err_msg, "-") && !strings.contains(opts.err_msg, " ") {
+			fmt.eprintf("error: unknown logout option '%s'\n", opts.err_msg)
+		} else {
+			fmt.eprintf("error: %s\n", opts.err_msg)
+		}
+		fmt.eprintln("Usage: dokar logout [SERVER]")
+		return 2
+	}
+	if opts.show_help {
+		fmt.println("Usage: dokar logout [SERVER]")
+		fmt.println("Remove stored credentials for an OCI/Docker registry (defaults to Docker Hub).")
+		return 0
+	}
+
+	scheme, host, cfg_key, sok := oci.parse_login_server(opts.server, false, context.allocator)
+	if !sok {
+		fmt.eprintf("error: invalid registry server '%s'\n", opts.server)
+		return 2
+	}
+	defer delete(scheme)
+	defer delete(host)
+	defer delete(cfg_key)
+
+	fmt.printf("Removing login credentials for %s\n", cfg_key)
+	if rerr := oci.remove_docker_config_credentials(host); rerr != .None {
+		fmt.eprintf("error: failed to remove credentials for %s: %s\n", cfg_key, oci.oci_error_string(rerr))
+		return 1
+	}
+	return 0
+}
+
+cmd_push :: proc(args: []string) -> int {
+	opts, ok := parse_push_args(args)
+	if !ok {
+		if strings.has_prefix(opts.err_msg, "-") && !strings.contains(opts.err_msg, " ") {
+			fmt.eprintf("error: unknown push option '%s'\n", opts.err_msg)
+		} else {
+			fmt.eprintf("error: %s\n", opts.err_msg)
+		}
+		fmt.eprintln("Usage: dokar push [-q|--quiet] [--progress auto|plain|json|quiet] <image>")
+		return 2
+	}
+	if opts.show_help {
+		fmt.println("Usage: dokar push [-q|--quiet] [--progress auto|plain|json|quiet] <image>")
+		fmt.println("Push a locally cached or built OCI image to a container registry.")
+		return 0
+	}
+
+	parsed_ref, ref_err := oci.parse_image_ref(opts.image_ref)
+	if ref_err != .None {
+		fmt.eprintf("error: invalid image reference '%s': %s\n", opts.image_ref, oci.ref_error_string(ref_err))
+		return 2
+	}
+	oci.destroy_image_ref(&parsed_ref)
+
+	env := read_env_paths(context.allocator)
+	defer destroy_env_paths(env, context.allocator)
+
+	store_dir := resolve_oci_store_dir(env, context.allocator)
+	defer delete(store_dir)
+
+	store, serr := oci.store_open(store_dir, context.allocator)
+	if serr != .None {
+		fmt.eprintf("error: failed to open OCI store '%s': %s\n", store_dir, oci.oci_error_string(serr))
+		return 1
+	}
+	defer oci.store_close(&store)
+
+	eff_progress := resolve_progress_mode(opts.progress_mode, opts.has_progress_mode)
+	reporter := progress_reporter_init_stdout(opts.quiet, eff_progress)
+	push_opts := progress_push_options(&reporter)
+	pushed, perr := oci.push_image(&store, opts.image_ref, push_opts)
+	progress_reporter_finish(&reporter)
+	if perr != .None {
+		fmt.eprintf("error: failed to push '%s': %s\n", opts.image_ref, oci.oci_error_string(perr))
+		if perr == .Image_Not_Cached {
+			fmt.eprintf("  hint: build or tag '%s' locally first (e.g. 'dokar tag <src> %s')\n", opts.image_ref, opts.image_ref)
+		} else {
+			hint := oci_actionable_hint(perr, opts.image_ref)
+			if len(hint) > 0 {
+				fmt.eprintf("  hint: %s\n", hint)
+				delete(hint)
+			}
+		}
+		return 1
+	}
+	defer oci.pushed_image_destroy(&pushed)
+
+	if opts.quiet {
+		fmt.println(pushed.manifest_digest)
+		return 0
+	}
+
+	if reporter.json_mode {
+		progress_reporter_emit_push_complete(
+			&reporter,
+			pushed.ref.canonical,
+			pushed.manifest_digest,
+			pushed.layers_total,
+			pushed.blobs_uploaded,
+			pushed.blobs_skipped,
+			pushed.bytes_uploaded,
+		)
+		return 0
+	}
+
+	tag_or_dig := oci.image_ref_manifest_reference(pushed.ref)
+	fmt.printf("%s: digest: %s size: %d\n", tag_or_dig, pushed.manifest_digest, pushed.manifest_size)
+	return 0
 }

@@ -42,8 +42,11 @@ Usage:
   dokar builder prune [-a|--all] [-f|--force]
   dokar tag <source_image> <target_image>
   dokar pull [-q|--quiet] [--platform linux/arm64] <image>
+  dokar push [-q|--quiet] [--progress auto|plain|json|quiet] <image>
+  dokar login [-u|--username <user>] [-p|--password <pass> | --password-stdin] [SERVER]
+  dokar logout [SERVER]
   dokar images [-q|--quiet] [--no-trunc] [-f|--filter <k=v>] [--format <tpl>] [repository]
-  dokar image <ls|rm|tag|inspect|prune> [options]
+  dokar image <ls|rm|tag|push|inspect|prune> [options]
   dokar rmi [-f|--force] <image...>
   dokar ps [-a|--all] [-q|--quiet] [--no-trunc] [-f|--filter <k=v>] [--format <tpl>]
   dokar start [-a|--attach] [-i|--interactive] <container...>
@@ -2963,6 +2966,12 @@ main :: proc() {
 		code = cmd_start_detached(args[2:])
 	case "pull":
 		code = cmd_pull(args[2:])
+	case "push":
+		code = cmd_push(args[2:])
+	case "login":
+		code = cmd_login(args[2:])
+	case "logout":
+		code = cmd_logout(args[2:])
 	case "images":
 		code = cmd_images(args[2:])
 	case "image":
