@@ -1362,7 +1362,7 @@ run_container :: proc "contextless" () -> ! {
 				continue
 			}
 			rev := pfds[pidx].revents
-			if (rev & POLLOUT) != 0 && g_docker_sock_table.slots[i].out_len > 0 {
+			if (rev & (POLLOUT | POLLERR | POLLHUP)) != 0 && g_docker_sock_table.slots[i].out_len > 0 {
 				docker_sock_flush_out(&g_docker_sock_table, i, exec_fd)
 				if !g_docker_sock_table.slots[i].active {
 					continue

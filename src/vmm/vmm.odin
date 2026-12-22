@@ -679,6 +679,7 @@ run_vcpu_loop :: proc(rt: ^VM_Runtime, v: ^VCPU_State) -> Stop_Reason {
 	multi := rt.multi_vcpu
 	is_primary := v.vcpu_idx == 0
 	err_buf: [256]u8
+	vtimer_masked_pending := false
 
 	run_loop: for {
 		if sync.atomic_load(&rt.smp.shutdown) {
@@ -702,6 +703,14 @@ run_vcpu_loop :: proc(rt: ^VM_Runtime, v: ^VCPU_State) -> Stop_Reason {
 			}
 			if sync.atomic_exchange(&rt.live_snap_pending, false) {
 				vmm_service_live_snapshot_request(rt)
+			}
+		}
+		if vtimer_masked_pending {
+			ctl: u64
+			if hv.hv_vcpu_get_sys_reg(vcpu, .CNTV_CTL_EL0, &ctl) != .Success ||
+				(ctl & 1) == 0 || (ctl & 2) != 0 || (ctl & 4) == 0 {
+				_ = hv.hv_vcpu_set_vtimer_mask(vcpu, false)
+				vtimer_masked_pending = false
 			}
 		}
 
@@ -733,7 +742,17 @@ run_vcpu_loop :: proc(rt: ^VM_Runtime, v: ^VCPU_State) -> Stop_Reason {
 
 		case .VTimer_Activated:
 			v.stats.vtimer_exits += 1
-			_ = hv.hv_vcpu_set_vtimer_mask(vcpu, false)
+			// Per <Hypervisor/hv_vcpu.h>, Hypervisor.framework automatically masks
+			// vtimer on HV_EXIT_REASON_VTIMER_ACTIVATED. Only unmask once CNTV_CTL_EL0
+			// is no longer asserting (ENABLE=0, IMASK=1, or ISTATUS=0) to avoid an exit storm.
+			ctl: u64
+			if hv.hv_vcpu_get_sys_reg(vcpu, .CNTV_CTL_EL0, &ctl) == .Success &&
+				(ctl & 1) != 0 && (ctl & 2) == 0 && (ctl & 4) != 0 {
+				vtimer_masked_pending = true
+			} else {
+				_ = hv.hv_vcpu_set_vtimer_mask(vcpu, false)
+				vtimer_masked_pending = false
+			}
 
 		case .Exception:
 			esr := exit_info.exception.syndrome
@@ -910,7 +929,8 @@ run_vcpu_loop :: proc(rt: ^VM_Runtime, v: ^VCPU_State) -> Stop_Reason {
 
 			case EC_WFI_WFE:
 				v.stats.wfi_traps += 1
-				if rt.run_mode {
+				is_wfe := (iss & 1) != 0
+				if !is_wfe && rt.run_mode && !sync.atomic_load(rt.wake_requested) {
 					time.sleep(1 * time.Millisecond)
 				}
 				advance_pc(vcpu)
