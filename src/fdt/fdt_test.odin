@@ -167,6 +167,12 @@ test_fdt_virt_dtb_structure_and_properties :: proc(t: ^testing.T) {
 
 @(test)
 test_fdt_emits_chosen_rng_seed :: proc(t: ^testing.T) {
+	arena_buf := make([]u8, 64 * 1024)
+	defer delete(arena_buf)
+	arena: mem.Arena
+	mem.arena_init(&arena, arena_buf)
+	alloc := mem.arena_allocator(&arena)
+
 	seed := [32]u8{
 		0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF,
 		0xFE, 0xDC, 0xBA, 0x98, 0x76, 0x54, 0x32, 0x10,
@@ -189,9 +195,8 @@ test_fdt_emits_chosen_rng_seed :: proc(t: ^testing.T) {
 		ptimer_ppi     = 14,
 		rng_seed       = seed[:],
 	}
-	dtb, ok := build_virt_dtb(cfg)
+	dtb, ok := build_virt_dtb(cfg, alloc)
 	testing.expect(t, ok, "build_virt_dtb with rng_seed should succeed")
-	defer delete(dtb)
 
 	off_struct := int(read_u32be(dtb, 8))
 	off_strings := int(read_u32be(dtb, 12))

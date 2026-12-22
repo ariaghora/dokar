@@ -556,3 +556,82 @@ test_vfs_large_dir_hash_index_merge_join_diff_and_streaming_oci_layer :: proc(t:
 	ot_id, ot_ok := vfs_lookup_parts(&rebuilt, []string{"big", "only_this.txt"})
 	testing.expect(t, ot_ok && string(rebuilt.nodes[ot_id].data) == "fresh-dir", "opaque dir replaced children")
 }
+
+@(test)
+test_parallel_gzip_layer_stream_meta_only_reader_and_delta_ext2_perms :: proc(t: ^testing.T) {
+	// 1. Parallel multi-member RFC 1952 gzip in OCI_Layer_Stream_Writer (>= 2 MiB payload).
+	base: VFS_Tree
+	vfs_init(&base, context.allocator)
+	defer vfs_destroy(&base)
+	vfs_set_dir(&base, []string{"opt"}, 0o750, 1000, 1000, 100)
+	vfs_set_dir(&base, []string{"opt", "app"}, 0o700, 1000, 1000, 100)
+
+	after := vfs_clone(&base)
+	defer vfs_destroy(&after)
+	big_payload := make([]u8, 3 * 1024 * 1024 + 137)
+	defer delete(big_payload)
+	for i in 0 ..< len(big_payload) {
+		big_payload[i] = u8((i * 131 + (i >> 8)) & 0xFF)
+	}
+	vfs_set_file(&after, []string{"opt", "app", "big.bin"}, big_payload, 0o644, 1000, 1000, 200)
+
+	out_gz := fmt.aprintf("/tmp/dokar-pgz-%d.tar.gz", posix.getpid())
+	defer {
+		_ = os.remove(out_gz)
+		delete(out_gz)
+	}
+	diff_id, blob_dig, blob_sz, _, has_changes, sok := stream_vfs_diff_to_oci_file(&base, &after, out_gz)
+	testing.expect(t, sok && has_changes, "parallel stream_vfs_diff_to_oci_file")
+	defer delete(diff_id)
+	defer delete(blob_dig)
+
+	gz_disk, rerr := os.read_entire_file(out_gz, context.allocator)
+	testing.expect(t, rerr == nil && i64(len(gz_disk)) == blob_sz, "read parallel gz blob")
+	defer delete(gz_disk)
+	exp_blob_dig := sha256_bytes_digest(gz_disk)
+	defer delete(exp_blob_dig)
+	testing.expect_value(t, blob_dig, exp_blob_dig)
+
+	// Multi-member gzip decompress must recover exact uncompressed tar matching diff_id.
+	tar_dec, dec_ok := gzip_decompress(gz_disk)
+	testing.expect(t, dec_ok, "multi-member gzip_decompress")
+	defer delete(tar_dec)
+	exp_diff_id := sha256_bytes_digest(tar_dec)
+	defer delete(exp_diff_id)
+	testing.expect_value(t, diff_id, exp_diff_id)
+
+	// 2. Delta ext2 disk preserves ancestor dir permissions/ownership (0o750 / 0o700, uid 1000).
+	delta_img := fmt.aprintf("/tmp/dokar-delta-%d.img", posix.getpid())
+	defer {
+		_ = os.remove(delta_img)
+		delete(delta_img)
+	}
+	changed := make(map[string]bool)
+	defer delete(changed)
+	changed["opt/app/big.bin"] = true
+	testing.expect(t, vfs_build_ext2_delta_to_file(&after, &changed, delta_img), "vfs_build_ext2_delta_to_file")
+
+	// 3. Metadata-only sparse ext2 reader populates metadata without loading file bytes,
+	//    and lazy hydration loads exact bytes on demand.
+	meta_vfs, mok := read_ext2_subpath_to_vfs(delta_img, "upper", context.allocator, true)
+	testing.expect(t, mok, "read_ext2_subpath_to_vfs skip_file_data=true")
+	defer vfs_destroy(&meta_vfs)
+
+	opt_id, opt_ok := vfs_lookup_parts(&meta_vfs, []string{"opt"})
+	testing.expect(t, opt_ok && meta_vfs.nodes[opt_id].mode == 0o750 && meta_vfs.nodes[opt_id].uid == 1000, "ancestor /opt perms preserved")
+	app_id, app_ok := vfs_lookup_parts(&meta_vfs, []string{"opt", "app"})
+	testing.expect(t, app_ok && meta_vfs.nodes[app_id].mode == 0o700, "ancestor /opt/app perms preserved")
+	big_id, big_ok := vfs_lookup_parts(&meta_vfs, []string{"opt", "app", "big.bin"})
+	testing.expect(t, big_ok, "big.bin metadata present")
+	testing.expect(t, len(meta_vfs.nodes[big_id].data) == 0, "meta-only payload slice empty")
+
+	vfs_apply_overlay_upper_tagged(&base, &meta_vfs, 7)
+	b_big_id, b_big_ok := vfs_lookup_parts(&base, []string{"opt", "app", "big.bin"})
+	testing.expect(t, b_big_ok && base.nodes[b_big_id].deferred_tag == 7 && len(base.nodes[b_big_id].data) == 0, "deferred_tag set on metadata apply")
+
+	full_vfs, fok := read_ext2_subpath_to_vfs(delta_img, "upper", context.allocator, false)
+	testing.expect(t, fok, "read_ext2_subpath_to_vfs full")
+	defer vfs_destroy(&full_vfs)
+	vfs_hydrate_overlay_upper(&base, &full_vfs, 7)
+	testing.expect(t, base.nodes[b_big_id].deferred_tag == 0 && bytes_equal_simd(base.nodes[b_big_id].data, big_payload), "hydrated bytes match exact payload")
+}
