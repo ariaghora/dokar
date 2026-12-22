@@ -920,3 +920,24 @@ services:
 	defer delete(rerr)
 	testing.expectf(t, rok, "rendered config YAML failed to re-parse: %s", rerr)
 }
+
+@(test)
+test_compose_find_failed_dependency :: proc(t: ^testing.T) {
+	svc_independent := Compose_Service{name = "postgres"}
+	dep0, found0 := compose_find_failed_dependency(&svc_independent, []string{"traefik"})
+	testing.expect(t, !found0 && dep0 == "", "independent service must not be skipped when unrelated service fails")
+
+	deps := make([dynamic]Compose_Depends_On, 0, 2)
+	defer delete(deps)
+	append(&deps, Compose_Depends_On{service = "postgres", condition = "service_healthy"})
+	append(&deps, Compose_Depends_On{service = "meilisearch", condition = "service_started"})
+	svc_backend := Compose_Service{
+		name       = "backend",
+		depends_on = deps,
+	}
+	dep1, found1 := compose_find_failed_dependency(&svc_backend, []string{"traefik", "rustfs"})
+	testing.expect(t, !found1 && dep1 == "", "service whose own dependencies succeeded must not be skipped")
+
+	dep2, found2 := compose_find_failed_dependency(&svc_backend, []string{"traefik", "postgres"})
+	testing.expect(t, found2 && dep2 == "postgres", "service depending on a failed service must be skipped")
+}

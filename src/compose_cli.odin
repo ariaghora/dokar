@@ -1627,6 +1627,13 @@ cmd_compose_up :: proc(gopts: Compose_Global_Options, cwd: string) -> int {
 		for &s in started_services do destroy_compose_tracked_service(&s, context.allocator)
 		delete(started_services)
 	}
+	failed_tracked := make([dynamic]Compose_Tracked_Service, 0, len(order))
+	defer {
+		for &s in failed_tracked do destroy_compose_tracked_service(&s, context.allocator)
+		delete(failed_tracked)
+	}
+	failed_services := make([dynamic]string, 0, len(order))
+	defer delete(failed_services)
 
 	warnings := make([dynamic]string, 0, 4)
 	defer {
@@ -1639,6 +1646,12 @@ cmd_compose_up :: proc(gopts: Compose_Global_Options, cwd: string) -> int {
 
 		// Respect dependency completion conditions before starting this service.
 		if !opts.no_deps {
+			if failed_dep, has_failed_dep := compose_find_failed_dependency(svc, failed_services[:]); has_failed_dep {
+				fmt.eprintf("error: skipping service '%s' because dependency '%s' failed to start\n", svc.name, failed_dep)
+				append(&failed_services, svc.name)
+				continue
+			}
+			dep_wait_failed := false
 			need_wait := false
 			for dep in svc.depends_on {
 				if dep.condition == "service_healthy" || dep.condition == "service_completed_successfully" {
@@ -1669,7 +1682,8 @@ cmd_compose_up :: proc(gopts: Compose_Global_Options, cwd: string) -> int {
 							if wres.status == .Interrupted {
 								return 130
 							}
-							return 1
+							dep_wait_failed = true
+							break
 						}
 					} else if dep.condition == "service_completed_successfully" {
 						dep_svc, has_dep := compose_find_service(&proj, dep.service)
@@ -1685,10 +1699,15 @@ cmd_compose_up :: proc(gopts: Compose_Global_Options, cwd: string) -> int {
 							if wres.status == .Interrupted {
 								return 130
 							}
-							return 1
+							dep_wait_failed = true
+							break
 						}
 					}
 				}
+			}
+			if dep_wait_failed {
+				append(&failed_services, svc.name)
+				continue
 			}
 		}
 
@@ -1700,7 +1719,9 @@ cmd_compose_up :: proc(gopts: Compose_Global_Options, cwd: string) -> int {
 			if need_build {
 				bcode := compose_build_one_service(exe_path, caps, &proj, svc, false, nil)
 				if bcode != 0 {
-					return bcode
+					fmt.eprintf("error: failed to build service '%s' (exit %d)\n", svc.name, bcode)
+					append(&failed_services, svc.name)
+					continue
 				}
 			}
 		}
@@ -1726,7 +1747,15 @@ cmd_compose_up :: proc(gopts: Compose_Global_Options, cwd: string) -> int {
 				fmt.printf("Container %s  Starting\n", cname)
 				scode := cmd_start([]string{cname})
 				if scode != 0 {
-					return scode
+					append(&failed_services, svc.name)
+					append(&failed_tracked, Compose_Tracked_Service{
+						service        = strings.clone(svc.name),
+						container_name = strings.clone(cname),
+						container_id   = strings.clone(existing_id),
+						image          = strings.clone(img_name),
+						labels         = build_compose_service_labels(&proj, svc, context.allocator),
+					})
+					continue
 				}
 				fmt.printf("Container %s  Started\n", cname)
 				final_id = strings.clone(existing_id)
@@ -1746,7 +1775,8 @@ cmd_compose_up :: proc(gopts: Compose_Global_Options, cwd: string) -> int {
 			defer delete(rerr)
 			if !rok {
 				fmt.eprintf("error: %s\n", rerr)
-				return 1
+				append(&failed_services, svc.name)
+				continue
 			}
 
 			fmt.printf("Container %s  Starting\n", cname)
@@ -1758,7 +1788,20 @@ cmd_compose_up :: proc(gopts: Compose_Global_Options, cwd: string) -> int {
 					_, _ = os.write(os.stderr, transmute([]u8)err_s)
 				}
 				fmt.eprintf("error: failed to start service '%s' (container '%s', exit %d)\n", svc.name, cname, rcode)
-				return rcode if rcode != 0 else 1
+				append(&failed_services, svc.name)
+				post_recs := list_all_containers(cdir, context.allocator)
+				post_idx, post_st := resolve_container_target(post_recs, cname)
+				if post_st == .Found && post_recs[post_idx].name == cname {
+					append(&failed_tracked, Compose_Tracked_Service{
+						service        = strings.clone(svc.name),
+						container_name = strings.clone(cname),
+						container_id   = strings.clone(post_recs[post_idx].id),
+						image          = strings.clone(img_name),
+						labels         = build_compose_service_labels(&proj, svc, context.allocator),
+					})
+				}
+				destroy_container_records(post_recs, context.allocator)
+				continue
 			}
 			cid := strings.trim_space(out_s)
 			if nl := strings.last_index_byte(cid, '\n'); nl >= 0 {
@@ -1795,7 +1838,7 @@ cmd_compose_up :: proc(gopts: Compose_Global_Options, cwd: string) -> int {
 	}
 
 	// 5. Persist merged project state under $DOKAR_HOME/compose/<project>/project.json.
-	all_tracked := make([dynamic]Compose_Tracked_Service, 0, len(started_services) + (len(prev_state.services) if has_prev else 0))
+	all_tracked := make([dynamic]Compose_Tracked_Service, 0, len(started_services) + len(failed_tracked) + (len(prev_state.services) if has_prev else 0))
 	defer {
 		for &s in all_tracked do destroy_compose_tracked_service(&s, context.allocator)
 		delete(all_tracked)
@@ -1808,6 +1851,17 @@ cmd_compose_up :: proc(gopts: Compose_Global_Options, cwd: string) -> int {
 			container_name = strings.clone(ss.container_name),
 			container_id   = strings.clone(ss.container_id),
 			image          = strings.clone(ss.image),
+			labels         = lcopy,
+		})
+	}
+	for fs in failed_tracked {
+		lcopy := make([]string, len(fs.labels))
+		for l, j in fs.labels do lcopy[j] = strings.clone(l)
+		append(&all_tracked, Compose_Tracked_Service{
+			service        = strings.clone(fs.service),
+			container_name = strings.clone(fs.container_name),
+			container_id   = strings.clone(fs.container_id),
+			image          = strings.clone(fs.image),
 			labels         = lcopy,
 		})
 	}
@@ -1853,8 +1907,17 @@ cmd_compose_up :: proc(gopts: Compose_Global_Options, cwd: string) -> int {
 		delete(serr)
 	}
 
+	if len(failed_services) > 0 {
+		failed_list := strings.join(failed_services[:], ", ", context.allocator)
+		defer delete(failed_list)
+		fmt.eprintf("error: %d service(s) failed to start: %s\n", len(failed_services), failed_list)
+	}
+
 	if opts.detach {
-		return 0
+		return 1 if len(failed_services) > 0 else 0
+	}
+	if len(started_services) == 0 {
+		return 1 if len(failed_services) > 0 else 0
 	}
 
 	// 6. Foreground mode: stream color-prefixed multiplexed logs and stop cleanly on Ctrl-C.
@@ -1875,7 +1938,19 @@ cmd_compose_up :: proc(gopts: Compose_Global_Options, cwd: string) -> int {
 		}
 		destroy_signal_outcomes(stop_o, context.allocator)
 	}
-	return 0
+	return 1 if len(failed_services) > 0 else 0
+}
+
+@(private)
+compose_find_failed_dependency :: proc(svc: ^Compose_Service, failed_names: []string) -> (dep_name: string, found: bool) {
+	for dep in svc.depends_on {
+		for fn in failed_names {
+			if fn == dep.service {
+				return dep.service, true
+			}
+		}
+	}
+	return "", false
 }
 
 @(private = "file")
