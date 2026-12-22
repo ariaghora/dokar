@@ -49,6 +49,7 @@ Usage:
   dokar start [-a|--attach] [-i|--interactive] <container...>
   dokar restart [-t|--time <seconds>] <container...>
   dokar exec [-i] [-t] [-d] [-e K[=V]] [--env-file <path>] [-w <dir>] [-u <u[:g]>] <container> [--] <cmd> [args...]
+  dokar cp [-a|--archive] [-L|--follow-link] [-q|--quiet] <CONTAINER:SRC|SRC|-> <DEST|-|CONTAINER:DEST>
   dokar logs [-f|--follow] [--tail <N|all>] [-n <N>] <container>
   dokar wait <container...>
   dokar rm [-f|--force] <container...>
@@ -56,7 +57,7 @@ Usage:
   dokar kill [-s|--signal <sig>] <container...>
   dokar stats [-a|--all] [--no-stream] [--no-trunc] [--format <tpl>] [container...]
   dokar inspect [--type <container|image|volume|network>] [-f|--format <tpl>] <target...>
-  dokar container <ls|ps|start|restart|exec|logs|wait|rm|stop|kill|stats|inspect|prune> [options]
+  dokar container <ls|ps|start|restart|exec|cp|logs|wait|rm|stop|kill|stats|inspect|prune> [options]
   dokar volume <create|ls|inspect|rm|prune> [options]
   dokar network <create|ls|inspect|rm|prune> [options]
   dokar compose [options] <up|down|ps|logs|exec|stop|start|restart|rm|build|config|ls> [args...]
@@ -2976,6 +2977,8 @@ main :: proc() {
 		code = cmd_restart(args[2:])
 	case "exec":
 		code = cmd_exec(args[2:])
+	case "cp":
+		code = cmd_cp(args[2:])
 	case "logs":
 		code = cmd_logs(args[2:])
 	case "wait":
