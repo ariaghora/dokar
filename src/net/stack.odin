@@ -81,6 +81,7 @@ Stack :: struct {
 	upstream_dns_ip:   [4]u8,
 	upstream_dns_ips:  [MAX_UPSTREAM_DNS][4]u8,
 	upstream_dns_count: int,
+	upstream_dns_resolved: bool,
 	dns_routes:        [MAX_DNS_ROUTES]DNS_Domain_Route,
 	dns_route_count:   int,
 	extra_hosts:       [MAX_EXTRA_HOSTS]DNS_Host_Entry,
@@ -219,13 +220,12 @@ stack_init :: proc(s: ^Stack, cfg: Stack_Config = {}) {
 		s.upstream_dns_ip = cfg.upstream_dns_ip
 		s.upstream_dns_ips[0] = cfg.upstream_dns_ip
 		s.upstream_dns_count = 1
+		s.upstream_dns_resolved = true
 	} else {
-		dns_cfg := detect_upstream_dns_config()
-		s.upstream_dns_ip = dns_cfg.servers[0]
-		s.upstream_dns_ips = dns_cfg.servers
-		s.upstream_dns_count = dns_cfg.server_count
-		s.dns_routes = dns_cfg.routes
-		s.dns_route_count = dns_cfg.route_count
+		// Defer host DNS discovery (macOS scutil --dns / /etc/resolv.conf) until
+		// the first forwarded DNS query so cold boots pay zero subprocess overhead.
+		s.upstream_dns_ip = {1, 1, 1, 1}
+		s.upstream_dns_resolved = false
 	}
 	s.upstream_dns_port = cfg.upstream_dns_port if cfg.upstream_dns_port != 0 else 53
 	s.tcp_isn_counter = 0x4100_0000

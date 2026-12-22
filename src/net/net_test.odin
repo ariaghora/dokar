@@ -1314,6 +1314,16 @@ test_scutil_dns_parser_and_fallbacks :: proc(t: ^testing.T) {
 	live_cfg := detect_upstream_dns_config()
 	testing.expect(t, live_cfg.server_count >= 1, "host DNS detection must yield at least one IPv4 resolver")
 	testing.expect(t, live_cfg.servers[0] != {0, 0, 0, 0}, "primary DNS must be non-zero")
+
+	// 7. stack_init with empty upstream_dns_ip defers host DNS discovery until first query
+	lazy_s := new(Stack)
+	defer free(lazy_s)
+	stack_init(lazy_s)
+	defer stack_destroy(lazy_s)
+	testing.expect(t, !lazy_s.upstream_dns_resolved, "upstream DNS discovery should be deferred on cold boot")
+	chosen := dns_select_upstream_ip(lazy_s, nil)
+	testing.expect(t, lazy_s.upstream_dns_resolved, "first DNS selection must trigger lazy upstream DNS discovery")
+	testing.expect(t, chosen != {0, 0, 0, 0}, "lazy upstream DNS selection must return a non-zero resolver")
 }
 
 @(test)

@@ -1,8 +1,33 @@
 package net
 
+import "core:c"
 import "core:encoding/endian"
-import "core:os"
 import "core:sys/posix"
+
+when ODIN_OS == .Darwin {
+	foreign import libsystem_dns "system:System.framework"
+
+	@(private = "file")
+	@(default_calling_convention = "c")
+	foreign libsystem_dns {
+		posix_spawn_file_actions_init    :: proc(file_actions: ^rawptr) -> c.int ---
+		posix_spawn_file_actions_destroy :: proc(file_actions: ^rawptr) -> c.int ---
+		posix_spawn_file_actions_adddup2 :: proc(file_actions: ^rawptr, fildes: c.int, newfildes: c.int) -> c.int ---
+		posix_spawn_file_actions_addclose :: proc(file_actions: ^rawptr, fildes: c.int) -> c.int ---
+		posix_spawn_file_actions_addopen :: proc(file_actions: ^rawptr, fildes: c.int, path: cstring, oflag: c.int, mode: posix.mode_t) -> c.int ---
+		posix_spawn                      :: proc(
+			pid: ^posix.pid_t,
+			path: cstring,
+			file_actions: ^rawptr,
+			attrp: ^rawptr,
+			argv: [^]cstring,
+			envp: [^]cstring,
+		) -> c.int ---
+	}
+
+	@(private = "file")
+	DARWIN_O_WRONLY :: c.int(1)
+}
 
 DNS_HDR_LEN        :: 12
 DNS_TYPE_A         :: u16(1)
@@ -388,6 +413,15 @@ handle_local_dns :: proc(s: ^Stack, ip_hdr: IPv4_Header, udp_hdr: UDP_Header, pa
 // Zero heap allocations.
 @(private)
 dns_select_upstream_ip :: proc(s: ^Stack, payload: []u8) -> [4]u8 {
+	if !s.upstream_dns_resolved {
+		dns_cfg := detect_upstream_dns_config()
+		s.upstream_dns_ip = dns_cfg.servers[0]
+		s.upstream_dns_ips = dns_cfg.servers
+		s.upstream_dns_count = dns_cfg.server_count
+		s.dns_routes = dns_cfg.routes
+		s.dns_route_count = dns_cfg.route_count
+		s.upstream_dns_resolved = true
+	}
 	if s.dns_route_count <= 0 || len(payload) < DNS_HDR_LEN + 1 {
 		return s.upstream_dns_ip
 	}
@@ -690,6 +724,56 @@ parse_resolv_conf :: proc(data: []u8, cfg: ^DNS_Upstream_Config) {
 	}
 }
 
+when ODIN_OS == .Darwin {
+	// Runs `/usr/sbin/scutil --dns` via posix_spawn (avoiding fork() COW duplication
+	// of multi-GiB guest RAM) and captures stdout into a caller-supplied stack buffer
+	// with zero heap allocations.
+	@(private = "file")
+	run_scutil_dns_stack :: proc(out_buf: []u8) -> (n: int, ok: bool) {
+		pipe_fds: [2]posix.FD
+		if posix.pipe(&pipe_fds) != .OK {
+			return 0, false
+		}
+		actions: rawptr
+		if posix_spawn_file_actions_init(&actions) != 0 {
+			posix.close(pipe_fds[0])
+			posix.close(pipe_fds[1])
+			return 0, false
+		}
+		defer posix_spawn_file_actions_destroy(&actions)
+
+		_ = posix_spawn_file_actions_addclose(&actions, c.int(pipe_fds[0]))
+		_ = posix_spawn_file_actions_adddup2(&actions, c.int(pipe_fds[1]), 1)
+		_ = posix_spawn_file_actions_addclose(&actions, c.int(pipe_fds[1]))
+		_ = posix_spawn_file_actions_addopen(&actions, 2, "/dev/null", DARWIN_O_WRONLY, {})
+
+		argv := [?]cstring{"/usr/sbin/scutil", "--dns", nil}
+		envp := [?]cstring{nil}
+		pid: posix.pid_t
+		rc := posix_spawn(&pid, "/usr/sbin/scutil", &actions, nil, &argv[0], &envp[0])
+		posix.close(pipe_fds[1])
+		if rc != 0 {
+			posix.close(pipe_fds[0])
+			return 0, false
+		}
+
+		total := 0
+		for total < len(out_buf) {
+			rem := len(out_buf) - total
+			r := posix.read(pipe_fds[0], &out_buf[total], uint(rem))
+			if r <= 0 {
+				break
+			}
+			total += int(r)
+		}
+		posix.close(pipe_fds[0])
+
+		status: c.int
+		_ = posix.waitpid(pid, &status, {})
+		return total, (status == 0 && total > 0)
+	}
+}
+
 // Discovers active host IPv4 DNS resolvers at stack initialization:
 // 1. macOS `scutil --dns` (primary, scoped, and split-DNS resolvers for VPN/Tailscale/Wi-Fi),
 // 2. `/etc/resolv.conf` fallback,
@@ -698,14 +782,9 @@ detect_upstream_dns_config :: proc() -> DNS_Upstream_Config {
 	cfg: DNS_Upstream_Config
 
 	when ODIN_OS == .Darwin {
-		st, stdout, stderr, perr := os.process_exec(
-			os.Process_Desc{command = {"/usr/sbin/scutil", "--dns"}},
-			context.allocator,
-		)
-		defer delete(stdout)
-		defer delete(stderr)
-		if perr == nil && st.exit_code == 0 && len(stdout) > 0 {
-			cfg = parse_scutil_dns(stdout)
+		buf: [32 * 1024]u8
+		if n, ok := run_scutil_dns_stack(buf[:]); ok {
+			cfg = parse_scutil_dns(buf[:n])
 		}
 	}
 
