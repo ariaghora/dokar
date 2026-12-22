@@ -1761,3 +1761,29 @@ test_peer_switch_l2_routing_arp_isolation_and_stale_pruning :: proc(t: ^testing.
 	_, _, _, _, ok7 := query_dns(sa, gw_mac, mac_a, ip_a, gw_ip, "isolated", DNS_TYPE_A, 55007)
 	testing.expect(t, !ok7, "container on different network must NOT resolve locally")
 }
+
+@(test)
+test_stack_next_poll_timeout_ms_adaptive_idle_backoff :: proc(t: ^testing.T) {
+	s := new(Stack)
+	defer free(s)
+	stack_init(s, Stack_Config{upstream_dns_ip = {127, 0, 0, 1}, upstream_dns_port = 53})
+	defer stack_destroy(s)
+
+	// 1. Completely idle (no peer switch, no active flows, no pending RX): sleep indefinitely.
+	testing.expect_value(t, stack_next_poll_timeout_ms(s), i32(-1))
+
+	// 2. Active flow (without peer switch): 1000 ms periodic expiry interval.
+	s.tcp_flows.state[0] = .Established
+	testing.expect_value(t, stack_next_poll_timeout_ms(s), i32(1000))
+	s.tcp_flows.state[0] = .Closed
+
+	// 3. Peer switch enabled: 250 ms matching SWITCH_REFRESH_NS.
+	s.peer_switch.enabled = true
+	testing.expect_value(t, stack_next_poll_timeout_ms(s), i32(250))
+
+	// 4. Undelivered RX frame queued for guest: 10 ms short fallback retry.
+	slot_buf, ok := rx_ring_alloc(&s.rx_ring)
+	testing.expect(t, ok, "rx_ring_alloc")
+	rx_ring_commit(&s.rx_ring, u16(min(64, len(slot_buf))))
+	testing.expect_value(t, stack_next_poll_timeout_ms(s), i32(10))
+}

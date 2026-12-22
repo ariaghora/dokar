@@ -508,16 +508,50 @@ stack_collect_poll_fds :: proc(s: ^Stack, out: []posix.pollfd) -> int {
 	return stack_fill_poll_fds(s, out, false)
 }
 
+// Computes the optimal idle poll timeout (in ms) for an external network pump thread:
+//   - 10 ms when rx_ring still holds undelivered frames waiting on guest RX buffers,
+//   - 250 ms when the peer switch is enabled (matching SWITCH_REFRESH_NS),
+//   - 1000 ms when NAT flows are active (idle timeouts are 30s-300s),
+//   - -1 (event-driven indefinite sleep) when completely idle with no active flows or peer switch.
+// Zero heap allocations.
+stack_next_poll_timeout_ms :: proc(s: ^Stack) -> i32 {
+	if rx_ring_count(&s.rx_ring) > 0 {
+		return 10
+	}
+	if s.peer_switch.enabled {
+		return 250
+	}
+	for i in 0 ..< MAX_TCP_FLOWS {
+		if s.tcp_flows.state[i] != .Closed {
+			return 1000
+		}
+	}
+	for i in 0 ..< MAX_UDP_FLOWS {
+		if s.udp_flows.active[i] {
+			return 1000
+		}
+	}
+	for i in 0 ..< MAX_UDP_PF_PEERS {
+		if s.udp_pf_peers.active[i] {
+			return 1000
+		}
+	}
+	for i in 0 ..< MAX_ICMP_FLOWS {
+		if s.icmp_flows.active[i] {
+			return 1000
+		}
+	}
+	return -1
+}
+
 // Polls all active host sockets (UDP, ICMP, TCP, port-forward listeners) with a
 // single poll() syscall and emits ready inbound frames into rx_ring. Zero heap allocs.
 stack_poll :: proc(s: ^Stack, timeout_ms: i32) -> int {
 	nfds := stack_fill_poll_fds(s, s.poll_fds[:], true)
-
-	if nfds == 0 {
-		return 0
+	ready: c.int = 0
+	if nfds > 0 {
+		ready = posix.poll(&s.poll_fds[0], posix.nfds_t(nfds), c.int(timeout_ms))
 	}
-
-	ready := posix.poll(&s.poll_fds[0], posix.nfds_t(nfds), c.int(timeout_ms))
 	now_ns := monotonic_ns()
 	emitted := 0
 
@@ -531,15 +565,26 @@ stack_poll :: proc(s: ^Stack, timeout_ms: i32) -> int {
 			switch meta.kind {
 			case .Port_Forward:
 				pf_slot := int(meta.slot)
-				if s.port_forwards.proto[pf_slot] == .UDP {
+				if .NVAL in rev {
+					s.port_forwards.active[pf_slot] = false
+					s.port_forwards.listen_fd[pf_slot] = -1
+				} else if s.port_forwards.proto[pf_slot] == .UDP {
 					emitted += udp_port_forward_poll(s, pf_slot, now_ns)
 				} else {
 					emitted += port_forward_accept(s, pf_slot, now_ns)
 				}
 			case .UDP:
-				emitted += udp_poll_ready(s, int(meta.slot), now_ns)
+				if .NVAL in rev {
+					udp_close_slot(s, int(meta.slot))
+				} else {
+					emitted += udp_poll_ready(s, int(meta.slot), now_ns)
+				}
 			case .ICMP:
-				emitted += icmp_poll_ready(s, int(meta.slot), now_ns)
+				if .NVAL in rev {
+					icmp_close_slot(s, int(meta.slot))
+				} else {
+					emitted += icmp_poll_ready(s, int(meta.slot), now_ns)
+				}
 			case .TCP:
 				emitted += tcp_poll_event(s, int(meta.slot), rev, now_ns)
 			case .Switch:

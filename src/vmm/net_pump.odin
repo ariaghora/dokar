@@ -1,5 +1,6 @@
 package vmm
 
+import "core:c"
 import "core:sync"
 import "core:sys/posix"
 import "core:thread"
@@ -38,8 +39,10 @@ net_pump_proc :: proc(t: ^thread.Thread) {
 		sync.mutex_lock(p.net_mu)
 		delivered := virtio.net_poll(p.net_dev, p.guest_mem, 0)
 		n := 0
+		timeout_ms: c.int = -1
 		if p.net_dev.stack != nil {
 			n = net.stack_collect_poll_fds(p.net_dev.stack, pfds[1:])
+			timeout_ms = c.int(net.stack_next_poll_timeout_ms(p.net_dev.stack))
 		}
 		sync.mutex_unlock(p.net_mu)
 
@@ -54,10 +57,13 @@ net_pump_proc :: proc(t: ^thread.Thread) {
 		}
 
 		pfds[0] = posix.pollfd{fd = p.wake_pipe[0], events = {.IN}}
-		_ = posix.poll(&pfds[0], posix.nfds_t(1 + n), 10)
+		_ = posix.poll(&pfds[0], posix.nfds_t(1 + n), timeout_ms)
 
-		if .IN in pfds[0].revents {
+		wrev := pfds[0].revents
+		if .IN in wrev {
 			for posix.read(p.wake_pipe[0], &drain[0], len(drain)) > 0 {}
+		} else if (.HUP in wrev) || (.ERR in wrev) || (.NVAL in wrev) {
+			break
 		}
 	}
 }

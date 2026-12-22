@@ -433,6 +433,10 @@ tcp_poll_event :: proc(s: ^Stack, slot: int, revents: posix.Poll_Event, now_ns: 
 	if state == .Closed || fd < 0 {
 		return 0
 	}
+	if .NVAL in revents {
+		tcp_close_slot(s, slot)
+		return 0
+	}
 	emitted := 0
 
 	// 1. Outbound non-blocking connect() completion
@@ -469,7 +473,7 @@ tcp_poll_event :: proc(s: ^Stack, slot: int, revents: posix.Poll_Event, now_ns: 
 	}
 
 	// 2. Flush buffered guest -> host TX bytes if writable
-	if .OUT in revents && tcp_tx_used(s, slot) > 0 {
+	if (.OUT in revents || .ERR in revents || .HUP in revents) && tcp_tx_used(s, slot) > 0 {
 		s.tcp_flows.last_active_ns[slot] = now_ns
 		if !tcp_tx_flush(s, slot) {
 			return 1
