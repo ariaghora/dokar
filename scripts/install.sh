@@ -35,7 +35,12 @@ Options:
                      assets in --cli-only mode
                      (default: ${DOKAR_HOME:-${XDG_DATA_HOME:-$HOME/.local/share}/dokar})
   --skip-kernel      Skip downloading the Alpine ARM64 Linux kernel Image
-  --force-kernel     Re-download the guest kernel even if already cached
+  --build-kernel     Build (or reuse cached) custom stripped monolithic ARM64 Linux kernel
+                     via scripts/build-kernel.sh (zero .ko modules, <50 ms cold boot)
+  --force-kernel     Re-download the Alpine guest kernel (or force rebuild with --build-kernel)
+  --kernel-cache-dir <dir>
+                     Out-of-tree cache directory for the custom monolithic kernel
+                     (default: ${DOKAR_KERNEL_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/dokar/kernel})
   --with-alpine      Also fetch & build optional local alpine.img ext2 rootfs (~64 MiB)
   --skip-rootfs      Skip building optional alpine.img (default; images pull via OCI)
   --force-rootfs     Rebuild optional local alpine.img (implies --with-alpine)
@@ -65,8 +70,16 @@ elif [ -n "${XDG_DATA_HOME:-}" ]; then
 else
     DATA_DIR="${HOME}/.local/share/dokar"
 fi
+if [ -n "${DOKAR_KERNEL_CACHE:-}" ]; then
+    KERNEL_CACHE_DIR="${DOKAR_KERNEL_CACHE}"
+elif [ -n "${XDG_CACHE_HOME:-}" ]; then
+    KERNEL_CACHE_DIR="$(strip_trailing_slashes "${XDG_CACHE_HOME}")/dokar/kernel"
+else
+    KERNEL_CACHE_DIR="${HOME}/.cache/dokar/kernel"
+fi
 
 SKIP_KERNEL=0
+BUILD_KERNEL=0
 FORCE_KERNEL=0
 WITH_ALPINE=0
 FORCE_ROOTFS=0
@@ -107,8 +120,24 @@ while [ "$#" -gt 0 ]; do
             SKIP_KERNEL=1
             shift
             ;;
+        --build-kernel)
+            BUILD_KERNEL=1
+            shift
+            ;;
         --force-kernel)
             FORCE_KERNEL=1
+            shift
+            ;;
+        --kernel-cache-dir)
+            if [ "$#" -lt 2 ]; then
+                echo "error: --kernel-cache-dir requires a directory path" >&2
+                exit 2
+            fi
+            KERNEL_CACHE_DIR="$2"
+            shift 2
+            ;;
+        --kernel-cache-dir=*)
+            KERNEL_CACHE_DIR="${1#--kernel-cache-dir=}"
             shift
             ;;
         --with-alpine)
@@ -193,6 +222,16 @@ fi
 BIN_DIR="$(strip_trailing_slashes "${BIN_DIR}")"
 DATA_DIR="$(strip_trailing_slashes "${DATA_DIR}")"
 APP_DIR="$(strip_trailing_slashes "${APP_DIR}")"
+KERNEL_CACHE_DIR="$(strip_trailing_slashes "${KERNEL_CACHE_DIR}")"
+
+is_monolithic_kernel_dir() {
+    kdir="$1"
+    [ -f "${kdir}/Image" ] && [ -f "${kdir}/kernel.version" ] || return 1
+    case "$(cat "${kdir}/kernel.version" 2>/dev/null || true)" in
+        dokar-monolithic-*) return 0 ;;
+    esac
+    return 1
+}
 
 is_dokar_docker_shim() {
     shim_path="$1"
@@ -444,21 +483,6 @@ else
     mkdir -p "${ASSET_DIR}"
 
     existing_bundle_guest="${APP_DIR}/Dokar.app/Contents/Resources/guest"
-    if [ "${SKIP_KERNEL}" -eq 0 ] && [ "${FORCE_KERNEL}" -eq 0 ]; then
-        kernel_cache_src=""
-        if [ -f "${existing_bundle_guest}/Image" ] && [ -d "${existing_bundle_guest}/modules" ]; then
-            kernel_cache_src="${existing_bundle_guest}"
-        elif [ -f "${DATA_DIR}/Image" ] && [ -d "${DATA_DIR}/modules" ]; then
-            kernel_cache_src="${DATA_DIR}"
-        fi
-        if [ -n "${kernel_cache_src}" ]; then
-            cp -p "${kernel_cache_src}/Image" "${ASSET_DIR}/Image"
-            cp -Rp "${kernel_cache_src}/modules" "${ASSET_DIR}/modules"
-            if [ -f "${kernel_cache_src}/kernel.version" ]; then
-                cp -p "${kernel_cache_src}/kernel.version" "${ASSET_DIR}/kernel.version"
-            fi
-        fi
-    fi
 
     if [ "${WITH_ALPINE}" -eq 1 ] && [ "${FORCE_ROOTFS}" -eq 0 ]; then
         rootfs_cache_src=""
@@ -477,14 +501,54 @@ else
 fi
 
 # -----------------------------------------------------------------------------
-# 2. Fetch (or reuse cached) Alpine Linux ARM64 guest kernel & minimal modules
+# 2. Prepare guest ARM64 Linux kernel (reuse cached custom monolithic kernel if
+#    present, build on --build-kernel, or fall back to Alpine linux-virt)
 # -----------------------------------------------------------------------------
 if [ "${SKIP_KERNEL}" -eq 1 ]; then
     echo "Skipping guest kernel fetch (--skip-kernel)."
+elif [ "${BUILD_KERNEL}" -eq 1 ]; then
+    if [ "${FORCE_KERNEL}" -eq 1 ]; then
+        FORCE_BUILD=1 KERNEL_CACHE_DIR="${KERNEL_CACHE_DIR}" sh "${REPO_ROOT}/scripts/build-kernel.sh" "${ASSET_DIR}"
+    else
+        KERNEL_CACHE_DIR="${KERNEL_CACHE_DIR}" sh "${REPO_ROOT}/scripts/build-kernel.sh" "${ASSET_DIR}"
+    fi
 elif [ "${FORCE_KERNEL}" -eq 1 ]; then
     FORCE_FETCH=1 sh "${REPO_ROOT}/scripts/fetch-kernel.sh" "${ASSET_DIR}"
 else
-    sh "${REPO_ROOT}/scripts/fetch-kernel.sh" "${ASSET_DIR}"
+    existing_bundle_guest="${APP_DIR}/Dokar.app/Contents/Resources/guest"
+    mono_src=""
+    for cand in "${KERNEL_CACHE_DIR}" "${ASSET_DIR}" "${existing_bundle_guest}" "${DATA_DIR}" "${REPO_ROOT}/.cache"; do
+        if is_monolithic_kernel_dir "${cand}"; then
+            mono_src="${cand}"
+            break
+        fi
+    done
+
+    if [ -n "${mono_src}" ]; then
+        if [ "${mono_src}" != "${ASSET_DIR}" ]; then
+            cp -p "${mono_src}/Image" "${ASSET_DIR}/Image"
+            cp -p "${mono_src}/kernel.version" "${ASSET_DIR}/kernel.version"
+        fi
+        rm -rf "${ASSET_DIR}/modules"
+        echo "Using cached custom monolithic kernel: ${ASSET_DIR}/Image ($(cat "${ASSET_DIR}/kernel.version"), $(wc -c < "${ASSET_DIR}/Image" | tr -d ' ') bytes)"
+    else
+        if [ "${BUILD_APP}" -eq 1 ]; then
+            kernel_cache_src=""
+            if [ -f "${existing_bundle_guest}/Image" ] && [ -d "${existing_bundle_guest}/modules" ]; then
+                kernel_cache_src="${existing_bundle_guest}"
+            elif [ -f "${DATA_DIR}/Image" ] && [ -d "${DATA_DIR}/modules" ]; then
+                kernel_cache_src="${DATA_DIR}"
+            fi
+            if [ -n "${kernel_cache_src}" ]; then
+                cp -p "${kernel_cache_src}/Image" "${ASSET_DIR}/Image"
+                cp -Rp "${kernel_cache_src}/modules" "${ASSET_DIR}/modules"
+                if [ -f "${kernel_cache_src}/kernel.version" ]; then
+                    cp -p "${kernel_cache_src}/kernel.version" "${ASSET_DIR}/kernel.version"
+                fi
+            fi
+        fi
+        sh "${REPO_ROOT}/scripts/fetch-kernel.sh" "${ASSET_DIR}"
+    fi
 fi
 
 # -----------------------------------------------------------------------------
@@ -498,7 +562,10 @@ odin build "${REPO_ROOT}/guest" \
 "${LD_LLD_BIN}" -static -s --gc-sections -e _start "${TMP_WORK}/init.o" -o "${TMP_WORK}/init"
 
 echo "Packing initramfs.cpio..."
-if [ -d "${ASSET_DIR}/modules" ]; then
+if is_monolithic_kernel_dir "${ASSET_DIR}"; then
+    rm -rf "${ASSET_DIR}/modules"
+    "${WORK_CLI}" pack-initrd --init "${TMP_WORK}/init" --out "${TMP_WORK}/initramfs.cpio"
+elif [ -d "${ASSET_DIR}/modules" ]; then
     "${WORK_CLI}" pack-initrd --init "${TMP_WORK}/init" --modules-dir "${ASSET_DIR}/modules" --out "${TMP_WORK}/initramfs.cpio"
 else
     "${WORK_CLI}" pack-initrd --init "${TMP_WORK}/init" --out "${TMP_WORK}/initramfs.cpio"
@@ -653,7 +720,7 @@ PLIST
                 echo "Removed stale guest asset: ${DATA_DIR}/${stale_file} (now bundled in Dokar.app)"
             fi
         done
-        if [ -d "${app_dest}/Contents/Resources/guest/modules" ] && \
+        if { [ -d "${app_dest}/Contents/Resources/guest/modules" ] || is_monolithic_kernel_dir "${app_dest}/Contents/Resources/guest"; } && \
            { [ -d "${DATA_DIR}/modules" ] || [ -L "${DATA_DIR}/modules" ]; }; then
             rm -rf "${DATA_DIR}/modules"
             echo "Removed stale guest asset: ${DATA_DIR}/modules (now bundled in Dokar.app)"
@@ -739,7 +806,11 @@ if [ -f "${summary_guest}/initramfs.cpio" ]; then
     printf '  initramfs: %s (%s)\n' "${summary_guest}/initramfs.cpio" "$(format_size "${summary_guest}/initramfs.cpio")"
 fi
 if [ -f "${summary_guest}/Image" ]; then
-    printf '  kernel:    %s (%s)\n' "${summary_guest}/Image" "$(format_size "${summary_guest}/Image")"
+    if [ -f "${summary_guest}/kernel.version" ]; then
+        printf '  kernel:    %s (%s; %s)\n' "${summary_guest}/Image" "$(format_size "${summary_guest}/Image")" "$(cat "${summary_guest}/kernel.version")"
+    else
+        printf '  kernel:    %s (%s)\n' "${summary_guest}/Image" "$(format_size "${summary_guest}/Image")"
+    fi
 else
     printf '  kernel:    not installed (skipped)\n'
 fi

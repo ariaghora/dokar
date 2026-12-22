@@ -8,6 +8,16 @@ ALPINE_REPO="${ALPINE_REPO:-https://dl-cdn.alpinelinux.org/alpine/latest-stable/
 
 mkdir -p "${CACHE_DIR}"
 
+# Preserve an already-cached custom monolithic kernel unless FORCE_FETCH=1.
+if [ -f "${OUT_IMAGE}" ] && [ -f "${CACHE_DIR}/kernel.version" ] && [ "${FORCE_FETCH:-0}" != "1" ]; then
+    case "$(cat "${CACHE_DIR}/kernel.version" 2>/dev/null || true)" in
+        dokar-monolithic-*)
+            echo "Using cached custom monolithic kernel: ${OUT_IMAGE} ($(cat "${CACHE_DIR}/kernel.version"), $(wc -c < "${OUT_IMAGE}" | tr -d ' ') bytes)"
+            exit 0
+            ;;
+    esac
+fi
+
 REQUIRED_MODS="virtio_mmio.ko virtio_blk.ko failover.ko net_failover.ko virtio_net.ko fuse.ko virtiofs.ko crc16.ko mbcache.ko jbd2.ko ext4.ko overlay.ko"
 have_all_mods=1
 for m in ${REQUIRED_MODS}; do

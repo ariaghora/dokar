@@ -10,7 +10,7 @@ INIT_BIN  := $(BUILD_DIR)/init
 KERNEL    := $(CACHE_DIR)/Image
 INITRD    := $(CACHE_DIR)/initramfs.cpio
 
-.PHONY: all build test test-desktop kernel init initrd run install install-app install-cli uninstall uninstall-app install-docker-shim uninstall-docker-shim clean clean-all
+.PHONY: all build test test-desktop kernel kernel-custom init initrd run install install-app install-cli uninstall uninstall-app install-docker-shim uninstall-docker-shim clean clean-all
 
 all: build
 
@@ -42,6 +42,9 @@ test-desktop:
 kernel:
 	sh scripts/fetch-kernel.sh $(CACHE_DIR)
 
+kernel-custom:
+	sh scripts/build-kernel.sh $(CACHE_DIR)
+
 init:
 	@mkdir -p $(BUILD_DIR)
 	@if [ -z "$(LD_LLD)" ]; then echo "error: ld.lld not found in PATH or Homebrew lld paths (install via Homebrew: brew install lld)" >&2; exit 1; fi
@@ -52,7 +55,11 @@ init:
 
 initrd: build init
 	@mkdir -p $(CACHE_DIR)
-	$(BIN) pack-initrd --init $(INIT_BIN) --modules-dir $(CACHE_DIR)/modules --out $(INITRD)
+	@if [ -f "$(CACHE_DIR)/kernel.version" ] && grep -q '^dokar-monolithic-' "$(CACHE_DIR)/kernel.version"; then \
+		$(BIN) pack-initrd --init $(INIT_BIN) --out $(INITRD); \
+	else \
+		$(BIN) pack-initrd --init $(INIT_BIN) --modules-dir $(CACHE_DIR)/modules --out $(INITRD); \
+	fi
 
 run: build kernel initrd
 	$(BIN) boot --kernel $(KERNEL) --initrd $(INITRD)

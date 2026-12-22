@@ -497,25 +497,28 @@ run_container :: proc "contextless" () -> ! {
 		app_fd = sys_open("/dev/console", O_RDWR | O_NOCTTY)
 	}
 
-	load_module_if_present("/lib/modules/virtio_mmio.ko")
-	load_module_if_present("/lib/modules/virtio_blk.ko")
-	load_module_if_present("/lib/modules/crc16.ko")
-	load_module_if_present("/lib/modules/mbcache.ko")
-	load_module_if_present("/lib/modules/jbd2.ko")
-	load_module_if_present("/lib/modules/ext4.ko")
-
 	want_overlay := g_cfg.use_overlay && !g_cfg.read_only
-	if want_overlay {
-		load_module_if_present("/lib/modules/overlay.ko")
-	}
-	if g_cfg.enable_net {
-		load_module_if_present("/lib/modules/failover.ko")
-		load_module_if_present("/lib/modules/net_failover.ko")
-		load_module_if_present("/lib/modules/virtio_net.ko")
-	}
-	if g_cfg.mount_count > 0 {
-		load_module_if_present("/lib/modules/fuse.ko")
-		load_module_if_present("/lib/modules/virtiofs.ko")
+	mod_st: Stat
+	if sys_stat("/lib/modules", &mod_st) == 0 {
+		load_module_if_present("/lib/modules/virtio_mmio.ko")
+		load_module_if_present("/lib/modules/virtio_blk.ko")
+		load_module_if_present("/lib/modules/crc16.ko")
+		load_module_if_present("/lib/modules/mbcache.ko")
+		load_module_if_present("/lib/modules/jbd2.ko")
+		load_module_if_present("/lib/modules/ext4.ko")
+
+		if want_overlay {
+			load_module_if_present("/lib/modules/overlay.ko")
+		}
+		if g_cfg.enable_net {
+			load_module_if_present("/lib/modules/failover.ko")
+			load_module_if_present("/lib/modules/net_failover.ko")
+			load_module_if_present("/lib/modules/virtio_net.ko")
+		}
+		if g_cfg.mount_count > 0 {
+			load_module_if_present("/lib/modules/fuse.ko")
+			load_module_if_present("/lib/modules/virtiofs.ko")
+		}
 	}
 
 	st: Stat
