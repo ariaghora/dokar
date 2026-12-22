@@ -212,6 +212,31 @@ func (c *Client) RemoveImageWithForce(ctx context.Context, ref string, force boo
 	return err
 }
 
+// PruneBuildCache removes build step cache metadata and persistent cache mounts (`dokar builder prune -a -f`).
+func (c *Client) PruneBuildCache(ctx context.Context) (string, error) {
+	return c.runSimple(ctx, "builder", "prune", "-a", "-f")
+}
+
+// PruneVolumes removes unused local named volumes (`dokar volume prune -f`).
+func (c *Client) PruneVolumes(ctx context.Context) (string, error) {
+	return c.runSimple(ctx, "volume", "prune", "-f")
+}
+
+// PruneImages removes dangling OCI images and orphaned image cache artifacts (`dokar image prune -f`).
+func (c *Client) PruneImages(ctx context.Context) (string, error) {
+	return c.runSimple(ctx, "image", "prune", "-f")
+}
+
+// PruneContainers removes stopped containers and their saved state/logs (`dokar container prune -f`).
+func (c *Client) PruneContainers(ctx context.Context) (string, error) {
+	return c.runSimple(ctx, "container", "prune", "-f")
+}
+
+// PruneSystem removes stopped containers, unused image artifacts, and build cache while preserving named volumes (`dokar system prune -f`).
+func (c *Client) PruneSystem(ctx context.Context) (string, error) {
+	return c.runSimple(ctx, "system", "prune", "-f")
+}
+
 // PruneUnusedImages removes all cached OCI images not referenced by any container.
 func (c *Client) PruneUnusedImages(ctx context.Context, summary ImageStoreSummary) (removed int, err error) {
 	for _, img := range summary.Images {
