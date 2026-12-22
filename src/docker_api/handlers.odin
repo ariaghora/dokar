@@ -447,7 +447,8 @@ write_mounts_array :: proc(sb: ^strings.Builder, mounts: []Mount_Info) {
 		write_json_str(sb, m.source)
 		strings.write_string(sb, `,"Destination":`)
 		write_json_str(sb, m.destination)
-		fmt.sbprintf(sb, `,"Mode":"%s","RW":%s,"Propagation":"rprivate"}`, "ro" if m.read_only else "rw", "false" if m.read_only else "true")
+		fmt.sbprintf(sb, `,"Mode":"%s","RW":%s,"Propagation":"rprivate"`, "ro" if m.read_only else "rw", "false" if m.read_only else "true")
+		strings.write_byte(sb, '}')
 	}
 	strings.write_byte(sb, ']')
 }
@@ -508,9 +509,10 @@ handle_info :: proc(cfg: Config, is_head, keep_alive: bool, allocator: mem.Alloc
 
 	sb := strings.builder_make(allocator)
 	defer strings.builder_destroy(&sb)
+	strings.write_byte(&sb, '{')
 	fmt.sbprintf(
 		&sb,
-		`{"ID":"dokar-local","Containers":%d,"ContainersRunning":%d,"ContainersPaused":0,"ContainersStopped":%d,"Images":%d,"Driver":"apfs-clonefile","ServerVersion":`,
+		`"ID":"dokar-local","Containers":%d,"ContainersRunning":%d,"ContainersPaused":0,"ContainersStopped":%d,"Images":%d,"Driver":"apfs-clonefile","ServerVersion":`,
 		len(all_c), running, stopped, len(imgs),
 	)
 	write_json_str(&sb, ver)
@@ -733,7 +735,8 @@ handle_container_inspect :: proc(cfg: Config, req: HTTP_Request, target_id: stri
 		delete(pk, allocator)
 		strings.write_string(&sb, `:{}`)
 	}
-	fmt.sbprintf(&sb, `},"Tty":%s,"OpenStdin":%s,"Env":`, "true" if c.tty else "false", "true" if c.interactive else "false")
+	strings.write_byte(&sb, '}')
+	fmt.sbprintf(&sb, `,"Tty":%s,"OpenStdin":%s,"Env":`, "true" if c.tty else "false", "true" if c.interactive else "false")
 	write_json_str_array(&sb, c.env)
 	strings.write_string(&sb, `,"Cmd":`)
 	write_json_str_array(&sb, cmd_parts)
@@ -771,10 +774,11 @@ handle_container_inspect :: proc(cfg: Config, req: HTTP_Request, target_id: stri
 	}
 	strings.write_string(&sb, `},"RestartPolicy":{"Name":`)
 	write_json_str(&sb, c.restart_policy)
+	fmt.sbprintf(&sb, `,"MaximumRetryCount":%d`, c.restart_max_retries)
+	strings.write_byte(&sb, '}')
 	fmt.sbprintf(
 		&sb,
-		`,"MaximumRetryCount":%d},"ReadonlyRootfs":%s,"Memory":%d,"NanoCpus":%d,"ExtraHosts":`,
-		c.restart_max_retries,
+		`,"ReadonlyRootfs":%s,"Memory":%d,"NanoCpus":%d,"ExtraHosts":`,
 		"true" if c.read_only else "false",
 		c.mem_mib * 1024 * 1024,
 		u64(eff_vcpus) * 1_000_000_000,
@@ -1235,7 +1239,9 @@ marshal_event_json :: proc(ev: Docker_Event, allocator := context.allocator) -> 
 		strings.write_byte(&sb, ':')
 		write_json_str(&sb, l.value)
 	}
-	fmt.sbprintf(&sb, `}},"scope":"local","time":%d,"timeNano":%d}`, ev.time_sec, ev.time_nano)
+	strings.write_string(&sb, `}},"scope":"local","time":`)
+	fmt.sbprintf(&sb, `%d,"timeNano":%d`, ev.time_sec, ev.time_nano)
+	strings.write_byte(&sb, '}')
 	return strings.to_string(sb)
 }
 
