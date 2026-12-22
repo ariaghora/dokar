@@ -265,40 +265,43 @@ func (a *App) viewSidebarIsland(c *ui.Context) {
 					}
 				})
 
-			// Primary navigation items
-			ui.Column(c).FillWidth().Padding(4, 0, 0, 0).Gap(4).Children(func() {
-				runningCount := len(a.runningContainers())
-				badge := ""
-				if runningCount > 0 {
-					badge = fmt.Sprintf("%d", runningCount)
-				}
-				a.viewNavItem(c.Key("nav-containers"), "Containers", iconBox, iconBoxBold, badge, a.page == PageContainers, func() {
-					a.switchPage(PageContainers)
+			// Navigation rail with shared gliding hover backdrop (glideSpring) and active indicator (pillSpring).
+			navCol := ui.Column(c.Key("sidebar-nav")).FillWidth().Grow(1).Padding(4, 0, 0, 0)
+			a.sidebarGlide.column(c, navCol, sidebarRowGlideLook(), func(r *rowGlideSet) {
+				ui.Column(c).FillWidth().Gap(4).Children(func() {
+					runningCount := len(a.runningContainers())
+					badge := ""
+					if runningCount > 0 {
+						badge = fmt.Sprintf("%d", runningCount)
+					}
+					a.viewNavItem(c.Key("nav-containers"), r, PageContainers, "Containers", iconBox, iconBoxBold, badge, a.page == PageContainers, func() {
+						a.switchPage(PageContainers)
+					})
+					a.viewNavItem(c.Key("nav-images"), r, PageImages, "Images", iconLayers, iconLayersB, "", a.page == PageImages, func() {
+						a.switchPage(PageImages)
+					})
+					a.viewNavItem(c.Key("nav-volumes"), r, PageVolumes, "Volumes", iconDatabase, iconDatabaseB, "", a.page == PageVolumes, func() {
+						a.switchPage(PageVolumes)
+					})
+					a.viewNavItem(c.Key("nav-networks"), r, PageNetworks, "Networks", iconNetwork, iconNetworkB, "", a.page == PageNetworks, func() {
+						a.switchPage(PageNetworks)
+					})
+					a.viewNavItem(c.Key("nav-snapshots"), r, PageSnapshots, "Snapshots", iconCamera, iconCameraB, "", a.page == PageSnapshots, func() {
+						a.switchPage(PageSnapshots)
+					})
 				})
-				a.viewNavItem(c.Key("nav-images"), "Images", iconLayers, iconLayersB, "", a.page == PageImages, func() {
-					a.switchPage(PageImages)
-				})
-				a.viewNavItem(c.Key("nav-volumes"), "Volumes", iconDatabase, iconDatabaseB, "", a.page == PageVolumes, func() {
-					a.switchPage(PageVolumes)
-				})
-				a.viewNavItem(c.Key("nav-networks"), "Networks", iconNetwork, iconNetworkB, "", a.page == PageNetworks, func() {
-					a.switchPage(PageNetworks)
-				})
-				a.viewNavItem(c.Key("nav-snapshots"), "Snapshots", iconCamera, iconCameraB, "", a.page == PageSnapshots, func() {
-					a.switchPage(PageSnapshots)
-				})
-			})
 
-			ui.Spacer(c)
+				ui.Spacer(c)
 
-			// Bottom-pinned Settings row
-			a.viewNavItem(c.Key("nav-settings"), "Settings", iconSettings, iconSettingsB, "", a.page == PageSettings, func() {
-				a.showSettingsWindow()
+				// Bottom-pinned Settings row
+				a.viewNavItem(c.Key("nav-settings"), r, PageSettings, "Settings", iconSettings, iconSettingsB, "", a.page == PageSettings, func() {
+					a.showSettingsWindow()
+				})
 			})
 		})
 }
 
-func (a *App) viewNavItem(c *ui.Context, label string, icon, activeIcon *ui.SVG, countBadge string, active bool, onClick func()) {
+func (a *App) viewNavItem(c *ui.Context, r *rowGlideSet, navKey int, label string, icon, activeIcon *ui.SVG, countBadge string, active bool, onClick func()) {
 	row := ui.ButtonBase(c).
 		FillWidth().
 		Height(32).
@@ -308,48 +311,53 @@ func (a *App) viewNavItem(c *ui.Context, label string, icon, activeIcon *ui.SVG,
 		AlignItems(ui.Center).
 		Cursor(ui.CursorPointer).
 		Label(label)
+	r.track(row)
 	if active {
-		row.Background(colRowActive)
-	} else if row.Hovered() {
-		row.Background(colRowHover)
+		r.mark(navKey, row)
 	}
+
+	ic := icon
+	icTarget := colIconMuted
+	txtTarget := colSecondary
+	fw := 400
+	if active {
+		ic = activeIcon
+		icTarget = colText
+		txtTarget = colText
+		fw = 500
+	} else if row.Hovered() {
+		icTarget = colSecondary
+		txtTarget = colText
+	}
+	icCol := row.AnimateColor("nav-ic", icTarget, hoverColorAnim)
+	txtCol := row.AnimateColor("nav-txt", txtTarget, hoverColorAnim)
+
 	row.Children(func() {
-		ic := icon
-		icCol := colIconMuted
-		txtCol := colSecondary
-		fw := 400
-		if active {
-			ic = activeIcon
-			icCol = colText
-			txtCol = colText
-			fw = 500
-		} else if row.Hovered() {
-			icCol = colSecondary
-			txtCol = colText
-		}
 		ui.Icon(c, ic).Size(16, 16).TextColor(icCol)
 		ui.Text(c, label).Grow(1).FontSize(13).FontWeight(fw).TextColor(txtCol).SingleLine()
 		if countBadge != "" {
-			bc := colMuted
+			bcTarget := colMuted
 			if active {
-				bc = colSecondary
+				bcTarget = colSecondary
 			}
+			bc := row.AnimateColor("nav-badge", bcTarget, hoverColorAnim)
 			ui.Text(c, countBadge).FontSize(11).FontWeight(400).TextColor(bc).FontFeatures("tnum").SingleLine()
 		}
 	})
-	if row.Clicked() && onClick != nil {
+	if r.clicked(row) && onClick != nil {
 		onClick()
 	}
 }
 
 func (a *App) viewListFilterBar(c *ui.Context, placeholder string) {
-	ui.Row(c).
+	ui.Row(c.Key("list-filter-bar")).
 		FillWidth().
 		Padding(8, 10, 8, 10).
 		Gap(6).
 		AlignItems(ui.Center).
 		BorderWidth(0, 0, 1, 0).
 		BorderColor(colHairline).
+		Transition(filterBarTransition(c)).
 		Children(func() {
 			ui.TextInput(c.Key("list-filter"), &a.filterQuery).
 				Bind(&a.filterHandle).
@@ -366,7 +374,7 @@ func (a *App) viewListFilterBar(c *ui.Context, placeholder string) {
 }
 
 func (a *App) viewErrorBanner(c *ui.Context) {
-	ui.Row(c).
+	ui.Row(c.Key("error-banner")).
 		FillWidth().
 		Padding(8, 16).
 		Gap(10).
@@ -374,6 +382,7 @@ func (a *App) viewErrorBanner(c *ui.Context) {
 		Background(ui.Hex("#25171A")).
 		BorderWidth(0, 0, 1, 0).
 		BorderColor(ui.Hex("#47262E")).
+		Transition(confirmStripTransition(c)).
 		Children(func() {
 			ui.Text(c, a.errorBanner).Grow(1).FontSize(12).TextColor(colDanger).Selectable()
 			if ghostButton(c, "Dismiss", colMuted).Height(22).Clicked() {

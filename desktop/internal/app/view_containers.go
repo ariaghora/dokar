@@ -93,11 +93,21 @@ func (a *App) viewContainersListIsland(c *ui.Context) {
 					} else {
 						ui.Text(c, "No containers running").FontSize(13).FontWeight(500).TextColor(colMuted)
 						hint := ui.ButtonBase(c).Padding(4, 10).Radius(radiusSm).Cursor(ui.CursorPointer).Label("Run a container")
+						hintBg := ui.Transparent
+						hintFg := colDim
 						if hint.Hovered() {
-							hint.Background(colRowHover)
+							hintBg = colRowHover
+							hintFg = colSecondary
 						}
+						if hint.Pressed() {
+							hintBg = colRowActive
+							hintFg = colText
+						}
+						hint.Background(hint.AnimateColor("bg", hintBg, buttonColorAnim(hint)))
+						applyButtonPress(c, hint, pressChip, false)
+						fgCol := hint.AnimateColor("fg", hintFg, hoverColorAnim)
 						hint.Children(func() {
-							ui.Text(c, "⌘N to run").FontSize(12).TextColor(colDim)
+							ui.Text(c, "⌘N to run").FontSize(12).TextColor(fgCol)
 						})
 						if hint.Clicked() {
 							a.openRunSheet("")
@@ -105,21 +115,24 @@ func (a *App) viewContainersListIsland(c *ui.Context) {
 					}
 				})
 			} else {
-				ui.Scroll(c.Key("containers-list")).Grow(1).Padding(8, 8, 12, 8).Gap(4).Children(func() {
-					for _, rec := range running {
-						a.viewContainerRow(c, rec)
-					}
-					if len(exited) > 0 {
-						exitedWrap := ui.Column(c).FillWidth().Gap(4)
-						if len(running) > 0 {
-							exitedWrap.Padding(8, 0, 0, 0).BorderWidth(1, 0, 0, 0).BorderColor(colHairline)
+				ui.Scroll(c.Key("containers-list")).Grow(1).Padding(8, 8, 12, 8).Children(func() {
+					listCol := ui.Column(c.Key("containers-rows")).FillWidth().Gap(4)
+					a.containersGlide.column(c, listCol, listRowGlideLook(), func(r *rowGlideSet) {
+						for _, rec := range running {
+							a.viewContainerRow(c, r, rec)
 						}
-						exitedWrap.Children(func() {
-							for _, rec := range exited {
-								a.viewContainerRow(c, rec)
+						if len(exited) > 0 {
+							exitedWrap := ui.Column(c).FillWidth().Gap(4)
+							if len(running) > 0 {
+								exitedWrap.Padding(8, 0, 0, 0).BorderWidth(1, 0, 0, 0).BorderColor(colHairline)
 							}
-						})
-					}
+							exitedWrap.Children(func() {
+								for _, rec := range exited {
+									a.viewContainerRow(c, r, rec)
+								}
+							})
+						}
+					})
 				})
 			}
 
@@ -138,7 +151,7 @@ func (a *App) viewContainersListIsland(c *ui.Context) {
 		})
 }
 
-func (a *App) viewContainerRow(c *ui.Context, rec dokar.ContainerRecord) {
+func (a *App) viewContainerRow(c *ui.Context, r *rowGlideSet, rec dokar.ContainerRecord) {
 	selected := a.isContainerSelected(rec.ID)
 	running := rec.IsRunning()
 	ports := rec.ParsedPorts()
@@ -152,35 +165,42 @@ func (a *App) viewContainerRow(c *ui.Context, rec dokar.ContainerRecord) {
 		AlignItems(ui.Center).
 		Radius(radiusSm).
 		Cursor(ui.CursorPointer)
-
+	r.track(row)
 	if selected {
-		row.Background(colRowActive)
-	} else if row.Hovered() {
-		row.Background(colRowHover)
+		r.mark(rec.ID, row)
 	}
+
+	nameTarget := colText
+	fw := 500
+	if selected {
+		fw = 600
+	} else if !running {
+		nameTarget = colMuted
+	}
+	nameCol := row.AnimateColor("name", nameTarget, hoverColorAnim)
+
+	subTarget := colMuted
+	if !running && !selected {
+		subTarget = colDim
+	}
+	subCol := row.AnimateColor("sub", subTarget, hoverColorAnim)
 
 	var portClicked bool
 	row.Children(func() {
 		ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Gap(1).Children(func() {
-			nameCol := colText
-			fw := 500
-			if selected {
-				fw = 600
-			} else if !running {
-				nameCol = colMuted
-			}
-			nameEl := ui.Text(c, rec.Name).FontSize(13).FontWeight(fw).TextColor(nameCol).SingleLine()
-			if nameEl.Truncated() {
-				nameEl.Tooltip(rec.Name)
-			}
+			ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
+				if running {
+					livePulseDot(c.Key("dot-"+rec.ID), colSecondary, 4.5, 9, true)
+				}
+				nameEl := ui.Text(c, rec.Name).Grow(1).Shrink(1).MinWidth(0).FontSize(13).FontWeight(fw).TextColor(nameCol).SingleLine()
+				if nameEl.Truncated() {
+					nameEl.Tooltip(rec.Name)
+				}
+			})
 
 			imgLabel := rec.Image
 			if imgLabel == "" {
 				imgLabel = "alpine"
-			}
-			subCol := colMuted
-			if !running && !selected {
-				subCol = colDim
 			}
 			ui.Text(c, imgLabel).FontSize(11).FontWeight(400).TextColor(subCol).SingleLine()
 		})
@@ -194,17 +214,22 @@ func (a *App) viewContainerRow(c *ui.Context, rec dokar.ContainerRecord) {
 				Cursor(ui.CursorPointer).
 				Label("Open " + pm.URL()).
 				Tooltip("Open " + pm.URL())
-			if pBtn.Hovered() {
-				pBtn.Background(colChip)
+			pBg := ui.Transparent
+			pcTarget := colMuted
+			if selected {
+				pcTarget = colSecondary
 			}
+			if pBtn.Pressed() {
+				pBg = colPaneLine
+				pcTarget = colText
+			} else if pBtn.Hovered() {
+				pBg = colChip
+				pcTarget = colText
+			}
+			pBtn.Background(pBtn.AnimateColor("bg", pBg, buttonColorAnim(pBtn)))
+			pc := pBtn.AnimateColor("fg", pcTarget, hoverColorAnim)
+			applyButtonPress(c, pBtn, pressSmall, false)
 			pBtn.Children(func() {
-				pc := colMuted
-				if selected {
-					pc = colSecondary
-				}
-				if pBtn.Hovered() {
-					pc = colText
-				}
 				t := ui.Text(c, pm.ShortLabel()).FontSize(11).FontWeight(400).TextColor(pc).FontFeatures("tnum").SingleLine()
 				if pBtn.Hovered() {
 					t.Underline()
@@ -225,7 +250,7 @@ func (a *App) viewContainerRow(c *ui.Context, rec dokar.ContainerRecord) {
 		}
 	})
 
-	if !portClicked && row.Clicked() {
+	if !portClicked && r.clicked(row) {
 		a.handleContainerRowClick(rec.ID, row.ClickModifiers())
 	}
 }
@@ -306,10 +331,14 @@ func (a *App) viewContainerInspectorIsland(c *ui.Context) {
 					// Right slot: Monochrome icon-only header actions (matching design)
 					ui.Row(c).Grow(1).Shrink(1).MinWidth(0).Gap(4).Justify(ui.End).AlignItems(ui.Center).Children(func() {
 						if a.busyAction != "" {
-							ui.Text(c, a.busyAction).FontSize(11.5).TextColor(colMuted).SingleLine()
+							ui.Row(c).Gap(6).AlignItems(ui.Center).Shrink(0).Children(func() {
+								liveSpinner(c.Key("c-busy-spin"), 12, 1.4, colMuted)
+								ui.Text(c, a.busyAction).FontSize(11.5).TextColor(colMuted).SingleLine()
+							})
 						}
 						if running {
-							if iconButton(c.Key("act-restart"), iconRotateCW, 16, colMuted, "Restart").Disabled(a.isBusy()).Clicked() {
+							if iconButtonSpin(c.Key("act-restart"), iconRotateCW, 16, colMuted, "Restart", a.spinDegrees("restart-"+rec.ID)).Disabled(a.isBusy()).Clicked() {
+								a.triggerSpin("restart-" + rec.ID)
 								a.restartContainer(*rec)
 							}
 							if iconButton(c.Key("act-stop"), iconSquare, 16, colMuted, "Stop").Disabled(a.isBusy()).Clicked() {
@@ -333,14 +362,21 @@ func (a *App) viewContainerInspectorIsland(c *ui.Context) {
 				a.viewErrorBanner(c)
 			}
 
-			switch a.containerTab {
-			case TabInfo:
-				a.viewContainerInfo(c, *rec)
-			case TabLogs:
-				a.viewContainerLogs(c, *rec)
-			case TabTerminal:
-				a.viewContainerTerminal(c, *rec)
-			}
+			ui.Column(c.Key(fmt.Sprintf("ctab-%s-%d", rec.ID, a.containerTab))).
+				Grow(1).
+				FillWidth().
+				MinHeight(0).
+				Transition(inspectorEnterTransition(c)).
+				Children(func() {
+					switch a.containerTab {
+					case TabInfo:
+						a.viewContainerInfo(c, *rec)
+					case TabLogs:
+						a.viewContainerLogs(c, *rec)
+					case TabTerminal:
+						a.viewContainerTerminal(c, *rec)
+					}
+				})
 		})
 }
 
@@ -363,7 +399,14 @@ func (a *App) viewContainerInfo(c *ui.Context, rec dokar.ContainerRecord) {
 		// 1. Runtime Info Group
 		groupCard(c, func() {
 			groupKVRow(c, "Image", img, false, false)
-			groupKVRow(c, "Status", rec.StatusSummary(now), false, true)
+			groupCustomRow(c, "Status", true, func() {
+				ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
+					if rec.IsRunning() {
+						livePulseDot(c.Key("info-dot-"+rec.ID), colSecondary, 5, 10, true)
+					}
+					ui.Text(c, rec.StatusSummary(now)).FontSize(13).FontWeight(400).TextColor(colText).SingleLine().Selectable()
+				})
+			})
 			groupKVRow(c, "Rootfs", rec.RootfsModeLabel(), false, true)
 			groupKVRow(c, "Resources", fmt.Sprintf("%d vCPU · %d MiB", rec.EffectiveVCPUs(), rec.EffectiveMemMiB()), false, true)
 			pidVal := "—"
@@ -396,9 +439,18 @@ func (a *App) viewContainerInfo(c *ui.Context, rec dokar.ContainerRecord) {
 							Cursor(ui.CursorPointer).
 							Label("Open " + p.URL()).
 							Tooltip("Open " + p.URL())
-						if link.Hovered() {
-							link.Background(colRowHover)
+						lBg := ui.Transparent
+						icTarget := colMuted
+						if link.Pressed() {
+							lBg = colRowActive
+							icTarget = colText
+						} else if link.Hovered() {
+							lBg = colRowHover
+							icTarget = colText
 						}
+						link.Background(link.AnimateColor("bg", lBg, buttonColorAnim(link)))
+						icCol := link.AnimateColor("ic", icTarget, hoverColorAnim)
+						applyButtonPress(c, link, pressChip, false)
 						link.Children(func() {
 							proto := p.Protocol
 							if proto == "" {
@@ -407,10 +459,6 @@ func (a *App) viewContainerInfo(c *ui.Context, rec dokar.ContainerRecord) {
 							t := ui.Textf(c, "%s/%s", p.DetailLabel(), proto).FontSize(13).TextColor(colText).SingleLine()
 							if link.Hovered() {
 								t.Underline()
-							}
-							icCol := colMuted
-							if link.Hovered() {
-								icCol = colText
 							}
 							ui.Icon(c, iconArrowUR).Size(12, 12).TextColor(icCol)
 						})
@@ -470,9 +518,13 @@ func (a *App) viewContainerInfo(c *ui.Context, rec dokar.ContainerRecord) {
 							Cursor(ui.CursorPointer).
 							Label("Reveal " + mount.Source + " in Finder").
 							Tooltip("Reveal in Finder")
-						if srcBtn.Hovered() {
-							srcBtn.Background(colRowHover)
+						sBg := ui.Transparent
+						if srcBtn.Pressed() {
+							sBg = colRowActive
+						} else if srcBtn.Hovered() {
+							sBg = colRowHover
 						}
+						srcBtn.Background(srcBtn.AnimateColor("bg", sBg, buttonColorAnim(srcBtn)))
 						srcBtn.Children(func() {
 							t := ui.Text(c, mount.Source).Font(monoFont).FontSize(12).TextColor(colText).SingleLine()
 							if srcBtn.Hovered() {
@@ -504,13 +556,21 @@ func (a *App) viewContainerInfo(c *ui.Context, rec dokar.ContainerRecord) {
 						Cursor(ui.CursorPointer).
 						Label("Reveal log file in Finder").
 						Tooltip("Reveal in Finder")
-					if btn.Hovered() {
-						btn.Background(colRowHover)
+					bBg := ui.Transparent
+					bFg := colSecondary
+					if btn.Pressed() {
+						bBg = colRowActive
+						bFg = colText
+					} else if btn.Hovered() {
+						bBg = colRowHover
+						bFg = colText
 					}
+					btn.Background(btn.AnimateColor("bg", bBg, buttonColorAnim(btn)))
+					fgCol := btn.AnimateColor("fg", bFg, hoverColorAnim)
 					btn.Children(func() {
-						t := ui.Text(c, rec.LogPath).Font(monoFont).FontSize(12).TextColor(colSecondary).SingleLine()
+						t := ui.Text(c, rec.LogPath).Font(monoFont).FontSize(12).TextColor(fgCol).SingleLine()
 						if btn.Hovered() {
-							t.TextColor(colText).Underline()
+							t.Underline()
 						}
 					})
 					if btn.Clicked() {
@@ -654,14 +714,22 @@ func (a *App) viewContainerLogs(c *ui.Context, rec dokar.ContainerRecord) {
 				Height(28).
 				Padding(0, 12).
 				Radius(14).
-				Background(colChip).
-				Border(1, colChipLine).
 				AlignItems(ui.Center).
 				Cursor(ui.CursorPointer).
-				Label("Jump to bottom")
-			if jump.Hovered() {
-				jump.Background(colChipHover)
+				Label("Jump to bottom").
+				Transition(selectionFooterTransition(c))
+			jBg := colChip
+			jBorder := colChipLine
+			if jump.Pressed() {
+				jBg = colPaneLine
+				jBorder = colFocusRing
+			} else if jump.Hovered() {
+				jBg = colChipHover
+				jBorder = colFocusRing
 			}
+			jump.Background(jump.AnimateColor("bg", jBg, buttonColorAnim(jump))).
+				Border(1, jump.AnimateColor("border", jBorder, hoverColorAnim))
+			applyButtonPress(c, jump, pressChip, false)
 			jump.Children(func() {
 				ui.Text(c, "Jump to bottom ↓").FontSize(11.5).FontWeight(500).TextColor(colText).SingleLine()
 			})
@@ -728,7 +796,8 @@ func (a *App) viewContainerTerminal(c *ui.Context, rec dokar.ContainerRecord) {
 		case a.term != nil && a.termContainerID == rec.ID:
 			terminal.View(c.Key("term-"+rec.ID), a.term).Fill().AutoFocus()
 		case a.termStarting:
-			ui.Column(c).Fill().Center().Gap(6).Children(func() {
+			ui.Column(c).Fill().Center().Gap(8).Children(func() {
+				liveSpinner(c.Key("term-spin"), 16, 1.5, colMuted)
 				ui.Text(c, "Attaching shell…").FontSize(12.5).TextColor(colMuted)
 			})
 		default:

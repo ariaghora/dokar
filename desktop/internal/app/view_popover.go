@@ -53,125 +53,132 @@ func (a *App) ViewPopover(c *ui.Context) {
 					ui.Text(c, "No running containers").FontSize(12.5).TextColor(colMuted)
 				})
 			} else {
-				ui.Scroll(c.Key("popover-list")).Shrink(1).MaxHeight(240).Gap(4).Children(func() {
-					for _, rec := range running {
-						r := rec
-						ports := r.ParsedPorts()
-						row := ui.Row(c.Key("pop-" + r.ID)).
-							FillWidth().
-							Height(44).
-							Padding(0, 8).
-							Gap(8).
-							Radius(radiusSm).
-							Justify(ui.SpaceBetween).
-							AlignItems(ui.Center).
-							Cursor(ui.CursorPointer)
-						hovered := row.Hovered()
-						if hovered {
-							row.Background(colRowHover)
-						}
+				ui.Scroll(c.Key("popover-list")).Shrink(1).MaxHeight(240).Children(func() {
+					listCol := ui.Column(c.Key("popover-rows")).FillWidth().Gap(4)
+					a.popoverListGlide.column(c, listCol, popoverRowGlideLook(), func(gl *rowGlideSet) {
+						for _, rec := range running {
+							r := rec
+							ports := r.ParsedPorts()
+							row := ui.Row(c.Key("pop-" + r.ID)).
+								FillWidth().
+								Height(44).
+								Padding(0, 8).
+								Gap(8).
+								Radius(radiusSm).
+								Justify(ui.SpaceBetween).
+								AlignItems(ui.Center).
+								Cursor(ui.CursorPointer)
+							gl.track(row)
+							hovered := row.Hovered()
 
-						var subAction bool
-						row.Children(func() {
-							ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Gap(0).Children(func() {
-								ui.Text(c, r.Name).FontSize(13).FontWeight(500).TextColor(colText).SingleLine()
-								img := r.Image
-								if img == "" {
-									img = "alpine"
+							var subAction bool
+							row.Children(func() {
+								ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Gap(0).Children(func() {
+									ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
+										livePulseDot(c.Key("pop-dot-"+r.ID), colSecondary, 4.5, 9, true)
+										ui.Text(c, r.Name).Grow(1).Shrink(1).MinWidth(0).FontSize(13).FontWeight(500).TextColor(colText).SingleLine()
+									})
+									img := r.Image
+									if img == "" {
+										img = "alpine"
+									}
+									sub := img
+									if hovered && len(ports) > 0 && ports[0].HostPort > 0 {
+										sub = fmt.Sprintf("%s · %s", img, ports[0].ShortLabel())
+									}
+									ui.Text(c, sub).FontSize(11).FontWeight(400).TextColor(colMuted).SingleLine()
+								})
+
+								if hovered {
+									ui.Row(c.Key("pop-actions-"+r.ID)).Gap(4).AlignItems(ui.Center).Shrink(0).Transition(inspectorEnterTransition(c)).Children(func() {
+										if len(ports) > 0 && ports[0].HostPort > 0 {
+											pm := ports[0]
+											if popoverRowIcon(c.Key("pop-open-"+r.ID), iconArrowUR, colSecondary, "Open "+pm.URL()).Clicked() {
+												subAction = true
+												a.openExternalURL(pm.URL())
+											}
+										}
+										if popoverRowIcon(c.Key("pop-term-"+r.ID), iconTerminal, colSecondary, "Open shell in "+a.prefs.PreferredTerminal).Clicked() {
+											subAction = true
+											if a.popoverWin != nil {
+												a.popoverWin.Hide()
+											}
+											a.openExternalTerminal(r.Name)
+										}
+										if popoverRowIcon(c.Key("pop-stop-"+r.ID), iconSquare, colMuted, "Stop "+r.Name).Clicked() {
+											subAction = true
+											a.stopContainer(r.ID)
+										}
+									})
+								} else if len(ports) > 0 && ports[0].HostPort > 0 {
+									pm := ports[0]
+									pBtn := ui.ButtonBase(c.Key("pop-port-" + r.ID)).
+										Padding(2, 5).
+										Radius(4).
+										Cursor(ui.CursorPointer).
+										Label("Open " + pm.URL())
+									pBtn.Children(func() {
+										ui.Text(c, pm.ShortLabel()).FontSize(11).FontWeight(400).TextColor(colMuted).FontFeatures("tnum").SingleLine()
+									})
+									if pBtn.Clicked() {
+										subAction = true
+										a.openExternalURL(pm.URL())
+									}
 								}
-								sub := img
-								if hovered && len(ports) > 0 && ports[0].HostPort > 0 {
-									sub = fmt.Sprintf("%s · %s", img, ports[0].ShortLabel())
-								}
-								ui.Text(c, sub).FontSize(11).FontWeight(400).TextColor(colMuted).SingleLine()
 							})
 
-							if hovered {
-								ui.Row(c).Gap(4).AlignItems(ui.Center).Shrink(0).Children(func() {
-									if len(ports) > 0 && ports[0].HostPort > 0 {
-										pm := ports[0]
-										if popoverRowIcon(c.Key("pop-open-"+r.ID), iconArrowUR, colSecondary, "Open "+pm.URL()).Clicked() {
-											subAction = true
-											a.openExternalURL(pm.URL())
-										}
-									}
-									if popoverRowIcon(c.Key("pop-term-"+r.ID), iconTerminal, colSecondary, "Open shell in "+a.prefs.PreferredTerminal).Clicked() {
-										subAction = true
-										if a.popoverWin != nil {
-											a.popoverWin.Hide()
-										}
-										a.openExternalTerminal(r.Name)
-									}
-									if popoverRowIcon(c.Key("pop-stop-"+r.ID), iconSquare, colMuted, "Stop "+r.Name).Clicked() {
-										subAction = true
-										a.stopContainer(r.ID)
-									}
-								})
-							} else if len(ports) > 0 && ports[0].HostPort > 0 {
-								pm := ports[0]
-								pBtn := ui.ButtonBase(c.Key("pop-port-" + r.ID)).
-									Padding(2, 5).
-									Radius(4).
-									Cursor(ui.CursorPointer).
-									Label("Open " + pm.URL())
-								pBtn.Children(func() {
-									ui.Text(c, pm.ShortLabel()).FontSize(11).FontWeight(400).TextColor(colMuted).FontFeatures("tnum").SingleLine()
-								})
-								if pBtn.Clicked() {
-									subAction = true
-									a.openExternalURL(pm.URL())
+							if !subAction && gl.clicked(row) {
+								if a.popoverWin != nil {
+									a.popoverWin.Hide()
 								}
+								a.page = PageContainers
+								a.selectContainer(r.ID)
+								a.containerTab = TabLogs
+								a.showMainWindow()
+								a.invalidateMain()
 							}
-						})
-
-						if !subAction && row.Clicked() {
-							if a.popoverWin != nil {
-								a.popoverWin.Hide()
-							}
-							a.page = PageContainers
-							a.selectContainer(r.ID)
-							a.containerTab = TabLogs
-							a.showMainWindow()
-							a.invalidateMain()
 						}
-					}
+					})
 				})
 			}
 
-			// Menu Actions (top hairline, pad [4,0])
-			ui.Column(c).
-				FillWidth().
-				Padding(4, 0).
-				BorderWidth(1, 0, 0, 0).
-				BorderColor(colHairline).
-				Children(func() {
-					popoverMenuRow(c, "Run Container…", "⌘N", colText, func() {
-						if a.popoverWin != nil {
-							a.popoverWin.Hide()
-						}
-						a.showMainWindow()
-						a.openRunSheet("")
-						a.invalidateMain()
+			// Menu Actions & Footer share one gliding hover backdrop across both sections.
+			menuCol := ui.Column(c.Key("popover-menu-rows")).FillWidth()
+			a.popoverMenuGlide.column(c, menuCol, popoverRowGlideLook(), func(gl *rowGlideSet) {
+				ui.Column(c).
+					FillWidth().
+					Padding(4, 0).
+					BorderWidth(1, 0, 0, 0).
+					BorderColor(colHairline).
+					Children(func() {
+						popoverMenuRow(c.Key("pop-menu-run"), gl, "Run Container…", "⌘N", colText, func() {
+							if a.popoverWin != nil {
+								a.popoverWin.Hide()
+							}
+							a.showMainWindow()
+							a.openRunSheet("")
+							a.invalidateMain()
+						})
+						popoverMenuRow(c.Key("pop-menu-open"), gl, "Open Dokar", "⌘O", colText, func() {
+							if a.popoverWin != nil {
+								a.popoverWin.Hide()
+							}
+							a.showMainWindow()
+						})
 					})
-					popoverMenuRow(c, "Open Dokar", "⌘O", colText, func() {
-						if a.popoverWin != nil {
-							a.popoverWin.Hide()
-						}
-						a.showMainWindow()
-					})
-				})
 
-			// Menu Footer (top hairline, Quit Dokar + "CLI stays active")
-			ui.Column(c).
-				FillWidth().
-				Padding(4, 0, 0, 0).
-				BorderWidth(1, 0, 0, 0).
-				BorderColor(colHairline).
-				Children(func() {
-					popoverMenuRow(c, "Quit Dokar", "CLI stays active", colSecondary, func() {
-						mygo.App.Quit()
+				// Menu Footer (top hairline, Quit Dokar + "CLI stays active")
+				ui.Column(c).
+					FillWidth().
+					Padding(4, 0, 0, 0).
+					BorderWidth(1, 0, 0, 0).
+					BorderColor(colHairline).
+					Children(func() {
+						popoverMenuRow(c.Key("pop-menu-quit"), gl, "Quit Dokar", "CLI stays active", colSecondary, func() {
+							mygo.App.Quit()
+						})
 					})
-				})
+			})
 		})
 }
 
@@ -184,18 +191,25 @@ func popoverRowIcon(c *ui.Context, svg *ui.SVG, color ui.Color, label string) ui
 		Cursor(ui.CursorPointer).
 		Label(label).
 		Tooltip(label)
+	bg := ui.Transparent
 	ic := color
-	if b.Hovered() {
-		b.Background(colChip)
+	if b.Pressed() {
+		bg = colPaneLine
+		ic = colText
+	} else if b.Hovered() {
+		bg = colChip
 		ic = colText
 	}
+	b.Background(b.AnimateColor("bg", bg, buttonColorAnim(b)))
+	icCol := b.AnimateColor("ic", ic, hoverColorAnim)
+	applyButtonPress(c, b, pressSmall, false)
 	b.Children(func() {
-		ui.Icon(c, svg).Size(12, 12).TextColor(ic)
+		ui.Icon(c, svg).Size(12, 12).TextColor(icCol)
 	})
 	return b
 }
 
-func popoverMenuRow(c *ui.Context, label, trailing string, labelColor ui.Color, onClick func()) {
+func popoverMenuRow(c *ui.Context, gl *rowGlideSet, label, trailing string, labelColor ui.Color, onClick func()) {
 	b := ui.ButtonBase(c).
 		FillWidth().
 		Height(32).
@@ -205,20 +219,19 @@ func popoverMenuRow(c *ui.Context, label, trailing string, labelColor ui.Color, 
 		AlignItems(ui.Center).
 		Cursor(ui.CursorPointer).
 		Label(label)
+	gl.track(b)
+	tcTarget := labelColor
 	if b.Hovered() {
-		b.Background(colRowHover)
+		tcTarget = colText
 	}
+	tc := b.AnimateColor("fg", tcTarget, hoverColorAnim)
 	b.Children(func() {
-		tc := labelColor
-		if b.Hovered() {
-			tc = colText
-		}
 		ui.Text(c, label).FontSize(13).FontWeight(400).TextColor(tc).SingleLine()
 		if trailing != "" {
 			ui.Text(c, trailing).FontSize(11).FontWeight(400).TextColor(colMuted).SingleLine()
 		}
 	})
-	if b.Clicked() && onClick != nil {
+	if gl.clicked(b) && onClick != nil {
 		onClick()
 	}
 }

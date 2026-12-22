@@ -21,6 +21,7 @@ func viewSelectionFooter(c *ui.Context, keyPrefix string, selectedCount, visible
 		BorderWidth(1, 0, 0, 0).
 		BorderColor(colHairline).
 		Background(colPaneAlt).
+		Transition(selectionFooterTransition(c)).
 		Children(func() {
 			ui.Textf(c, "%d selected", selectedCount).
 				FontSize(11).
@@ -38,17 +39,22 @@ func viewSelectionFooter(c *ui.Context, keyPrefix string, selectedCount, visible
 					Disabled(visibleCount == 0 || allSelected || busy).
 					Label("Select All").
 					Tooltip("Select all visible items (⌘A)")
-				if selAllBtn.Hovered() && !allSelected {
-					selAllBtn.Background(colRowHover)
+				selBg := ui.Transparent
+				selFg := colSecondary
+				if allSelected || visibleCount == 0 {
+					selFg = colDim
+				} else if selAllBtn.Pressed() {
+					selBg = colRowActive
+					selFg = colText
+				} else if selAllBtn.Hovered() {
+					selBg = colRowHover
+					selFg = colText
 				}
+				selAllBtn.Background(selAllBtn.AnimateColor("bg", selBg, buttonColorAnim(selAllBtn)))
+				selCol := selAllBtn.AnimateColor("fg", selFg, hoverColorAnim)
+				applyButtonPress(c, selAllBtn, pressSmall, visibleCount == 0 || allSelected || busy)
 				selAllBtn.Children(func() {
-					tc := colSecondary
-					if allSelected || visibleCount == 0 {
-						tc = colDim
-					} else if selAllBtn.Hovered() {
-						tc = colText
-					}
-					ui.Text(c, "Select All").FontSize(12).FontWeight(500).TextColor(tc).SingleLine()
+					ui.Text(c, "Select All").FontSize(12).FontWeight(500).TextColor(selCol).SingleLine()
 				})
 				if selAllBtn.Clicked() && onSelectAll != nil {
 					onSelectAll()
@@ -61,15 +67,20 @@ func viewSelectionFooter(c *ui.Context, keyPrefix string, selectedCount, visible
 					Disabled(busy).
 					Label("Clear").
 					Tooltip("Exit selection (Esc)")
-				if clearBtn.Hovered() {
-					clearBtn.Background(colRowHover)
+				clrBg := ui.Transparent
+				clrFg := colMuted
+				if clearBtn.Pressed() {
+					clrBg = colRowActive
+					clrFg = colText
+				} else if clearBtn.Hovered() {
+					clrBg = colRowHover
+					clrFg = colText
 				}
+				clearBtn.Background(clearBtn.AnimateColor("bg", clrBg, buttonColorAnim(clearBtn)))
+				clrCol := clearBtn.AnimateColor("fg", clrFg, hoverColorAnim)
+				applyButtonPress(c, clearBtn, pressSmall, busy)
 				clearBtn.Children(func() {
-					tc := colMuted
-					if clearBtn.Hovered() {
-						tc = colText
-					}
-					ui.Text(c, "Clear").FontSize(12).FontWeight(500).TextColor(tc).SingleLine()
+					ui.Text(c, "Clear").FontSize(12).FontWeight(500).TextColor(clrCol).SingleLine()
 				})
 				if clearBtn.Clicked() && onClear != nil {
 					onClear()
@@ -85,7 +96,10 @@ func viewBulkProgressCard(c *ui.Context, op *bulkOp) {
 	groupCard(c.Key("bulk-progress"), func() {
 		ui.Column(c).FillWidth().Padding(14, 16).Gap(8).Children(func() {
 			ui.Row(c).FillWidth().Gap(8).Justify(ui.SpaceBetween).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, op.statusLine()).FontSize(13).FontWeight(500).TextColor(colText).FontFeatures("tnum").SingleLine()
+				ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+					liveSpinner(c.Key("bulk-spin"), 13, 1.5, colSecondary)
+					ui.Text(c, op.statusLine()).FontSize(13).FontWeight(500).TextColor(colText).FontFeatures("tnum").SingleLine()
+				})
 				ui.Textf(c, "%d / %d", op.completed, op.total).FontSize(11).FontWeight(400).TextColor(colMuted).FontFeatures("tnum").SingleLine()
 			})
 			progressBar(c, 4, op.progressPct(), false, colAccent, 0)
@@ -204,13 +218,14 @@ func (a *App) viewContainersBulkInspector(c *ui.Context) {
 
 			// Safe delete confirmation strip (protects running containers from accidental removal)
 			if a.containerBulkDeleteConfirm {
-				ui.Column(c).
+				ui.Column(c.Key("bulk-c-del-confirm-strip")).
 					FillWidth().
 					Padding(12, 16).
 					Gap(10).
 					Background(ui.Hex("#20181A")).
 					BorderWidth(1, 0, 0, 0).
 					BorderColor(ui.Hex("#3F282E")).
+					Transition(confirmStripTransition(c)).
 					Children(func() {
 						var warn string
 						switch {
@@ -281,11 +296,13 @@ func (a *App) viewContainersBulkInspector(c *ui.Context) {
 						if running {
 							ui.Row(c).
 								Padding(2, 8).
+								Gap(5).
 								Radius(6).
 								Background(colChip).
 								Border(1, colChipLine).
 								AlignItems(ui.Center).
 								Children(func() {
+									livePulseDot(c.Key("bulk-dot-"+r.ID), colSecondary, 4.5, 9, true)
 									ui.Text(c, "Running").FontSize(11).FontWeight(500).TextColor(colText).SingleLine()
 								})
 						} else if r.ExitCode != 0 {
@@ -304,11 +321,18 @@ func (a *App) viewContainersBulkInspector(c *ui.Context) {
 							Disabled(busy).
 							Label("Remove " + r.Name + " from selection").
 							Tooltip("Remove from selection")
-						ic := colDim
-						if rmBtn.Hovered() {
-							rmBtn.Background(colRowHover)
-							ic = colText
+						rmBg := ui.Transparent
+						rmFg := colDim
+						if rmBtn.Pressed() {
+							rmBg = colRowActive
+							rmFg = colText
+						} else if rmBtn.Hovered() {
+							rmBg = colRowHover
+							rmFg = colText
 						}
+						rmBtn.Background(rmBtn.AnimateColor("bg", rmBg, buttonColorAnim(rmBtn)))
+						ic := rmBtn.AnimateColor("ic", rmFg, hoverColorAnim)
+						applyButtonPress(c, rmBtn, pressSmall, busy)
 						rmBtn.Children(func() {
 							ui.Icon(c, iconClose).Size(12, 12).TextColor(ic)
 						})
@@ -433,13 +457,14 @@ func (a *App) viewImagesBulkInspector(c *ui.Context) {
 
 			// Confirmation strip (explicit warning when in-use images are included)
 			if a.imageBulkDeleteConfirm {
-				ui.Column(c).
+				ui.Column(c.Key("bulk-i-del-confirm-strip")).
 					FillWidth().
 					Padding(12, 16).
 					Gap(10).
 					Background(ui.Hex("#20181A")).
 					BorderWidth(1, 0, 0, 0).
 					BorderColor(ui.Hex("#3F282E")).
+					Transition(confirmStripTransition(c)).
 					Children(func() {
 						var warn string
 						if a.imageBulkDeleteForce {
@@ -532,11 +557,18 @@ func (a *App) viewImagesBulkInspector(c *ui.Context) {
 							Disabled(busy).
 							Label("Remove " + rec.DisplayRef + " from selection").
 							Tooltip("Remove from selection")
-						ic := colDim
-						if rmBtn.Hovered() {
-							rmBtn.Background(colRowHover)
-							ic = colText
+						rmBg := ui.Transparent
+						rmFg := colDim
+						if rmBtn.Pressed() {
+							rmBg = colRowActive
+							rmFg = colText
+						} else if rmBtn.Hovered() {
+							rmBg = colRowHover
+							rmFg = colText
 						}
+						rmBtn.Background(rmBtn.AnimateColor("bg", rmBg, buttonColorAnim(rmBtn)))
+						ic := rmBtn.AnimateColor("ic", rmFg, hoverColorAnim)
+						applyButtonPress(c, rmBtn, pressSmall, busy)
 						rmBtn.Children(func() {
 							ui.Icon(c, iconClose).Size(12, 12).TextColor(ic)
 						})
@@ -639,13 +671,14 @@ func (a *App) viewVolumesBulkInspector(c *ui.Context) {
 			})
 
 			if a.volumeBulkDeleteConfirm {
-				ui.Column(c).
+				ui.Column(c.Key("bulk-v-del-confirm-strip")).
 					FillWidth().
 					Padding(12, 16).
 					Gap(10).
 					Background(ui.Hex("#20181A")).
 					BorderWidth(1, 0, 0, 0).
 					BorderColor(ui.Hex("#3F282E")).
+					Transition(confirmStripTransition(c)).
 					Children(func() {
 						var warn string
 						if a.volumeBulkDeleteForce {
@@ -703,11 +736,18 @@ func (a *App) viewVolumesBulkInspector(c *ui.Context) {
 						rmBtn := ui.ButtonBase(c.Key("bulk-v-desel-" + v.Name)).
 							Size(22, 22).Radius(6).AlignItems(ui.Center).Justify(ui.Center).Cursor(ui.CursorPointer).
 							Disabled(busy).Label("Remove " + v.Name + " from selection")
-						ic := colDim
-						if rmBtn.Hovered() {
-							rmBtn.Background(colRowHover)
-							ic = colText
+						rmBg := ui.Transparent
+						rmFg := colDim
+						if rmBtn.Pressed() {
+							rmBg = colRowActive
+							rmFg = colText
+						} else if rmBtn.Hovered() {
+							rmBg = colRowHover
+							rmFg = colText
 						}
+						rmBtn.Background(rmBtn.AnimateColor("bg", rmBg, buttonColorAnim(rmBtn)))
+						ic := rmBtn.AnimateColor("ic", rmFg, hoverColorAnim)
+						applyButtonPress(c, rmBtn, pressSmall, busy)
 						rmBtn.Children(func() {
 							ui.Icon(c, iconClose).Size(12, 12).TextColor(ic)
 						})
@@ -800,13 +840,14 @@ func (a *App) viewNetworksBulkInspector(c *ui.Context) {
 			})
 
 			if a.networkBulkDeleteConfirm && removableCount > 0 {
-				ui.Column(c).
+				ui.Column(c.Key("bulk-n-del-confirm-strip")).
 					FillWidth().
 					Padding(12, 16).
 					Gap(10).
 					Background(ui.Hex("#20181A")).
 					BorderWidth(1, 0, 0, 0).
 					BorderColor(ui.Hex("#3F282E")).
+					Transition(confirmStripTransition(c)).
 					Children(func() {
 						warn := fmt.Sprintf("Permanently delete %d user-defined network(s)?", removableCount)
 						if builtinCount > 0 || inUseCount > 0 {
@@ -857,11 +898,18 @@ func (a *App) viewNetworksBulkInspector(c *ui.Context) {
 						rmBtn := ui.ButtonBase(c.Key("bulk-n-desel-" + n.Name)).
 							Size(22, 22).Radius(6).AlignItems(ui.Center).Justify(ui.Center).Cursor(ui.CursorPointer).
 							Disabled(busy).Label("Remove " + n.Name + " from selection")
-						ic := colDim
-						if rmBtn.Hovered() {
-							rmBtn.Background(colRowHover)
-							ic = colText
+						rmBg := ui.Transparent
+						rmFg := colDim
+						if rmBtn.Pressed() {
+							rmBg = colRowActive
+							rmFg = colText
+						} else if rmBtn.Hovered() {
+							rmBg = colRowHover
+							rmFg = colText
 						}
+						rmBtn.Background(rmBtn.AnimateColor("bg", rmBg, buttonColorAnim(rmBtn)))
+						ic := rmBtn.AnimateColor("ic", rmFg, hoverColorAnim)
+						applyButtonPress(c, rmBtn, pressSmall, busy)
 						rmBtn.Children(func() {
 							ui.Icon(c, iconClose).Size(12, 12).TextColor(ic)
 						})
@@ -928,13 +976,14 @@ func (a *App) viewSnapshotsBulkInspector(c *ui.Context) {
 			})
 
 			if a.snapshotBulkDeleteConfirm {
-				ui.Column(c).
+				ui.Column(c.Key("bulk-s-del-confirm-strip")).
 					FillWidth().
 					Padding(12, 16).
 					Gap(10).
 					Background(ui.Hex("#20181A")).
 					BorderWidth(1, 0, 0, 0).
 					BorderColor(ui.Hex("#3F282E")).
+					Transition(confirmStripTransition(c)).
 					Children(func() {
 						ui.Textf(c, "Permanently delete %d snapshots (%s)? Saved memory and rootfs bundles will be removed.", len(selected), dokar.FormatStorageBytes(totalBytes)).
 							FontSize(12).TextColor(colSecondary)
@@ -975,11 +1024,18 @@ func (a *App) viewSnapshotsBulkInspector(c *ui.Context) {
 						rmBtn := ui.ButtonBase(c.Key("bulk-s-desel-" + s.Info.Name)).
 							Size(22, 22).Radius(6).AlignItems(ui.Center).Justify(ui.Center).Cursor(ui.CursorPointer).
 							Disabled(busy).Label("Remove " + s.Info.Name + " from selection")
-						ic := colDim
-						if rmBtn.Hovered() {
-							rmBtn.Background(colRowHover)
-							ic = colText
+						rmBg := ui.Transparent
+						rmFg := colDim
+						if rmBtn.Pressed() {
+							rmBg = colRowActive
+							rmFg = colText
+						} else if rmBtn.Hovered() {
+							rmBg = colRowHover
+							rmFg = colText
 						}
+						rmBtn.Background(rmBtn.AnimateColor("bg", rmBg, buttonColorAnim(rmBtn)))
+						ic := rmBtn.AnimateColor("ic", rmFg, hoverColorAnim)
+						applyButtonPress(c, rmBtn, pressSmall, busy)
 						rmBtn.Children(func() {
 							ui.Icon(c, iconClose).Size(12, 12).TextColor(ic)
 						})
