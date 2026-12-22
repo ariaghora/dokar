@@ -1,6 +1,5 @@
 package ext2
 
-import "core:compress/deflate"
 import "core:fmt"
 import "core:mem"
 import "core:slice"
@@ -399,15 +398,10 @@ diff_vfs_to_tar :: proc(
 	return tar_writer_finish(&w), stats, true
 }
 
-// Compresses an uncompressed tar stream into a standard gzip OCI layer blob using pure Odin deflate.
+// Compresses an uncompressed tar stream into a standard gzip OCI layer blob using system libz.
 compress_tar_to_oci_layer :: proc(
 	tar_bytes: []u8,
 	allocator := context.allocator,
 ) -> (gz_bytes: []u8, ok: bool) {
-	out := make([dynamic]u8, 0, max(len(tar_bytes) / 2, 256), allocator)
-	if err := deflate.compress_gzip(&out, tar_bytes, allocator = allocator); err != nil {
-		delete(out)
-		return nil, false
-	}
-	return out[:], true
+	return gzip_compress(tar_bytes, GZIP_DEFAULT_LEVEL, allocator)
 }

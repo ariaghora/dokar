@@ -1,6 +1,5 @@
 package ext2
 
-import "core:compress/deflate"
 import "core:mem"
 import "core:os"
 import "core:strings"
@@ -96,12 +95,11 @@ decompress_layer_bytes :: proc(
 	case .Raw:
 		return data, .Raw, false, true
 	case .Gzip:
-		gz_out := make([dynamic]u8, 0, max(len(data) * 3, 1024), allocator)
-		if err := deflate.decompress_gzip(&gz_out, data, allocator = allocator); err != nil {
-			delete(gz_out)
+		gz_out, gok := gzip_decompress(data, allocator)
+		if !gok {
 			return nil, .Gzip, false, false
 		}
-		return gz_out[:], .Gzip, true, true
+		return gz_out, .Gzip, true, true
 	case .Zstd:
 		z_out, zok := decompress_zstd(data, allocator)
 		if !zok {
