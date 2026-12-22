@@ -3,7 +3,9 @@ package dokar
 import "core:fmt"
 import "core:os"
 import "core:strings"
+import "core:sync"
 import "core:testing"
+import "core:time"
 
 // =============================================================================
 // Compose YAML Parser, Interpolation, Model, Topo Sort & CLI Unit Tests
@@ -940,4 +942,208 @@ test_compose_find_failed_dependency :: proc(t: ^testing.T) {
 
 	dep2, found2 := compose_find_failed_dependency(&svc_backend, []string{"traefik", "postgres"})
 	testing.expect(t, found2 && dep2 == "postgres", "service depending on a failed service must be skipped")
+}
+
+@(private = "file")
+Compose_Parallel_Mock_Ctx :: struct {
+	in_flight:      i64,
+	max_in_flight:  i64,
+	barrier_target: i64,
+	fail_service:   string,
+	calls:          i64,
+}
+
+@(private = "file")
+compose_parallel_mock_exec :: proc(
+	user_data: rawptr,
+	job_idx: int,
+	job: ^Compose_Build_Job,
+	on_output: Compose_Build_Line_Fn,
+	on_output_ud: rawptr,
+	stop_flag: ^bool,
+) -> int {
+	_ = stop_flag
+	m := (^Compose_Parallel_Mock_Ctx)(user_data)
+	sync.atomic_add(&m.calls, 1)
+
+	cur := sync.atomic_add(&m.in_flight, 1) + 1
+	defer sync.atomic_sub(&m.in_flight, 1)
+	for {
+		prev := sync.atomic_load(&m.max_in_flight)
+		if cur <= prev do break
+		if _, ok := sync.atomic_compare_exchange_weak(&m.max_in_flight, prev, cur); ok do break
+	}
+
+	if on_output != nil {
+		step_line := fmt.aprintf("[%s 1/2] RUN build-%s\n", job.service_name, job.service_name, allocator = context.temp_allocator)
+		on_output(on_output_ud, job_idx, transmute([]u8)step_line)
+		// Send split partial chunks to verify zero mid-line interleaving!
+		p1 := fmt.aprintf("part1-%s-", job.service_name, allocator = context.temp_allocator)
+		p2 := fmt.aprintf("part2-%s\n", job.service_name, allocator = context.temp_allocator)
+		on_output(on_output_ud, job_idx, transmute([]u8)p1)
+		if m.barrier_target > 1 {
+			deadline := time.tick_now()
+			for sync.atomic_load(&m.max_in_flight) < m.barrier_target {
+				if time.tick_since(deadline) > 2 * time.Second {
+					break
+				}
+				time.sleep(2 * time.Millisecond)
+			}
+		}
+		on_output(on_output_ud, job_idx, transmute([]u8)p2)
+	}
+
+	if len(m.fail_service) > 0 && job.service_name == m.fail_service {
+		return 1
+	}
+	return 0
+}
+
+@(private = "file")
+Compose_Progress_Sink :: struct {
+	mu:     sync.Mutex,
+	buf:    [dynamic]u8,
+	now_ns: i64,
+}
+
+@(private = "file")
+compose_sink_write :: proc(ud: rawptr, data: []u8) {
+	s := (^Compose_Progress_Sink)(ud)
+	sync.mutex_lock(&s.mu)
+	defer sync.mutex_unlock(&s.mu)
+	append(&s.buf, ..data)
+}
+
+@(private = "file")
+compose_sink_clock :: proc(ud: rawptr) -> i64 {
+	s := (^Compose_Progress_Sink)(ud)
+	return sync.atomic_load(&s.now_ns)
+}
+
+@(test)
+test_compose_parallel_build_concurrency_dedup_fault_isolation_and_output :: proc(t: ^testing.T) {
+	// 1. CLI flag parsing (--parallel, --no-parallel, --progress) & COMPOSE_PARALLEL_LIMIT.
+	bopts1, ok1 := parse_compose_build_args([]string{"--no-parallel", "--progress=plain", "api"})
+	defer { delete(bopts1.build_args); delete(bopts1.services) }
+	testing.expect(t, ok1 && bopts1.no_parallel && bopts1.has_progress_mode && bopts1.progress_mode == .Plain, "parse --no-parallel and --progress=plain")
+
+	bopts2, ok2 := parse_compose_build_args([]string{"--parallel", "--no-cache"})
+	defer { delete(bopts2.build_args); delete(bopts2.services) }
+	testing.expect(t, ok2 && !bopts2.no_parallel && bopts2.no_cache, "parse --parallel and --no-cache")
+
+	limit_env :: proc(key: string, allocator := context.allocator) -> (string, bool) {
+		if key == "COMPOSE_PARALLEL_LIMIT" {
+			return strings.clone("3", allocator), true
+		}
+		return "", false
+	}
+	nil_env :: proc(key: string, allocator := context.allocator) -> (string, bool) {
+		return "", false
+	}
+	testing.expect_value(t, resolve_compose_build_concurrency(5, true, limit_env, 10), 3)
+	testing.expect_value(t, resolve_compose_build_concurrency(2, true, limit_env, 10), 2)
+	testing.expect_value(t, resolve_compose_build_concurrency(5, false, limit_env, 10), 1)
+	testing.expect_value(t, resolve_compose_build_concurrency(6, true, nil_env, 10), 4)
+	testing.expect_value(t, resolve_compose_build_concurrency(6, true, nil_env, 4), 2)
+
+	// 2. Plan deduplication: web + worker share image `shared-app:latest`, api + metrics have distinct images,
+	//    db has no build section.
+	yaml_src := `
+services:
+  db:
+    image: postgres:16
+  web:
+    image: shared-app:latest
+    build: ./web
+  worker:
+    image: shared-app:latest
+    build: ./web
+  api:
+    build: ./api
+  metrics:
+    build: ./metrics
+  dependent:
+    image: alpine:3.21
+    depends_on:
+      - api
+`
+	dotenv := make(map[string]string, 2, context.allocator)
+	defer destroy_string_map(&dotenv, context.allocator)
+	proj, perr, pok := parse_compose_documents(
+		[]string{yaml_src},
+		[]string{"/work"},
+		[]string{"/work/compose.yml"},
+		"parproj",
+		"/work",
+		dotenv,
+		nil,
+		context.allocator,
+	)
+	defer destroy_compose_project(&proj, context.allocator)
+	defer delete(perr)
+	testing.expectf(t, pok, "parse_compose_documents failed: %s", perr)
+
+	order, oerr, ook := compose_resolve_service_order(&proj, nil, nil, false, context.allocator)
+	defer delete(order)
+	defer delete(oerr)
+	testing.expectf(t, ook, "resolve service order failed: %s", oerr)
+
+	jobs := plan_compose_build_jobs(&proj, order[:], false, nil, nil, context.allocator)
+	defer destroy_compose_build_jobs(&jobs, context.allocator)
+	// 4 services have `build:`, but web+worker share `shared-app:latest` -> 3 deduplicated build jobs!
+	testing.expect_value(t, len(jobs), 3)
+	found_dedup := false
+	for j in jobs {
+		if j.image_name == "shared-app:latest" {
+			testing.expect_value(t, len(j.dup_service_idxs), 1)
+			found_dedup = true
+		}
+	}
+	testing.expect(t, found_dedup, "identical target image must be deduplicated into 1 build job")
+
+	// 3. Parallel execution with barrier=3 + fault isolation (api fails while web & metrics finish cleanly)
+	//    and plain non-TTY output formatting without mid-line interleaving.
+	sink := Compose_Progress_Sink{
+		buf    = make([dynamic]u8, 0, 4096),
+		now_ns = 1_000_000_000,
+	}
+	defer delete(sink.buf)
+
+	prog: Compose_Build_Progress
+	compose_build_progress_init(&prog, jobs[:], false, false, 80, context.allocator)
+	defer compose_build_progress_destroy(&prog, context.allocator)
+	prog.write_fn = compose_sink_write
+	prog.write_userdata = &sink
+	prog.clock_fn = compose_sink_clock
+	prog.clock_userdata = &sink
+
+	mock := Compose_Parallel_Mock_Ctx{
+		barrier_target = 3,
+		fail_service   = "api",
+	}
+	bres := compose_run_parallel_builds(&proj, jobs[:], true, compose_parallel_mock_exec, &mock, &prog, nil, limit_env, context.allocator)
+	defer destroy_compose_parallel_build_result(&bres, context.allocator)
+
+	testing.expect_value(t, bres.effective_workers, 3)
+	testing.expect(t, sync.atomic_load(&mock.max_in_flight) >= 3, "all 3 independent compose build jobs must run concurrently")
+	testing.expect_value(t, sync.atomic_load(&mock.calls), i64(3))
+	testing.expect(t, bres.any_failed, "failed api build must mark any_failed=true")
+	testing.expect_value(t, len(bres.failed_services), 1)
+	testing.expect_value(t, bres.failed_services[0], "api")
+
+	// Verify fault isolation for compose up: dependent on api is skipped, while independent services are NOT skipped!
+	dep_svc, has_dep := compose_find_service(&proj, "dependent")
+	testing.expect(t, has_dep, "dependent service exists")
+	fdep, ffound := compose_find_failed_dependency(dep_svc, bres.failed_services[:])
+	testing.expect(t, ffound && fdep == "api", "service depending on failed build is skipped")
+	metrics_svc, _ := compose_find_service(&proj, "metrics")
+	_, mfailed := compose_find_failed_dependency(metrics_svc, bres.failed_services[:])
+	testing.expect(t, !mfailed, "independent service is not skipped when sibling build fails")
+
+	// Verify serialized clean output lines with zero mid-line interleaving.
+	out := string(sink.buf[:])
+	testing.expect(t, strings.contains(out, "[web] part1-web-part2-web\n") || strings.contains(out, "[worker] part1-worker-part2-worker\n"), "shared image line intact")
+	testing.expect(t, strings.contains(out, "[api] part1-api-part2-api\n"), "api line intact")
+	testing.expect(t, strings.contains(out, "[metrics] part1-metrics-part2-metrics\n"), "metrics line intact")
+	testing.expect(t, strings.contains(out, "[api] FAILED building"), "api failure reported")
 }

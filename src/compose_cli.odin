@@ -1,15 +1,28 @@
 package dokar
 
+import "core:c"
 import "core:fmt"
 import "core:io"
+import "core:mem"
 import "core:os"
 import "core:strconv"
 import "core:strings"
 import "core:sync"
 import "core:sys/posix"
+import "core:thread"
 import "core:time"
 
 import "oci"
+
+foreign import libsystem_compose "system:System.framework"
+
+@(default_calling_convention = "c")
+foreign libsystem_compose {
+	sysconf :: proc(name: c.int) -> c.long ---
+}
+
+@(private = "file")
+COMPOSE_SC_NPROCESSORS_ONLN :: c.int(58)
 
 // =============================================================================
 // dokar compose — CLI Parsing & Multi-Service Orchestration
@@ -57,7 +70,7 @@ Commands:
   start [services...]
   restart [-t|--timeout N] [services...]
   rm [-f|--force] [-s|--stop] [-v|--volumes] [services...]
-  build [--no-cache] [--build-arg K=V] [services...]
+  build [--no-cache] [--parallel|--no-parallel] [--progress <auto|plain|quiet>] [--build-arg K=V] [services...]
   config [--services] [--volumes]
   ls [-q|--quiet]`)
 }
@@ -252,11 +265,14 @@ Compose_Lifecycle_Options :: struct {
 }
 
 Compose_Build_Options :: struct {
-	no_cache:   bool,
-	build_args: [dynamic]string,
-	services:   [dynamic]string,
-	show_help:  bool,
-	err_msg:    string,
+	no_cache:          bool,
+	no_parallel:       bool,
+	progress_mode:     Progress_Mode,
+	has_progress_mode: bool,
+	build_args:        [dynamic]string,
+	services:          [dynamic]string,
+	show_help:         bool,
+	err_msg:           string,
 }
 
 Compose_Config_Options :: struct {
@@ -669,6 +685,31 @@ parse_compose_build_args :: proc(args: []string, allocator := context.allocator)
 			switch flag {
 			case "--no-cache":
 				opts.no_cache = true
+			case "--parallel":
+				opts.no_parallel = false
+			case "--no-parallel":
+				opts.no_parallel = true
+			case "--progress":
+				val := inline_val
+				if !has_eq {
+					if i + 1 >= len(args) {
+						delete(opts.build_args)
+						delete(opts.services)
+						opts.err_msg = "--progress requires auto, plain, or quiet"
+						return opts, false
+					}
+					i += 1
+					val = args[i]
+				}
+				pm, pok := parse_progress_mode(val)
+				if !pok || pm == .JSON {
+					delete(opts.build_args)
+					delete(opts.services)
+					opts.err_msg = "--progress must be auto, plain, or quiet"
+					return opts, false
+				}
+				opts.progress_mode = pm
+				opts.has_progress_mode = true
 			case "--build-arg":
 				val := inline_val
 				if !has_eq {
@@ -1276,6 +1317,755 @@ remove_compose_network :: proc(exe_path: string, net_name: string) {
 	}
 }
 
+// =============================================================================
+// Parallel Compose Service Builder & Multi-Service BuildKit Progress UX
+// =============================================================================
+
+COMPOSE_BUILD_TAIL_LINES :: 3
+COMPOSE_BUILD_LINE_CAP   :: 512
+COMPOSE_BUILD_DRAW_NS    :: i64(75_000_000) // 75 ms
+
+Compose_Build_Job :: struct {
+	service_idx:      int,
+	service_name:     string,
+	image_name:       string,
+	dup_service_idxs: [dynamic]int, // other services sharing identical target image_name
+}
+
+Compose_Build_Job_Status :: enum u8 {
+	Pending,
+	Building,
+	Done,
+	Failed,
+	Cancelled,
+}
+
+Compose_Build_Slot :: struct {
+	service_name: string,
+	image_name:   string,
+	status:       Compose_Build_Job_Status,
+	start_ns:     i64,
+	end_ns:       i64,
+	step_buf:     [256]u8,
+	step_len:     int,
+	ring_lines:   [COMPOSE_BUILD_TAIL_LINES][COMPOSE_BUILD_LINE_CAP]u8,
+	ring_lens:    [COMPOSE_BUILD_TAIL_LINES]int,
+	ring_head:    int,
+	ring_count:   int,
+	cur_line:     [COMPOSE_BUILD_LINE_CAP]u8,
+	cur_len:      int,
+}
+
+Compose_Build_Progress :: struct {
+	mu:                   sync.Mutex,
+	is_tty:               bool,
+	quiet:                bool,
+	term_cols:            int,
+	draw_interval_ns:     i64,
+	write_fn:             Progress_Write_Proc,
+	write_userdata:       rawptr,
+	clock_fn:             Progress_Clock_Proc,
+	clock_userdata:       rawptr,
+
+	slots:                []Compose_Build_Slot,
+	done_count:           int,
+	active_count:         int,
+	last_draw_ns:         i64,
+	viewport_drawn_lines: int,
+}
+
+Compose_Build_Line_Fn :: #type proc(user_data: rawptr, job_idx: int, data: []u8)
+Compose_Build_Exec_Fn :: #type proc(
+	user_data: rawptr,
+	job_idx: int,
+	job: ^Compose_Build_Job,
+	on_output: Compose_Build_Line_Fn,
+	on_output_ud: rawptr,
+	stop_flag: ^bool,
+) -> int
+
+Compose_Parallel_Build_Result :: struct {
+	exit_codes:        []int,    // parallel to jobs slice
+	failed_services:   [dynamic]string, // includes deduplicated alias services
+	interrupted:       bool,
+	any_failed:        bool,
+	effective_workers: int,
+}
+
+destroy_compose_parallel_build_result :: proc(res: ^Compose_Parallel_Build_Result, allocator := context.allocator) {
+	delete(res.exit_codes, allocator)
+	for s in res.failed_services do delete(s, allocator)
+	delete(res.failed_services)
+	res^ = {}
+}
+
+destroy_compose_build_jobs :: proc(jobs: ^[dynamic]Compose_Build_Job, allocator := context.allocator) {
+	for &j in jobs {
+		delete(j.image_name, allocator)
+		delete(j.dup_service_idxs)
+	}
+	delete(jobs^)
+	jobs^ = nil
+}
+
+@(private = "file")
+detect_compose_cpu_count :: proc() -> int {
+	n := sysconf(COMPOSE_SC_NPROCESSORS_ONLN)
+	if n < 1 {
+		return 4
+	}
+	return int(n)
+}
+
+// Resolves bounded parallel Compose build concurrency:
+// !parallel or <= 1 job -> 1;
+// COMPOSE_PARALLEL_LIMIT env var (if valid positive int) -> min(job_count, clamp(limit, 1, 32));
+// default -> min(job_count, clamp(cpu_count/2, 2, 4)) to avoid RAM/Hypervisor thrashing.
+resolve_compose_build_concurrency :: proc(
+	job_count: int,
+	parallel: bool,
+	lookup_env: Env_Lookup_Fn = os.lookup_env,
+	cpu_count := 0,
+) -> int {
+	if job_count <= 1 || !parallel {
+		return 1
+	}
+	if lookup_env != nil {
+		if val, ok := lookup_env("COMPOSE_PARALLEL_LIMIT", context.temp_allocator); ok {
+			defer delete(val, context.temp_allocator)
+			if parsed, pok := strconv.parse_int(strings.trim_space(val)); pok && parsed > 0 {
+				return min(job_count, clamp(parsed, 1, 32))
+			}
+		}
+	}
+	cpus := cpu_count if cpu_count > 0 else detect_compose_cpu_count()
+	default_cap := clamp(cpus / 2, 2, 4)
+	return min(job_count, default_cap)
+}
+
+Compose_Image_Exists_Fn :: #type proc(user_data: rawptr, image_name: string) -> bool
+
+// Collects services in `order` that need building, deduplicating identical target image names
+// so multiple services sharing one built image only execute a single `dokar build`.
+plan_compose_build_jobs :: proc(
+	proj: ^Compose_Project,
+	order: []int,
+	only_missing: bool,
+	exists_fn: Compose_Image_Exists_Fn = nil,
+	exists_ud: rawptr = nil,
+	allocator := context.allocator,
+) -> [dynamic]Compose_Build_Job {
+	jobs := make([dynamic]Compose_Build_Job, 0, len(order), allocator)
+	for idx in order {
+		svc := &proj.services[idx]
+		if !svc.build.has_build {
+			continue
+		}
+		img_name := compose_service_image_name(proj, svc, allocator)
+		if only_missing && exists_fn != nil && exists_fn(exists_ud, img_name) {
+			delete(img_name, allocator)
+			continue
+		}
+		// Deduplicate identical target image name.
+		dup_of := -1
+		for j, ji in jobs {
+			if j.image_name == img_name {
+				dup_of = ji
+				break
+			}
+		}
+		if dup_of >= 0 {
+			delete(img_name, allocator)
+			append(&jobs[dup_of].dup_service_idxs, idx)
+			continue
+		}
+		append(&jobs, Compose_Build_Job{
+			service_idx      = idx,
+			service_name     = svc.name,
+			image_name       = img_name,
+			dup_service_idxs = make([dynamic]int, 0, 1, allocator),
+		})
+	}
+	return jobs
+}
+
+@(private = "file")
+compose_bp_now_ns :: proc(p: ^Compose_Build_Progress) -> i64 {
+	if p.clock_fn != nil {
+		return p.clock_fn(p.clock_userdata)
+	}
+	return time.tick_now()._nsec
+}
+
+@(private = "file")
+compose_bp_write :: proc(p: ^Compose_Build_Progress, data: []u8) {
+	if len(data) == 0 {
+		return
+	}
+	if p.write_fn != nil {
+		p.write_fn(p.write_userdata, data)
+		return
+	}
+	_, _ = os.write(os.stderr, data)
+}
+
+@(private = "file")
+compose_bp_write_str :: proc(p: ^Compose_Build_Progress, s: string) {
+	compose_bp_write(p, transmute([]u8)s)
+}
+
+@(private = "file")
+compose_bp_format_dur :: proc(buf: []u8, dur_ms: f64) -> string {
+	if dur_ms < 1000.0 {
+		return fmt.bprintf(buf, "%.0fms", max(dur_ms, 0.0))
+	}
+	return fmt.bprintf(buf, "%.1fs", dur_ms / 1000.0)
+}
+
+@(private = "file")
+compose_bp_push_ring :: proc(slot: ^Compose_Build_Slot, line: []u8) {
+	pos: int
+	if slot.ring_count < COMPOSE_BUILD_TAIL_LINES {
+		pos = (slot.ring_head + slot.ring_count) % COMPOSE_BUILD_TAIL_LINES
+		slot.ring_count += 1
+	} else {
+		pos = slot.ring_head
+		slot.ring_head = (slot.ring_head + 1) % COMPOSE_BUILD_TAIL_LINES
+	}
+	n := min(len(line), COMPOSE_BUILD_LINE_CAP)
+	copy(slot.ring_lines[pos][:n], line[:n])
+	slot.ring_lens[pos] = n
+}
+
+@(private = "file")
+compose_bp_erase_viewport_locked :: proc(p: ^Compose_Build_Progress) {
+	if !p.is_tty || p.viewport_drawn_lines <= 0 {
+		return
+	}
+	ebuf: [32]u8
+	es := fmt.bprintf(ebuf[:], "\x1b[%dA\r\x1b[J", p.viewport_drawn_lines)
+	compose_bp_write_str(p, es)
+	p.viewport_drawn_lines = 0
+}
+
+@(private = "file")
+compose_bp_draw_viewport_locked :: proc(p: ^Compose_Build_Progress, now_ns: i64) {
+	if !p.is_tty || p.quiet || p.active_count <= 0 {
+		return
+	}
+	cols := p.term_cols if p.term_cols >= 24 else 80
+	frame: [32 * 1024]u8
+	pos := 0
+	append_str := proc(dst: []u8, pos: ^int, s: string) {
+		n := min(len(s), len(dst) - pos^)
+		if n > 0 {
+			copy(dst[pos^ : pos^ + n], s[:n])
+			pos^ += n
+		}
+	}
+
+	if p.viewport_drawn_lines > 0 {
+		ebuf: [32]u8
+		es := fmt.bprintf(ebuf[:], "\x1b[%dA\r\x1b[J", p.viewport_drawn_lines)
+		append_str(frame[:], &pos, es)
+	}
+
+	hdr_buf: [256]u8
+	clamp_buf: [COMPOSE_BUILD_LINE_CAP + 32]u8
+	dur_buf: [32]u8
+	raw_line: [COMPOSE_BUILD_LINE_CAP + 32]u8
+
+	top_s := fmt.bprintf(hdr_buf[:], "[+] Building %d/%d (%d active)", p.done_count, len(p.slots), p.active_count)
+	append_str(frame[:], &pos, build_clamp_line(clamp_buf[:], top_s, cols))
+	append_str(frame[:], &pos, "\n")
+	drawn := 1
+
+	tail_per_svc := 3 if p.active_count <= 2 else 2
+	for &slot in p.slots {
+		if slot.status != .Building {
+			continue
+		}
+		elapsed_ms := f64(max(now_ns - slot.start_ns, 0)) / 1_000_000.0
+		dur_s := compose_bp_format_dur(dur_buf[:], elapsed_ms)
+		step_s := string(slot.step_buf[:slot.step_len]) if slot.step_len > 0 else "building..."
+		svc_hdr := fmt.bprintf(raw_line[:], " => [%s] %s (%s)", slot.service_name, step_s, dur_s)
+		append_str(frame[:], &pos, build_clamp_line(clamp_buf[:], svc_hdr, cols))
+		append_str(frame[:], &pos, "\n")
+		drawn += 1
+
+		skip := max(slot.ring_count - tail_per_svc, 0)
+		for i := skip; i < slot.ring_count; i += 1 {
+			rpos := (slot.ring_head + i) % COMPOSE_BUILD_TAIL_LINES
+			lstr := fmt.bprintf(raw_line[:], "    | %s", string(slot.ring_lines[rpos][:slot.ring_lens[rpos]]))
+			append_str(frame[:], &pos, build_clamp_line(clamp_buf[:], lstr, cols))
+			append_str(frame[:], &pos, "\n")
+			drawn += 1
+		}
+	}
+
+	compose_bp_write(p, frame[:pos])
+	p.viewport_drawn_lines = drawn
+	p.last_draw_ns = now_ns
+}
+
+compose_build_progress_init :: proc(
+	p: ^Compose_Build_Progress,
+	jobs: []Compose_Build_Job,
+	is_tty: bool,
+	quiet: bool,
+	term_cols := 80,
+	allocator := context.allocator,
+) {
+	p^ = Compose_Build_Progress{
+		is_tty           = is_tty && !quiet,
+		quiet            = quiet,
+		term_cols        = term_cols if term_cols >= 24 else 80,
+		draw_interval_ns = COMPOSE_BUILD_DRAW_NS,
+		slots            = make([]Compose_Build_Slot, len(jobs), allocator),
+	}
+	for j, i in jobs {
+		p.slots[i].service_name = j.service_name
+		p.slots[i].image_name = j.image_name
+		p.slots[i].status = .Pending
+	}
+}
+
+compose_build_progress_destroy :: proc(p: ^Compose_Build_Progress, allocator := context.allocator) {
+	delete(p.slots, allocator)
+	p.slots = nil
+}
+
+compose_build_progress_on_start :: proc(p: ^Compose_Build_Progress, job_idx: int) {
+	if p == nil || p.quiet || job_idx < 0 || job_idx >= len(p.slots) {
+		return
+	}
+	sync.mutex_lock(&p.mu)
+	defer sync.mutex_unlock(&p.mu)
+	now_ns := compose_bp_now_ns(p)
+	slot := &p.slots[job_idx]
+	slot.status = .Building
+	slot.start_ns = now_ns
+	p.active_count += 1
+	if p.is_tty {
+		compose_bp_draw_viewport_locked(p, now_ns)
+	} else {
+		lbuf: [256]u8
+		s := fmt.bprintf(lbuf[:], "[%s] Building %s...\n", slot.service_name, slot.image_name)
+		compose_bp_write_str(p, s)
+	}
+}
+
+@(private = "file")
+compose_bp_handle_line_locked :: proc(p: ^Compose_Build_Progress, slot: ^Compose_Build_Slot, line: []u8) {
+	trimmed := strings.trim_space(string(line))
+	if len(trimmed) == 0 {
+		return
+	}
+	// Track current BuildKit step header (e.g. "[stage 2/5] RUN ..." or "==> [stage] FROM ...").
+	if strings.has_prefix(trimmed, "[") || strings.has_prefix(trimmed, "==>") {
+		n := min(len(trimmed), len(slot.step_buf))
+		copy(slot.step_buf[:n], trimmed[:n])
+		slot.step_len = n
+	} else {
+		compose_bp_push_ring(slot, transmute([]u8)trimmed)
+	}
+	if !p.is_tty {
+		out: [COMPOSE_BUILD_LINE_CAP + 96]u8
+		s := fmt.bprintf(out[:], "[%s] %s\n", slot.service_name, trimmed)
+		compose_bp_write_str(p, s)
+	}
+}
+
+compose_build_progress_on_output :: proc(user_data: rawptr, job_idx: int, chunk: []u8) {
+	p := (^Compose_Build_Progress)(user_data)
+	if p == nil || p.quiet || job_idx < 0 || job_idx >= len(p.slots) || len(chunk) == 0 {
+		return
+	}
+	sync.mutex_lock(&p.mu)
+	defer sync.mutex_unlock(&p.mu)
+	slot := &p.slots[job_idx]
+	changed := false
+	for b in chunk {
+		if b == '\r' {
+			continue
+		}
+		if b == '\n' {
+			compose_bp_handle_line_locked(p, slot, slot.cur_line[:slot.cur_len])
+			slot.cur_len = 0
+			changed = true
+			continue
+		}
+		if b < 0x20 && b != '\t' {
+			continue
+		}
+		if slot.cur_len < COMPOSE_BUILD_LINE_CAP {
+			slot.cur_line[slot.cur_len] = ' ' if b == '\t' else b
+			slot.cur_len += 1
+		}
+	}
+	if p.is_tty && changed && p.active_count > 0 {
+		now_ns := compose_bp_now_ns(p)
+		interval := p.draw_interval_ns if p.draw_interval_ns > 0 else COMPOSE_BUILD_DRAW_NS
+		if p.last_draw_ns == 0 || now_ns - p.last_draw_ns >= interval {
+			compose_bp_draw_viewport_locked(p, now_ns)
+		}
+	}
+}
+
+compose_build_progress_on_finish :: proc(p: ^Compose_Build_Progress, job_idx: int, exit_code: int, cancelled: bool) {
+	if p == nil || p.quiet || job_idx < 0 || job_idx >= len(p.slots) {
+		return
+	}
+	sync.mutex_lock(&p.mu)
+	defer sync.mutex_unlock(&p.mu)
+	now_ns := compose_bp_now_ns(p)
+	slot := &p.slots[job_idx]
+	if slot.cur_len > 0 {
+		compose_bp_handle_line_locked(p, slot, slot.cur_line[:slot.cur_len])
+		slot.cur_len = 0
+	}
+	slot.end_ns = now_ns
+	if p.active_count > 0 {
+		p.active_count -= 1
+	}
+	p.done_count += 1
+	if cancelled {
+		slot.status = .Cancelled
+	} else if exit_code == 0 {
+		slot.status = .Done
+	} else {
+		slot.status = .Failed
+	}
+
+	dur_ms := f64(max(now_ns - slot.start_ns, 0)) / 1_000_000.0
+	dur_buf: [32]u8
+	dur_s := compose_bp_format_dur(dur_buf[:], dur_ms)
+	lbuf: [384]u8
+
+	if p.is_tty {
+		compose_bp_erase_viewport_locked(p)
+		if cancelled {
+			s := fmt.bprintf(lbuf[:], "[!] Image %s (%s)  CANCELLED (%s)\n", slot.image_name, slot.service_name, dur_s)
+			compose_bp_write_str(p, s)
+		} else if exit_code == 0 {
+			s := fmt.bprintf(lbuf[:], "[+] Image %s (%s)  Built (%s)\n", slot.image_name, slot.service_name, dur_s)
+			compose_bp_write_str(p, s)
+		} else {
+			s := fmt.bprintf(lbuf[:], "[!] Image %s (%s)  FAILED (exit %d, %s)\n", slot.image_name, slot.service_name, exit_code, dur_s)
+			compose_bp_write_str(p, s)
+			for i := 0; i < slot.ring_count; i += 1 {
+				rpos := (slot.ring_head + i) % COMPOSE_BUILD_TAIL_LINES
+				tl := fmt.bprintf(lbuf[:], "    | %s\n", string(slot.ring_lines[rpos][:slot.ring_lens[rpos]]))
+				compose_bp_write_str(p, tl)
+			}
+		}
+		if p.active_count > 0 {
+			compose_bp_draw_viewport_locked(p, now_ns)
+		}
+	} else {
+		if cancelled {
+			s := fmt.bprintf(lbuf[:], "[%s] CANCELLED (%s)\n", slot.service_name, dur_s)
+			compose_bp_write_str(p, s)
+		} else if exit_code == 0 {
+			s := fmt.bprintf(lbuf[:], "[%s] Built %s (%s)\n", slot.service_name, slot.image_name, dur_s)
+			compose_bp_write_str(p, s)
+		} else {
+			s := fmt.bprintf(lbuf[:], "[%s] FAILED building %s (exit %d, %s)\n", slot.service_name, slot.image_name, exit_code, dur_s)
+			compose_bp_write_str(p, s)
+		}
+	}
+}
+
+@(private = "file")
+Compose_Build_Pool :: struct {
+	jobs:       []Compose_Build_Job,
+	exit_codes: []int,
+	next_job:   int,
+	exec_fn:    Compose_Build_Exec_Fn,
+	exec_ud:    rawptr,
+	progress:   ^Compose_Build_Progress,
+	stop_flag:  ^bool,
+}
+
+@(private = "file")
+compose_build_worker_run :: proc(pool: ^Compose_Build_Pool) {
+	for {
+		if pool.stop_flag != nil && sync.atomic_load(pool.stop_flag) {
+			break
+		}
+		idx := sync.atomic_add(&pool.next_job, 1)
+		if idx >= len(pool.jobs) {
+			break
+		}
+		compose_build_progress_on_start(pool.progress, idx)
+		code := pool.exec_fn(pool.exec_ud, idx, &pool.jobs[idx], compose_build_progress_on_output, pool.progress, pool.stop_flag)
+		cancelled := pool.stop_flag != nil && sync.atomic_load(pool.stop_flag) && code != 0
+		pool.exit_codes[idx] = 130 if cancelled else code
+		compose_build_progress_on_finish(pool.progress, idx, pool.exit_codes[idx], cancelled)
+	}
+}
+
+@(private = "file")
+compose_build_worker_thread_proc :: proc(th: ^thread.Thread) {
+	defer free_all(context.temp_allocator)
+	pool := (^Compose_Build_Pool)(th.data)
+	if pool == nil do return
+	compose_build_worker_run(pool)
+}
+
+// Executes a slice of planned Compose build jobs concurrently with bounded workers,
+// fault isolation (other independent builds continue when one fails), and clean cancellation.
+compose_run_parallel_builds :: proc(
+	proj: ^Compose_Project,
+	jobs: []Compose_Build_Job,
+	parallel: bool,
+	exec_fn: Compose_Build_Exec_Fn,
+	exec_ud: rawptr,
+	progress: ^Compose_Build_Progress = nil,
+	stop_flag: ^bool = nil,
+	lookup_env: Env_Lookup_Fn = os.lookup_env,
+	allocator := context.allocator,
+) -> Compose_Parallel_Build_Result {
+	res := Compose_Parallel_Build_Result{
+		exit_codes      = make([]int, len(jobs), allocator),
+		failed_services = make([dynamic]string, 0, len(jobs), allocator),
+	}
+	if len(jobs) == 0 {
+		res.effective_workers = 0
+		return res
+	}
+
+	eff_workers := resolve_compose_build_concurrency(len(jobs), parallel, lookup_env)
+	res.effective_workers = eff_workers
+
+	pool := Compose_Build_Pool{
+		jobs       = jobs,
+		exit_codes = res.exit_codes,
+		exec_fn    = exec_fn,
+		exec_ud    = exec_ud,
+		progress   = progress,
+		stop_flag  = stop_flag,
+	}
+
+	if eff_workers <= 1 {
+		compose_build_worker_run(&pool)
+	} else {
+		workers := make([dynamic]^thread.Thread, 0, eff_workers, allocator)
+		defer delete(workers)
+		for _ in 0 ..< eff_workers {
+			th := thread.create(compose_build_worker_thread_proc)
+			if th == nil {
+				break
+			}
+			th.data = &pool
+			append(&workers, th)
+			thread.start(th)
+		}
+		if len(workers) == 0 {
+			compose_build_worker_run(&pool)
+		} else {
+			for th in workers {
+				thread.join(th)
+				thread.destroy(th)
+			}
+		}
+	}
+
+	res.interrupted = stop_flag != nil && sync.atomic_load(stop_flag)
+	for job, i in jobs {
+		if res.exit_codes[i] != 0 {
+			res.any_failed = true
+			append(&res.failed_services, strings.clone(job.service_name, allocator))
+			for dup_idx in job.dup_service_idxs {
+				if dup_idx >= 0 && dup_idx < len(proj.services) {
+					append(&res.failed_services, strings.clone(proj.services[dup_idx].name, allocator))
+				}
+			}
+		}
+	}
+	return res
+}
+
+@(private = "file")
+Compose_Child_Build_Ctx :: struct {
+	exe_path:         string,
+	proj:             ^Compose_Project,
+	no_cache:         bool,
+	extra_build_args: []string,
+}
+
+@(private = "file")
+compose_build_child_exec :: proc(
+	user_data: rawptr,
+	job_idx: int,
+	job: ^Compose_Build_Job,
+	on_output: Compose_Build_Line_Fn,
+	on_output_ud: rawptr,
+	stop_flag: ^bool,
+) -> int {
+	ctx := (^Compose_Child_Build_Ctx)(user_data)
+	if ctx == nil || ctx.proj == nil || job == nil {
+		return 1
+	}
+	if stop_flag != nil && sync.atomic_load(stop_flag) {
+		return 130
+	}
+
+	arena: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&arena)
+	defer mem.dynamic_arena_destroy(&arena)
+	a := mem.dynamic_arena_allocator(&arena)
+
+	svc := &ctx.proj.services[job.service_idx]
+	bargs, berr, bok := build_service_build_args(ctx.proj, svc, ctx.no_cache, ctx.extra_build_args, a)
+	if !bok {
+		if on_output != nil && len(berr) > 0 {
+			msg := fmt.aprintf("error: %s\n", berr, allocator = a)
+			on_output(on_output_ud, job_idx, transmute([]u8)msg)
+		}
+		return 1
+	}
+
+	// Always force child `dokar build` to emit `--progress=plain` over our pipe so concurrent
+	// child processes never contend for direct TTY ANSI cursor movement.
+	cmd := make([dynamic]string, 0, len(bargs) + 4, a)
+	append(&cmd, ctx.exe_path, "build", "--progress=plain")
+	for arg in bargs {
+		append(&cmd, arg)
+	}
+
+	pipe_r, pipe_w, perr := os.pipe()
+	if perr != nil {
+		return 1
+	}
+
+	proc_h, serr := os.process_start(os.Process_Desc{
+		command = cmd[:],
+		stdout  = pipe_w,
+		stderr  = pipe_w,
+	})
+	_ = os.close(pipe_w)
+	if serr != nil {
+		_ = os.close(pipe_r)
+		return 1
+	}
+
+	rfd := posix.FD(os.fd(pipe_r))
+	signalled_child := false
+	buf: [4096]u8
+	for {
+		if stop_flag != nil && sync.atomic_load(stop_flag) && !signalled_child {
+			signalled_child = true
+			if proc_h.pid > 0 {
+				_ = posix.kill(posix.pid_t(proc_h.pid), .SIGTERM)
+			}
+		}
+		pfd := posix.pollfd{fd = rfd, events = {.IN}}
+		pr := posix.poll(&pfd, 1, 50)
+		if pr == 0 {
+			continue
+		}
+		if pr < 0 {
+			if posix.errno() == .EINTR {
+				continue
+			}
+			break
+		}
+		n, rerr := os.read(pipe_r, buf[:])
+		if n > 0 && on_output != nil {
+			on_output(on_output_ud, job_idx, buf[:n])
+		}
+		if n <= 0 || rerr != nil {
+			break
+		}
+	}
+	_ = os.close(pipe_r)
+
+	st, werr := os.process_wait(proc_h)
+	if werr != nil {
+		return 130 if signalled_child else 1
+	}
+	if signalled_child {
+		return 130
+	}
+	return st.exit_code
+}
+
+@(private = "file")
+compose_build_services_parallel :: proc(
+	exe_path: string,
+	caps: Compose_Run_Capabilities,
+	proj: ^Compose_Project,
+	jobs: []Compose_Build_Job,
+	no_cache: bool,
+	extra_build_args: []string,
+	parallel: bool,
+	progress_mode: Progress_Mode,
+	has_progress_mode: bool,
+	allocator := context.allocator,
+) -> Compose_Parallel_Build_Result {
+	if len(jobs) == 0 {
+		return {}
+	}
+	if !caps.build_cli {
+		res := Compose_Parallel_Build_Result{
+			exit_codes      = make([]int, len(jobs), allocator),
+			failed_services = make([dynamic]string, 0, len(jobs), allocator),
+			any_failed      = true,
+		}
+		for j, i in jobs {
+			res.exit_codes[i] = 1
+			fmt.eprintf("error: service '%s' requires building an image, but 'dokar build' is not yet available in this binary\n", j.service_name)
+			append(&res.failed_services, strings.clone(j.service_name, allocator))
+			for dup_idx in j.dup_service_idxs {
+				if dup_idx >= 0 && dup_idx < len(proj.services) {
+					append(&res.failed_services, strings.clone(proj.services[dup_idx].name, allocator))
+				}
+			}
+		}
+		return res
+	}
+
+	eff_mode := resolve_progress_mode(progress_mode, has_progress_mode)
+	quiet := eff_mode == .Quiet
+	is_tty := false if (quiet || eff_mode == .Plain) else bool(posix.isatty(posix.STDERR_FILENO))
+	cols := 80
+	if is_tty {
+		tr := build_progress_renderer_init(false, .Auto)
+		cols = tr.term_cols
+	}
+
+	prog: Compose_Build_Progress
+	compose_build_progress_init(&prog, jobs, is_tty, quiet, cols, allocator)
+	defer compose_build_progress_destroy(&prog, allocator)
+
+	sync.atomic_store(&g_compose_signal_stop, false)
+	posix.signal(.SIGINT, on_compose_signal)
+	posix.signal(.SIGTERM, on_compose_signal)
+	defer {
+		posix.signal(.SIGINT, cast(proc "c" (posix.Signal))posix.SIG_DFL)
+		posix.signal(.SIGTERM, cast(proc "c" (posix.Signal))posix.SIG_DFL)
+	}
+
+	child_ctx := Compose_Child_Build_Ctx{
+		exe_path         = exe_path,
+		proj             = proj,
+		no_cache         = no_cache,
+		extra_build_args = extra_build_args,
+	}
+	return compose_run_parallel_builds(
+		proj,
+		jobs,
+		parallel,
+		compose_build_child_exec,
+		&child_ctx,
+		&prog,
+		&g_compose_signal_stop,
+		os.lookup_env,
+		allocator,
+	)
+}
+
 @(private = "file")
 compose_build_one_service :: proc(
 	exe_path: string,
@@ -1634,6 +2424,11 @@ cmd_compose_up :: proc(gopts: Compose_Global_Options, cwd: string) -> int {
 	}
 	failed_services := make([dynamic]string, 0, len(order))
 	defer delete(failed_services)
+	failed_build_names := make([dynamic]string, 0, len(order))
+	defer {
+		for s in failed_build_names do delete(s)
+		delete(failed_build_names)
+	}
 
 	warnings := make([dynamic]string, 0, 4)
 	defer {
@@ -1641,8 +2436,41 @@ cmd_compose_up :: proc(gopts: Compose_Global_Options, cwd: string) -> int {
 		delete(warnings)
 	}
 
+	// 2b. Parallel pre-build phase: build all needed service images concurrently before starting containers.
+	exists_env_cb :: proc(ud: rawptr, img: string) -> bool {
+		e := (^Env_Paths)(ud)
+		return compose_image_exists_locally(e^, img)
+	}
+	pre_build_jobs := plan_compose_build_jobs(&proj, order[:], !opts.build, exists_env_cb, &env, context.allocator)
+	defer destroy_compose_build_jobs(&pre_build_jobs, context.allocator)
+	if len(pre_build_jobs) > 0 {
+		bres := compose_build_services_parallel(exe_path, caps, &proj, pre_build_jobs[:], false, nil, true, .Auto, false, context.allocator)
+		defer destroy_compose_parallel_build_result(&bres, context.allocator)
+		if bres.interrupted {
+			return 130
+		}
+		for fs in bres.failed_services {
+			fmt.eprintf("error: failed to build service '%s'\n", fs)
+			cloned := strings.clone(fs)
+			append(&failed_build_names, cloned)
+			append(&failed_services, cloned)
+		}
+	}
+
 	for idx in order {
 		svc := &proj.services[idx]
+
+		// Skip services whose pre-build failed (dependents are skipped below via failed_services).
+		build_failed := false
+		for fn in failed_services {
+			if fn == svc.name {
+				build_failed = true
+				break
+			}
+		}
+		if build_failed {
+			continue
+		}
 
 		// Respect dependency completion conditions before starting this service.
 		if !opts.no_deps {
@@ -1713,18 +2541,6 @@ cmd_compose_up :: proc(gopts: Compose_Global_Options, cwd: string) -> int {
 
 		img_name := compose_service_image_name(&proj, svc, context.allocator)
 		defer delete(img_name)
-
-		if svc.build.has_build {
-			need_build := opts.build || !compose_image_exists_locally(env, img_name)
-			if need_build {
-				bcode := compose_build_one_service(exe_path, caps, &proj, svc, false, nil)
-				if bcode != 0 {
-					fmt.eprintf("error: failed to build service '%s' (exit %d)\n", svc.name, bcode)
-					append(&failed_services, svc.name)
-					continue
-				}
-			}
-		}
 
 		cname := compose_service_container_name(&proj, svc, context.allocator)
 		defer delete(cname)
@@ -2702,11 +3518,11 @@ cmd_compose_build :: proc(gopts: Compose_Global_Options, cwd: string) -> int {
 	}
 	if !ok {
 		fmt.eprintf("error: invalid compose build option '%s'\n", opts.err_msg)
-		fmt.eprintln("Usage: dokar compose build [--no-cache] [--build-arg K=V] [services...]")
+		fmt.eprintln("Usage: dokar compose build [--no-cache] [--parallel|--no-parallel] [--progress <auto|plain|quiet>] [--build-arg K=V] [services...]")
 		return 2
 	}
 	if opts.show_help {
-		fmt.println("Usage: dokar compose build [--no-cache] [--build-arg K=V] [services...]")
+		fmt.println("Usage: dokar compose build [--no-cache] [--parallel|--no-parallel] [--progress <auto|plain|quiet>] [--build-arg K=V] [services...]")
 		fmt.println("Build or rebuild images for Compose services with a 'build' section.")
 		return 0
 	}
@@ -2734,20 +3550,34 @@ cmd_compose_build :: proc(gopts: Compose_Global_Options, cwd: string) -> int {
 	defer delete(exe_path)
 	caps := probe_compose_runtime_capabilities(exe_path)
 
-	built_any := false
-	for idx in order {
-		svc := &proj.services[idx]
-		if !svc.build.has_build {
-			continue
-		}
-		built_any = true
-		code := compose_build_one_service(exe_path, caps, &proj, svc, opts.no_cache, opts.build_args[:])
-		if code != 0 {
-			return code
-		}
-	}
-	if !built_any {
+	jobs := plan_compose_build_jobs(&proj, order[:], false, nil, nil, context.allocator)
+	defer destroy_compose_build_jobs(&jobs, context.allocator)
+	if len(jobs) == 0 {
 		fmt.println("No services with a 'build' configuration to build.")
+		return 0
+	}
+
+	bres := compose_build_services_parallel(
+		exe_path,
+		caps,
+		&proj,
+		jobs[:],
+		opts.no_cache,
+		opts.build_args[:],
+		!opts.no_parallel,
+		opts.progress_mode,
+		opts.has_progress_mode,
+		context.allocator,
+	)
+	defer destroy_compose_parallel_build_result(&bres, context.allocator)
+	if bres.interrupted {
+		return 130
+	}
+	if bres.any_failed {
+		failed_list := strings.join(bres.failed_services[:], ", ", context.allocator)
+		defer delete(failed_list)
+		fmt.eprintf("error: failed to build %d service(s): %s\n", len(bres.failed_services), failed_list)
+		return 1
 	}
 	return 0
 }
