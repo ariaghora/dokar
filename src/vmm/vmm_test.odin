@@ -14,6 +14,7 @@ import "core:time"
 import "../device"
 import "../fdt"
 import "../net"
+import "../virtio"
 
 @(private)
 split_nul_records :: proc(payload: []u8, allocator := context.allocator) -> [dynamic]string {
@@ -844,5 +845,81 @@ test_stdin_pump_dev_null_and_closed_fd_do_not_spin :: proc(t: ^testing.T) {
 				testing.expect_value(t, u8(device.pl011_read(&uart1, device.PL011_DR)), u8('E'))
 			}
 		}
+	}
+}
+
+@(test)
+test_mmio_bus_and_fdt_virtio_balloon_slot_layout :: proc(t: ^testing.T) {
+	bus: device.MMIO_Bus
+	setup_mmio_bus(&bus, true, true, true, MAX_BIND_MOUNTS, true, true)
+
+	// 4 non-virtio (UART0, GUEST_CTRL, UART1, UART2) + blk + net + 8 virtio-fs + balloon = 15 <= MAX_MMIO_REGIONS (16)
+	testing.expect_value(t, bus.count, u32(15))
+
+	k, slot, off, ok := device.mmio_bus_lookup(&bus, VIRTIO_BALLOON_MMIO_BASE + 0x100)
+	testing.expect(t, ok, "virtio-balloon must be registered on MMIO bus")
+	testing.expect_value(t, k, device.MMIO_Kind.Virtio_MMIO)
+	testing.expect_value(t, slot, VIRTIO_BALLOON_SLOT)
+	testing.expect_value(t, off, u64(0x100))
+
+	vdevs: [device.MAX_MMIO_REGIONS]fdt.Virtio_FDT_Device
+	cnt := collect_virtio_fdt_devices(&bus, vdevs[:])
+	testing.expect_value(t, cnt, MAX_BIND_MOUNTS + 3)
+
+	found_balloon := false
+	for i in 0 ..< cnt {
+		if vdevs[i].base == VIRTIO_BALLOON_MMIO_BASE {
+			testing.expect_value(t, vdevs[i].spi_irq, VIRTIO_BALLOON_SPI_IRQ)
+			found_balloon = true
+		}
+		for j in i + 1 ..< cnt {
+			testing.expect(t, vdevs[i].base != vdevs[j].base, "virtio MMIO bases must not collide")
+			testing.expect(t, vdevs[i].spi_irq != vdevs[j].spi_irq, "virtio SPI IRQs must not collide")
+		}
+	}
+	testing.expect(t, found_balloon, "virtio-balloon FDT entry must be emitted")
+
+	arena_buf: [64 * 1024]u8
+	arena: mem.Arena
+	mem.arena_init(&arena, arena_buf[:])
+	fdt_alloc := mem.arena_allocator(&arena)
+
+	dtb, dtb_ok := fdt.build_virt_dtb(fdt.Virt_Config{
+		ram_base       = RAM_BASE,
+		ram_size       = 128 * 1024 * 1024,
+		num_cpus       = 1,
+		gic_dist_base  = GIC_DIST_BASE,
+		gic_dist_size  = 0x10000,
+		gic_rdist_base = GIC_RDIST_BASE,
+		gic_rdist_size = 0x20000,
+		uart_base      = UART0_BASE,
+		uart_size      = UART0_SIZE,
+		uart_spi_irq   = UART0_SPI_IRQ,
+		vtimer_ppi     = 11,
+		ptimer_ppi     = 14,
+		virtio_devices = vdevs[:cnt],
+	}, fdt_alloc)
+	testing.expect(t, dtb_ok, "build DTB with virtio-balloon + max bind mounts")
+	testing.expect(t, strings.contains(string(dtb), "virtio_mmio@910a000"), "DTB contains virtio-balloon node")
+}
+
+@(test)
+test_balloon_pump_idle_no_spin_and_clean_stop :: proc(t: ^testing.T) {
+	b: virtio.Balloon_Device
+	virtio.balloon_init(&b, 64 * 1024 * 1024)
+	defer virtio.balloon_destroy(&b)
+
+	mu: sync.Mutex
+	wake_req := false
+	pump: Balloon_Pump
+	ok := balloon_pump_start(&pump, &b, virtio.Guest_Mem{}, &mu, 0, &wake_req, false, 30)
+	testing.expect(t, ok, "balloon_pump_start succeeds")
+	if ok {
+		time.sleep(80 * time.Millisecond)
+		iters := sync.atomic_load(&pump.poll_iters)
+		balloon_pump_stop(&pump)
+		testing.expect(t, iters >= 1 && iters <= 5, "balloon_pump sleeps cleanly without spinning")
+		testing.expect_value(t, wake_req, false)
+		testing.expect_value(t, b.stats.stats_requests, u64(0))
 	}
 }

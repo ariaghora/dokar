@@ -233,3 +233,54 @@ test_snapshot_restore_uart2_set_time_preload_and_fifo_guard :: proc(t: ^testing.
 	testing.expect(t, !push_set_time_to_uart2(&u, &mu, 1_766_367_844, 42), "push_set_time_to_uart2 fails when FIFO lacks full frame space")
 	testing.expect_value(t, u.rx_count, before_count)
 }
+
+@(test)
+test_virtio_balloon_snapshot_capture_and_restore_preserves_4_queues_and_stats_buf :: proc(t: ^testing.T) {
+	b: virtio.Balloon_Device
+	virtio.balloon_init(&b, 128 * 1024 * 1024)
+	defer virtio.balloon_destroy(&b)
+
+	tr := &b.transport
+	tr.driver_features = virtio.VIRTIO_F_VERSION_1 | virtio.VIRTIO_BALLOON_F_STATS_VQ | virtio.VIRTIO_BALLOON_F_DEFLATE_ON_OOM | virtio.VIRTIO_BALLOON_F_REPORTING
+	tr.status = virtio.STATUS_ACKNOWLEDGE | virtio.STATUS_DRIVER | virtio.STATUS_FEATURES_OK | virtio.STATUS_DRIVER_OK
+	tr.config_generation = 4
+	tr.interrupt_status = virtio.IRQ_CONFIG_CHANGE
+	tr.irq_level = true
+
+	for i in u32(0) ..< 4 {
+		tr.queues[i].size = 256
+		tr.queues[i].ready = true
+		tr.queues[i].desc_gpa = 0x4300_0000 + u64(i) * 0x10000
+		tr.queues[i].avail_gpa = 0x4300_1000 + u64(i) * 0x10000
+		tr.queues[i].used_gpa = 0x4300_2000 + u64(i) * 0x10000
+		tr.queues[i].last_avail_idx = u16(10 + i)
+		tr.queues[i].last_used_idx = u16(8 + i)
+	}
+	_ = virtio.balloon_set_target_pages(&b, 4096)
+	b.actual_pages = 2048
+	b.has_stats_buf = true
+	b.stats_head_idx = 5
+
+	snap := capture_virtio_mmio_snapshot(&b.transport, true, false)
+	testing.expect_value(t, snap.present, u8(1))
+	testing.expect_value(t, snap.device_id, virtio.VIRTIO_ID_BALLOON)
+	testing.expect_value(t, snap.num_queues, u32(4))
+
+	restored: virtio.Balloon_Device
+	virtio.balloon_init(&restored, 128 * 1024 * 1024)
+	defer virtio.balloon_destroy(&restored)
+	restore_virtio_mmio_snapshot(&restored.transport, &snap)
+	virtio.balloon_restore_state(&restored, b.target_pages, b.actual_pages, b.has_stats_buf, b.stats_head_idx)
+
+	testing.expect_value(t, restored.transport.driver_features, b.transport.driver_features)
+	testing.expect_value(t, restored.transport.status, b.transport.status)
+	testing.expect_value(t, restored.transport.irq_level, true)
+	testing.expect_value(t, restored.target_pages, u32(4096))
+	testing.expect_value(t, restored.actual_pages, u32(2048))
+	testing.expect_value(t, restored.has_stats_buf, true)
+	testing.expect_value(t, restored.stats_head_idx, u16(5))
+	testing.expect_value(t, virtio.mmio_read(&restored.transport, virtio.MMIO_CONFIG_SPACE + virtio.BALLOON_CFG_NUM_PAGES, 4), u64(4096))
+	testing.expect_value(t, virtio.mmio_read(&restored.transport, virtio.MMIO_CONFIG_SPACE + virtio.BALLOON_CFG_ACTUAL, 4), u64(2048))
+	testing.expect_value(t, restored.transport.queues[3].desc_gpa, u64(0x4303_0000))
+	testing.expect_value(t, restored.transport.queues[3].last_avail_idx, u16(13))
+}

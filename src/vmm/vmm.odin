@@ -46,8 +46,11 @@ TMPFS_FLAG_NOEXEC :: u32(1 << 3)
 VIRTIO_BLK_SLOT      :: u8(0)
 VIRTIO_NET_SLOT      :: u8(1)
 VIRTIO_FS_SLOT_BASE  :: u8(2)
+VIRTIO_BALLOON_SLOT  :: u8(VIRTIO_FS_SLOT_BASE + MAX_BIND_MOUNTS) // slot 10
 VIRTIO_NET_MMIO_BASE :: VIRTIO_MMIO_BASE + VIRTIO_MMIO_SIZE // 0x0910_1000
 VIRTIO_NET_SPI_IRQ   :: VIRTIO_SPI_BASE + 1                 // GIC SPI 17 -> INTID 49
+VIRTIO_BALLOON_MMIO_BASE :: VIRTIO_MMIO_BASE + u64(VIRTIO_BALLOON_SLOT) * VIRTIO_MMIO_SIZE // 0x0910_A000
+VIRTIO_BALLOON_SPI_IRQ   :: VIRTIO_SPI_BASE + u32(VIRTIO_BALLOON_SLOT)                     // GIC SPI 26 -> INTID 58
 GIC_RDIST_BASE   :: u64(0x0A00_0000)
 RAM_BASE         :: u64(0x4000_0000)
 
@@ -151,6 +154,7 @@ Boot_Config :: struct {
 	read_only:      bool,
 	use_overlay:    bool,
 	enable_net:     bool,
+	disable_balloon: bool,
 	net_config:     net.Stack_Config,
 	port_forwards:  []Port_Forward,
 	mounts:         []Bind_Mount,
@@ -229,6 +233,7 @@ Boot_Result :: struct {
 	blk_stats:     virtio.Blk_Stats,
 	net_stats:     virtio.Net_Stats,
 	fs_stats:      virtio.FS_Stats,
+	balloon_stats: virtio.Balloon_Stats,
 	kernel_size:   int,
 	initrd_size:   int,
 	dtb_size:      int,
@@ -625,7 +630,7 @@ raise_nofile_rlimit :: proc() {
 }
 
 @(private)
-setup_mmio_bus :: proc(bus: ^device.MMIO_Bus, run_mode, has_blk, has_net: bool, fs_count: int = 0, has_exec: bool = false) {
+setup_mmio_bus :: proc(bus: ^device.MMIO_Bus, run_mode, has_blk, has_net: bool, fs_count: int = 0, has_exec: bool = false, has_balloon: bool = false) {
 	device.mmio_bus_init(bus)
 	_ = device.mmio_bus_register(bus, UART0_BASE, UART0_SIZE, .PL011, 0, UART0_SPI_IRQ)
 	_ = device.mmio_bus_register(bus, GUEST_CTRL_BASE, GUEST_CTRL_SIZE, .Guest_Control, 0, 0)
@@ -652,6 +657,16 @@ setup_mmio_bus :: proc(bus: ^device.MMIO_Bus, run_mode, has_blk, has_net: bool, 
 			.Virtio_MMIO,
 			VIRTIO_FS_SLOT_BASE + u8(i),
 			virtio_fs_spi_irq(i),
+		)
+	}
+	if has_balloon {
+		_ = device.mmio_bus_register(
+			bus,
+			VIRTIO_BALLOON_MMIO_BASE,
+			VIRTIO_MMIO_SIZE,
+			.Virtio_MMIO,
+			VIRTIO_BALLOON_SLOT,
+			VIRTIO_BALLOON_SPI_IRQ,
 		)
 	}
 }
@@ -817,8 +832,14 @@ run_vcpu_loop :: proc(rt: ^VM_Runtime, v: ^VCPU_State) -> Stop_Reason {
 										net_pump_wake(rt.net_pump)
 									}
 								}
+							case VIRTIO_BALLOON_SLOT:
+								if rt.has_balloon && rt.balloon_dev != nil {
+									sync.mutex_lock(rt.balloon_mu)
+									virtio.balloon_mmio_write(rt.balloon_dev, off, val, access_bytes, rt.guest_mem)
+									sync.mutex_unlock(rt.balloon_mu)
+								}
 							case:
-								if slot >= VIRTIO_FS_SLOT_BASE {
+								if slot >= VIRTIO_FS_SLOT_BASE && slot < VIRTIO_FS_SLOT_BASE + MAX_BIND_MOUNTS {
 									fs_idx := int(slot - VIRTIO_FS_SLOT_BASE)
 									if fs_idx < rt.mount_count && rt.fs_devs[fs_idx] != nil {
 										if multi { sync.mutex_lock(&rt.fs_mus[fs_idx]) }
@@ -859,8 +880,14 @@ run_vcpu_loop :: proc(rt: ^VM_Runtime, v: ^VCPU_State) -> Stop_Reason {
 									val = virtio.mmio_read(&rt.net_dev.transport, off, access_bytes)
 									sync.mutex_unlock(rt.net_mu)
 								}
+							case VIRTIO_BALLOON_SLOT:
+								if rt.has_balloon && rt.balloon_dev != nil {
+									sync.mutex_lock(rt.balloon_mu)
+									val = virtio.mmio_read(&rt.balloon_dev.transport, off, access_bytes)
+									sync.mutex_unlock(rt.balloon_mu)
+								}
 							case:
-								if slot >= VIRTIO_FS_SLOT_BASE {
+								if slot >= VIRTIO_FS_SLOT_BASE && slot < VIRTIO_FS_SLOT_BASE + MAX_BIND_MOUNTS {
 									fs_idx := int(slot - VIRTIO_FS_SLOT_BASE)
 									if fs_idx < rt.mount_count && rt.fs_devs[fs_idx] != nil {
 										if multi { sync.mutex_lock(&rt.fs_mus[fs_idx]) }
@@ -1055,9 +1082,14 @@ boot :: proc(cfg: Boot_Config) -> (res: Boot_Result) {
 	uart2_intid := spi_base + UART2_SPI_IRQ
 	blk_intid := spi_base + VIRTIO_SPI_BASE
 	net_intid := spi_base + VIRTIO_NET_SPI_IRQ
+	balloon_intid := spi_base + VIRTIO_BALLOON_SPI_IRQ
+	has_balloon := cfg.run_mode && !cfg.disable_balloon
 	max_spi_irq := VIRTIO_NET_SPI_IRQ
 	if mount_count > 0 {
 		max_spi_irq = virtio_fs_spi_irq(mount_count - 1)
+	}
+	if has_balloon && VIRTIO_BALLOON_SPI_IRQ > max_spi_irq {
+		max_spi_irq = VIRTIO_BALLOON_SPI_IRQ
 	}
 	if spi_base + max_spi_irq >= spi_base + spi_count {
 		res.stop_reason = .Error
@@ -1239,11 +1271,18 @@ boot :: proc(cfg: Boot_Config) -> (res: Boot_Result) {
 		fs_devs[i] = dev
 	}
 
+	balloon_dev: virtio.Balloon_Device
+	balloon_irq_ctx := UART_IRQ_Ctx{intid = balloon_intid}
+	if has_balloon {
+		virtio.balloon_init(&balloon_dev, ram_size, uart_on_irq, &balloon_irq_ctx)
+	}
+	defer if has_balloon { virtio.balloon_destroy(&balloon_dev) }
+
 	has_exec := cfg.run_mode && len(cfg.exec_sock_path) > 0
 	has_docker_sock := cfg.run_mode && (has_docker_sock_mount || cfg.docker_sock_handler.on_frame != nil)
 	has_uart2 := has_exec || has_docker_sock || (cfg.run_mode && (cfg.enable_uart2 || cfg.snapshot_on_ready))
 	mmio_bus: device.MMIO_Bus
-	setup_mmio_bus(&mmio_bus, cfg.run_mode, has_blk, has_net, mount_count, has_uart2)
+	setup_mmio_bus(&mmio_bus, cfg.run_mode, has_blk, has_net, mount_count, has_uart2, has_balloon)
 
 	// =========================================================================
 	// Phase 2: Kernel, Initrd, and Arena-Built FDT Loading
@@ -1447,6 +1486,7 @@ boot :: proc(cfg: Boot_Config) -> (res: Boot_Result) {
 
 	uart_mu: sync.Mutex
 	net_mu: sync.Mutex
+	balloon_mu: sync.Mutex
 	wake_requested := false
 
 	term_guard: Term_Guard
@@ -1466,6 +1506,12 @@ boot :: proc(cfg: Boot_Config) -> (res: Boot_Result) {
 		_ = net_pump_start(&net_pump, &net_dev, guest_mem, &net_mu, vcpu, &wake_requested)
 	}
 	defer net_pump_stop(&net_pump)
+
+	balloon_pump: Balloon_Pump
+	if has_balloon {
+		_ = balloon_pump_start(&balloon_pump, &balloon_dev, guest_mem, &balloon_mu, vcpu, &wake_requested)
+	}
+	defer balloon_pump_stop(&balloon_pump)
 
 	if has_exec || has_docker_sock {
 		if exec_bridge_start(&exec_bridge, cfg.exec_sock_path, &uarts[2], &uart_mu, vcpu, &wake_requested, &guest_ready, true, cfg.docker_sock_handler) {
@@ -1492,6 +1538,9 @@ boot :: proc(cfg: Boot_Config) -> (res: Boot_Result) {
 	rt.net_dev = &net_dev
 	rt.net_mu = &net_mu
 	rt.net_pump = &net_pump
+	rt.has_balloon = has_balloon
+	rt.balloon_dev = &balloon_dev
+	rt.balloon_mu = &balloon_mu
 	rt.mount_count = mount_count
 	rt.fs_devs = &fs_devs
 	rt.wake_requested = &wake_requested
@@ -1535,6 +1584,11 @@ boot :: proc(cfg: Boot_Config) -> (res: Boot_Result) {
 		sync.mutex_lock(&net_mu)
 		res.net_stats = net_dev.stats
 		sync.mutex_unlock(&net_mu)
+	}
+	if has_balloon {
+		sync.mutex_lock(&balloon_mu)
+		res.balloon_stats = balloon_dev.stats
+		sync.mutex_unlock(&balloon_mu)
 	}
 	for i in 0 ..< mount_count {
 		if fs_devs[i] != nil {

@@ -2715,6 +2715,20 @@ cmd_run_internal :: proc(args: []string, detached_ctx: Detached_Run_Ctx) -> int 
 				res.fs_stats.errors, res.fs_stats.irqs,
 			)
 		}
+		if res.balloon_stats.reporting_kicks > 0 || res.balloon_stats.stats_kicks > 0 || res.balloon_stats.inflate_kicks > 0 || res.balloon_stats.total_bytes_reclaimed > 0 {
+			fmt.eprintf(
+				"dokar balloon stats: reclaimed=%dB(report=%dB inflate=%dB) madvise=%d(err=%d) kicks[inf=%d def=%d stats=%d rep=%d] pages[target=%d actual=%d] ctrl[inf=%d def=%d majflt=%d]\n",
+				res.balloon_stats.total_bytes_reclaimed,
+				res.balloon_stats.reporting_bytes_reclaimed,
+				res.balloon_stats.inflate_bytes_reclaimed,
+				res.balloon_stats.madvise_calls,
+				res.balloon_stats.madvise_errors,
+				res.balloon_stats.inflate_kicks, res.balloon_stats.deflate_kicks,
+				res.balloon_stats.stats_kicks, res.balloon_stats.reporting_kicks,
+				res.balloon_stats.target_pages, res.balloon_stats.actual_pages,
+				res.balloon_stats.controller_inflates, res.balloon_stats.controller_deflates, res.balloon_stats.controller_majflt_backoffs,
+			)
+		}
 		if opts.cpus > 1 {
 			fmt.eprintf("dokar smp: vcpus=%d\n", opts.cpus)
 		}

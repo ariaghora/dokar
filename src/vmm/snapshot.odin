@@ -176,6 +176,9 @@ vmm_capture_live_snapshot :: proc(
 	if rt.has_net && rt.net_mu != nil { sync.mutex_lock(rt.net_mu) }
 	defer if rt.has_net && rt.net_mu != nil { sync.mutex_unlock(rt.net_mu) }
 
+	if rt.has_balloon && rt.balloon_mu != nil { sync.mutex_lock(rt.balloon_mu) }
+	defer if rt.has_balloon && rt.balloon_mu != nil { sync.mutex_unlock(rt.balloon_mu) }
+
 	// 3. Capture vCPU 0 state (on primary thread).
 	if verr := snapshot.capture_vcpu_state(rt.smp.vcpus[0].vcpu, &meta.vcpus[0], 0, true); verr != .None {
 		return 0, 0, fmt.tprintf("failed to capture primary vCPU state: %v", verr), false
@@ -197,6 +200,7 @@ vmm_capture_live_snapshot :: proc(
 	if rt.blk_use_overlay { flags |= snapshot.SNAP_FLAG_BLK_OVERLAY }
 	if rt.has_net { flags |= snapshot.SNAP_FLAG_HAS_NET }
 	if rt.has_uart2 { flags |= snapshot.SNAP_FLAG_HAS_EXEC }
+	if rt.has_balloon { flags |= snapshot.SNAP_FLAG_HAS_BALLOON }
 
 	dm := &meta.device_meta
 	dm.ram_base = RAM_BASE
@@ -209,6 +213,7 @@ vmm_capture_live_snapshot :: proc(
 	dm.uart2_base = UART2_BASE if rt.has_uart2 else 0
 	dm.virtio_blk_base = VIRTIO_MMIO_BASE if rt.has_blk else 0
 	dm.virtio_net_base = VIRTIO_NET_MMIO_BASE if rt.has_net else 0
+	dm.virtio_balloon_base = VIRTIO_BALLOON_MMIO_BASE if rt.has_balloon else 0
 	dm.host_cnt_capture = snapshot.host_timer_counter()
 	dm.flags = flags
 
@@ -234,6 +239,13 @@ vmm_capture_live_snapshot :: proc(
 		dm.net_mac = rt.net_dev.mac
 		dm.net_mtu = rt.net_dev.mtu
 		dm.virtio_net = capture_virtio_mmio_snapshot(&rt.net_dev.transport, true, false)
+	}
+	if rt.has_balloon && rt.balloon_dev != nil {
+		dm.balloon_target_pages = rt.balloon_dev.target_pages
+		dm.balloon_actual_pages = rt.balloon_dev.actual_pages
+		dm.balloon_stats_head_idx = rt.balloon_dev.stats_head_idx
+		dm.balloon_has_stats_buf = 1 if rt.balloon_dev.has_stats_buf else 0
+		dm.virtio_balloon = capture_virtio_mmio_snapshot(&rt.balloon_dev.transport, true, false)
 	}
 
 	if info != nil {
@@ -1068,9 +1080,11 @@ restore_from_snapshot :: proc(cfg: Restore_Config) -> (res: Boot_Result) {
 	uart2_intid := spi_base + UART2_SPI_IRQ
 	blk_intid := spi_base + VIRTIO_SPI_BASE
 	net_intid := spi_base + VIRTIO_NET_SPI_IRQ
+	balloon_intid := spi_base + VIRTIO_BALLOON_SPI_IRQ
 
 	has_blk := (dm.flags & snapshot.SNAP_FLAG_HAS_BLK) != 0
 	has_net := (dm.flags & snapshot.SNAP_FLAG_HAS_NET) != 0
+	has_balloon := (dm.flags & snapshot.SNAP_FLAG_HAS_BALLOON) != 0
 	has_uart2 := (dm.flags & snapshot.SNAP_FLAG_HAS_EXEC) != 0 || dm.uarts[2].present != 0
 	snap_blk_ro := (dm.flags & snapshot.SNAP_FLAG_BLK_RO) != 0 || (dm.flags & snapshot.SNAP_FLAG_BLK_OVERLAY) != 0
 	blk_ro := cfg.read_only || snap_blk_ro
@@ -1141,8 +1155,23 @@ restore_from_snapshot :: proc(cfg: Restore_Config) -> (res: Boot_Result) {
 		restore_virtio_mmio_snapshot(&net_dev.transport, &dm.virtio_net)
 	}
 
+	balloon_dev: virtio.Balloon_Device
+	balloon_irq_ctx := UART_IRQ_Ctx{intid = balloon_intid}
+	if has_balloon {
+		virtio.balloon_init(&balloon_dev, ram_size, uart_on_irq, &balloon_irq_ctx)
+		restore_virtio_mmio_snapshot(&balloon_dev.transport, &dm.virtio_balloon)
+		virtio.balloon_restore_state(
+			&balloon_dev,
+			dm.balloon_target_pages,
+			dm.balloon_actual_pages,
+			dm.balloon_has_stats_buf != 0,
+			dm.balloon_stats_head_idx,
+		)
+	}
+	defer if has_balloon { virtio.balloon_destroy(&balloon_dev) }
+
 	mmio_bus: device.MMIO_Bus
-	setup_mmio_bus(&mmio_bus, rt.run_mode, has_blk, has_net, 0, has_uart2)
+	setup_mmio_bus(&mmio_bus, rt.run_mode, has_blk, has_net, 0, has_uart2, has_balloon)
 
 	tee_fd := posix.FD(-1)
 	has_tee_fd := false
@@ -1211,6 +1240,7 @@ restore_from_snapshot :: proc(cfg: Restore_Config) -> (res: Boot_Result) {
 	if has_uart2 && uarts[2].irq_level { _ = hv.hv_gic_set_spi(uart2_intid, true) }
 	if has_blk && blk_dev.transport.irq_level { _ = hv.hv_gic_set_spi(blk_intid, true) }
 	if has_net && net_dev.transport.irq_level { _ = hv.hv_gic_set_spi(net_intid, true) }
+	if has_balloon && balloon_dev.transport.irq_level { _ = hv.hv_gic_set_spi(balloon_intid, true) }
 
 	guest_mem := virtio.Guest_Mem{
 		ptr      = ([^]u8)(mapped_mem.ptr),
@@ -1220,6 +1250,7 @@ restore_from_snapshot :: proc(cfg: Restore_Config) -> (res: Boot_Result) {
 
 	uart_mu: sync.Mutex
 	net_mu: sync.Mutex
+	balloon_mu: sync.Mutex
 	wake_requested := false
 
 	fs_devs: [MAX_BIND_MOUNTS]^virtio.FS_Device
@@ -1235,6 +1266,9 @@ restore_from_snapshot :: proc(cfg: Restore_Config) -> (res: Boot_Result) {
 	rt.has_net = has_net
 	rt.net_dev = &net_dev
 	rt.net_mu = &net_mu
+	rt.has_balloon = has_balloon
+	rt.balloon_dev = &balloon_dev
+	rt.balloon_mu = &balloon_mu
 	rt.mount_count = 0
 	rt.fs_devs = &fs_devs
 	rt.wake_requested = &wake_requested
@@ -1259,6 +1293,12 @@ restore_from_snapshot :: proc(cfg: Restore_Config) -> (res: Boot_Result) {
 		rt.net_pump = &net_pump
 	}
 	defer net_pump_stop(&net_pump)
+
+	balloon_pump: Balloon_Pump
+	if has_balloon {
+		_ = balloon_pump_start(&balloon_pump, &balloon_dev, guest_mem, &balloon_mu, vcpu, &wake_requested)
+	}
+	defer balloon_pump_stop(&balloon_pump)
 
 	stdin_pump: Stdin_Pump
 	if cfg.run_exec_cmd {
@@ -1352,6 +1392,11 @@ restore_from_snapshot :: proc(cfg: Restore_Config) -> (res: Boot_Result) {
 		sync.mutex_lock(&net_mu)
 		res.net_stats = net_dev.stats
 		sync.mutex_unlock(&net_mu)
+	}
+	if has_balloon {
+		sync.mutex_lock(&balloon_mu)
+		res.balloon_stats = balloon_dev.stats
+		sync.mutex_unlock(&balloon_mu)
 	}
 
 	if cfg.run_exec_cmd && direct_exec.has_exit_code {
