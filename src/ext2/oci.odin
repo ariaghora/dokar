@@ -543,12 +543,12 @@ vfs_lookup_from_stack :: proc(
 				append(&dir_stack, tree.root_id)
 			}
 			vfs_push_path_segments_rev(&pending, sym_target)
-		case .File:
+		case .File, .Whiteout:
 			if is_last {
 				return child_id, true, false
 			}
 			return 0, false, false
-		case .Whiteout, .Free:
+		case .Free:
 			return 0, false, false
 		}
 	}
@@ -616,12 +616,12 @@ vfs_lookup_parts :: proc(tree: ^VFS_Tree, parts: []string, follow_final := false
 				append(&dir_stack, tree.root_id)
 			}
 			vfs_push_path_segments_rev(&pending, sym_target)
-		case .File:
+		case .File, .Whiteout:
 			if is_last {
 				return child_id, true
 			}
 			return 0, false
-		case .Whiteout, .Free:
+		case .Free:
 			return 0, false
 		}
 	}
