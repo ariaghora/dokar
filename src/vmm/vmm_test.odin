@@ -923,3 +923,49 @@ test_balloon_pump_idle_no_spin_and_clean_stop :: proc(t: ^testing.T) {
 		testing.expect_value(t, b.stats.stats_requests, u64(0))
 	}
 }
+
+@(test)
+test_mmio_bus_fdt_and_cfg_for_dual_blk_overlay_upper :: proc(t: ^testing.T) {
+	bus: device.MMIO_Bus
+	setup_mmio_bus(&bus, true, true, true, MAX_BIND_MOUNTS, true, true, true)
+
+	k0, s0, _, ok0 := device.mmio_bus_lookup(&bus, VIRTIO_MMIO_BASE)
+	testing.expect(t, ok0 && k0 == .Virtio_MMIO && s0 == VIRTIO_BLK_SLOT, "slot 0 maps to virtio-blk0 (/dev/vda)")
+
+	k1, s1, off1, ok1 := device.mmio_bus_lookup(&bus, VIRTIO_BLK1_MMIO_BASE + 0x50)
+	testing.expect(t, ok1 && k1 == .Virtio_MMIO && s1 == VIRTIO_BLK1_SLOT && off1 == 0x50, "slot 11 maps to virtio-blk1 (/dev/vdb)")
+
+	vdevs: [device.MAX_MMIO_REGIONS]fdt.Virtio_FDT_Device
+	cnt := collect_virtio_fdt_devices(&bus, vdevs[:])
+	testing.expect_value(t, cnt, MAX_BIND_MOUNTS + 4)
+
+	// Ensure blk0 is emitted BEFORE blk1 in FDT order so Linux enumerates /dev/vda then /dev/vdb.
+	idx_blk0 := -1
+	idx_blk1 := -1
+	for i in 0 ..< cnt {
+		if vdevs[i].base == VIRTIO_MMIO_BASE do idx_blk0 = i
+		if vdevs[i].base == VIRTIO_BLK1_MMIO_BASE {
+			idx_blk1 = i
+			testing.expect_value(t, vdevs[i].spi_irq, VIRTIO_BLK1_SPI_IRQ)
+		}
+	}
+	testing.expect(t, idx_blk0 >= 0 && idx_blk1 > idx_blk0, "blk0 must precede blk1 in FDT device order")
+
+	payload := build_run_cfg_payload(Boot_Config{
+		rootfs_path       = "/tmp/base.img",
+		upper_rootfs_path = "/tmp/upper.img",
+		command           = {"/bin/sh", "-c", "echo hi"},
+	}, false, 24, 80, context.allocator, 1_766_367_844, 0)
+	defer delete(payload)
+
+	recs := split_nul_records(payload)
+	defer delete(recs)
+	found_overlay := false
+	found_upper_dev := false
+	for r in recs {
+		if r == "OVERLAY=1" do found_overlay = true
+		if r == "OVERLAY_UPPER_DEV=/dev/vdb" do found_upper_dev = true
+	}
+	testing.expect(t, found_overlay, "upper_rootfs_path forces OVERLAY=1")
+	testing.expect(t, found_upper_dev, "upper_rootfs_path emits OVERLAY_UPPER_DEV=/dev/vdb")
+}

@@ -1,6 +1,10 @@
 package ext2
 
+import "core:encoding/endian"
+import "core:fmt"
+import "core:os"
 import "core:strings"
+import "core:sys/posix"
 import "core:testing"
 
 @(test)
@@ -269,4 +273,286 @@ test_vfs_symlink_edge_cases_chains_clamping_dangling_and_loops :: proc(t: ^testi
 	vfs_set_file(&tree, []string{"loop_a", "x"}, transmute([]u8)string("nope"), 0o644, 0, 0, 0)
 	la_id, la_ok := vfs_lookup_parts(&tree, []string{"loop_a"}, false)
 	testing.expect(t, la_ok && tree.nodes[la_id].kind == .Symlink, "loop_a symlink intact")
+}
+
+@(test)
+test_accel_libz_multimember_cc_sha256_and_neon_simd :: proc(t: ^testing.T) {
+	// 1. CommonCrypto hardware SHA-256 against NIST test vectors (one-shot + streaming).
+	h_empty := sha256_bytes_hex(nil)
+	defer delete(h_empty)
+	testing.expect_value(t, h_empty, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+
+	h_abc := sha256_bytes_hex(transmute([]u8)string("abc"))
+	defer delete(h_abc)
+	testing.expect_value(t, h_abc, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+
+	s: SHA256_Stream
+	sha256_init(&s)
+	sha256_update(&s, transmute([]u8)string("a"))
+	sha256_update(&s, transmute([]u8)string("bc"))
+	d_abc := sha256_final_digest(&s)
+	defer delete(d_abc)
+	testing.expect_value(t, d_abc, "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+
+	// 2. libz single-member and multi-member concatenated gzip round-trip.
+	p1 := "first-member-payload-"
+	p2 := "second-member-payload-with-more-bytes-0123456789"
+	p3 := "third-member-ok!"
+	gz1, ok1 := gzip_compress(transmute([]u8)string(p1))
+	testing.expect(t, ok1, "gzip_compress p1")
+	defer delete(gz1)
+	gz2, ok2 := gzip_compress(transmute([]u8)string(p2))
+	testing.expect(t, ok2, "gzip_compress p2")
+	defer delete(gz2)
+	gz3, ok3 := gzip_compress(transmute([]u8)string(p3))
+	testing.expect(t, ok3, "gzip_compress p3")
+	defer delete(gz3)
+
+	concat := make([dynamic]u8, 0, len(gz1) + len(gz2) + len(gz3))
+	defer delete(concat)
+	append(&concat, ..gz1)
+	append(&concat, ..gz2)
+	append(&concat, ..gz3)
+
+	dec, dok := gzip_decompress(concat[:])
+	testing.expect(t, dok, "multi-member gzip_decompress failed")
+	defer delete(dec)
+	testing.expect_value(t, string(dec), "first-member-payload-second-member-payload-with-more-bytes-0123456789third-member-ok!")
+
+	// Truncated / corrupt gzip must fail cleanly with 0 leaks.
+	_, bad_ok := gzip_decompress(gz1[:len(gz1) / 2])
+	testing.expect(t, !bad_ok, "truncated gzip must fail")
+	_, bad_magic := gzip_decompress(transmute([]u8)string("not-gzip-at-all"))
+	testing.expect(t, !bad_magic, "non-gzip magic must fail")
+
+	// 3. ARM64 NEON SIMD block_is_all_zero & bytes_equal_simd across alignments and tails.
+	buf := make([]u8, 4096 + 19)
+	defer delete(buf)
+	testing.expect(t, block_is_all_zero(buf), "zero buffer must test all-zero")
+	testing.expect(t, block_is_all_zero(buf[3:]), "unaligned zero slice must test all-zero")
+	for pos in ([?]int{0, 1, 15, 16, 63, 64, 1023, 1024, 4095, len(buf) - 1}) {
+		buf[pos] = 0x42
+		testing.expectf(t, !block_is_all_zero(buf), "nonzero byte at %d must be detected", pos)
+		buf[pos] = 0
+	}
+
+	b2 := make([]u8, len(buf))
+	defer delete(b2)
+	for i in 0 ..< len(buf) {
+		buf[i] = u8((i * 17 + 3) & 0xFF)
+		b2[i] = buf[i]
+	}
+	testing.expect(t, bytes_equal_simd(buf, b2), "identical slices equal")
+	b2[len(b2) - 1] ~= 1
+	testing.expect(t, !bytes_equal_simd(buf, b2), "tail mismatch detected")
+	b2[len(b2) - 1] ~= 1
+	b2[1337] ~= 0x80
+	testing.expect(t, !bytes_equal_simd(buf, b2), "mid mismatch detected")
+}
+
+@(test)
+test_sparse_ext2_file_writer_pread_reader_and_xattr_whiteouts :: proc(t: ^testing.T) {
+	// 1. Build a 256 MiB logical ext2 image containing sparse zero-filled data + real files via file sink.
+	src: VFS_Tree
+	vfs_init(&src, context.allocator)
+	defer vfs_destroy(&src)
+
+	vfs_set_dir(&src, []string{"upper"}, 0o755, 0, 0, 1700000000)
+	vfs_set_dir(&src, []string{"upper", "sub"}, 0o750, 1000, 1000, 1700000001)
+	vfs_set_file(&src, []string{"upper", "sub", "hello.txt"}, transmute([]u8)string("sparse-hello!\n"), 0o644, 1000, 1000, 1700000002)
+	// 128 KiB file whose middle 64 KiB are all zeros (exercises NEON zero-block skipping + indirect blocks).
+	mixed := make([]u8, 128 * 1024)
+	defer delete(mixed)
+	for i in 0 ..< 32 * 1024 do mixed[i] = u8((i * 13 + 5) & 0xFF)
+	for i in 96 * 1024 ..< 128 * 1024 do mixed[i] = u8((i * 7 + 11) & 0xFF)
+	vfs_set_file(&src, []string{"upper", "mixed.bin"}, mixed, 0o600, 0, 0, 1700000003)
+	vfs_set_symlink(&src, []string{"upper", "lnk"}, "sub/hello.txt", 0, 0, 1700000004)
+
+	img_path := fmt.aprintf("/tmp/dokar-sparse-test-%d.img", posix.getpid())
+	defer {
+		_ = os.remove(img_path)
+		delete(img_path)
+	}
+
+	stats, bok := vfs_build_ext2_to_file(&src, img_path, OCI_Build_Options{
+		min_size_mib             = 256,
+		skip_default_mountpoints = true,
+	})
+	testing.expect(t, bok, "vfs_build_ext2_to_file failed")
+	testing.expect_value(t, stats.image_size_mib, u32(256))
+
+	// Verify logical size is 256 MiB while actual allocated disk blocks are tiny (< 8 MiB on APFS).
+	cpath := strings.clone_to_cstring(img_path)
+	defer delete(cpath)
+	st: posix.stat_t
+	testing.expect(t, posix.stat(cpath, &st) == .OK, "stat sparse ext2")
+	testing.expect_value(t, i64(st.st_size), i64(256 * 1024 * 1024))
+	alloc_bytes := i64(st.st_blocks) * 512
+	testing.expectf(t, alloc_bytes < 8 * 1024 * 1024, "expected sparse APFS allocation < 8 MiB, got %d bytes", alloc_bytes)
+
+	// 2. Read ONLY /upper via sparse pread reader and verify byte-for-byte integrity.
+	upper_got, rok := read_ext2_subpath_to_vfs(img_path, "upper")
+	testing.expect(t, rok, "read_ext2_subpath_to_vfs failed")
+	defer vfs_destroy(&upper_got)
+
+	hid, hok := vfs_lookup_parts(&upper_got, []string{"sub", "hello.txt"})
+	testing.expect(t, hok && string(upper_got.nodes[hid].data) == "sparse-hello!\n", "hello.txt roundtrip")
+	mid, mok := vfs_lookup_parts(&upper_got, []string{"mixed.bin"})
+	testing.expect(t, mok && bytes_equal_simd(upper_got.nodes[mid].data, mixed), "mixed.bin sparse blocks roundtrip")
+	lid, lok := vfs_lookup_parts(&upper_got, []string{"lnk"}, false)
+	testing.expect(t, lok && upper_got.nodes[lid].kind == .Symlink && upper_got.nodes[lid].target == "sub/hello.txt", "symlink roundtrip")
+
+	// 3. Synthetic ext2 xattr (external i_file_acl `trusted.overlay.opaque="y"`) and S_IFCHR(0,0) whiteout test.
+	b: Builder
+	testing.expect(t, builder_init(&b, 4), "init synthetic ext2")
+	defer builder_destroy(&b)
+	op_ino, op_ok := add_dir(&b, "/upper/opaque_dir", 0o755)
+	testing.expect(t, op_ok, "add opaque_dir")
+	wh_ino, wh_ok := add_file(&b, "/upper/deleted_entry", nil, 0o644)
+	testing.expect(t, wh_ok, "add whiteout placeholder")
+	chr_ino, chr_ok := add_file(&b, "/upper/dev_null_like", nil, 0o666)
+	testing.expect(t, chr_ok, "add char dev placeholder")
+	xattr_blk, xok := alloc_block(&b)
+	testing.expect(t, xok, "alloc xattr block")
+
+	img_mem, fok := finish(&b)
+	testing.expect(t, fok, "finish synthetic ext2")
+
+	// Patch opaque_dir's on-disk inode i_file_acl -> xattr_blk, and populate xattr block with trusted.overlay.opaque="y".
+	itbl_off := int(b.groups[0].inode_table_blk) * int(BLOCK_SIZE)
+	op_off := itbl_off + int(op_ino - 1) * int(INODE_SIZE)
+	endian.put_u32(img_mem[op_off + 104 : op_off + 108], .Little, xattr_blk)
+
+	xb_off := int(xattr_blk) * int(BLOCK_SIZE)
+	xb := img_mem[xb_off : xb_off + int(BLOCK_SIZE)]
+	endian.put_u32(xb[0:4], .Little, 0xEA02_0000) // EXT2_XATTR_MAGIC
+	endian.put_u32(xb[4:8], .Little, 1)           // h_refcount
+	endian.put_u32(xb[8:12], .Little, 1)          // h_blocks
+	xname := "overlay.opaque"
+	val_off := u16(BLOCK_SIZE - 4)
+	xb[32 + 0] = u8(len(xname))
+	xb[32 + 1] = 4 // EXT2_XATTR_INDEX_TRUSTED
+	endian.put_u16(xb[32 + 2 : 32 + 4], .Little, val_off)
+	endian.put_u32(xb[32 + 4 : 32 + 8], .Little, 0)
+	endian.put_u32(xb[32 + 8 : 32 + 12], .Little, 1)
+	copy(xb[32 + 16 : 32 + 16 + len(xname)], transmute([]u8)xname)
+	xb[val_off] = 'y'
+
+	// Patch wh_ino mode -> S_IFCHR with rdev 0/0 (OverlayFS whiteout), and chr_ino -> S_IFCHR with rdev 1/3 (ignored).
+	wh_off := itbl_off + int(wh_ino - 1) * int(INODE_SIZE)
+	endian.put_u16(img_mem[wh_off : wh_off + 2], .Little, S_IFCHR)
+	chr_off := itbl_off + int(chr_ino - 1) * int(INODE_SIZE)
+	endian.put_u16(img_mem[chr_off : chr_off + 2], .Little, S_IFCHR | 0o666)
+	endian.put_u32(img_mem[chr_off + 40 : chr_off + 44], .Little, (1 << 8) | 3)
+
+	syn_upper, sok := read_ext2_subpath_bytes_to_vfs(img_mem, "upper")
+	testing.expect(t, sok, "read synthetic upper subpath")
+	defer vfs_destroy(&syn_upper)
+
+	oid, ook := vfs_lookup_parts(&syn_upper, []string{"opaque_dir"})
+	testing.expect(t, ook && syn_upper.nodes[oid].kind == .Dir && syn_upper.nodes[oid].is_opaque, "external xattr trusted.overlay.opaque='y' must set is_opaque")
+	wid, wok := vfs_lookup_parts(&syn_upper, []string{"deleted_entry"})
+	testing.expect(t, wok && syn_upper.nodes[wid].kind == .Whiteout, "S_IFCHR(0,0) must decode as .Whiteout")
+	_, cok := vfs_lookup_parts(&syn_upper, []string{"dev_null_like"})
+	testing.expect(t, !cok, "non-0/0 char device must be ignored")
+}
+
+@(test)
+test_vfs_large_dir_hash_index_merge_join_diff_and_streaming_oci_layer :: proc(t: ^testing.T) {
+	// Exercise lazy child_index (> 32 children), O(1) lookup, unordered_remove index fixup,
+	// O(N) merge-join diff, and single-pass OCI_Layer_Stream_Writer + OverlayFS upperdir streaming.
+	base: VFS_Tree
+	vfs_init(&base, context.allocator)
+	defer vfs_destroy(&base)
+	vfs_set_dir(&base, []string{"big"}, 0o755, 0, 0, 0)
+
+	N :: 250
+	for i in 0 ..< N {
+		name := fmt.aprintf("entry_%04d.txt", i, allocator = context.temp_allocator)
+		body := fmt.aprintf("val=%d", i, allocator = context.temp_allocator)
+		vfs_set_file(&base, []string{"big", name}, transmute([]u8)body, 0o644, 0, 0, 100)
+	}
+
+	big_id, big_ok := vfs_lookup_parts(&base, []string{"big"})
+	testing.expect(t, big_ok && base.nodes[big_id].child_index != nil, "child_index must be lazily populated")
+
+	after := vfs_clone(&base)
+	defer vfs_destroy(&after)
+	after_big_id, _ := vfs_lookup_parts(&after, []string{"big"})
+	// Delete first, middle, and last entries to verify unordered_remove keeps child_index 100% consistent.
+	testing.expect(t, vfs_unlink_child(&after, after_big_id, "entry_0000.txt"), "unlink first")
+	testing.expect(t, vfs_unlink_child(&after, after_big_id, "entry_0125.txt"), "unlink middle")
+	testing.expect(t, vfs_unlink_child(&after, after_big_id, "entry_0249.txt"), "unlink last")
+	testing.expect(t, vfs_find_child_index(&after, after_big_id, "entry_0248.txt") >= 0, "remaining neighbor lookup after swap-remove")
+	testing.expect(t, vfs_find_child_index(&after, after_big_id, "entry_0125.txt") < 0, "deleted entry absent")
+
+	vfs_set_file(&after, []string{"big", "entry_0050.txt"}, transmute([]u8)string("modified-50"), 0o600, 0, 0, 101)
+	vfs_set_file(&after, []string{"big", "brand_new.txt"}, transmute([]u8)string("brand-new"), 0o644, 0, 0, 102)
+
+	out_gz := fmt.aprintf("/tmp/dokar-stream-layer-%d.tar.gz", posix.getpid())
+	defer {
+		_ = os.remove(out_gz)
+		delete(out_gz)
+	}
+	diff_id, blob_dig, blob_sz, dstats, has_changes, sok := stream_vfs_diff_to_oci_file(&base, &after, out_gz)
+	testing.expect(t, sok && has_changes, "stream_vfs_diff_to_oci_file failed")
+	defer delete(diff_id)
+	defer delete(blob_dig)
+	testing.expect_value(t, dstats.deleted, 3)
+	testing.expect_value(t, dstats.modified, 1)
+	testing.expect_value(t, dstats.added, 1)
+
+	// Verify streamed blob digest & diff_id match exact independent computation.
+	disk_gz, rerr := os.read_entire_file(out_gz, context.allocator)
+	testing.expect(t, rerr == nil, "read streamed gz")
+	defer delete(disk_gz)
+	testing.expect_value(t, i64(len(disk_gz)), blob_sz)
+
+	exp_blob_dig := sha256_bytes_digest(disk_gz)
+	defer delete(exp_blob_dig)
+	testing.expect_value(t, blob_dig, exp_blob_dig)
+
+	dec_tar, dec_ok := gzip_decompress(disk_gz)
+	testing.expect(t, dec_ok, "decompress streamed gz")
+	defer delete(dec_tar)
+	exp_diff_id := sha256_bytes_digest(dec_tar)
+	defer delete(exp_diff_id)
+	testing.expect_value(t, diff_id, exp_diff_id)
+
+	// Round-trip apply streamed layer onto `base` and verify exact match with `after`.
+	rebuilt := vfs_clone(&base)
+	defer vfs_destroy(&rebuilt)
+	_, aok := vfs_apply_layer_bytes(&rebuilt, disk_gz)
+	testing.expect(t, aok, "apply streamed layer")
+	_, gone := vfs_lookup_parts(&rebuilt, []string{"big", "entry_0125.txt"})
+	testing.expect(t, !gone, "whiteout deleted entry_0125.txt")
+	m50, m50_ok := vfs_lookup_parts(&rebuilt, []string{"big", "entry_0050.txt"})
+	testing.expect(t, m50_ok && string(rebuilt.nodes[m50].data) == "modified-50" && rebuilt.nodes[m50].mode == 0o600, "modified entry")
+	bn, bn_ok := vfs_lookup_parts(&rebuilt, []string{"big", "brand_new.txt"})
+	testing.expect(t, bn_ok && string(rebuilt.nodes[bn].data) == "brand-new", "added entry")
+
+	// Verify OverlayFS upperdir streaming with opaque dir + whiteout + in-place apply.
+	upper: VFS_Tree
+	vfs_init(&upper, context.allocator)
+	defer vfs_destroy(&upper)
+	vfs_set_dir(&upper, []string{"big"}, 0o755, 0, 0, 0)
+	ub_id, _ := vfs_lookup_parts(&upper, []string{"big"})
+	upper.nodes[ub_id].is_opaque = true
+	vfs_set_file(&upper, []string{"big", "only_this.txt"}, transmute([]u8)string("fresh-dir"), 0o644, 0, 0, 200)
+
+	u_gz := fmt.aprintf("/tmp/dokar-upper-layer-%d.tar.gz", posix.getpid())
+	defer {
+		_ = os.remove(u_gz)
+		delete(u_gz)
+	}
+	udid, ubdig, _, _, uhas, uok := stream_overlay_upper_to_oci_file(&rebuilt, &upper, u_gz)
+	testing.expect(t, uok && uhas, "stream_overlay_upper_to_oci_file")
+	defer delete(udid)
+	defer delete(ubdig)
+
+	vfs_apply_overlay_upper(&rebuilt, &upper)
+	rb_id, _ := vfs_lookup_parts(&rebuilt, []string{"big"})
+	testing.expect_value(t, len(rebuilt.nodes[rb_id].children), 1)
+	ot_id, ot_ok := vfs_lookup_parts(&rebuilt, []string{"big", "only_this.txt"})
+	testing.expect(t, ot_ok && string(rebuilt.nodes[ot_id].data) == "fresh-dir", "opaque dir replaced children")
 }
