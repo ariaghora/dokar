@@ -216,6 +216,9 @@ VChild :: struct {
 // Threshold at which a directory lazily allocates its O(1) child name hash index.
 VFS_CHILD_INDEX_THRESHOLD :: 32
 
+// Sentinel deferred_tag value for regular files whose payload was skipped by prefix-filtered tar extraction.
+VFS_DEFERRED_SKIPPED :: u32(0xFFFF_FFFF)
+
 VNode :: struct {
 	kind:          VNode_Kind,
 	mode:          u16,
@@ -737,7 +740,17 @@ vfs_set_dir :: proc(tree: ^VFS_Tree, parts: []string, mode: u16, uid: u16, gid: 
 	d.mtime = mtime
 }
 
-vfs_set_file :: proc(tree: ^VFS_Tree, parts: []string, payload: []u8, mode: u16, uid: u16, gid: u16, mtime: u32) {
+vfs_set_file :: proc(
+	tree: ^VFS_Tree,
+	parts: []string,
+	payload: []u8,
+	mode: u16,
+	uid: u16,
+	gid: u16,
+	mtime: u32,
+	deferred_tag := u32(0),
+	deferred_size := u64(0),
+) {
 	if len(parts) == 0 {
 		return
 	}
@@ -754,13 +767,15 @@ vfs_set_file :: proc(tree: ^VFS_Tree, parts: []string, payload: []u8, mode: u16,
 		copy(data_copy, payload)
 	}
 	new_id := vfs_alloc_node(tree, VNode{
-		kind      = .File,
-		mode      = mode & 0o7777,
-		uid       = uid,
-		gid       = gid,
-		mtime     = mtime,
-		ref_count = 1,
-		data      = data_copy,
+		kind          = .File,
+		mode          = mode & 0o7777,
+		uid           = uid,
+		gid           = gid,
+		mtime         = mtime,
+		ref_count     = 1,
+		data          = data_copy,
+		deferred_tag  = deferred_tag,
+		deferred_size = deferred_size,
 	})
 	vfs_append_child(tree, parent_id, name, new_id)
 }
@@ -1199,6 +1214,26 @@ tar_cursor_next :: proc(c: ^Tar_Cursor) -> (entry: Tar_Entry_View, has_more: boo
 	return entry, false, true
 }
 
+@(private = "file")
+oci_tar_path_matches_prefixes :: proc(norm_path: string, prefixes: []string) -> bool {
+	if len(prefixes) == 0 {
+		return true
+	}
+	for raw_p in prefixes {
+		p := strings.trim(raw_p, "/")
+		if len(p) == 0 || p == "." {
+			return true
+		}
+		if norm_path == p {
+			return true
+		}
+		if len(norm_path) > len(p) && norm_path[len(p)] == '/' && strings.has_prefix(norm_path, p) {
+			return true
+		}
+	}
+	return false
+}
+
 // Applies a single decompressed OCI layer tar stream to the in-memory VFS_Tree using
 // two-pass OCI whiteout semantics:
 //   Pass 1: Apply all .wh..wh..opq opaque markers and .wh.<name> explicit whiteouts
@@ -1215,6 +1250,7 @@ apply_oci_tar_layer :: proc(
 	layer_label := "",
 	progress_cb: OCI_Build_Progress_Proc = nil,
 	progress_userdata: rawptr = nil,
+	path_prefixes: []string = nil,
 ) -> bool {
 	path_buf := make([dynamic]u8, 0, 256, allocator)
 	defer delete(path_buf)
@@ -1312,7 +1348,11 @@ apply_oci_tar_layer :: proc(
 				vfs_set_dir(tree, parts[:], entry.mode, entry.uid, entry.gid, entry.mtime)
 				entries_done += 1
 			case '0', 0:
-				vfs_set_file(tree, parts[:], entry.payload, entry.mode, entry.uid, entry.gid, entry.mtime)
+				if len(path_prefixes) > 0 && !oci_tar_path_matches_prefixes(norm, path_prefixes) && len(entry.payload) > 0 {
+					vfs_set_file(tree, parts[:], nil, entry.mode, entry.uid, entry.gid, entry.mtime, VFS_DEFERRED_SKIPPED, u64(len(entry.payload)))
+				} else {
+					vfs_set_file(tree, parts[:], entry.payload, entry.mode, entry.uid, entry.gid, entry.mtime)
+				}
 				entries_done += 1
 			case '2':
 				vfs_set_symlink(tree, parts[:], entry.link_target, entry.uid, entry.gid, entry.mtime)
@@ -1837,6 +1877,7 @@ vfs_apply_layer_sources :: proc(
 	tree: ^VFS_Tree,
 	layers: []Layer_Source,
 	allocator := context.allocator,
+	path_prefixes: []string = nil,
 ) -> (stats: OCI_Build_Stats, ok: bool) {
 	for layer in layers {
 		raw_blob: []u8
@@ -1865,7 +1906,7 @@ vfs_apply_layer_sources :: proc(
 			return stats, false
 		}
 
-		layer_ok := apply_oci_tar_layer(tree, tar_data, &stats, allocator)
+		layer_ok := apply_oci_tar_layer(tree, tar_data, &stats, allocator, path_prefixes = path_prefixes)
 		if dec_owned {
 			delete(tar_data, allocator)
 		}
@@ -1921,6 +1962,7 @@ vfs_clone_subtree :: proc(src: ^VFS_Tree, dst: ^VFS_Tree, src_id: u32, id_map: ^
 			mtime         = sn.mtime,
 			ref_count     = 1,
 			data          = data_copy,
+			ext2_ino      = sn.ext2_ino if sn.deferred_tag > 0 else 0,
 			deferred_tag  = sn.deferred_tag,
 			deferred_size = sn.deferred_size,
 		})

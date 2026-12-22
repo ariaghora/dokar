@@ -489,6 +489,7 @@ reader_walk_dir :: proc(
 	ino_map: ^map[u32]u32,
 	depth: int,
 	skip_file_data := false,
+	deferred_tag := u32(0),
 ) -> bool {
 	if depth > 128 {
 		return false
@@ -559,15 +560,21 @@ reader_walk_dir :: proc(
 			})
 			ino_map[ent_ino] = vid
 			vfs_append_child(tree, dir_vnode_id, name, vid)
-			if !reader_walk_dir(r, tree, ent_ino, vid, ino_map, depth + 1, skip_file_data) {
+			if !reader_walk_dir(r, tree, ent_ino, vid, ino_map, depth + 1, skip_file_data, deferred_tag) {
 				return false
 			}
 
 		case S_IFREG:
 			fdata: []u8 = nil
 			dsize: u64 = 0
-			if skip_file_data && !(name == "resolv.conf" && child_raw.size <= 512) {
+			dtag: u32 = 0
+			keep_inline := (name == "resolv.conf" && child_raw.size <= 512) ||
+				((name == "passwd" || name == "group") && child_raw.size <= 64 * 1024)
+			if skip_file_data && !keep_inline {
 				dsize = child_raw.size
+				if child_raw.size > 0 {
+					dtag = deferred_tag
+				}
 			} else {
 				fok: bool
 				fdata, fok = reader_read_inode_data(r, &child_raw, tree.allocator)
@@ -583,6 +590,8 @@ reader_walk_dir :: proc(
 				mtime         = child_raw.mtime,
 				ref_count     = 1,
 				data          = fdata,
+				ext2_ino      = ent_ino if (skip_file_data && !keep_inline && child_raw.size > 0) else 0,
+				deferred_tag  = dtag,
 				deferred_size = dsize,
 			})
 			ino_map[ent_ino] = vid
@@ -757,7 +766,7 @@ reader_parse_superblock :: proc(
 }
 
 @(private = "file")
-reader_extract_subpath :: proc(reader: ^Ext2_Reader, subpath: string, allocator: mem.Allocator, skip_file_data := false) -> (tree: VFS_Tree, ok: bool) {
+reader_extract_subpath :: proc(reader: ^Ext2_Reader, subpath: string, allocator: mem.Allocator, skip_file_data := false, deferred_tag := u32(0)) -> (tree: VFS_Tree, ok: bool) {
 	start_ino := EXT2_ROOT_INO
 	if len(strings.trim(subpath, "/")) > 0 {
 		var_ino, lok := reader_lookup_dir_ino(reader, subpath)
@@ -788,7 +797,7 @@ reader_extract_subpath :: proc(reader: ^Ext2_Reader, subpath: string, allocator:
 	defer delete(ino_map)
 	ino_map[start_ino] = tree.root_id
 
-	if !reader_walk_dir(reader, &tree, start_ino, tree.root_id, &ino_map, 0, skip_file_data) {
+	if !reader_walk_dir(reader, &tree, start_ino, tree.root_id, &ino_map, 0, skip_file_data, deferred_tag) {
 		return {}, false
 	}
 
@@ -819,7 +828,13 @@ read_ext2_file_to_vfs :: proc(path: string, allocator := context.allocator) -> (
 
 // Reads only `subpath` (e.g. "upper" for OverlayFS upperdir) from an ext2/ext4 image on disk
 // using sparse pread with a small block cache — never reads untouched blocks or loads the full image.
-read_ext2_subpath_to_vfs :: proc(path: string, subpath: string, allocator := context.allocator, skip_file_data := false) -> (tree: VFS_Tree, ok: bool) {
+read_ext2_subpath_to_vfs :: proc(
+	path: string,
+	subpath: string,
+	allocator := context.allocator,
+	skip_file_data := false,
+	deferred_tag := u32(0),
+) -> (tree: VFS_Tree, ok: bool) {
 	cpath := strings.clone_to_cstring(path, allocator)
 	defer delete(cpath, allocator)
 	fd := posix.open(cpath, {.CLOEXEC})
@@ -844,7 +859,7 @@ read_ext2_subpath_to_vfs :: proc(path: string, subpath: string, allocator := con
 		if !rok {
 			return {}, false
 		}
-		return reader_extract_subpath(&reader, subpath, allocator, skip_file_data)
+		return reader_extract_subpath(&reader, subpath, allocator, skip_file_data, deferred_tag)
 	}
 
 	sb: [1024]u8
@@ -858,5 +873,112 @@ read_ext2_subpath_to_vfs :: proc(path: string, subpath: string, allocator := con
 	}
 	defer delete(reader.cache_buf, allocator)
 
-	return reader_extract_subpath(&reader, subpath, allocator, skip_file_data)
+	return reader_extract_subpath(&reader, subpath, allocator, skip_file_data, deferred_tag)
+}
+
+@(private = "file")
+reader_hydrate_node :: proc(r: ^Ext2_Reader, tree: ^VFS_Tree, nid: u32, target_tag: u32) -> bool {
+	if int(nid) >= len(tree.nodes) {
+		return true
+	}
+	n := &tree.nodes[nid]
+	if n.kind != .File || n.deferred_tag != target_tag {
+		return true
+	}
+	if n.ext2_ino == 0 {
+		return false
+	}
+	raw, rok := reader_read_inode(r, n.ext2_ino)
+	if !rok || (raw.mode & S_IFMT) != S_IFREG {
+		return false
+	}
+	fdata, fok := reader_read_inode_data(r, &raw, tree.allocator)
+	if !fok {
+		return false
+	}
+	if len(n.data) > 0 {
+		delete(n.data, tree.allocator)
+	}
+	n.data = fdata
+	n.deferred_tag = 0
+	n.deferred_size = 0
+	n.ext2_ino = 0
+	return true
+}
+
+// Directly hydrates deferred regular-file payloads in `tree` from `ext2_path` using their
+// recorded `ext2_ino` without constructing an intermediate VFS_Tree or walking directories.
+// When `node_ids` is non-empty, only those specific VNode IDs are hydrated; when nil/empty,
+// every node in `tree` matching `target_tag` is hydrated.
+vfs_hydrate_nodes_from_ext2 :: proc(
+	tree: ^VFS_Tree,
+	ext2_path: string,
+	target_tag: u32,
+	node_ids: []u32 = nil,
+	allocator := context.allocator,
+) -> bool {
+	if tree == nil || target_tag == 0 || len(ext2_path) == 0 {
+		return false
+	}
+	cpath := strings.clone_to_cstring(ext2_path, allocator)
+	defer delete(cpath, allocator)
+	fd := posix.open(cpath, {.CLOEXEC})
+	if fd < 0 {
+		return false
+	}
+	defer posix.close(fd)
+
+	st: posix.stat_t
+	if posix.fstat(fd, &st) != .OK || st.st_size < 2048 {
+		return false
+	}
+
+	mapped_ptr := posix.mmap(nil, c.size_t(st.st_size), {.READ}, {.PRIVATE}, fd, 0)
+	if mapped_ptr != nil && mapped_ptr != posix.MAP_FAILED {
+		defer _ = posix.munmap(mapped_ptr, c.size_t(st.st_size))
+		mapped := ([^]u8)(mapped_ptr)[:int(st.st_size)]
+		reader, rok := reader_parse_superblock(mapped[1024:2048], u64(st.st_size), mapped, -1, false, allocator)
+		if !rok {
+			return false
+		}
+		if len(node_ids) > 0 {
+			for nid in node_ids {
+				if !reader_hydrate_node(&reader, tree, nid, target_tag) {
+					return false
+				}
+			}
+		} else {
+			for nid in u32(0) ..< u32(len(tree.nodes)) {
+				if !reader_hydrate_node(&reader, tree, nid, target_tag) {
+					return false
+				}
+			}
+		}
+		return true
+	}
+
+	sb: [1024]u8
+	if !pread_exact(fd, sb[:], 1024) {
+		return false
+	}
+	reader, rok := reader_parse_superblock(sb[:], u64(st.st_size), nil, fd, true, allocator)
+	if !rok {
+		return false
+	}
+	defer delete(reader.cache_buf, allocator)
+
+	if len(node_ids) > 0 {
+		for nid in node_ids {
+			if !reader_hydrate_node(&reader, tree, nid, target_tag) {
+				return false
+			}
+		}
+	} else {
+		for nid in u32(0) ..< u32(len(tree.nodes)) {
+			if !reader_hydrate_node(&reader, tree, nid, target_tag) {
+				return false
+			}
+		}
+	}
+	return true
 }
