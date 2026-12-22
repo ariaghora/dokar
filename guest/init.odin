@@ -623,7 +623,7 @@ run_container :: proc "contextless" () -> ! {
 		_ = sys_mkdir("/mnt/upper", 0o755)
 		_ = sys_mkdir("/mnt/root", 0o755)
 
-		if r := mount_root_blk(g_cfg.root_dev, "/mnt/lower", MS_RDONLY); r != 0 {
+		if r := mount_root_blk(g_cfg.root_dev, "/mnt/lower", MS_RDONLY | MS_NOATIME | MS_NODIRATIME); r != 0 {
 			if app_fd >= 0 {
 				log_err_errno_fd(app_fd, "failed to mount lower rootfs read-only", -r)
 				tcdrain(app_fd)
@@ -636,7 +636,7 @@ run_container :: proc "contextless" () -> ! {
 			lp = append_u64(lpath[:], lp, u64(k))
 			lpath[lp] = 0
 			_ = sys_mkdir(cstring(&lpath[0]), 0o755)
-			if r := mount_root_blk(g_cfg.overlay_lower_devs[k], cstring(&lpath[0]), MS_RDONLY); r != 0 {
+			if r := mount_root_blk(g_cfg.overlay_lower_devs[k], cstring(&lpath[0]), MS_RDONLY | MS_NOATIME | MS_NODIRATIME); r != 0 {
 				if app_fd >= 0 {
 					log_err_errno_fd(app_fd, "failed to mount overlay lower delta read-only", -r)
 					tcdrain(app_fd)
@@ -646,7 +646,7 @@ run_container :: proc "contextless" () -> ! {
 		}
 
 		if has_upper_dev {
-			if r := mount_root_blk(g_cfg.overlay_upper_dev, "/mnt/upper", 0); r != 0 {
+			if r := mount_root_blk(g_cfg.overlay_upper_dev, "/mnt/upper", MS_NOATIME | MS_NODIRATIME); r != 0 {
 				if app_fd >= 0 {
 					log_err_errno_fd(app_fd, "failed to mount block overlay upper rw", -r)
 					tcdrain(app_fd)
@@ -683,17 +683,25 @@ run_container :: proc "contextless" () -> ! {
 			op = append_str(ov_opts[:], op, "/upper:")
 		}
 		op = append_str(ov_opts[:], op, "/mnt/lower,upperdir=/mnt/upper/upper,workdir=/mnt/upper/work")
+		base_op := op
+		if has_upper_dev {
+			// Build RUN overlayfs: `volatile` makes guest fsync()/fdatasync()/syncfs()
+			// instant no-ops while umount("/mnt/root") + umount("/mnt/upper") still
+			// cleanly flushes all dirty pages to /dev/vdb before poweroff.
+			op = append_str(ov_opts[:], op, ",volatile")
+		}
 		ov_opts[op] = 0
 
-		if r := sys_mount(
-			"overlay",
-			"/mnt/root",
-			"overlay",
-			0,
-			cstring(&ov_opts[0]),
-		); r != 0 {
+		ov_flags := MS_NOATIME | MS_NODIRATIME
+		r_ov := sys_mount("overlay", "/mnt/root", "overlay", ov_flags, cstring(&ov_opts[0]))
+		if r_ov != 0 && has_upper_dev {
+			// Fallback without `volatile` if a custom kernel does not support it.
+			ov_opts[base_op] = 0
+			r_ov = sys_mount("overlay", "/mnt/root", "overlay", ov_flags, cstring(&ov_opts[0]))
+		}
+		if r_ov != 0 {
 			if app_fd >= 0 {
-				log_err_errno_fd(app_fd, "failed to mount overlayfs on /mnt/root", -r)
+				log_err_errno_fd(app_fd, "failed to mount overlayfs on /mnt/root", -r_ov)
 				tcdrain(app_fd)
 			}
 			report_exit_and_poweroff(ctrl_fd, 125)

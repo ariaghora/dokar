@@ -1309,7 +1309,9 @@ boot :: proc(cfg: Boot_Config) -> (res: Boot_Result) {
 		}
 		upper_bi := extra_blk_count
 		extra_blk_irq_ctxs[upper_bi] = UART_IRQ_Ctx{intid = spi_base + VIRTIO_BLK1_SPI_IRQ + u32(upper_bi)}
-		if !virtio.blk_open(&extra_blk_devs[upper_bi], cfg.upper_rootfs_path, false, uart_on_irq, &extra_blk_irq_ctxs[upper_bi]) {
+		// Ephemeral build upperdir disk is read back immediately from macOS unified buffer cache
+		// after VM exit; disabling NVMe fsync barriers eliminates dpkg/apk/npm/uv flush stalls.
+		if !virtio.blk_open(&extra_blk_devs[upper_bi], cfg.upper_rootfs_path, false, uart_on_irq, &extra_blk_irq_ctxs[upper_bi], no_fsync = true) {
 			res.stop_reason = .Error
 			res.err_msg = fmt.tprintf("failed to open overlay upper block image '%s'", cfg.upper_rootfs_path)
 			return

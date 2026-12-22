@@ -2056,10 +2056,16 @@ compose_build_services_parallel :: proc(
 	// (Python bytecode compile, Vite/esbuild, Go compiler, dpkg) burst across multiple cores
 	// without severe Hypervisor oversubscription.
 	host_cpus := detect_compose_cpu_count()
-	// Allow each Compose build VM to burst up to min(host_cpus, 8) vCPUs; macOS schedules
-	// WFI-idle vCPUs cheaply while I/O-bound services wait on network/disk, and late-stage
-	// CPU-heavy services (uv sync, python bytecode compile, tsc, go build) saturate all cores.
-	per_job_cpus := u32(clamp(host_cpus, 2, 8))
+	eff_workers := resolve_compose_build_concurrency(len(jobs), parallel, os.lookup_env)
+	per_job_cpus: u32
+	if eff_workers <= 1 {
+		per_job_cpus = u32(clamp(host_cpus, 2, 6))
+	} else if eff_workers == 2 {
+		per_job_cpus = u32(clamp(host_cpus / 2 + 1, 2, 6))
+	} else {
+		// Avoid Hypervisor vCPU spinlock oversubscription when 3+ Compose services build concurrently.
+		per_job_cpus = u32(clamp((host_cpus * 2 + eff_workers - 1) / eff_workers, 2, 4))
+	}
 	child_ctx := Compose_Child_Build_Ctx{
 		exe_path           = exe_path,
 		proj               = proj,

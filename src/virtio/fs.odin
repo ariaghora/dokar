@@ -250,6 +250,7 @@ FS_Device :: struct {
 	active_handles:       int,
 	req_buf:              [FS_REQ_BUF_SIZE]u8,
 	resp_buf:             [FS_RESP_BUF_SIZE]u8,
+	iovecs:               [MAX_CHAIN_DESCS]posix.iovec,
 	stats:                FS_Stats,
 }
 
@@ -1859,12 +1860,12 @@ fs_handle_read :: proc(d: ^FS_Device, q: ^Queue, gmem: Guest_Mem, unique: u64, b
 		return 0, false
 	}
 	want := min(int(size), max_out_payload)
-	total_read := 0
-	cur_off := posix.off_t(offset)
+	iov_cnt := 0
+	iov_total := 0
 	rem_skip := FUSE_OUT_HEADER_SIZE
 
 	for i in u16(0) ..< q.chain.count {
-		if total_read >= want {
+		if iov_total >= want || iov_cnt >= len(d.iovecs) {
 			break
 		}
 		if (q.chain.flags[i] & VRING_DESC_F_WRITE) == 0 {
@@ -1885,11 +1886,24 @@ fs_handle_read :: proc(d: ^FS_Device, q: ^Queue, gmem: Guest_Mem, unique: u64, b
 		avail := seg[rem_skip:]
 		rem_skip = 0
 
-		chunk_want := min(len(avail), want - total_read)
-		seg_pos := 0
-		eof := false
-		for seg_pos < chunk_want {
-			rn := posix.pread(fd, raw_data(avail[seg_pos:]), c.size_t(chunk_want - seg_pos), cur_off)
+		chunk_want := min(len(avail), want - iov_total)
+		if chunk_want == 0 {
+			continue
+		}
+		d.iovecs[iov_cnt] = posix.iovec{
+			iov_base = raw_data(avail),
+			iov_len  = c.size_t(chunk_want),
+		}
+		iov_cnt += 1
+		iov_total += chunk_want
+	}
+
+	total_read := 0
+	if iov_cnt > 0 {
+		cur_off := posix.off_t(offset)
+		idx := 0
+		for total_read < iov_total && idx < iov_cnt {
+			rn := preadv(fd, &d.iovecs[idx], c.int(iov_cnt - idx), cur_off)
 			if rn < 0 {
 				if posix.errno() == .EINTR {
 					continue
@@ -1897,15 +1911,22 @@ fs_handle_read :: proc(d: ^FS_Device, q: ^Queue, gmem: Guest_Mem, unique: u64, b
 				return fs_write_reply(q, gmem, unique, -darwin_errno_to_linux(posix.errno()), nil)
 			}
 			if rn == 0 {
-				eof = true
 				break
 			}
-			seg_pos += int(rn)
-			total_read += int(rn)
+			rem := int(rn)
+			total_read += rem
 			cur_off += posix.off_t(rn)
-		}
-		if eof {
-			break
+			for idx < iov_cnt && rem > 0 {
+				slen := int(d.iovecs[idx].iov_len)
+				if rem >= slen {
+					rem -= slen
+					idx += 1
+				} else {
+					d.iovecs[idx].iov_base = rawptr(uintptr(d.iovecs[idx].iov_base) + uintptr(rem))
+					d.iovecs[idx].iov_len = c.size_t(slen - rem)
+					rem = 0
+				}
+			}
 		}
 	}
 
@@ -1948,12 +1969,12 @@ fs_handle_write :: proc(d: ^FS_Device, q: ^Queue, gmem: Guest_Mem, unique: u64, 
 	}
 
 	want := int(size)
-	total_written := 0
-	cur_off := posix.off_t(offset)
+	iov_cnt := 0
+	iov_total := 0
 	rem_skip := data_start
 
 	for i in u16(0) ..< q.chain.count {
-		if total_written >= want {
+		if iov_total >= want || iov_cnt >= len(d.iovecs) {
 			break
 		}
 		if (q.chain.flags[i] & VRING_DESC_F_WRITE) != 0 {
@@ -1974,10 +1995,24 @@ fs_handle_write :: proc(d: ^FS_Device, q: ^Queue, gmem: Guest_Mem, unique: u64, 
 		avail := seg[rem_skip:]
 		rem_skip = 0
 
-		chunk_want := min(len(avail), want - total_written)
-		seg_pos := 0
-		for seg_pos < chunk_want {
-			wn := posix.pwrite(fd, raw_data(avail[seg_pos:]), c.size_t(chunk_want - seg_pos), cur_off)
+		chunk_want := min(len(avail), want - iov_total)
+		if chunk_want == 0 {
+			continue
+		}
+		d.iovecs[iov_cnt] = posix.iovec{
+			iov_base = raw_data(avail),
+			iov_len  = c.size_t(chunk_want),
+		}
+		iov_cnt += 1
+		iov_total += chunk_want
+	}
+
+	total_written := 0
+	if iov_cnt > 0 {
+		cur_off := posix.off_t(offset)
+		idx := 0
+		for total_written < iov_total && idx < iov_cnt {
+			wn := pwritev(fd, &d.iovecs[idx], c.int(iov_cnt - idx), cur_off)
 			if wn < 0 {
 				if posix.errno() == .EINTR {
 					continue
@@ -1987,9 +2022,20 @@ fs_handle_write :: proc(d: ^FS_Device, q: ^Queue, gmem: Guest_Mem, unique: u64, 
 			if wn == 0 {
 				break
 			}
-			seg_pos += int(wn)
-			total_written += int(wn)
+			rem := int(wn)
+			total_written += rem
 			cur_off += posix.off_t(wn)
+			for idx < iov_cnt && rem > 0 {
+				slen := int(d.iovecs[idx].iov_len)
+				if rem >= slen {
+					rem -= slen
+					idx += 1
+				} else {
+					d.iovecs[idx].iov_base = rawptr(uintptr(d.iovecs[idx].iov_base) + uintptr(rem))
+					d.iovecs[idx].iov_len = c.size_t(slen - rem)
+					rem = 0
+				}
+			}
 		}
 	}
 
@@ -2660,7 +2706,7 @@ fs_dispatch_request :: proc(d: ^FS_Device, q: ^Queue, gmem: Guest_Mem, is_hiprio
 			hslot := fs_find_handle(d, fh)
 			if hslot < 0 {
 				err = -LINUX_EBADF
-			} else if d.single_file && opcode == FUSE_FSYNCDIR && d.handles.is_dir[hslot] {
+			} else if d.cache_mode || (d.single_file && opcode == FUSE_FSYNCDIR && d.handles.is_dir[hslot]) {
 				err = 0
 			} else if d.handles.host_fd[hslot] < 0 {
 				err = -LINUX_EBADF

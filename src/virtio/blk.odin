@@ -57,6 +57,7 @@ Blk_Device :: struct {
 	owns_fd:    bool,
 	image_size: u64,
 	read_only:  bool,
+	no_fsync:   bool, // Ephemeral build scratch disks: skip NVMe fsync barriers (pwritev stays page-cache coherent)
 	iovecs:     [MAX_CHAIN_DESCS]posix.iovec,
 	stats:      Blk_Stats,
 }
@@ -69,12 +70,14 @@ blk_init_fd :: proc(
 	owns_fd: bool,
 	on_irq: proc(ctx: rawptr, level: bool) = nil,
 	irq_ctx: rawptr = nil,
+	no_fsync: bool = false,
 ) {
 	b^ = Blk_Device{
 		fd         = fd,
 		owns_fd    = owns_fd,
 		image_size = image_size,
 		read_only  = read_only,
+		no_fsync   = no_fsync,
 	}
 
 	features := VIRTIO_F_VERSION_1 |
@@ -82,8 +85,10 @@ blk_init_fd :: proc(
 		VIRTIO_RING_F_EVENT_IDX |
 		VIRTIO_BLK_F_SIZE_MAX |
 		VIRTIO_BLK_F_SEG_MAX |
-		VIRTIO_BLK_F_BLK_SIZE |
-		VIRTIO_BLK_F_FLUSH
+		VIRTIO_BLK_F_BLK_SIZE
+	if !no_fsync {
+		features |= VIRTIO_BLK_F_FLUSH
+	}
 	if read_only {
 		features |= VIRTIO_BLK_F_RO
 	}
@@ -106,6 +111,7 @@ blk_open :: proc(
 	read_only: bool,
 	on_irq: proc(ctx: rawptr, level: bool) = nil,
 	irq_ctx: rawptr = nil,
+	no_fsync: bool = false,
 ) -> bool {
 	cpath := strings.clone_to_cstring(path, context.temp_allocator)
 	oflags: posix.O_Flags = {} if read_only else {.RDWR}
@@ -118,7 +124,7 @@ blk_open :: proc(
 		posix.close(fd)
 		return false
 	}
-	blk_init_fd(b, fd, u64(st.st_size), read_only, true, on_irq, irq_ctx)
+	blk_init_fd(b, fd, u64(st.st_size), read_only, true, on_irq, irq_ctx, no_fsync)
 	return true
 }
 
@@ -324,7 +330,9 @@ blk_process_queue :: proc(b: ^Blk_Device, gmem: Guest_Mem) {
 			}
 
 		case VIRTIO_BLK_T_FLUSH:
-			if posix.fsync(b.fd) == .OK {
+			if b.no_fsync {
+				b.stats.flushes += 1
+			} else if posix.fsync(b.fd) == .OK {
 				b.stats.flushes += 1
 			} else {
 				status = VIRTIO_BLK_S_IOERR
