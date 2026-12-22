@@ -53,7 +53,7 @@ Every container runs in an isolated ARM64 Linux microVM directly atop macOS `Hyp
 
 ### Requirements
 
-<!-- dowel:claim key=readme-requirements-and-install kind=derived_fact supports=entity-4e2b9c3353f2a22f,entity-59c00905373921b6,entity-8d78cc4bf581423f,entity-1b1da42ab888764c -->
+<!-- dowel:claim key=readme-requirements-and-install kind=derived_fact supports=entity-4e2b9c3353f2a22f,entity-5d5a2356b2955fdf,entity-59c00905373921b6,entity-8d78cc4bf581423f,entity-1b1da42ab888764c -->
 - **Host:** Apple Silicon Mac (`darwin/arm64`) running macOS 15+ with Xcode Command Line Tools (`codesign`, `otool`, `plutil`)
 - **Odin:** `brew install odin`
 - **LLVM `ld.lld`:** `brew install lld` (for cross-linking the static ARM64 Linux guest `/init`; auto-discovered in `PATH` and standard Homebrew `lld` paths)
@@ -187,7 +187,7 @@ make clean         # Remove build/ (use make clean-all to also remove .cache/)
 
 ## Current Scope
 
-<!-- dowel:claim key=readme-current-scope kind=derived_fact supports=entity-c4c6056d283a213b,entity-8e8c15e191376c91,entity-1f99d61648b9e4be,entity-74f0fa2c30ca917f,entity-382d62a870611837,entity-bfa0164a7e699201,entity-2fed6a4cfe743961,entity-4acf268e3130bf2b,entity-9a7ed24c7825a780,entity-ef9b16a91a0b589d -->
+<!-- dowel:claim key=readme-current-scope kind=derived_fact supports=entity-c4c6056d283a213b,entity-8e8c15e191376c91,entity-1f99d61648b9e4be,entity-74f0fa2c30ca917f,entity-382d62a870611837,entity-bfa0164a7e699201,entity-2fed6a4cfe743961,entity-4acf268e3130bf2b,entity-9a7ed24c7825a780,entity-ef9b16a91a0b589d,entity-5d5a2356b2955fdf -->
 - **Platform & resources:** Apple Silicon macOS (`darwin/arm64`) host and `linux/arm64` images only (no `linux/amd64` / Rosetta 2 translation, Intel Mac, Linux, or Windows hosts); static guest RAM (`>= 32 MiB`, default `128 MiB`, no memory ballooning) and `1..16` vCPUs per microVM.
 - **Networking:** IPv4 user-space NAT (`10.0.2.15/24`, `host.docker.internal` / `host.dokar.internal`, startup `scutil --dns` snapshot, TCP/UDP `-p` port publishing) and daemonless user-defined bridge networks (up to 64 peers per network, single network attachment per container); no IPv6, `--network=host`, or `network connect`/`disconnect`.
 - **Builds & Compose:** Local pure-Odin `dokar build` (multi-stage, `.dockerignore`, step cache) and single-replica `dokar compose` stacks; no BuildKit extensions (`--mount`/`--secret`/`buildx`), `builder prune`, `compose --scale`, or `service_healthy` dependency gating yet.
