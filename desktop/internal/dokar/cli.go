@@ -220,6 +220,36 @@ func (c *Client) Restart(ctx context.Context, target string) error {
 	return err
 }
 
+// ComposeStart starts existing stopped containers belonging to a Compose project (`dokar compose -p <project> start`).
+func (c *Client) ComposeStart(ctx context.Context, project string) error {
+	project = strings.TrimSpace(project)
+	if project == "" {
+		return errors.New("compose project name is required")
+	}
+	_, err := c.runSimple(ctx, "compose", "-p", project, "start")
+	return err
+}
+
+// ComposeStop stops running containers belonging to a Compose project (`dokar compose -p <project> stop`).
+func (c *Client) ComposeStop(ctx context.Context, project string) error {
+	project = strings.TrimSpace(project)
+	if project == "" {
+		return errors.New("compose project name is required")
+	}
+	_, err := c.runSimple(ctx, "compose", "-p", project, "stop")
+	return err
+}
+
+// ComposeRestart restarts containers belonging to a Compose project (`dokar compose -p <project> restart`).
+func (c *Client) ComposeRestart(ctx context.Context, project string) error {
+	project = strings.TrimSpace(project)
+	if project == "" {
+		return errors.New("compose project name is required")
+	}
+	_, err := c.runSimple(ctx, "compose", "-p", project, "restart")
+	return err
+}
+
 // RemoveImage deletes a cached OCI image (`dokar rmi <ref>`).
 func (c *Client) RemoveImage(ctx context.Context, ref string) error {
 	return c.RemoveImageWithForce(ctx, ref, false)

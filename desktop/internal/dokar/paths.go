@@ -114,6 +114,26 @@ func ExecDir(dataDir string) string {
 	return filepath.Join(dataDir, "run", "exec")
 }
 
+// ComposeDir returns <dataDir>/compose.
+func ComposeDir(dataDir string) string {
+	return filepath.Join(dataDir, "compose")
+}
+
+// ComposeProjectStatePath returns <dataDir>/compose/<project>/project.json.
+func ComposeProjectStatePath(dataDir, project string) string {
+	return filepath.Join(ComposeDir(dataDir), project, "project.json")
+}
+
+// HasComposeProjectState reports whether a daemonless Compose project metadata
+// file exists on disk for project.
+func HasComposeProjectState(dataDir, project string) bool {
+	if dataDir == "" || strings.TrimSpace(project) == "" {
+		return false
+	}
+	info, err := os.Stat(ComposeProjectStatePath(dataDir, project))
+	return err == nil && !info.IsDir()
+}
+
 // OCIStoreDir returns <dataDir>/oci.
 func OCIStoreDir(dataDir string) string {
 	return filepath.Join(dataDir, "oci")
