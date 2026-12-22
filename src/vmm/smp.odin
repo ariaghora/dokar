@@ -117,7 +117,6 @@ VM_Runtime :: struct {
 
 	mount_count:    int,
 	fs_devs:        ^[MAX_BIND_MOUNTS]^virtio.FS_Device,
-	fs_mus:         [MAX_BIND_MOUNTS]sync.Mutex,
 
 	wake_requested: ^bool,
 

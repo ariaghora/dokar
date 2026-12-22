@@ -916,14 +916,11 @@ run_vcpu_loop :: proc(rt: ^VM_Runtime, v: ^VCPU_State) -> Stop_Reason {
 									sync.mutex_unlock(rt.balloon_mu)
 								}
 							case:
+								// virtio-fs: QueueNotify bypasses irq_mu for parallel multi-queue I/O.
 								if slot >= VIRTIO_FS_SLOT_BASE && slot < VIRTIO_FS_SLOT_BASE + MAX_BIND_MOUNTS {
 									fs_idx := int(slot - VIRTIO_FS_SLOT_BASE)
 									if fs_idx < rt.mount_count && rt.fs_devs[fs_idx] != nil {
-										if multi { sync.mutex_lock(&rt.fs_mus[fs_idx]) }
-										if q_idx, kicked := virtio.mmio_write(&rt.fs_devs[fs_idx].transport, off, val, access_bytes); kicked {
-											_ = virtio.fs_handle_kick(rt.fs_devs[fs_idx], q_idx, rt.guest_mem)
-										}
-										if multi { sync.mutex_unlock(&rt.fs_mus[fs_idx]) }
+										virtio.fs_mmio_write(rt.fs_devs[fs_idx], off, val, access_bytes, rt.guest_mem)
 									}
 								} else if slot >= VIRTIO_BLK1_SLOT && slot < VIRTIO_BLK1_SLOT + u8(MAX_EXTRA_BLK_DISKS) {
 									bi := int(slot - VIRTIO_BLK1_SLOT)
@@ -974,12 +971,11 @@ run_vcpu_loop :: proc(rt: ^VM_Runtime, v: ^VCPU_State) -> Stop_Reason {
 									sync.mutex_unlock(rt.balloon_mu)
 								}
 							case:
+								// virtio-fs: fine-grained irq_mu read inside FS_Device.
 								if slot >= VIRTIO_FS_SLOT_BASE && slot < VIRTIO_FS_SLOT_BASE + MAX_BIND_MOUNTS {
 									fs_idx := int(slot - VIRTIO_FS_SLOT_BASE)
 									if fs_idx < rt.mount_count && rt.fs_devs[fs_idx] != nil {
-										if multi { sync.mutex_lock(&rt.fs_mus[fs_idx]) }
-										val = virtio.mmio_read(&rt.fs_devs[fs_idx].transport, off, access_bytes)
-										if multi { sync.mutex_unlock(&rt.fs_mus[fs_idx]) }
+										val = virtio.fs_mmio_read(rt.fs_devs[fs_idx], off, access_bytes)
 									}
 								} else if slot >= VIRTIO_BLK1_SLOT && slot < VIRTIO_BLK1_SLOT + u8(MAX_EXTRA_BLK_DISKS) {
 									bi := int(slot - VIRTIO_BLK1_SLOT)
@@ -1397,7 +1393,8 @@ boot :: proc(cfg: Boot_Config) -> (res: Boot_Result) {
 		if m.is_file {
 			init_ok = virtio.fs_init_file(dev, m.host_path, tag, m.read_only, uart_on_irq, &fs_irq_ctxs[i])
 		} else {
-			init_ok = virtio.fs_init(dev, m.host_path, tag, m.read_only, uart_on_irq, &fs_irq_ctxs[i])
+			fs_req_queues := int(clamp(vcpu_count, 1, u32(virtio.FS_MAX_REQ_QUEUES)))
+			init_ok = virtio.fs_init(dev, m.host_path, tag, m.read_only, uart_on_irq, &fs_irq_ctxs[i], num_req_queues = fs_req_queues)
 		}
 		if !init_ok {
 			free(dev)

@@ -3,6 +3,7 @@ package virtio
 import "core:c"
 import "core:mem"
 import "core:encoding/endian"
+import "core:sync"
 import "core:sys/posix"
 
 foreign import libsystem_fs "system:System"
@@ -21,7 +22,8 @@ VIRTIO_ID_FS :: u32(26)
 
 FS_QUEUE_HIPRIO  :: 0
 FS_QUEUE_REQUEST :: 1
-FS_QUEUE_SIZE    :: u16(128)
+FS_MAX_REQ_QUEUES :: 8
+FS_QUEUE_SIZE    :: u16(256)
 FS_TAG_MAX_LEN   :: 36
 
 MAX_FS_INODES      :: 4096
@@ -190,6 +192,7 @@ FS_Inode :: struct {
 	node_id:    u64,
 	parent_id:  u64,
 	refcount:   u64,
+	pin:        i32,
 	dev:        posix.dev_t,
 	ino:        posix.ino_t,
 	host_fd:    posix.FD,
@@ -205,13 +208,28 @@ FS_Inode :: struct {
 }
 
 FS_Handle :: struct {
-	fh:         u64,
-	node_id:    u64,
-	host_fd:    posix.FD,
-	dir_stream: posix.DIR,
-	dir_pos:    u64,
-	is_dir:     bool,
-	used:       bool,
+	fh:               u64,
+	node_id:          u64,
+	host_fd:          posix.FD,
+	dir_stream:       posix.DIR,
+	dir_pos:          u64,
+	in_flight:        i32,
+	is_dir:           bool,
+	used:             bool,
+	closing:          bool,
+	has_pending:      bool,
+	pending_ino:      u64,
+	pending_type:     u8,
+	pending_name_len: u16,
+	pending_name:     [256]u8,
+}
+
+// Per-virtqueue scratch & lock state so concurrent vCPUs drain distinct queues in parallel.
+FS_Queue_State :: struct {
+	mu:       sync.Mutex,
+	req_buf:  [FS_REQ_BUF_SIZE]u8,
+	resp_buf: [FS_RESP_BUF_SIZE]u8,
+	iovecs:   [MAX_CHAIN_DESCS]posix.iovec,
 }
 
 FS_Stats :: struct {
@@ -235,6 +253,9 @@ FS_Device :: struct {
 	single_file_name_len: u16,
 	single_file_name:     [256]u8,
 	initialized:          bool,
+	irq_mu:               sync.Mutex,
+	table_mu:             sync.Mutex,
+	q_states:             []FS_Queue_State,
 	next_node_id:         u64,
 	next_fh:              u64,
 	inodes:               #soa[]FS_Inode,
@@ -248,9 +269,6 @@ FS_Device :: struct {
 	handle_free_head:     i32,
 	active_inodes:        int,
 	active_handles:       int,
-	req_buf:              [FS_REQ_BUF_SIZE]u8,
-	resp_buf:             [FS_RESP_BUF_SIZE]u8,
-	iovecs:               [MAX_CHAIN_DESCS]posix.iovec,
 	stats:                FS_Stats,
 }
 
@@ -414,7 +432,7 @@ fs_hash_dev_ino :: proc(dev: posix.dev_t, ino: posix.ino_t) -> u64 {
 }
 
 @(private)
-fs_alloc_tables :: proc(d: ^FS_Device, max_inodes, max_handles: int, allocator: mem.Allocator) -> bool {
+fs_alloc_tables :: proc(d: ^FS_Device, max_inodes, max_handles, num_queues: int, allocator: mem.Allocator) -> bool {
 	in_cap := max(max_inodes, 4)
 	h_cap := max(max_handles, 16)
 	in_hash_cap := fs_next_pow2(in_cap * 2)
@@ -428,6 +446,7 @@ fs_alloc_tables :: proc(d: ^FS_Device, max_inodes, max_handles: int, allocator: 
 	d.handle_hash = make([]i32, h_hash_cap, allocator)
 	d.inode_free_next = make([]i32, in_cap, allocator)
 	d.handle_free_next = make([]i32, h_cap, allocator)
+	d.q_states = make([]FS_Queue_State, max(num_queues, 2), allocator)
 
 	for i in 0 ..< in_cap {
 		d.inodes.host_fd[i] = -1
@@ -624,6 +643,7 @@ fs_init :: proc(
 	irq_ctx: rawptr = nil,
 	max_inodes: int = MAX_FS_INODES,
 	max_handles: int = MAX_FS_HANDLES,
+	num_req_queues: int = 1,
 	allocator := context.allocator,
 ) -> bool {
 	d^ = {}
@@ -652,7 +672,9 @@ fs_init :: proc(
 	d.next_node_id = 2
 	d.next_fh = 1
 
-	fs_alloc_tables(d, max_inodes, max_handles, allocator)
+	n_req := clamp(num_req_queues, 1, FS_MAX_REQ_QUEUES)
+	total_queues := 1 + n_req
+	fs_alloc_tables(d, max_inodes, max_handles, total_queues, allocator)
 
 	// Slot 0 is permanently anchored to FUSE_ROOT_ID (1).
 	d.inodes.node_id[0] = FUSE_ROOT_ID
@@ -670,14 +692,17 @@ fs_init :: proc(
 	fs_dev_ino_hash_insert(d, st.st_dev, st.st_ino, 0)
 
 	features := VIRTIO_F_VERSION_1 | VIRTIO_RING_F_INDIRECT_DESC | VIRTIO_RING_F_EVENT_IDX
-	q_sizes := [2]u16{FS_QUEUE_SIZE, FS_QUEUE_SIZE}
-	mmio_init(&d.transport, VIRTIO_ID_FS, features, q_sizes[:], on_irq, irq_ctx)
+	q_sizes: [1 + FS_MAX_REQ_QUEUES]u16
+	for qi in 0 ..< total_queues {
+		q_sizes[qi] = FS_QUEUE_SIZE
+	}
+	mmio_init(&d.transport, VIRTIO_ID_FS, features, q_sizes[:total_queues], on_irq, irq_ctx)
 
 	// VirtIO 1.2 §5.11.4 config space (>= 0x100):
 	//   [0..36]  tag[36] (UTF-8, NUL-padded)
-	//   [36..40] num_request_queues (u32le) = 1
+	//   [36..40] num_request_queues (u32le) = n_req
 	copy(d.transport.config[0:len(tag)], transmute([]u8)tag)
-	endian.put_u32(d.transport.config[36:40], .Little, 1)
+	endian.put_u32(d.transport.config[36:40], .Little, u32(n_req))
 	d.transport.config_len = 40
 	return true
 }
@@ -743,7 +768,7 @@ fs_init_file :: proc(
 	d.next_node_id = 2
 	d.next_fh = 1
 
-	fs_alloc_tables(d, 4, max_handles, allocator)
+	fs_alloc_tables(d, 4, max_handles, 2, allocator)
 
 	d.inodes.node_id[0] = FUSE_ROOT_ID
 	d.inodes.parent_id[0] = FUSE_ROOT_ID
@@ -779,6 +804,9 @@ fs_close_non_root_state :: proc(d: ^FS_Device) {
 			}
 			d.handles.used[i] = false
 			d.handles.fh[i] = 0
+			d.handles.in_flight[i] = 0
+			d.handles.closing[i] = false
+			d.handles.has_pending[i] = false
 		}
 	}
 	d.active_handles = 0
@@ -791,6 +819,7 @@ fs_close_non_root_state :: proc(d: ^FS_Device) {
 			d.inodes.used[i] = false
 			d.inodes.node_id[i] = 0
 			d.inodes.refcount[i] = 0
+			d.inodes.pin[i] = 0
 			d.inodes.virt_uid[i] = 0
 			d.inodes.virt_gid[i] = 0
 			d.inodes.has_virt_uid[i] = false
@@ -821,6 +850,7 @@ fs_destroy :: proc(d: ^FS_Device) {
 		delete(d.handle_hash, d.allocator)
 		delete(d.inode_free_next, d.allocator)
 		delete(d.handle_free_next, d.allocator)
+		delete(d.q_states, d.allocator)
 	}
 	d.inodes = nil
 	d.handles = nil
@@ -829,14 +859,19 @@ fs_destroy :: proc(d: ^FS_Device) {
 	d.handle_hash = nil
 	d.inode_free_next = nil
 	d.handle_free_next = nil
+	d.q_states = nil
 	d.initialized = false
 }
 
 fs_active_inodes :: proc(d: ^FS_Device) -> int {
+	sync.mutex_lock(&d.table_mu)
+	defer sync.mutex_unlock(&d.table_mu)
 	return d.active_inodes
 }
 
 fs_active_handles :: proc(d: ^FS_Device) -> int {
+	sync.mutex_lock(&d.table_mu)
+	defer sync.mutex_unlock(&d.table_mu)
 	return d.active_handles
 }
 
@@ -992,6 +1027,7 @@ fs_lookup_child :: proc(
 	d.inodes.node_id[free_slot] = nid
 	d.inodes.parent_id[free_slot] = parent_id
 	d.inodes.refcount[free_slot] = 1 if bump_ref else 0
+	d.inodes.pin[free_slot] = 0
 	d.inodes.dev[free_slot] = st.st_dev
 	d.inodes.ino[free_slot] = st.st_ino
 	d.inodes.host_fd[free_slot] = fd
@@ -1013,37 +1049,179 @@ fs_lookup_child :: proc(
 }
 
 @(private)
-fs_forget_inode :: proc(d: ^FS_Device, node_id: u64, nlookup: u64) {
+fs_register_child_and_encode :: proc(
+	d: ^FS_Device,
+	parent_id: u64,
+	parent_fd: posix.FD,
+	name: []u8,
+	st: ^posix.stat_t,
+	bump_ref: bool,
+	entry_out: []u8,
+) -> i32 {
+	// Fast path: already tracked by (dev, ino).
+	sync.mutex_lock(&d.table_mu)
+	existing := fs_find_inode_by_dev_ino(d, st.st_dev, st.st_ino)
+	if existing >= 0 {
+		if bump_ref {
+			d.inodes.refcount[existing] += 1
+		}
+		if existing != 0 {
+			d.inodes.parent_id[existing] = parent_id
+			d.inodes.name_len[existing] = u16(len(name))
+			copy(d.inodes.name[existing][:len(name)], name)
+			d.inodes.name[existing][len(name)] = 0
+		}
+		if len(entry_out) >= FUSE_ENTRY_OUT_SIZE {
+			fs_encode_entry_out(d, entry_out[:FUSE_ENTRY_OUT_SIZE], existing, st)
+		}
+		sync.mutex_unlock(&d.table_mu)
+		return 0
+	}
+	sync.mutex_unlock(&d.table_mu)
+
+	// Open anchor FD completely unlocked when required (directories, or non-cache_mode).
+	fd := posix.FD(-1)
+	if !d.cache_mode || posix.S_ISDIR(st.st_mode) {
+		cbuf: [256]u8
+		cname := fs_name_to_cstr(&cbuf, name)
+		ferr: i32
+		fd, ferr = fs_open_inode_anchor_fd(parent_fd, cname, st)
+		if ferr != 0 {
+			return ferr
+		}
+	}
+
+	// Re-lock and insert with double-check against concurrent lookup race.
+	sync.mutex_lock(&d.table_mu)
+	if existing2 := fs_find_inode_by_dev_ino(d, st.st_dev, st.st_ino); existing2 >= 0 {
+		if bump_ref {
+			d.inodes.refcount[existing2] += 1
+		}
+		if existing2 != 0 {
+			d.inodes.parent_id[existing2] = parent_id
+			d.inodes.name_len[existing2] = u16(len(name))
+			copy(d.inodes.name[existing2][:len(name)], name)
+			d.inodes.name[existing2][len(name)] = 0
+		}
+		if len(entry_out) >= FUSE_ENTRY_OUT_SIZE {
+			fs_encode_entry_out(d, entry_out[:FUSE_ENTRY_OUT_SIZE], existing2, st)
+		}
+		sync.mutex_unlock(&d.table_mu)
+		if fd >= 0 {
+			_ = posix.close(fd)
+		}
+		return 0
+	}
+	if d.inode_free_head < 0 {
+		if !fs_grow_inodes(d) {
+			sync.mutex_unlock(&d.table_mu)
+			if fd >= 0 {
+				_ = posix.close(fd)
+			}
+			return LINUX_ENOMEM
+		}
+	}
+	free_slot := int(d.inode_free_head)
+	d.inode_free_head = d.inode_free_next[free_slot]
+
+	nid := d.next_node_id
+	d.next_node_id += 1
+	d.inodes.node_id[free_slot] = nid
+	d.inodes.parent_id[free_slot] = parent_id
+	d.inodes.refcount[free_slot] = 1 if bump_ref else 0
+	d.inodes.pin[free_slot] = 0
+	d.inodes.dev[free_slot] = st.st_dev
+	d.inodes.ino[free_slot] = st.st_ino
+	d.inodes.host_fd[free_slot] = fd
+	d.inodes.virt_uid[free_slot] = 0
+	d.inodes.virt_gid[free_slot] = 0
+	d.inodes.has_virt_uid[free_slot] = false
+	d.inodes.has_virt_gid[free_slot] = false
+	d.inodes.is_dir[free_slot] = posix.S_ISDIR(st.st_mode)
+	d.inodes.is_symlink[free_slot] = posix.S_ISLNK(st.st_mode)
+	d.inodes.used[free_slot] = true
+	d.inodes.name_len[free_slot] = u16(len(name))
+	copy(d.inodes.name[free_slot][:len(name)], name)
+	d.inodes.name[free_slot][len(name)] = 0
+	fs_load_virt_ugid(d, free_slot, fd)
+	d.active_inodes += 1
+	fs_node_hash_insert(d, nid, free_slot)
+	fs_dev_ino_hash_insert(d, st.st_dev, st.st_ino, free_slot)
+	if len(entry_out) >= FUSE_ENTRY_OUT_SIZE {
+		fs_encode_entry_out(d, entry_out[:FUSE_ENTRY_OUT_SIZE], free_slot, st)
+	}
+	sync.mutex_unlock(&d.table_mu)
+	return 0
+}
+
+@(private)
+fs_free_inode_slot_locked :: proc(d: ^FS_Device, slot: int) -> posix.FD {
+	fs_node_hash_remove(d, d.inodes.node_id[slot])
+	fs_dev_ino_hash_remove(d, d.inodes.dev[slot], d.inodes.ino[slot])
+	fd := d.inodes.host_fd[slot]
+	d.inodes.host_fd[slot] = -1
+	d.inodes.used[slot] = false
+	d.inodes.node_id[slot] = 0
+	d.inodes.dev[slot] = 0
+	d.inodes.ino[slot] = 0
+	d.inodes.pin[slot] = 0
+	d.inodes.virt_uid[slot] = 0
+	d.inodes.virt_gid[slot] = 0
+	d.inodes.has_virt_uid[slot] = false
+	d.inodes.has_virt_gid[slot] = false
+	d.inode_free_next[slot] = d.inode_free_head
+	d.inode_free_head = i32(slot)
+	d.active_inodes -= 1
+	return fd
+}
+
+@(private)
+fs_forget_inode_locked :: proc(d: ^FS_Device, node_id: u64, nlookup: u64) -> posix.FD {
 	if node_id <= FUSE_ROOT_ID {
-		return
+		return -1
 	}
 	slot := fs_find_inode(d, node_id)
 	if slot <= 0 {
-		return
+		return -1
 	}
 	if nlookup >= d.inodes.refcount[slot] {
 		d.inodes.refcount[slot] = 0
 	} else {
 		d.inodes.refcount[slot] -= nlookup
 	}
-	if d.inodes.refcount[slot] == 0 {
-		fs_node_hash_remove(d, d.inodes.node_id[slot])
-		fs_dev_ino_hash_remove(d, d.inodes.dev[slot], d.inodes.ino[slot])
-		if d.inodes.host_fd[slot] >= 0 {
-			_ = posix.close(d.inodes.host_fd[slot])
-			d.inodes.host_fd[slot] = -1
+	if d.inodes.refcount[slot] == 0 && d.inodes.pin[slot] == 0 {
+		return fs_free_inode_slot_locked(d, slot)
+	}
+	return -1
+}
+
+@(private)
+fs_unpin_inode_by_id :: proc(d: ^FS_Device, node_id: u64) {
+	close_fd := posix.FD(-1)
+	sync.mutex_lock(&d.table_mu)
+	slot := fs_find_inode(d, node_id)
+	if slot >= 0 {
+		if d.inodes.pin[slot] > 0 {
+			d.inodes.pin[slot] -= 1
 		}
-		d.inodes.used[slot] = false
-		d.inodes.node_id[slot] = 0
-		d.inodes.dev[slot] = 0
-		d.inodes.ino[slot] = 0
-		d.inodes.virt_uid[slot] = 0
-		d.inodes.virt_gid[slot] = 0
-		d.inodes.has_virt_uid[slot] = false
-		d.inodes.has_virt_gid[slot] = false
-		d.inode_free_next[slot] = d.inode_free_head
-		d.inode_free_head = i32(slot)
-		d.active_inodes -= 1
+		if slot > 0 && d.inodes.refcount[slot] == 0 && d.inodes.pin[slot] == 0 {
+			close_fd = fs_free_inode_slot_locked(d, slot)
+		}
+	}
+	sync.mutex_unlock(&d.table_mu)
+	if close_fd >= 0 {
+		_ = posix.close(close_fd)
+	}
+}
+
+// Registers an already-stat'd child under `parent_id` (caller holds a pin on parent_id and
+// supplies `parent_fd`), opening any required anchor FD outside `d.table_mu` and encoding
+// FUSE_ENTRY_OUT directly into `entry_out` while holding `d.table_mu`.
+@(private)
+fs_forget_inode :: proc(d: ^FS_Device, node_id: u64, nlookup: u64) {
+	fd := fs_forget_inode_locked(d, node_id, nlookup)
+	if fd >= 0 {
+		_ = posix.close(fd)
 	}
 }
 
@@ -1174,8 +1352,11 @@ fs_alloc_handle :: proc(d: ^FS_Device, node_id: u64, fd: posix.FD, dir_stream: p
 	d.handles.host_fd[i] = fd
 	d.handles.dir_stream[i] = dir_stream
 	d.handles.dir_pos[i] = 0
+	d.handles.in_flight[i] = 0
 	d.handles.is_dir[i] = is_dir
 	d.handles.used[i] = true
+	d.handles.closing[i] = false
+	d.handles.has_pending[i] = false
 	d.active_handles += 1
 	fs_handle_hash_insert(d, fh, i)
 	return fh, true
@@ -1201,25 +1382,87 @@ fs_find_handle :: proc(d: ^FS_Device, fh: u64) -> int {
 }
 
 @(private)
-fs_release_handle :: proc(d: ^FS_Device, fh: u64) {
-	slot := fs_find_handle(d, fh)
-	if slot < 0 {
-		return
-	}
-	fs_handle_hash_remove(d, fh)
+fs_free_handle_slot_locked :: proc(d: ^FS_Device, slot: int) -> (close_fd: posix.FD, close_dir: posix.DIR) {
+	close_fd = -1
+	close_dir = nil
 	if d.handles.is_dir[slot] && d.handles.dir_stream[slot] != nil {
-		_ = posix.closedir(d.handles.dir_stream[slot])
+		close_dir = d.handles.dir_stream[slot]
 		d.handles.dir_stream[slot] = nil
 		d.handles.host_fd[slot] = -1
 	} else if d.handles.host_fd[slot] >= 0 {
-		_ = posix.close(d.handles.host_fd[slot])
+		close_fd = d.handles.host_fd[slot]
 		d.handles.host_fd[slot] = -1
 	}
 	d.handles.used[slot] = false
 	d.handles.fh[slot] = 0
+	d.handles.in_flight[slot] = 0
+	d.handles.closing[slot] = false
+	d.handles.has_pending[slot] = false
 	d.handle_free_next[slot] = d.handle_free_head
 	d.handle_free_head = i32(slot)
 	d.active_handles -= 1
+	return close_fd, close_dir
+}
+
+@(private)
+fs_pin_handle :: proc(d: ^FS_Device, fh: u64, want_dir: bool) -> (hslot: int, fd: posix.FD, dirp: posix.DIR, ok: bool) {
+	sync.mutex_lock(&d.table_mu)
+	defer sync.mutex_unlock(&d.table_mu)
+	s := fs_find_handle(d, fh)
+	if s < 0 || d.handles.closing[s] || d.handles.is_dir[s] != want_dir {
+		return -1, -1, nil, false
+	}
+	if !want_dir && d.handles.host_fd[s] < 0 {
+		return -1, -1, nil, false
+	}
+	if want_dir && !d.single_file && d.handles.dir_stream[s] == nil {
+		return -1, -1, nil, false
+	}
+	d.handles.in_flight[s] += 1
+	return s, d.handles.host_fd[s], d.handles.dir_stream[s], true
+}
+
+@(private)
+fs_unpin_handle :: proc(d: ^FS_Device, hslot: int) {
+	close_fd := posix.FD(-1)
+	close_dir: posix.DIR = nil
+	sync.mutex_lock(&d.table_mu)
+	if hslot >= 0 && hslot < len(d.handles) && d.handles.used[hslot] {
+		if d.handles.in_flight[hslot] > 0 {
+			d.handles.in_flight[hslot] -= 1
+		}
+		if d.handles.closing[hslot] && d.handles.in_flight[hslot] == 0 {
+			close_fd, close_dir = fs_free_handle_slot_locked(d, hslot)
+		}
+	}
+	sync.mutex_unlock(&d.table_mu)
+	if close_dir != nil {
+		_ = posix.closedir(close_dir)
+	} else if close_fd >= 0 {
+		_ = posix.close(close_fd)
+	}
+}
+
+@(private)
+fs_release_handle :: proc(d: ^FS_Device, fh: u64) {
+	close_fd := posix.FD(-1)
+	close_dir: posix.DIR = nil
+	sync.mutex_lock(&d.table_mu)
+	slot := fs_find_handle(d, fh)
+	if slot >= 0 {
+		fs_handle_hash_remove(d, fh)
+		if d.handles.in_flight[slot] > 0 {
+			d.handles.closing[slot] = true
+		} else {
+			close_fd, close_dir = fs_free_handle_slot_locked(d, slot)
+		}
+	}
+	sync.mutex_unlock(&d.table_mu)
+	if close_dir != nil {
+		_ = posix.closedir(close_dir)
+	} else if close_fd >= 0 {
+		_ = posix.close(close_fd)
+	}
 }
 
 // =============================================================================
@@ -1403,7 +1646,7 @@ fs_write_reply :: proc(q: ^Queue, gmem: Guest_Mem, unique: u64, err_linux: i32, 
 // =============================================================================
 
 @(private)
-fs_handle_init :: proc(d: ^FS_Device, body: []u8) -> (resp_len: int, err: i32) {
+fs_handle_init :: proc(d: ^FS_Device, qs: ^FS_Queue_State, body: []u8) -> (resp_len: int, err: i32) {
 	if len(body) < 16 {
 		return 0, -LINUX_EINVAL
 	}
@@ -1414,7 +1657,7 @@ fs_handle_init :: proc(d: ^FS_Device, body: []u8) -> (resp_len: int, err: i32) {
 
 	if major != FUSE_KERNEL_VERSION {
 		// Reply with our supported major so kernel can renegotiate.
-		out := d.resp_buf[:FUSE_INIT_OUT_SIZE]
+		out := qs.resp_buf[:FUSE_INIT_OUT_SIZE]
 		for i in 0 ..< len(out) { out[i] = 0 }
 		endian.put_u32(out[0:4], .Little, FUSE_KERNEL_VERSION)
 		endian.put_u32(out[4:8], .Little, FUSE_KERNEL_MINOR_VERSION)
@@ -1436,7 +1679,7 @@ fs_handle_init :: proc(d: ^FS_Device, body: []u8) -> (resp_len: int, err: i32) {
 	neg_minor := min(minor, FUSE_KERNEL_MINOR_VERSION)
 	ra := min(max_readahead, u32(1024 * 1024))
 
-	out := d.resp_buf[:FUSE_INIT_OUT_SIZE]
+	out := qs.resp_buf[:FUSE_INIT_OUT_SIZE]
 	for i in 0 ..< len(out) {
 		out[i] = 0
 	}
@@ -1444,13 +1687,13 @@ fs_handle_init :: proc(d: ^FS_Device, body: []u8) -> (resp_len: int, err: i32) {
 	endian.put_u32(out[4:8], .Little, neg_minor)
 	endian.put_u32(out[8:12], .Little, ra)
 	endian.put_u32(out[12:16], .Little, out_flags)
-	endian.put_u16(out[16:18], .Little, 64)          // max_background
-	endian.put_u16(out[18:20], .Little, 48)          // congestion_threshold
+	endian.put_u16(out[16:18], .Little, 128)         // max_background
+	endian.put_u16(out[18:20], .Little, 96)          // congestion_threshold
 	endian.put_u32(out[20:24], .Little, FS_MAX_WRITE) // max_write
 	endian.put_u32(out[24:28], .Little, 1)           // time_gran (1ns)
 	endian.put_u16(out[28:30], .Little, FS_MAX_PAGES) // max_pages
 	endian.put_u16(out[30:32], .Little, 0)           // map_alignment
-	d.initialized = true
+	sync.atomic_store(&d.initialized, true)
 	return FUSE_INIT_OUT_SIZE, 0
 }
 
@@ -1482,16 +1725,14 @@ fs_bytes_eq_str :: proc(a: []u8, b: string) -> bool {
 }
 
 @(private)
-fs_handle_lookup :: proc(d: ^FS_Device, parent_id: u64, body: []u8) -> (resp_len: int, err: i32) {
-	parent_slot := fs_find_inode(d, parent_id)
-	if parent_slot < 0 || !d.inodes.is_dir[parent_slot] {
-		return 0, -LINUX_ENOENT
-	}
+fs_handle_lookup :: proc(d: ^FS_Device, qs: ^FS_Queue_State, parent_id: u64, body: []u8) -> (resp_len: int, err: i32) {
 	name, _, ok := fs_parse_nul_str(body)
 	if !ok || !fs_validate_name(name) {
 		return 0, -LINUX_EINVAL
 	}
 	if d.single_file {
+		sync.mutex_lock(&d.table_mu)
+		defer sync.mutex_unlock(&d.table_mu)
 		if parent_id != FUSE_ROOT_ID || !fs_bytes_eq_str(name, FS_SINGLE_FILE_ENTRY) {
 			return 0, -LINUX_ENOENT
 		}
@@ -1501,65 +1742,129 @@ fs_handle_lookup :: proc(d: ^FS_Device, parent_id: u64, body: []u8) -> (resp_len
 			return 0, -lerr
 		}
 		if !posix.S_ISREG(st.st_mode) {
-			fs_forget_inode(d, d.inodes.node_id[slot], 1)
+			_ = fs_forget_inode_locked(d, d.inodes.node_id[slot], 1)
 			return 0, -LINUX_ELOOP
 		}
-		fs_encode_entry_out(d, d.resp_buf[:FUSE_ENTRY_OUT_SIZE], slot, &st)
+		fs_encode_entry_out(d, qs.resp_buf[:FUSE_ENTRY_OUT_SIZE], slot, &st)
 		return FUSE_ENTRY_OUT_SIZE, 0
 	}
-	slot, st, lerr := fs_lookup_child(d, parent_slot, name, true)
+
+	// Pin parent directory under table_mu, then run fstatat completely unlocked.
+	sync.mutex_lock(&d.table_mu)
+	parent_slot := fs_find_inode(d, parent_id)
+	if parent_slot < 0 || !d.inodes.is_dir[parent_slot] || d.inodes.host_fd[parent_slot] < 0 {
+		sync.mutex_unlock(&d.table_mu)
+		return 0, -LINUX_ENOENT
+	}
+	parent_fd := d.inodes.host_fd[parent_slot]
+	d.inodes.pin[parent_slot] += 1
+	sync.mutex_unlock(&d.table_mu)
+	defer fs_unpin_inode_by_id(d, parent_id)
+
+	cbuf: [256]u8
+	cname := fs_name_to_cstr(&cbuf, name)
+	st: posix.stat_t
+	if posix.fstatat(parent_fd, cname, &st, {.SYMLINK_NOFOLLOW}) != .OK {
+		return 0, -darwin_errno_to_linux(posix.errno())
+	}
+
+	lerr := fs_register_child_and_encode(d, parent_id, parent_fd, name, &st, true, qs.resp_buf[:FUSE_ENTRY_OUT_SIZE])
 	if lerr != 0 {
 		return 0, -lerr
 	}
-	fs_encode_entry_out(d, d.resp_buf[:FUSE_ENTRY_OUT_SIZE], slot, &st)
 	return FUSE_ENTRY_OUT_SIZE, 0
 }
 
 @(private)
-fs_handle_getattr :: proc(d: ^FS_Device, node_id: u64, body: []u8) -> (resp_len: int, err: i32) {
+fs_handle_getattr :: proc(d: ^FS_Device, qs: ^FS_Queue_State, node_id: u64, body: []u8) -> (resp_len: int, err: i32) {
 	if d.single_file && node_id == FUSE_ROOT_ID {
+		sync.mutex_lock(&d.table_mu)
 		st := fs_single_file_root_stat(d)
-		fs_encode_attr_out(d, d.resp_buf[:FUSE_ATTR_OUT_SIZE], -1, FUSE_ROOT_ID, &st)
+		fs_encode_attr_out(d, qs.resp_buf[:FUSE_ATTR_OUT_SIZE], -1, FUSE_ROOT_ID, &st)
+		sync.mutex_unlock(&d.table_mu)
 		return FUSE_ATTR_OUT_SIZE, 0
 	}
-	slot := fs_find_inode(d, node_id)
+
+	pinned_hslot := -1
+	pinned_node_id := u64(0)
 	fd := posix.FD(-1)
+	parent_fd := posix.FD(-1)
+	name_buf: [256]u8
+	has_name := false
+
+	sync.mutex_lock(&d.table_mu)
 	if len(body) >= 16 {
 		gflags, _ := endian.get_u32(body[0:4], .Little)
 		fh, _ := endian.get_u64(body[8:16], .Little)
 		if (gflags & FUSE_GETATTR_FH) != 0 && fh != 0 {
 			hslot := fs_find_handle(d, fh)
-			if hslot >= 0 && d.handles.host_fd[hslot] >= 0 {
+			if hslot >= 0 && !d.handles.closing[hslot] && d.handles.host_fd[hslot] >= 0 {
 				fd = d.handles.host_fd[hslot]
+				d.handles.in_flight[hslot] += 1
+				pinned_hslot = hslot
 			}
 		}
 	}
 	if fd < 0 {
+		slot := fs_find_inode(d, node_id)
 		if slot < 0 {
+			sync.mutex_unlock(&d.table_mu)
 			return 0, -LINUX_ENOENT
 		}
 		fd = d.inodes.host_fd[slot]
+		if fd >= 0 {
+			d.inodes.pin[slot] += 1
+			pinned_node_id = node_id
+		} else {
+			pid := d.inodes.parent_id[slot]
+			pslot := fs_find_inode(d, pid)
+			if pslot < 0 || d.inodes.host_fd[pslot] < 0 || d.inodes.name_len[slot] == 0 {
+				sync.mutex_unlock(&d.table_mu)
+				return 0, -LINUX_ENOENT
+			}
+			parent_fd = d.inodes.host_fd[pslot]
+			nlen := int(d.inodes.name_len[slot])
+			copy(name_buf[:nlen], d.inodes.name[slot][:nlen])
+			name_buf[nlen] = 0
+			has_name = true
+			d.inodes.pin[pslot] += 1
+			pinned_node_id = pid
+		}
 	}
+	sync.mutex_unlock(&d.table_mu)
+	defer {
+		if pinned_hslot >= 0 {
+			fs_unpin_handle(d, pinned_hslot)
+		}
+		if pinned_node_id != 0 {
+			fs_unpin_inode_by_id(d, pinned_node_id)
+		}
+	}
+
 	st: posix.stat_t
 	if fd >= 0 {
 		if posix.fstat(fd, &st) != .OK {
 			return 0, -darwin_errno_to_linux(posix.errno())
 		}
-	} else {
-		pslot := fs_find_inode(d, d.inodes.parent_id[slot])
-		if pslot < 0 || d.inodes.name_len[slot] == 0 {
-			return 0, -LINUX_ENOENT
-		}
-		if posix.fstatat(d.inodes.host_fd[pslot], cstring(&d.inodes.name[slot][0]), &st, {.SYMLINK_NOFOLLOW}) != .OK {
+	} else if has_name {
+		if posix.fstatat(parent_fd, cstring(&name_buf[0]), &st, {.SYMLINK_NOFOLLOW}) != .OK {
 			return 0, -darwin_errno_to_linux(posix.errno())
 		}
+	} else {
+		return 0, -LINUX_ENOENT
 	}
-	fs_encode_attr_out(d, d.resp_buf[:FUSE_ATTR_OUT_SIZE], slot, node_id, &st)
+
+	sync.mutex_lock(&d.table_mu)
+	slot := fs_find_inode(d, node_id)
+	fs_encode_attr_out(d, qs.resp_buf[:FUSE_ATTR_OUT_SIZE], slot, node_id, &st)
+	sync.mutex_unlock(&d.table_mu)
 	return FUSE_ATTR_OUT_SIZE, 0
 }
 
 @(private)
-fs_handle_setattr :: proc(d: ^FS_Device, node_id: u64, body: []u8) -> (resp_len: int, err: i32) {
+fs_handle_setattr :: proc(d: ^FS_Device, qs: ^FS_Queue_State, node_id: u64, body: []u8) -> (resp_len: int, err: i32) {
+	sync.mutex_lock(&d.table_mu)
+	defer sync.mutex_unlock(&d.table_mu)
 	if len(body) < 88 {
 		return 0, -LINUX_EINVAL
 	}
@@ -1715,12 +2020,14 @@ fs_handle_setattr :: proc(d: ^FS_Device, node_id: u64, body: []u8) -> (resp_len:
 	if posix.fstat(target_fd, &st) != .OK {
 		return 0, -darwin_errno_to_linux(posix.errno())
 	}
-	fs_encode_attr_out(d, d.resp_buf[:FUSE_ATTR_OUT_SIZE], slot, node_id, &st)
+	fs_encode_attr_out(d, qs.resp_buf[:FUSE_ATTR_OUT_SIZE], slot, node_id, &st)
 	return FUSE_ATTR_OUT_SIZE, 0
 }
 
 @(private)
-fs_handle_readlink :: proc(d: ^FS_Device, node_id: u64) -> (resp_len: int, err: i32) {
+fs_handle_readlink :: proc(d: ^FS_Device, qs: ^FS_Queue_State, node_id: u64) -> (resp_len: int, err: i32) {
+	sync.mutex_lock(&d.table_mu)
+	defer sync.mutex_unlock(&d.table_mu)
 	slot := fs_find_inode(d, node_id)
 	if slot <= 0 || !d.inodes.is_symlink[slot] {
 		return 0, -LINUX_EINVAL
@@ -1730,7 +2037,7 @@ fs_handle_readlink :: proc(d: ^FS_Device, node_id: u64) -> (resp_len: int, err: 
 		return 0, -LINUX_ENOENT
 	}
 	cname := cstring(&d.inodes.name[slot][0])
-	n := posix.readlinkat(d.inodes.host_fd[pslot], cname, &d.resp_buf[0], 4096)
+	n := posix.readlinkat(d.inodes.host_fd[pslot], cname, &qs.resp_buf[0], 4096)
 	if n < 0 {
 		return 0, -darwin_errno_to_linux(posix.errno())
 	}
@@ -1738,7 +2045,7 @@ fs_handle_readlink :: proc(d: ^FS_Device, node_id: u64) -> (resp_len: int, err: 
 }
 
 @(private)
-fs_handle_open :: proc(d: ^FS_Device, node_id: u64, body: []u8) -> (resp_len: int, err: i32) {
+fs_handle_open :: proc(d: ^FS_Device, qs: ^FS_Queue_State, node_id: u64, body: []u8) -> (resp_len: int, err: i32) {
 	if len(body) < 8 {
 		return 0, -LINUX_EINVAL
 	}
@@ -1750,41 +2057,61 @@ fs_handle_open :: proc(d: ^FS_Device, node_id: u64, body: []u8) -> (resp_len: in
 		}
 	}
 
+	// Pin parent directory and copy filename under table_mu, then run openat completely unlocked.
+	name_buf: [256]u8
+	parent_id := u64(0)
+	parent_fd := posix.FD(-1)
+	sync.mutex_lock(&d.table_mu)
 	slot := fs_find_inode(d, node_id)
 	if slot < 0 {
+		sync.mutex_unlock(&d.table_mu)
 		return 0, -LINUX_ENOENT
 	}
 	if d.inodes.is_symlink[slot] {
+		sync.mutex_unlock(&d.table_mu)
 		return 0, -LINUX_ELOOP
 	}
 	if d.inodes.is_dir[slot] {
+		sync.mutex_unlock(&d.table_mu)
 		return 0, -LINUX_EISDIR
 	}
-	pslot := fs_find_inode(d, d.inodes.parent_id[slot])
-	if pslot < 0 || d.inodes.name_len[slot] == 0 {
+	parent_id = d.inodes.parent_id[slot]
+	pslot := fs_find_inode(d, parent_id)
+	if pslot < 0 || d.inodes.host_fd[pslot] < 0 || d.inodes.name_len[slot] == 0 {
+		sync.mutex_unlock(&d.table_mu)
 		return 0, -LINUX_ENOENT
 	}
+	parent_fd = d.inodes.host_fd[pslot]
+	nlen := int(d.inodes.name_len[slot])
+	copy(name_buf[:nlen], d.inodes.name[slot][:nlen])
+	name_buf[nlen] = 0
+	d.inodes.pin[pslot] += 1
+	sync.mutex_unlock(&d.table_mu)
+	defer fs_unpin_inode_by_id(d, parent_id)
 
 	// Never pass O_CREAT on FUSE_OPEN (only FUSE_CREATE creates); always enforce O_NOFOLLOW + O_CLOEXEC.
 	dflags := linux_open_flags_to_darwin(linux_flags & ~LINUX_O_CREAT) + {.NOFOLLOW, .CLOEXEC}
-	cname := cstring(&d.inodes.name[slot][0])
-	fd := posix.openat(d.inodes.host_fd[pslot], cname, dflags)
+	fd := posix.openat(parent_fd, cstring(&name_buf[0]), dflags)
 	if fd < 0 {
 		return 0, -darwin_errno_to_linux(posix.errno())
 	}
 
+	sync.mutex_lock(&d.table_mu)
 	fh, ok := fs_alloc_handle(d, node_id, fd, nil, false)
+	sync.mutex_unlock(&d.table_mu)
 	if !ok {
 		_ = posix.close(fd)
 		return 0, -LINUX_EMFILE
 	}
 	oflags := FOPEN_KEEP_CACHE if d.cache_mode else u32(0)
-	fs_encode_open_out(d.resp_buf[:FUSE_OPEN_OUT_SIZE], fh, oflags)
+	fs_encode_open_out(qs.resp_buf[:FUSE_OPEN_OUT_SIZE], fh, oflags)
 	return FUSE_OPEN_OUT_SIZE, 0
 }
 
 @(private)
-fs_handle_create :: proc(d: ^FS_Device, parent_id: u64, req_uid, req_gid: u32, body: []u8) -> (resp_len: int, err: i32) {
+fs_handle_create :: proc(d: ^FS_Device, qs: ^FS_Queue_State, parent_id: u64, req_uid, req_gid: u32, body: []u8) -> (resp_len: int, err: i32) {
+	sync.mutex_lock(&d.table_mu)
+	defer sync.mutex_unlock(&d.table_mu)
 	if d.read_only || d.single_file {
 		return 0, -LINUX_EROFS
 	}
@@ -1833,15 +2160,15 @@ fs_handle_create :: proc(d: ^FS_Device, parent_id: u64, req_uid, req_gid: u32, b
 		return 0, -LINUX_EMFILE
 	}
 
-	fs_encode_entry_out(d, d.resp_buf[0:FUSE_ENTRY_OUT_SIZE], slot, &st)
+	fs_encode_entry_out(d, qs.resp_buf[0:FUSE_ENTRY_OUT_SIZE], slot, &st)
 	oflags := FOPEN_KEEP_CACHE if d.cache_mode else u32(0)
-	fs_encode_open_out(d.resp_buf[FUSE_ENTRY_OUT_SIZE : FUSE_ENTRY_OUT_SIZE + FUSE_OPEN_OUT_SIZE], fh, oflags)
+	fs_encode_open_out(qs.resp_buf[FUSE_ENTRY_OUT_SIZE : FUSE_ENTRY_OUT_SIZE + FUSE_OPEN_OUT_SIZE], fh, oflags)
 	return FUSE_ENTRY_OUT_SIZE + FUSE_OPEN_OUT_SIZE, 0
 }
 
-// Zero-copy direct pread into guest writable descriptor slices.
+// Zero-copy direct preadv into guest writable descriptor slices (unlocked during syscall).
 @(private)
-fs_handle_read :: proc(d: ^FS_Device, q: ^Queue, gmem: Guest_Mem, unique: u64, body: []u8) -> (used_len: u32, ok: bool) {
+fs_handle_read :: proc(d: ^FS_Device, qs: ^FS_Queue_State, q: ^Queue, gmem: Guest_Mem, unique: u64, body: []u8, bytes_read_out: ^u64) -> (used_len: u32, ok: bool) {
 	if len(body) < 40 {
 		return fs_write_reply(q, gmem, unique, -LINUX_EINVAL, nil)
 	}
@@ -1849,11 +2176,11 @@ fs_handle_read :: proc(d: ^FS_Device, q: ^Queue, gmem: Guest_Mem, unique: u64, b
 	offset, _ := endian.get_u64(body[8:16], .Little)
 	size, _ := endian.get_u32(body[16:20], .Little)
 
-	hslot := fs_find_handle(d, fh)
-	if hslot < 0 || d.handles.is_dir[hslot] || d.handles.host_fd[hslot] < 0 {
+	hslot, fd, _, pok := fs_pin_handle(d, fh, false)
+	if !pok {
 		return fs_write_reply(q, gmem, unique, -LINUX_EBADF, nil)
 	}
-	fd := d.handles.host_fd[hslot]
+	defer fs_unpin_handle(d, hslot)
 
 	max_out_payload := fs_chain_total_writable(q) - FUSE_OUT_HEADER_SIZE
 	if max_out_payload < 0 {
@@ -1865,7 +2192,7 @@ fs_handle_read :: proc(d: ^FS_Device, q: ^Queue, gmem: Guest_Mem, unique: u64, b
 	rem_skip := FUSE_OUT_HEADER_SIZE
 
 	for i in u16(0) ..< q.chain.count {
-		if iov_total >= want || iov_cnt >= len(d.iovecs) {
+		if iov_total >= want || iov_cnt >= len(qs.iovecs) {
 			break
 		}
 		if (q.chain.flags[i] & VRING_DESC_F_WRITE) == 0 {
@@ -1890,7 +2217,7 @@ fs_handle_read :: proc(d: ^FS_Device, q: ^Queue, gmem: Guest_Mem, unique: u64, b
 		if chunk_want == 0 {
 			continue
 		}
-		d.iovecs[iov_cnt] = posix.iovec{
+		qs.iovecs[iov_cnt] = posix.iovec{
 			iov_base = raw_data(avail),
 			iov_len  = c.size_t(chunk_want),
 		}
@@ -1903,7 +2230,7 @@ fs_handle_read :: proc(d: ^FS_Device, q: ^Queue, gmem: Guest_Mem, unique: u64, b
 		cur_off := posix.off_t(offset)
 		idx := 0
 		for total_read < iov_total && idx < iov_cnt {
-			rn := preadv(fd, &d.iovecs[idx], c.int(iov_cnt - idx), cur_off)
+			rn := preadv(fd, &qs.iovecs[idx], c.int(iov_cnt - idx), cur_off)
 			if rn < 0 {
 				if posix.errno() == .EINTR {
 					continue
@@ -1917,20 +2244,20 @@ fs_handle_read :: proc(d: ^FS_Device, q: ^Queue, gmem: Guest_Mem, unique: u64, b
 			total_read += rem
 			cur_off += posix.off_t(rn)
 			for idx < iov_cnt && rem > 0 {
-				slen := int(d.iovecs[idx].iov_len)
+				slen := int(qs.iovecs[idx].iov_len)
 				if rem >= slen {
 					rem -= slen
 					idx += 1
 				} else {
-					d.iovecs[idx].iov_base = rawptr(uintptr(d.iovecs[idx].iov_base) + uintptr(rem))
-					d.iovecs[idx].iov_len = c.size_t(slen - rem)
+					qs.iovecs[idx].iov_base = rawptr(uintptr(qs.iovecs[idx].iov_base) + uintptr(rem))
+					qs.iovecs[idx].iov_len = c.size_t(slen - rem)
 					rem = 0
 				}
 			}
 		}
 	}
 
-	d.stats.bytes_read += u64(total_read)
+	bytes_read_out^ += u64(total_read)
 	total := u32(FUSE_OUT_HEADER_SIZE + total_read)
 	hdr: [FUSE_OUT_HEADER_SIZE]u8
 	endian.put_u32(hdr[0:4], .Little, total)
@@ -1943,9 +2270,9 @@ fs_handle_read :: proc(d: ^FS_Device, q: ^Queue, gmem: Guest_Mem, unique: u64, b
 	return total, true
 }
 
-// Zero-copy direct pwrite from guest readable descriptor slices.
+// Zero-copy direct pwritev from guest readable descriptor slices (unlocked during syscall).
 @(private)
-fs_handle_write :: proc(d: ^FS_Device, q: ^Queue, gmem: Guest_Mem, unique: u64, body: []u8) -> (used_len: u32, ok: bool) {
+fs_handle_write :: proc(d: ^FS_Device, qs: ^FS_Queue_State, q: ^Queue, gmem: Guest_Mem, unique: u64, body: []u8, bytes_writ_out: ^u64) -> (used_len: u32, ok: bool) {
 	if d.read_only {
 		return fs_write_reply(q, gmem, unique, -LINUX_EROFS, nil)
 	}
@@ -1956,11 +2283,11 @@ fs_handle_write :: proc(d: ^FS_Device, q: ^Queue, gmem: Guest_Mem, unique: u64, 
 	offset, _ := endian.get_u64(body[8:16], .Little)
 	size, _ := endian.get_u32(body[16:20], .Little)
 
-	hslot := fs_find_handle(d, fh)
-	if hslot < 0 || d.handles.is_dir[hslot] || d.handles.host_fd[hslot] < 0 {
+	hslot, fd, _, pok := fs_pin_handle(d, fh, false)
+	if !pok {
 		return fs_write_reply(q, gmem, unique, -LINUX_EBADF, nil)
 	}
-	fd := d.handles.host_fd[hslot]
+	defer fs_unpin_handle(d, hslot)
 
 	data_start := FUSE_IN_HEADER_SIZE + 40
 	avail_data := fs_chain_total_readable(q) - data_start
@@ -1974,7 +2301,7 @@ fs_handle_write :: proc(d: ^FS_Device, q: ^Queue, gmem: Guest_Mem, unique: u64, 
 	rem_skip := data_start
 
 	for i in u16(0) ..< q.chain.count {
-		if iov_total >= want || iov_cnt >= len(d.iovecs) {
+		if iov_total >= want || iov_cnt >= len(qs.iovecs) {
 			break
 		}
 		if (q.chain.flags[i] & VRING_DESC_F_WRITE) != 0 {
@@ -1999,7 +2326,7 @@ fs_handle_write :: proc(d: ^FS_Device, q: ^Queue, gmem: Guest_Mem, unique: u64, 
 		if chunk_want == 0 {
 			continue
 		}
-		d.iovecs[iov_cnt] = posix.iovec{
+		qs.iovecs[iov_cnt] = posix.iovec{
 			iov_base = raw_data(avail),
 			iov_len  = c.size_t(chunk_want),
 		}
@@ -2012,7 +2339,7 @@ fs_handle_write :: proc(d: ^FS_Device, q: ^Queue, gmem: Guest_Mem, unique: u64, 
 		cur_off := posix.off_t(offset)
 		idx := 0
 		for total_written < iov_total && idx < iov_cnt {
-			wn := pwritev(fd, &d.iovecs[idx], c.int(iov_cnt - idx), cur_off)
+			wn := pwritev(fd, &qs.iovecs[idx], c.int(iov_cnt - idx), cur_off)
 			if wn < 0 {
 				if posix.errno() == .EINTR {
 					continue
@@ -2026,20 +2353,20 @@ fs_handle_write :: proc(d: ^FS_Device, q: ^Queue, gmem: Guest_Mem, unique: u64, 
 			total_written += rem
 			cur_off += posix.off_t(wn)
 			for idx < iov_cnt && rem > 0 {
-				slen := int(d.iovecs[idx].iov_len)
+				slen := int(qs.iovecs[idx].iov_len)
 				if rem >= slen {
 					rem -= slen
 					idx += 1
 				} else {
-					d.iovecs[idx].iov_base = rawptr(uintptr(d.iovecs[idx].iov_base) + uintptr(rem))
-					d.iovecs[idx].iov_len = c.size_t(slen - rem)
+					qs.iovecs[idx].iov_base = rawptr(uintptr(qs.iovecs[idx].iov_base) + uintptr(rem))
+					qs.iovecs[idx].iov_len = c.size_t(slen - rem)
 					rem = 0
 				}
 			}
 		}
 	}
 
-	d.stats.bytes_writ += u64(total_written)
+	bytes_writ_out^ += u64(total_written)
 	out: [8]u8
 	endian.put_u32(out[0:4], .Little, u32(total_written))
 	endian.put_u32(out[4:8], .Little, 0)
@@ -2047,7 +2374,9 @@ fs_handle_write :: proc(d: ^FS_Device, q: ^Queue, gmem: Guest_Mem, unique: u64, 
 }
 
 @(private)
-fs_handle_mkdir :: proc(d: ^FS_Device, parent_id: u64, req_uid, req_gid: u32, body: []u8) -> (resp_len: int, err: i32) {
+fs_handle_mkdir :: proc(d: ^FS_Device, qs: ^FS_Queue_State, parent_id: u64, req_uid, req_gid: u32, body: []u8) -> (resp_len: int, err: i32) {
+	sync.mutex_lock(&d.table_mu)
+	defer sync.mutex_unlock(&d.table_mu)
 	if d.read_only || d.single_file {
 		return 0, -LINUX_EROFS
 	}
@@ -2076,12 +2405,14 @@ fs_handle_mkdir :: proc(d: ^FS_Device, parent_id: u64, req_uid, req_gid: u32, bo
 	_ = posix.fchmod(d.inodes.host_fd[slot], perm)
 	_ = posix.fstat(d.inodes.host_fd[slot], &st)
 	fs_set_created_ugid(d, slot, req_uid, req_gid)
-	fs_encode_entry_out(d, d.resp_buf[:FUSE_ENTRY_OUT_SIZE], slot, &st)
+	fs_encode_entry_out(d, qs.resp_buf[:FUSE_ENTRY_OUT_SIZE], slot, &st)
 	return FUSE_ENTRY_OUT_SIZE, 0
 }
 
 @(private)
 fs_handle_unlink :: proc(d: ^FS_Device, parent_id: u64, body: []u8, is_rmdir: bool) -> (resp_len: int, err: i32) {
+	sync.mutex_lock(&d.table_mu)
+	defer sync.mutex_unlock(&d.table_mu)
 	if d.read_only || d.single_file {
 		return 0, -LINUX_EROFS
 	}
@@ -2104,6 +2435,8 @@ fs_handle_unlink :: proc(d: ^FS_Device, parent_id: u64, body: []u8, is_rmdir: bo
 
 @(private)
 fs_handle_rename :: proc(d: ^FS_Device, old_dir_id: u64, body: []u8, is_v2: bool) -> (resp_len: int, err: i32) {
+	sync.mutex_lock(&d.table_mu)
+	defer sync.mutex_unlock(&d.table_mu)
 	if d.read_only || d.single_file {
 		return 0, -LINUX_EROFS
 	}
@@ -2178,7 +2511,9 @@ fs_handle_rename :: proc(d: ^FS_Device, old_dir_id: u64, body: []u8, is_v2: bool
 }
 
 @(private)
-fs_handle_symlink :: proc(d: ^FS_Device, parent_id: u64, req_uid, req_gid: u32, body: []u8) -> (resp_len: int, err: i32) {
+fs_handle_symlink :: proc(d: ^FS_Device, qs: ^FS_Queue_State, parent_id: u64, req_uid, req_gid: u32, body: []u8) -> (resp_len: int, err: i32) {
+	sync.mutex_lock(&d.table_mu)
+	defer sync.mutex_unlock(&d.table_mu)
 	if d.read_only || d.single_file {
 		return 0, -LINUX_EROFS
 	}
@@ -2208,12 +2543,14 @@ fs_handle_symlink :: proc(d: ^FS_Device, parent_id: u64, req_uid, req_gid: u32, 
 		return 0, -lerr
 	}
 	fs_set_created_ugid(d, slot, req_uid, req_gid)
-	fs_encode_entry_out(d, d.resp_buf[:FUSE_ENTRY_OUT_SIZE], slot, &st)
+	fs_encode_entry_out(d, qs.resp_buf[:FUSE_ENTRY_OUT_SIZE], slot, &st)
 	return FUSE_ENTRY_OUT_SIZE, 0
 }
 
 @(private)
-fs_handle_link :: proc(d: ^FS_Device, new_dir_id: u64, body: []u8) -> (resp_len: int, err: i32) {
+fs_handle_link :: proc(d: ^FS_Device, qs: ^FS_Queue_State, new_dir_id: u64, body: []u8) -> (resp_len: int, err: i32) {
+	sync.mutex_lock(&d.table_mu)
+	defer sync.mutex_unlock(&d.table_mu)
 	if d.read_only || d.single_file {
 		return 0, -LINUX_EROFS
 	}
@@ -2244,29 +2581,42 @@ fs_handle_link :: proc(d: ^FS_Device, new_dir_id: u64, body: []u8) -> (resp_len:
 	if lerr != 0 {
 		return 0, -lerr
 	}
-	fs_encode_entry_out(d, d.resp_buf[:FUSE_ENTRY_OUT_SIZE], slot, &st)
+	fs_encode_entry_out(d, qs.resp_buf[:FUSE_ENTRY_OUT_SIZE], slot, &st)
 	return FUSE_ENTRY_OUT_SIZE, 0
 }
 
 @(private)
-fs_handle_opendir :: proc(d: ^FS_Device, node_id: u64) -> (resp_len: int, err: i32) {
+fs_handle_opendir :: proc(d: ^FS_Device, qs: ^FS_Queue_State, node_id: u64) -> (resp_len: int, err: i32) {
+	sync.mutex_lock(&d.table_mu)
 	slot := fs_find_inode(d, node_id)
 	if slot < 0 {
+		sync.mutex_unlock(&d.table_mu)
 		return 0, -LINUX_ENOENT
 	}
 	if !d.inodes.is_dir[slot] {
+		sync.mutex_unlock(&d.table_mu)
 		return 0, -LINUX_ENOTDIR
 	}
 	if d.single_file {
 		fh, ok := fs_alloc_handle(d, node_id, -1, nil, true)
+		sync.mutex_unlock(&d.table_mu)
 		if !ok {
 			return 0, -LINUX_EMFILE
 		}
-		fs_encode_open_out(d.resp_buf[:FUSE_OPEN_OUT_SIZE], fh, 0)
+		fs_encode_open_out(qs.resp_buf[:FUSE_OPEN_OUT_SIZE], fh, 0)
 		return FUSE_OPEN_OUT_SIZE, 0
 	}
-	// Open an independent directory description with its own seek state.
-	dfd := posix.openat(d.inodes.host_fd[slot], ".", {.DIRECTORY, .CLOEXEC})
+	dir_fd := d.inodes.host_fd[slot]
+	if dir_fd < 0 {
+		sync.mutex_unlock(&d.table_mu)
+		return 0, -LINUX_ENOENT
+	}
+	d.inodes.pin[slot] += 1
+	sync.mutex_unlock(&d.table_mu)
+	defer fs_unpin_inode_by_id(d, node_id)
+
+	// Open an independent directory description unlocked.
+	dfd := posix.openat(dir_fd, ".", {.DIRECTORY, .CLOEXEC})
 	if dfd < 0 {
 		return 0, -darwin_errno_to_linux(posix.errno())
 	}
@@ -2276,17 +2626,19 @@ fs_handle_opendir :: proc(d: ^FS_Device, node_id: u64) -> (resp_len: int, err: i
 		_ = posix.close(dfd)
 		return 0, -darwin_errno_to_linux(e)
 	}
+	sync.mutex_lock(&d.table_mu)
 	fh, ok := fs_alloc_handle(d, node_id, dfd, dirp, true)
+	sync.mutex_unlock(&d.table_mu)
 	if !ok {
 		_ = posix.closedir(dirp)
 		return 0, -LINUX_EMFILE
 	}
-	fs_encode_open_out(d.resp_buf[:FUSE_OPEN_OUT_SIZE], fh, 0)
+	fs_encode_open_out(qs.resp_buf[:FUSE_OPEN_OUT_SIZE], fh, 0)
 	return FUSE_OPEN_OUT_SIZE, 0
 }
 
 @(private)
-fs_handle_readdir :: proc(d: ^FS_Device, dir_node_id: u64, body: []u8, plus: bool, max_out_cap: int) -> (resp_len: int, err: i32) {
+fs_handle_readdir :: proc(d: ^FS_Device, qs: ^FS_Queue_State, dir_node_id: u64, body: []u8, plus: bool, max_out_cap: int) -> (resp_len: int, err: i32) {
 	if len(body) < 40 {
 		return 0, -LINUX_EINVAL
 	}
@@ -2294,8 +2646,10 @@ fs_handle_readdir :: proc(d: ^FS_Device, dir_node_id: u64, body: []u8, plus: boo
 	offset, _ := endian.get_u64(body[8:16], .Little)
 	req_size, _ := endian.get_u32(body[16:20], .Little)
 
-	hslot := fs_find_handle(d, fh)
 	if d.single_file {
+		sync.mutex_lock(&d.table_mu)
+		defer sync.mutex_unlock(&d.table_mu)
+		hslot := fs_find_handle(d, fh)
 		if hslot < 0 || !d.handles.is_dir[hslot] {
 			return 0, -LINUX_EBADF
 		}
@@ -2314,7 +2668,7 @@ fs_handle_readdir :: proc(d: ^FS_Device, dir_node_id: u64, body: []u8, plus: boo
 				break
 			}
 			for z in 0 ..< rec_size {
-				d.resp_buf[pos + z] = 0
+				qs.resp_buf[pos + z] = 0
 			}
 			ent_ino := FUSE_ROOT_ID
 			ent_type := u32(4) // DT_DIR
@@ -2325,9 +2679,9 @@ fs_handle_readdir :: proc(d: ^FS_Device, dir_node_id: u64, body: []u8, plus: boo
 					cslot, cst, lerr := fs_lookup_child(d, 0, real_name, true)
 					if lerr == 0 && posix.S_ISREG(cst.st_mode) {
 						ent_ino = u64(cst.st_ino) if cst.st_ino != 0 else d.inodes.node_id[cslot]
-						fs_encode_entry_out(d, d.resp_buf[pos : pos + FUSE_ENTRY_OUT_SIZE], cslot, &cst)
+						fs_encode_entry_out(d, qs.resp_buf[pos : pos + FUSE_ENTRY_OUT_SIZE], cslot, &cst)
 					} else if lerr == 0 {
-						fs_forget_inode(d, d.inodes.node_id[cslot], 1)
+						_ = fs_forget_inode_locked(d, d.inodes.node_id[cslot], 1)
 						continue
 					} else {
 						continue
@@ -2344,101 +2698,157 @@ fs_handle_readdir :: proc(d: ^FS_Device, dir_node_id: u64, body: []u8, plus: boo
 			}
 			next_cookie := u64(idx + 1)
 			doff := (pos + FUSE_ENTRY_OUT_SIZE) if plus else pos
-			endian.put_u64(d.resp_buf[doff : doff + 8], .Little, ent_ino)
-			endian.put_u64(d.resp_buf[doff + 8 : doff + 16], .Little, next_cookie)
-			endian.put_u32(d.resp_buf[doff + 16 : doff + 20], .Little, u32(nlen))
-			endian.put_u32(d.resp_buf[doff + 20 : doff + 24], .Little, ent_type)
-			copy(d.resp_buf[doff + 24 : doff + 24 + nlen], transmute([]u8)name_str)
+			endian.put_u64(qs.resp_buf[doff : doff + 8], .Little, ent_ino)
+			endian.put_u64(qs.resp_buf[doff + 8 : doff + 16], .Little, next_cookie)
+			endian.put_u32(qs.resp_buf[doff + 16 : doff + 20], .Little, u32(nlen))
+			endian.put_u32(qs.resp_buf[doff + 20 : doff + 24], .Little, ent_type)
+			copy(qs.resp_buf[doff + 24 : doff + 24 + nlen], transmute([]u8)name_str)
 			pos += rec_size
 		}
 		d.handles.dir_pos[hslot] = u64(len(entries))
 		return pos, 0
 	}
 
-	if hslot < 0 || !d.handles.is_dir[hslot] || d.handles.dir_stream[hslot] == nil {
+	// Pin handle + parent directory inode under table_mu, then stream readdir + fstatat unlocked.
+	sync.mutex_lock(&d.table_mu)
+	hslot := fs_find_handle(d, fh)
+	if hslot < 0 || d.handles.closing[hslot] || !d.handles.is_dir[hslot] || d.handles.dir_stream[hslot] == nil {
+		sync.mutex_unlock(&d.table_mu)
 		return 0, -LINUX_EBADF
 	}
 	dir_slot := fs_find_inode(d, dir_node_id)
-	if dir_slot < 0 || !d.inodes.is_dir[dir_slot] {
+	if dir_slot < 0 || !d.inodes.is_dir[dir_slot] || d.inodes.host_fd[dir_slot] < 0 {
+		sync.mutex_unlock(&d.table_mu)
 		return 0, -LINUX_ENOENT
 	}
-
 	dirp := d.handles.dir_stream[hslot]
-	if offset == 0 || offset != d.handles.dir_pos[hslot] {
+	dir_fd := d.inodes.host_fd[dir_slot]
+	cur_pos := d.handles.dir_pos[hslot]
+	has_pending := d.handles.has_pending[hslot]
+	pending_ino := d.handles.pending_ino[hslot]
+	pending_type := d.handles.pending_type[hslot]
+	pending_nlen := int(d.handles.pending_name_len[hslot])
+	pending_name: [256]u8
+	if has_pending && pending_nlen > 0 && pending_nlen <= 255 {
+		copy(pending_name[:pending_nlen], d.handles.pending_name[hslot][:pending_nlen])
+	}
+	d.handles.in_flight[hslot] += 1
+	d.inodes.pin[dir_slot] += 1
+	sync.mutex_unlock(&d.table_mu)
+
+	defer {
+		sync.mutex_lock(&d.table_mu)
+		d.handles.dir_pos[hslot] = cur_pos
+		d.handles.has_pending[hslot] = has_pending
+		if has_pending {
+			d.handles.pending_ino[hslot] = pending_ino
+			d.handles.pending_type[hslot] = pending_type
+			d.handles.pending_name_len[hslot] = u16(pending_nlen)
+			copy(d.handles.pending_name[hslot][:pending_nlen], pending_name[:pending_nlen])
+		}
+		sync.mutex_unlock(&d.table_mu)
+		fs_unpin_handle(d, hslot)
+		fs_unpin_inode_by_id(d, dir_node_id)
+	}
+
+	// Rewind only on an actual seek/reset — sequential calls consume the 1-entry peek buffer
+	// and stream posix.readdir() in O(N) instead of O(N^2) rewinddir() storms.
+	if (offset == 0 && (cur_pos != 0 || has_pending)) || offset != cur_pos {
 		posix.rewinddir(dirp)
-		d.handles.dir_pos[hslot] = 0
-		for d.handles.dir_pos[hslot] < offset {
+		cur_pos = 0
+		has_pending = false
+		for cur_pos < offset {
 			ent := posix.readdir(dirp)
 			if ent == nil {
 				return 0, 0
 			}
-			d.handles.dir_pos[hslot] += 1
+			cur_pos += 1
 		}
 	}
 
 	limit := min(int(req_size), min(max_out_cap, FS_RESP_BUF_SIZE))
 	pos := 0
 	hdr_size := FUSE_DIRENTPLUS_HDR if plus else FUSE_DIRENT_HDR_SIZE
+	ent_name_buf: [256]u8
 
 	for {
-		posix.set_errno(.NONE)
-		ent := posix.readdir(dirp)
-		if ent == nil {
-			if e := posix.errno(); e != .NONE {
-				return 0, -darwin_errno_to_linux(e)
+		ent_ino: u64
+		ent_type: u8
+		nlen: int
+		if has_pending {
+			ent_ino = pending_ino
+			ent_type = pending_type
+			nlen = pending_nlen
+			copy(ent_name_buf[:nlen], pending_name[:nlen])
+			ent_name_buf[nlen] = 0
+			has_pending = false
+		} else {
+			posix.set_errno(.NONE)
+			ent := posix.readdir(dirp)
+			if ent == nil {
+				if e := posix.errno(); e != .NONE {
+					return 0, -darwin_errno_to_linux(e)
+				}
+				break
 			}
-			break
-		}
-
-		nlen := int(ent.d_namelen)
-		if nlen == 0 {
-			for k in 0 ..< len(ent.d_name) {
-				if ent.d_name[k] == 0 {
-					nlen = k
-					break
+			nlen = int(ent.d_namelen)
+			if nlen == 0 {
+				for k in 0 ..< len(ent.d_name) {
+					if ent.d_name[k] == 0 {
+						nlen = k
+						break
+					}
 				}
 			}
-		}
-		if nlen <= 0 || nlen > 255 {
-			d.handles.dir_pos[hslot] += 1
-			continue
+			if nlen <= 0 || nlen > 255 {
+				cur_pos += 1
+				continue
+			}
+			ent_ino = u64(ent.d_ino)
+			ent_type = u8(ent.d_type)
+			copy(ent_name_buf[:nlen], ([^]u8)(&ent.d_name[0])[:nlen])
+			ent_name_buf[nlen] = 0
 		}
 
 		rec_size := ((hdr_size + nlen) + 7) & ~int(7)
 		if pos + rec_size > limit {
-			// Advance dir_pos so the next call's offset != dir_pos rewinds to this exact entry.
-			d.handles.dir_pos[hslot] += 1
+			// Stash this entry for the next sequential call (no rewinddir needed).
+			pending_ino = ent_ino
+			pending_type = ent_type
+			pending_nlen = nlen
+			copy(pending_name[:nlen], ent_name_buf[:nlen])
+			has_pending = true
 			break
 		}
 
-		d.handles.dir_pos[hslot] += 1
-		next_cookie := d.handles.dir_pos[hslot]
-		name_bytes := ([^]u8)(&ent.d_name[0])[:nlen]
+		cur_pos += 1
+		next_cookie := cur_pos
+		name_bytes := ent_name_buf[:nlen]
 
 		for z in 0 ..< rec_size {
-			d.resp_buf[pos + z] = 0
+			qs.resp_buf[pos + z] = 0
 		}
 
 		if plus {
 			is_dot := (nlen == 1 && name_bytes[0] == '.') || (nlen == 2 && name_bytes[0] == '.' && name_bytes[1] == '.')
 			if !is_dot {
-				cslot, cst, lerr := fs_lookup_child(d, dir_slot, name_bytes, true)
-				if lerr == 0 {
-					fs_encode_entry_out(d, d.resp_buf[pos : pos + FUSE_ENTRY_OUT_SIZE], cslot, &cst)
+				cst: posix.stat_t
+				if posix.fstatat(dir_fd, cstring(&ent_name_buf[0]), &cst, {.SYMLINK_NOFOLLOW}) == .OK {
+					_ = fs_register_child_and_encode(d, dir_node_id, dir_fd, name_bytes, &cst, true, qs.resp_buf[pos : pos + FUSE_ENTRY_OUT_SIZE])
 				}
 			}
 			doff := pos + FUSE_ENTRY_OUT_SIZE
-			endian.put_u64(d.resp_buf[doff : doff + 8], .Little, u64(ent.d_ino))
-			endian.put_u64(d.resp_buf[doff + 8 : doff + 16], .Little, next_cookie)
-			endian.put_u32(d.resp_buf[doff + 16 : doff + 20], .Little, u32(nlen))
-			endian.put_u32(d.resp_buf[doff + 20 : doff + 24], .Little, u32(ent.d_type))
-			copy(d.resp_buf[doff + 24 : doff + 24 + nlen], name_bytes)
+			endian.put_u64(qs.resp_buf[doff : doff + 8], .Little, ent_ino)
+			endian.put_u64(qs.resp_buf[doff + 8 : doff + 16], .Little, next_cookie)
+			endian.put_u32(qs.resp_buf[doff + 16 : doff + 20], .Little, u32(nlen))
+			endian.put_u32(qs.resp_buf[doff + 20 : doff + 24], .Little, u32(ent_type))
+			copy(qs.resp_buf[doff + 24 : doff + 24 + nlen], name_bytes)
 		} else {
-			endian.put_u64(d.resp_buf[pos : pos + 8], .Little, u64(ent.d_ino))
-			endian.put_u64(d.resp_buf[pos + 8 : pos + 16], .Little, next_cookie)
-			endian.put_u32(d.resp_buf[pos + 16 : pos + 20], .Little, u32(nlen))
-			endian.put_u32(d.resp_buf[pos + 20 : pos + 24], .Little, u32(ent.d_type))
-			copy(d.resp_buf[pos + 24 : pos + 24 + nlen], name_bytes)
+			endian.put_u64(qs.resp_buf[pos : pos + 8], .Little, ent_ino)
+			endian.put_u64(qs.resp_buf[pos + 8 : pos + 16], .Little, next_cookie)
+			endian.put_u32(qs.resp_buf[pos + 16 : pos + 20], .Little, u32(nlen))
+			endian.put_u32(qs.resp_buf[pos + 20 : pos + 24], .Little, u32(ent_type))
+			copy(qs.resp_buf[pos + 24 : pos + 24 + nlen], name_bytes)
 		}
 		pos += rec_size
 	}
@@ -2446,7 +2856,9 @@ fs_handle_readdir :: proc(d: ^FS_Device, dir_node_id: u64, body: []u8, plus: boo
 }
 
 @(private)
-fs_handle_statfs :: proc(d: ^FS_Device) -> (resp_len: int, err: i32) {
+fs_handle_statfs :: proc(d: ^FS_Device, qs: ^FS_Queue_State) -> (resp_len: int, err: i32) {
+	sync.mutex_lock(&d.table_mu)
+	defer sync.mutex_unlock(&d.table_mu)
 	if !d.inodes.used[0] || d.inodes.host_fd[0] < 0 {
 		return 0, -LINUX_EIO
 	}
@@ -2454,7 +2866,7 @@ fs_handle_statfs :: proc(d: ^FS_Device) -> (resp_len: int, err: i32) {
 	if posix.fstatvfs(d.inodes.host_fd[0], &stv) != .OK {
 		return 0, -darwin_errno_to_linux(posix.errno())
 	}
-	out := d.resp_buf[:FUSE_STATFS_OUT_SIZE]
+	out := qs.resp_buf[:FUSE_STATFS_OUT_SIZE]
 	for i in 0 ..< len(out) {
 		out[i] = 0
 	}
@@ -2474,6 +2886,8 @@ fs_handle_statfs :: proc(d: ^FS_Device) -> (resp_len: int, err: i32) {
 
 @(private)
 fs_handle_access :: proc(d: ^FS_Device, node_id: u64, body: []u8) -> (resp_len: int, err: i32) {
+	sync.mutex_lock(&d.table_mu)
+	defer sync.mutex_unlock(&d.table_mu)
 	if len(body) < 8 {
 		return 0, -LINUX_EINVAL
 	}
@@ -2512,7 +2926,9 @@ fs_handle_access :: proc(d: ^FS_Device, node_id: u64, body: []u8) -> (resp_len: 
 }
 
 @(private)
-fs_handle_lseek :: proc(d: ^FS_Device, body: []u8) -> (resp_len: int, err: i32) {
+fs_handle_lseek :: proc(d: ^FS_Device, qs: ^FS_Queue_State, body: []u8) -> (resp_len: int, err: i32) {
+	sync.mutex_lock(&d.table_mu)
+	defer sync.mutex_unlock(&d.table_mu)
 	if len(body) < 24 {
 		return 0, -LINUX_EINVAL
 	}
@@ -2541,12 +2957,14 @@ fs_handle_lseek :: proc(d: ^FS_Device, body: []u8) -> (resp_len: int, err: i32) 
 	if res < 0 {
 		return 0, -darwin_errno_to_linux(posix.errno())
 	}
-	endian.put_u64(d.resp_buf[0:8], .Little, u64(res))
+	endian.put_u64(qs.resp_buf[0:8], .Little, u64(res))
 	return 8, 0
 }
 
 @(private)
 fs_handle_fallocate :: proc(d: ^FS_Device, body: []u8) -> (resp_len: int, err: i32) {
+	sync.mutex_lock(&d.table_mu)
+	defer sync.mutex_unlock(&d.table_mu)
 	if d.read_only {
 		return 0, -LINUX_EROFS
 	}
@@ -2586,7 +3004,15 @@ fs_handle_fallocate :: proc(d: ^FS_Device, body: []u8) -> (resp_len: int, err: i
 // =============================================================================
 
 @(private)
-fs_dispatch_request :: proc(d: ^FS_Device, q: ^Queue, gmem: Guest_Mem, is_hiprio: bool) -> (used_len: u32, ok: bool) {
+fs_dispatch_request :: proc(
+	d: ^FS_Device,
+	qs: ^FS_Queue_State,
+	q: ^Queue,
+	gmem: Guest_Mem,
+	is_hiprio: bool,
+	batch_bytes_read: ^u64,
+	batch_bytes_writ: ^u64,
+) -> (used_len: u32, ok: bool) {
 	in_hdr: [FUSE_IN_HEADER_SIZE]u8
 	got, rok := fs_chain_read_bytes(q, gmem, 0, in_hdr[:])
 	if !rok || got < FUSE_IN_HEADER_SIZE {
@@ -2602,11 +3028,6 @@ fs_dispatch_request :: proc(d: ^FS_Device, q: ^Queue, gmem: Guest_Mem, is_hiprio
 	if in_len < FUSE_IN_HEADER_SIZE {
 		return 0, false
 	}
-	if is_hiprio {
-		d.stats.hiprio_ops += 1
-	} else {
-		d.stats.requests += 1
-	}
 
 	// Fast paths for READ / WRITE: zero-copy direct pread/pwrite on guest RAM slices.
 	if opcode == FUSE_READ {
@@ -2615,7 +3036,7 @@ fs_dispatch_request :: proc(d: ^FS_Device, q: ^Queue, gmem: Guest_Mem, is_hiprio
 		if !ok_r {
 			return 0, false
 		}
-		return fs_handle_read(d, q, gmem, unique, rd_in[:rc])
+		return fs_handle_read(d, qs, q, gmem, unique, rd_in[:rc], batch_bytes_read)
 	}
 	if opcode == FUSE_WRITE {
 		wr_in: [40]u8
@@ -2623,21 +3044,21 @@ fs_dispatch_request :: proc(d: ^FS_Device, q: ^Queue, gmem: Guest_Mem, is_hiprio
 		if !ok_w {
 			return 0, false
 		}
-		return fs_handle_write(d, q, gmem, unique, wr_in[:wc])
+		return fs_handle_write(d, qs, q, gmem, unique, wr_in[:wc], batch_bytes_writ)
 	}
 
-	// All metadata / hiprio opcodes copy into pre-allocated d.req_buf (zero allocs).
+	// All metadata / hiprio opcodes copy into pre-allocated per-queue qs.req_buf (zero allocs).
 	body_len := int(in_len) - FUSE_IN_HEADER_SIZE
 	if body_len > FS_REQ_BUF_SIZE {
 		return fs_write_reply(q, gmem, unique, -LINUX_EINVAL, nil)
 	}
 	body: []u8 = nil
 	if body_len > 0 {
-		bc, bok := fs_chain_read_bytes(q, gmem, FUSE_IN_HEADER_SIZE, d.req_buf[:body_len])
+		bc, bok := fs_chain_read_bytes(q, gmem, FUSE_IN_HEADER_SIZE, qs.req_buf[:body_len])
 		if !bok || bc < body_len {
 			return 0, false
 		}
-		body = d.req_buf[:body_len]
+		body = qs.req_buf[:body_len]
 	}
 
 	// No-reply hiprio opcodes
@@ -2645,21 +3066,45 @@ fs_dispatch_request :: proc(d: ^FS_Device, q: ^Queue, gmem: Guest_Mem, is_hiprio
 	case FUSE_FORGET:
 		if len(body) >= 8 {
 			nlookup, _ := endian.get_u64(body[0:8], .Little)
-			fs_forget_inode(d, nodeid, nlookup)
+			sync.mutex_lock(&d.table_mu)
+			fd := fs_forget_inode_locked(d, nodeid, nlookup)
+			sync.mutex_unlock(&d.table_mu)
+			if fd >= 0 {
+				_ = posix.close(fd)
+			}
 		}
 		return 0, true
 	case FUSE_BATCH_FORGET:
 		if len(body) >= 8 {
 			count, _ := endian.get_u32(body[0:4], .Little)
 			off := 8
+			// Close released anchor FDs in small batches outside table_mu.
+			to_close: [64]posix.FD
+			n_close := 0
+			sync.mutex_lock(&d.table_mu)
 			for _ in u32(0) ..< count {
 				if off + 16 > len(body) {
 					break
 				}
 				nid, _ := endian.get_u64(body[off : off + 8], .Little)
 				nlk, _ := endian.get_u64(body[off + 8 : off + 16], .Little)
-				fs_forget_inode(d, nid, nlk)
+				if fd := fs_forget_inode_locked(d, nid, nlk); fd >= 0 {
+					to_close[n_close] = fd
+					n_close += 1
+					if n_close == len(to_close) {
+						sync.mutex_unlock(&d.table_mu)
+						for ci in 0 ..< n_close {
+							_ = posix.close(to_close[ci])
+						}
+						n_close = 0
+						sync.mutex_lock(&d.table_mu)
+					}
+				}
 				off += 16
+			}
+			sync.mutex_unlock(&d.table_mu)
+			for ci in 0 ..< n_close {
+				_ = posix.close(to_close[ci])
 			}
 		}
 		return 0, true
@@ -2672,26 +3117,31 @@ fs_dispatch_request :: proc(d: ^FS_Device, q: ^Queue, gmem: Guest_Mem, is_hiprio
 
 	switch opcode {
 	case FUSE_INIT:
-		resp_len, err = fs_handle_init(d, body)
+		resp_len, err = fs_handle_init(d, qs, body)
 	case FUSE_DESTROY:
+		sync.mutex_lock(&d.table_mu)
 		fs_close_non_root_state(d)
-		d.initialized = false
+		sync.mutex_unlock(&d.table_mu)
+		sync.atomic_store(&d.initialized, false)
 	case FUSE_LOOKUP:
-		resp_len, err = fs_handle_lookup(d, nodeid, body)
+		resp_len, err = fs_handle_lookup(d, qs, nodeid, body)
 	case FUSE_GETATTR:
-		resp_len, err = fs_handle_getattr(d, nodeid, body)
+		resp_len, err = fs_handle_getattr(d, qs, nodeid, body)
 	case FUSE_SETATTR:
-		resp_len, err = fs_handle_setattr(d, nodeid, body)
+		resp_len, err = fs_handle_setattr(d, qs, nodeid, body)
 	case FUSE_READLINK:
-		resp_len, err = fs_handle_readlink(d, nodeid)
+		resp_len, err = fs_handle_readlink(d, qs, nodeid)
 	case FUSE_OPEN:
-		resp_len, err = fs_handle_open(d, nodeid, body)
+		resp_len, err = fs_handle_open(d, qs, nodeid, body)
 	case FUSE_CREATE:
-		resp_len, err = fs_handle_create(d, nodeid, req_uid, req_gid, body)
+		resp_len, err = fs_handle_create(d, qs, nodeid, req_uid, req_gid, body)
 	case FUSE_FLUSH:
 		if len(body) >= 8 {
 			fh, _ := endian.get_u64(body[0:8], .Little)
-			if fs_find_handle(d, fh) < 0 {
+			sync.mutex_lock(&d.table_mu)
+			found := fs_find_handle(d, fh) >= 0
+			sync.mutex_unlock(&d.table_mu)
+			if !found {
 				err = -LINUX_EBADF
 			}
 		}
@@ -2703,32 +3153,42 @@ fs_dispatch_request :: proc(d: ^FS_Device, q: ^Queue, gmem: Guest_Mem, is_hiprio
 	case FUSE_FSYNC, FUSE_FSYNCDIR:
 		if len(body) >= 8 {
 			fh, _ := endian.get_u64(body[0:8], .Little)
+			sync.mutex_lock(&d.table_mu)
 			hslot := fs_find_handle(d, fh)
-			if hslot < 0 {
+			if hslot < 0 || d.handles.closing[hslot] {
+				sync.mutex_unlock(&d.table_mu)
 				err = -LINUX_EBADF
 			} else if d.cache_mode || (d.single_file && opcode == FUSE_FSYNCDIR && d.handles.is_dir[hslot]) {
+				sync.mutex_unlock(&d.table_mu)
 				err = 0
 			} else if d.handles.host_fd[hslot] < 0 {
+				sync.mutex_unlock(&d.table_mu)
 				err = -LINUX_EBADF
-			} else if posix.fsync(d.handles.host_fd[hslot]) != .OK {
-				err = -darwin_errno_to_linux(posix.errno())
+			} else {
+				sync_fd := d.handles.host_fd[hslot]
+				d.handles.in_flight[hslot] += 1
+				sync.mutex_unlock(&d.table_mu)
+				if posix.fsync(sync_fd) != .OK {
+					err = -darwin_errno_to_linux(posix.errno())
+				}
+				fs_unpin_handle(d, hslot)
 			}
 		}
 	case FUSE_OPENDIR:
-		resp_len, err = fs_handle_opendir(d, nodeid)
+		resp_len, err = fs_handle_opendir(d, qs, nodeid)
 	case FUSE_READDIR:
 		max_cap := max(fs_chain_total_writable(q) - FUSE_OUT_HEADER_SIZE, 0)
-		resp_len, err = fs_handle_readdir(d, nodeid, body, false, max_cap)
+		resp_len, err = fs_handle_readdir(d, qs, nodeid, body, false, max_cap)
 	case FUSE_READDIRPLUS:
 		max_cap := max(fs_chain_total_writable(q) - FUSE_OUT_HEADER_SIZE, 0)
-		resp_len, err = fs_handle_readdir(d, nodeid, body, true, max_cap)
+		resp_len, err = fs_handle_readdir(d, qs, nodeid, body, true, max_cap)
 	case FUSE_RELEASEDIR:
 		if len(body) >= 8 {
 			fh, _ := endian.get_u64(body[0:8], .Little)
 			fs_release_handle(d, fh)
 		}
 	case FUSE_MKDIR:
-		resp_len, err = fs_handle_mkdir(d, nodeid, req_uid, req_gid, body)
+		resp_len, err = fs_handle_mkdir(d, qs, nodeid, req_uid, req_gid, body)
 	case FUSE_UNLINK:
 		resp_len, err = fs_handle_unlink(d, nodeid, body, false)
 	case FUSE_RMDIR:
@@ -2738,15 +3198,15 @@ fs_dispatch_request :: proc(d: ^FS_Device, q: ^Queue, gmem: Guest_Mem, is_hiprio
 	case FUSE_RENAME2:
 		resp_len, err = fs_handle_rename(d, nodeid, body, true)
 	case FUSE_SYMLINK:
-		resp_len, err = fs_handle_symlink(d, nodeid, req_uid, req_gid, body)
+		resp_len, err = fs_handle_symlink(d, qs, nodeid, req_uid, req_gid, body)
 	case FUSE_LINK:
-		resp_len, err = fs_handle_link(d, nodeid, body)
+		resp_len, err = fs_handle_link(d, qs, nodeid, body)
 	case FUSE_STATFS:
-		resp_len, err = fs_handle_statfs(d)
+		resp_len, err = fs_handle_statfs(d, qs)
 	case FUSE_ACCESS:
 		resp_len, err = fs_handle_access(d, nodeid, body)
 	case FUSE_LSEEK:
-		resp_len, err = fs_handle_lseek(d, body)
+		resp_len, err = fs_handle_lseek(d, qs, body)
 	case FUSE_FALLOCATE:
 		resp_len, err = fs_handle_fallocate(d, body)
 	case FUSE_MKNOD, FUSE_SETXATTR, FUSE_REMOVEXATTR:
@@ -2755,25 +3215,58 @@ fs_dispatch_request :: proc(d: ^FS_Device, q: ^Queue, gmem: Guest_Mem, is_hiprio
 		err = -LINUX_ENOSYS
 	}
 
-	resp_slice: []u8 = d.resp_buf[:resp_len] if (err == 0 && resp_len > 0) else nil
+	resp_slice: []u8 = qs.resp_buf[:resp_len] if (err == 0 && resp_len > 0) else nil
 	return fs_write_reply(q, gmem, unique, err, resp_slice)
 }
 
-// Drains the specified virtio-fs virtqueue (0 = hiprio, 1 = request) in one batch
+// Lock-safe MMIO register accessors: MMIO_QUEUE_NOTIFY bypasses irq_mu so multi-queue
+// vCPU kicks run completely in parallel without serializing on a single device mutex.
+fs_mmio_read :: proc(d: ^FS_Device, offset: u64, access_bytes: u64) -> u64 {
+	sync.mutex_lock(&d.irq_mu)
+	val := mmio_read(&d.transport, offset, access_bytes)
+	sync.mutex_unlock(&d.irq_mu)
+	return val
+}
+
+fs_mmio_write :: proc(d: ^FS_Device, offset: u64, value: u64, access_bytes: u64, gmem: Guest_Mem) {
+	if offset == MMIO_QUEUE_NOTIFY {
+		q_idx := int(u32(value))
+		if q_idx >= 0 && q_idx < int(d.transport.num_queues) {
+			_ = fs_handle_kick(d, q_idx, gmem)
+		}
+		return
+	}
+	sync.mutex_lock(&d.irq_mu)
+	q_idx, kicked := mmio_write(&d.transport, offset, value, access_bytes)
+	sync.mutex_unlock(&d.irq_mu)
+	if kicked {
+		_ = fs_handle_kick(d, q_idx, gmem)
+	}
+}
+
+// Drains the specified virtio-fs virtqueue (0 = hiprio, 1..N = request) in one batch
 // and coalesces at most one GICv3 SPI interrupt. Zero heap allocations.
 fs_handle_kick :: proc(d: ^FS_Device, queue_idx: int, gmem: Guest_Mem) -> int {
-	if queue_idx < 0 || queue_idx >= int(d.transport.num_queues) {
+	if queue_idx < 0 || queue_idx >= int(d.transport.num_queues) || queue_idx >= len(d.q_states) {
 		return 0
 	}
+	qs := &d.q_states[queue_idx]
+	sync.mutex_lock(&qs.mu)
+	defer sync.mutex_unlock(&qs.mu)
+
 	q := &d.transport.queues[queue_idx]
 	if !q.ready {
 		return 0
 	}
-	d.stats.kicks += 1
 	event_idx := mmio_has_feature(&d.transport, VIRTIO_RING_F_EVENT_IDX)
 	old_used := q.last_used_idx
 	is_hiprio := queue_idx == FS_QUEUE_HIPRIO
 	processed := 0
+	batch_reqs: u64 = 0
+	batch_hiprio: u64 = 0
+	batch_errors: u64 = 0
+	batch_bytes_read: u64 = 0
+	batch_bytes_writ: u64 = 0
 
 	for {
 		has_item, valid := queue_pop(q, gmem, event_idx)
@@ -2781,14 +3274,19 @@ fs_handle_kick :: proc(d: ^FS_Device, queue_idx: int, gmem: Guest_Mem) -> int {
 			break
 		}
 		if !valid || q.chain.count == 0 {
-			d.stats.errors += 1
+			batch_errors += 1
 			_ = queue_push_used(q, gmem, q.chain.head_idx, 0)
 			continue
 		}
 
-		used_len, ok := fs_dispatch_request(d, q, gmem, is_hiprio)
+		if is_hiprio {
+			batch_hiprio += 1
+		} else {
+			batch_reqs += 1
+		}
+		used_len, ok := fs_dispatch_request(d, qs, q, gmem, is_hiprio, &batch_bytes_read, &batch_bytes_writ)
 		if !ok {
-			d.stats.errors += 1
+			batch_errors += 1
 			_ = queue_push_used(q, gmem, q.chain.head_idx, 0)
 			continue
 		}
@@ -2796,9 +3294,18 @@ fs_handle_kick :: proc(d: ^FS_Device, queue_idx: int, gmem: Guest_Mem) -> int {
 		processed += 1
 	}
 
+	_ = sync.atomic_add(&d.stats.kicks, 1)
+	if batch_reqs > 0 { _ = sync.atomic_add(&d.stats.requests, batch_reqs) }
+	if batch_hiprio > 0 { _ = sync.atomic_add(&d.stats.hiprio_ops, batch_hiprio) }
+	if batch_bytes_read > 0 { _ = sync.atomic_add(&d.stats.bytes_read, batch_bytes_read) }
+	if batch_bytes_writ > 0 { _ = sync.atomic_add(&d.stats.bytes_writ, batch_bytes_writ) }
+	if batch_errors > 0 { _ = sync.atomic_add(&d.stats.errors, batch_errors) }
+
 	if queue_needs_irq(q, gmem, old_used, event_idx) {
-		d.stats.irqs += 1
+		_ = sync.atomic_add(&d.stats.irqs, 1)
+		sync.mutex_lock(&d.irq_mu)
 		mmio_raise_irq(&d.transport, IRQ_USED_BUFFER)
+		sync.mutex_unlock(&d.irq_mu)
 	}
 	return processed
 }

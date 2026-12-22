@@ -50,7 +50,7 @@ STATUS_FAILED             :: u32(128)
 IRQ_USED_BUFFER   :: u32(1 << 0)
 IRQ_CONFIG_CHANGE :: u32(1 << 1)
 
-MAX_VIRTIO_QUEUES :: 4
+MAX_VIRTIO_QUEUES :: 10
 MAX_CONFIG_SPACE  :: 64
 
 MMIO_Transport :: struct {

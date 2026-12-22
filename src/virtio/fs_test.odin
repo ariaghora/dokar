@@ -3,8 +3,10 @@ package virtio
 import "core:encoding/endian"
 import "core:fmt"
 import "core:os"
+import "core:strings"
 import "core:sys/posix"
 import "core:testing"
+import "core:thread"
 
 @(private)
 FS_TEST_RAM_SIZE :: 256 * 1024
@@ -1204,4 +1206,187 @@ test_virtio_fs_virtual_ugid_persistence_and_dynamic_inode_growth :: proc(t: ^tes
 	}
 	testing.expect_value(t, fs_active_inodes(&dev), 41)
 	testing.expect(t, len(dev.inodes) >= 64, "inode table grew dynamically past initial cap")
+}
+
+@(test)
+test_virtio_fs_multiqueue_config_and_linear_large_readdirplus :: proc(t: ^testing.T) {
+	dir := fs_make_tmp_dir("mq_readdir")
+	defer os.remove_all(dir)
+
+	// Create 120 files to force multi-chunk READDIRPLUS pagination (verifying O(N) pending-entry cache).
+	FILE_COUNT :: 120
+	for i in 0 ..< FILE_COUNT {
+		p := fmt.aprintf("%s/item_%03d.txt", dir, i)
+		body := fmt.aprintf("payload-%03d", i)
+		werr := os.write_entire_file(p, transmute([]u8)body)
+		delete(p)
+		delete(body)
+		testing.expect(t, werr == nil, "write readdir test file")
+	}
+
+	// 1. Verify multi-queue config space & per-queue readiness (4 request queues + 1 hiprio = 5 queues).
+	mq_dev := new(FS_Device)
+	defer free(mq_dev)
+	testing.expect(t, fs_init(mq_dev, dir, "dokar_mq", false, nil, nil, MAX_FS_INODES, MAX_FS_HANDLES, 4), "fs_init 4 req queues")
+	defer fs_destroy(mq_dev)
+	testing.expect_value(t, mmio_read(&mq_dev.transport, MMIO_CONFIG_SPACE + 36, 4), u64(4))
+	testing.expect_value(t, mq_dev.transport.num_queues, u32(5))
+	testing.expect_value(t, len(mq_dev.q_states), 5)
+	for qi in u64(0) ..< 5 {
+		_, _ = mmio_write(&mq_dev.transport, MMIO_QUEUE_SEL, qi, 4)
+		testing.expect_value(t, mmio_read(&mq_dev.transport, MMIO_QUEUE_NUM_MAX, 4), u64(FS_QUEUE_SIZE))
+	}
+	_, _ = mmio_write(&mq_dev.transport, MMIO_QUEUE_SEL, 5, 4)
+	testing.expect_value(t, mmio_read(&mq_dev.transport, MMIO_QUEUE_NUM_MAX, 4), u64(0))
+
+	// 2. Paginate all 120 files + "." + ".." through READDIRPLUS in small 2048-byte chunks
+	//    and verify every entry is seen exactly once with zero duplicates and zero drops.
+	rig := new(FS_Test_Rig)
+	defer free(rig)
+	testing.expect(t, fs_rig_init(t, rig, dir), "fs_rig_init")
+	defer fs_rig_destroy(rig)
+	rig.dev.cache_mode = true
+
+	init_in: [16]u8
+	endian.put_u32(init_in[0:4], .Little, FUSE_KERNEL_VERSION)
+	endian.put_u32(init_in[4:8], .Little, FUSE_KERNEL_MINOR_VERSION)
+	endian.put_u32(init_in[8:12], .Little, 128 * 1024)
+	endian.put_u32(init_in[12:16], .Little, FUSE_DO_READDIRPLUS | FUSE_READDIRPLUS_AUTO)
+	err_i, _, _ := fs_call(t, rig, FUSE_INIT, 0, init_in[:], 128)
+	testing.expect_value(t, err_i, i32(0))
+
+	opendir_in: [8]u8
+	err_od, od_out, _ := fs_call(t, rig, FUSE_OPENDIR, FUSE_ROOT_ID, opendir_in[:], 64)
+	testing.expect_value(t, err_od, i32(0))
+	dir_fh, _ := endian.get_u64(od_out[0:8], .Little)
+
+	seen := make(map[string]int, FILE_COUNT + 4)
+	defer {
+		for k in seen { delete(k) }
+		delete(seen)
+	}
+	cookie: u64 = 0
+	chunks := 0
+	for {
+		rd_in: [40]u8
+		endian.put_u64(rd_in[0:8], .Little, dir_fh)
+		endian.put_u64(rd_in[8:16], .Little, cookie)
+		endian.put_u32(rd_in[16:20], .Little, 2048)
+		err_r, rd_out, _ := fs_call(t, rig, FUSE_READDIRPLUS, FUSE_ROOT_ID, rd_in[:], 2048)
+		testing.expect_value(t, err_r, i32(0))
+		if len(rd_out) == 0 {
+			break
+		}
+		chunks += 1
+		pos := 0
+		for pos + FUSE_DIRENTPLUS_HDR <= len(rd_out) {
+			doff := pos + FUSE_ENTRY_OUT_SIZE
+			next_off, _ := endian.get_u64(rd_out[doff + 8 : doff + 16], .Little)
+			nlen, _ := endian.get_u32(rd_out[doff + 16 : doff + 20], .Little)
+			name_str := string(rd_out[doff + 24 : doff + 24 + int(nlen)])
+			if _, exists := seen[name_str]; !exists {
+				seen[strings.clone(name_str)] = 1
+			} else {
+				seen[name_str] += 1
+			}
+			cookie = next_off
+			pos += ((FUSE_DIRENTPLUS_HDR + int(nlen)) + 7) & ~int(7)
+		}
+	}
+	testing.expect(t, chunks >= 5, "small chunk size must paginate across multiple READDIRPLUS calls")
+	testing.expect_value(t, len(seen), FILE_COUNT + 2)
+	for name, cnt in seen {
+		testing.expect_value(t, cnt, 1)
+		_ = name
+	}
+
+	// Rewind to offset 0 and verify first chunk still returns entries cleanly after EOF.
+	rd_rewind: [40]u8
+	endian.put_u64(rd_rewind[0:8], .Little, dir_fh)
+	endian.put_u64(rd_rewind[8:16], .Little, 0)
+	endian.put_u32(rd_rewind[16:20], .Little, 2048)
+	err_rw, rw_out, _ := fs_call(t, rig, FUSE_READDIRPLUS, FUSE_ROOT_ID, rd_rewind[:], 2048)
+	testing.expect_value(t, err_rw, i32(0))
+	testing.expect(t, len(rw_out) > 0, "rewind to offset 0 must return directory entries")
+
+	rel_in: [24]u8
+	endian.put_u64(rel_in[0:8], .Little, dir_fh)
+	err_rel, _, _ := fs_call(t, rig, FUSE_RELEASEDIR, FUSE_ROOT_ID, rel_in[:], 64)
+	testing.expect_value(t, err_rel, i32(0))
+	testing.expect_value(t, fs_active_handles(&rig.dev), 0)
+}
+
+@(test)
+test_virtio_fs_concurrent_multiqueue_lookup_open_read_release :: proc(t: ^testing.T) {
+	dir := fs_make_tmp_dir("mq_conc")
+	defer os.remove_all(dir)
+
+	N_FILES :: 32
+	for i in 0 ..< N_FILES {
+		p := fmt.aprintf("%s/f_%02d.bin", dir, i)
+		buf := make([]u8, 4096)
+		for j in 0 ..< len(buf) {
+			buf[j] = u8((i * 17 + j) & 0xFF)
+		}
+		werr := os.write_entire_file(p, buf)
+		delete(buf)
+		delete(p)
+		testing.expect(t, werr == nil, "write concurrent test file")
+	}
+
+	dev := new(FS_Device)
+	defer free(dev)
+	testing.expect(t, fs_init(dev, dir, "dokar_conc", false, nil, nil, 64, 256, 4), "fs_init 4 queues")
+	defer fs_destroy(dev)
+	dev.cache_mode = true
+
+	Worker_Ctx :: struct {
+		dev:    ^FS_Device,
+		q_idx:  int,
+		ok:     bool,
+	}
+	worker_proc :: proc(th: ^thread.Thread) {
+		ctx := (^Worker_Ctx)(th.data)
+		qs := &ctx.dev.q_states[ctx.q_idx]
+		for iter in 0 ..< 4 {
+			for i in 0 ..< N_FILES {
+				name_buf: [32]u8
+				name_s := fmt.bprintf(name_buf[:], "f_%02d.bin", i)
+				body_buf: [40]u8
+				copy(body_buf[:len(name_s)], transmute([]u8)name_s)
+				body_buf[len(name_s)] = 0
+				rlen, lerr := fs_handle_lookup(ctx.dev, qs, FUSE_ROOT_ID, body_buf[:len(name_s) + 1])
+				if lerr != 0 || rlen != FUSE_ENTRY_OUT_SIZE {
+					return
+				}
+				nid, _ := endian.get_u64(qs.resp_buf[0:8], .Little)
+				open_in: [8]u8
+				endian.put_u32(open_in[0:4], .Little, LINUX_O_RDONLY)
+				olen, oerr := fs_handle_open(ctx.dev, qs, nid, open_in[:])
+				if oerr != 0 || olen != FUSE_OPEN_OUT_SIZE {
+					return
+				}
+				fh, _ := endian.get_u64(qs.resp_buf[0:8], .Little)
+				fs_release_handle(ctx.dev, fh)
+				_ = iter
+			}
+		}
+		ctx.ok = true
+	}
+
+	ctxs: [4]Worker_Ctx
+	threads: [4]^thread.Thread
+	for i in 0 ..< 4 {
+		ctxs[i] = Worker_Ctx{dev = dev, q_idx = i + 1}
+		threads[i] = thread.create(worker_proc)
+		threads[i].data = &ctxs[i]
+		thread.start(threads[i])
+	}
+	for i in 0 ..< 4 {
+		thread.join(threads[i])
+		thread.destroy(threads[i])
+		testing.expect(t, ctxs[i].ok, "concurrent virtio-fs worker succeeded without race")
+	}
+	testing.expect_value(t, fs_active_handles(dev), 0)
+	testing.expect_value(t, fs_active_inodes(dev), N_FILES + 1)
 }
