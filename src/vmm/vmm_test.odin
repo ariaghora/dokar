@@ -969,3 +969,68 @@ test_mmio_bus_fdt_and_cfg_for_dual_blk_overlay_upper :: proc(t: ^testing.T) {
 	testing.expect(t, found_overlay, "upper_rootfs_path forces OVERLAY=1")
 	testing.expect(t, found_upper_dev, "upper_rootfs_path emits OVERLAY_UPPER_DEV=/dev/vdb")
 }
+
+@(test)
+test_stats_snapshot_codec_and_publisher_lifecycle :: proc(t: ^testing.T) {
+	orig := Stats_Snapshot{
+		pid             = 4242,
+		net_rx_bytes    = 123_456,
+		net_tx_bytes    = 654_321,
+		blk_read_bytes  = 8_388_608,
+		blk_write_bytes = 2_097_152,
+		updated_unix_ns = 1_766_367_844_123_456_789,
+	}
+	buf: [STATS_SNAPSHOT_SIZE]u8
+	stats_snapshot_encode(orig, &buf)
+	decoded, ok := stats_snapshot_decode(buf[:])
+	testing.expect(t, ok, "valid snapshot decodes cleanly")
+	testing.expect_value(t, decoded, orig)
+
+	// Corrupt a payload byte -> checksum must reject.
+	buf[20] ~= 0xFF
+	_, bad_ok := stats_snapshot_decode(buf[:])
+	testing.expect(t, !bad_ok, "corrupt checksum is rejected")
+
+	// Test live Stats_Publisher background cadence, idle zero-write behavior, and exit cleanup.
+	tmp_dir := fmt.aprintf("/tmp/dokar-test-statspub-%d", posix.getpid())
+	defer {
+		_ = os.remove_all(tmp_dir)
+		delete(tmp_dir)
+	}
+	stats_path := fmt.aprintf("%s/abc123def456.stats", tmp_dir)
+	defer delete(stats_path)
+
+	blk0: virtio.Blk_Device
+	extra_blks: [MAX_EXTRA_BLK_DISKS]virtio.Blk_Device
+	net0: virtio.Net_Device
+	sync.atomic_store_explicit(&blk0.stats.bytes_read, 4096, .Relaxed)
+	sync.atomic_store_explicit(&extra_blks[0].stats.bytes_written, 8192, .Relaxed)
+	sync.atomic_store_explicit(&net0.stats.rx_bytes, 1500, .Relaxed)
+	sync.atomic_store_explicit(&net0.stats.tx_bytes, 500, .Relaxed)
+
+	pub: Stats_Publisher
+	started := stats_publisher_start(&pub, stats_path, true, &blk0, 1, &extra_blks, true, &net0, false, 15)
+	testing.expect(t, started, "stats_publisher_start succeeds")
+
+	time.sleep(60 * time.Millisecond)
+	snap1, ok1 := stats_snapshot_read_file(stats_path)
+	testing.expect(t, ok1, "initial snapshot file written")
+	testing.expect_value(t, snap1.blk_read_bytes, u64(4096))
+	testing.expect_value(t, snap1.blk_write_bytes, u64(8192))
+	testing.expect_value(t, snap1.net_rx_bytes, u64(1500))
+	testing.expect_value(t, snap1.net_tx_bytes, u64(500))
+	pub_count_idle := sync.atomic_load_explicit(&pub.publish_count, .Relaxed)
+	testing.expect_value(t, pub_count_idle, u64(1))
+
+	// Mutate counters -> publisher writes updated snapshot.
+	sync.atomic_add_explicit(&blk0.stats.bytes_read, 16384, .Relaxed)
+	sync.atomic_add_explicit(&net0.stats.tx_bytes, 2500, .Relaxed)
+	time.sleep(45 * time.Millisecond)
+	snap2, ok2 := stats_snapshot_read_file(stats_path)
+	testing.expect(t, ok2, "updated snapshot file readable")
+	testing.expect_value(t, snap2.blk_read_bytes, u64(20480))
+	testing.expect_value(t, snap2.net_tx_bytes, u64(3000))
+
+	stats_publisher_stop(&pub)
+	testing.expect(t, !os.is_file(stats_path), "stats_publisher_stop removes stats file on exit")
+}
