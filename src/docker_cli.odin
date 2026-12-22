@@ -2513,7 +2513,7 @@ cmd_rm :: proc(args: []string) -> int {
 
 cmd_container :: proc(args: []string) -> int {
 	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" {
-		fmt.println("Usage: dokar container <ls|ps|start|restart|exec|logs|wait|rm|stop|kill|inspect|prune> [options]")
+		fmt.println("Usage: dokar container <ls|ps|start|restart|exec|logs|wait|rm|stop|kill|stats|inspect|prune> [options]")
 		fmt.println("  dokar container ls [-a|--all] [-q|--quiet] [--no-trunc] [-f|--filter <k=v>] [--format <tpl>]")
 		fmt.println("  dokar container ps [-a|--all] [-q|--quiet] [--no-trunc] [-f|--filter <k=v>] [--format <tpl>]")
 		fmt.println("  dokar container start [-a|--attach] [-i|--interactive] <container...>")
@@ -2524,6 +2524,7 @@ cmd_container :: proc(args: []string) -> int {
 		fmt.println("  dokar container rm [-f|--force] <container...>")
 		fmt.println("  dokar container stop [-t|--time <seconds>] <container...>")
 		fmt.println("  dokar container kill [-s|--signal <sig>] <container...>")
+		fmt.println("  dokar container stats [-a|--all] [--no-stream] [--no-trunc] [--format <tpl>] [container...]")
 		fmt.println("  dokar container inspect [-f|--format <tpl>] <container...>")
 		fmt.println("  dokar container prune [-f|--force]")
 		return 0
@@ -2547,12 +2548,14 @@ cmd_container :: proc(args: []string) -> int {
 		return cmd_stop(args[1:])
 	case "kill":
 		return cmd_kill(args[1:])
+	case "stats":
+		return cmd_stats(args[1:])
 	case "inspect":
 		return cmd_inspect(args[1:], .Container_Only)
 	case "prune":
 		return cmd_container_prune(args[1:])
 	case:
-		fmt.eprintf("error: unknown container subcommand '%s' (supported: ls, ps, start, restart, exec, logs, wait, rm, stop, kill, inspect, prune)\n", args[0])
+		fmt.eprintf("error: unknown container subcommand '%s' (supported: ls, ps, start, restart, exec, logs, wait, rm, stop, kill, stats, inspect, prune)\n", args[0])
 		return 2
 	}
 }

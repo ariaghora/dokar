@@ -54,8 +54,9 @@ Usage:
   dokar rm [-f|--force] <container...>
   dokar stop [-t|--time <seconds>] <container...>
   dokar kill [-s|--signal <sig>] <container...>
+  dokar stats [-a|--all] [--no-stream] [--no-trunc] [--format <tpl>] [container...]
   dokar inspect [--type <container|image|volume|network>] [-f|--format <tpl>] <target...>
-  dokar container <ls|ps|start|restart|exec|logs|wait|rm|stop|kill|inspect|prune> [options]
+  dokar container <ls|ps|start|restart|exec|logs|wait|rm|stop|kill|stats|inspect|prune> [options]
   dokar volume <create|ls|inspect|rm|prune> [options]
   dokar network <create|ls|inspect|rm|prune> [options]
   dokar compose [options] <up|down|ps|logs|exec|stop|start|restart|rm|build|config|ls> [args...]
@@ -2985,6 +2986,8 @@ main :: proc() {
 		code = cmd_stop(args[2:])
 	case "kill":
 		code = cmd_kill(args[2:])
+	case "stats":
+		code = cmd_stats(args[2:])
 	case "inspect":
 		code = cmd_inspect(args[2:], .Auto)
 	case "container":
