@@ -1,7 +1,7 @@
 <div align="center">
   <img src="assets/icon.png" width="112" height="112" alt="dokar" />
   <h1>dokar</h1>
-  <p>Fast, lightweight Linux containers for Apple Silicon Macs — without a background daemon.</p>
+  <p>Fast, lightweight Linux containers for Apple Silicon Macs, without a background daemon.</p>
   <p>
     <img src="https://img.shields.io/badge/macOS-Apple%20Silicon-26262E?style=flat-square&logo=apple&logoColor=white" alt="macOS Apple Silicon" />
     <img src="https://img.shields.io/badge/written%20in-Odin-26262E?style=flat-square" alt="Written in Odin" />
@@ -12,15 +12,17 @@
 ## What is Dokar?
 
 <!-- dowel:claim key=readme-highlights-architecture kind=derived_fact supports=entity-425e6b973f5fe660,entity-1f99d61648b9e4be,entity-c7517b8bedc1e42d,entity-8ed910fc5f07cb1a,entity-bbdff5ce8d57140e,entity-fafa509f976262cf,entity-74f0fa2c30ca917f,entity-382d62a870611837,entity-bfa0164a7e699201,entity-2fed6a4cfe743961,entity-1efa81ced2f7d64a,entity-7a5cc9b590723bb5 relies=behavior tests=entity-151a32242a33da82,entity-42e11b002655b77c,entity-a45e04afb6687258 -->
-Running Linux containers on a Mac usually means keeping a heavyweight Linux VM and background daemon alive all day, quietly burning memory even when nothing is running. Dokar takes a different approach: every container runs in its own lightweight ARM64 Linux microVM directly on Apple's `Hypervisor.framework`. Containers boot in milliseconds, leave nothing behind when they exit (`0 B` idle RAM), and work with the Docker commands you already use.
+Dokar runs each Linux container on Apple Silicon macOS as a standalone ARM64 microVM process directly on Apple's `Hypervisor.framework`, instead of using a shared, always-on Linux VM and background daemon.
+
+What sets Dokar apart is the combination: zero background daemon (no `system start`, and `0 B` idle RAM when nothing is running), a custom pure-Odin VMM directly on `Hypervisor.framework` with full control over memory and devices for Firecracker-style millisecond warm VM snapshots and ~32 ms custom-kernel cold boots, and drop-in Docker CLI and Compose workflows paired with a native macOS app.
 
 ## Why Dokar?
 
 **Zero daemon, zero idle tax.** There is no always-on background service and no shared monolithic VM to manage. Each container is an isolated microVM process with its own copy-on-write filesystem. When nothing is running, Dokar uses zero memory; while containers are running, unused guest memory is automatically reclaimed back to macOS.
 
-**Minimal by design, fast from cold start to snapshots.** The virtual machine monitor, virtual devices, networking stack, image pulls and Dockerfile builds, Compose runner, and tiny guest `/init` are all written from scratch in Odin — with no QEMU or heavyweight distro VM in between. Cold boots take around 100 ms out of the box (~32 ms with the optional custom kernel), and warm VM snapshots restore pre-booted environments in milliseconds.
+**Minimal by design, fast from cold start to snapshots.** The virtual machine monitor, virtual devices, networking stack, image pulls and Dockerfile builds, Compose runner, and tiny guest `/init` are all written from scratch in Odin, with no QEMU or heavyweight distro VM in between. Cold boots take around 100 ms out of the box (~32 ms with the optional custom kernel), and warm VM snapshots restore pre-booted environments in milliseconds.
 
-**Familiar workflow, plus a native macOS app.** Dokar speaks the Docker CLI you already know — `run`, `build`, `compose`, `exec`, `cp`, `stats`, private registries, and an optional `docker` shim — so existing scripts and habits carry over. It also includes `Dokar.app`, a native macOS app for managing Compose stacks, live CPU and memory metrics, logs, interactive terminals, images, volumes, networks, and snapshots.
+**Familiar workflow, plus a native macOS app.** Dokar speaks the Docker CLI you already know (`run`, `build`, `compose`, `exec`, `cp`, `stats`, private registries, and an optional `docker` shim), so existing scripts and habits carry over. It also includes `Dokar.app`, a native macOS app for managing Compose stacks, live CPU and memory metrics, logs, interactive terminals, images, volumes, networks, and snapshots.
 
 ## Getting Started
 
@@ -51,7 +53,7 @@ Make sure `~/.local/bin` is on your `PATH`. Container images are pulled automati
 
 - **Custom ~32 ms kernel:** `make kernel-custom` *(or `sh scripts/install.sh --build-kernel`)* builds and caches a stripped monolithic ARM64 Linux kernel in `~/.cache/dokar/kernel/` (~32 ms cold boot, zero kernel modules; reused automatically on future installs).
 - **Drop-in `docker` shim:** `make install-docker-shim` symlinks `~/.local/bin/docker` to `dokar`.
-- **Signed & notarized `.dmg` release:** `make release` *(or `bash scripts/release-app.sh`)* builds a Hardened Runtime–signed, Apple-notarized `.dmg` in `~/.cache/dokar/releases/` using credentials from `~/.config/dokar/apple-credentials` (or `DOKAR_APPLE_CREDENTIALS`).
+- **Signed & notarized `.dmg` release:** `make release` *(or `bash scripts/release-app.sh`)* builds a signed, Apple-notarized `.dmg` (with Hardened Runtime) in `~/.cache/dokar/releases/` using credentials from `~/.config/dokar/apple-credentials` (or `DOKAR_APPLE_CREDENTIALS`).
 - **Uninstall:** `make uninstall` removes installed binaries, `Dokar.app`, and dokar-managed files (`make uninstall-app` and `make uninstall-docker-shim` remove those pieces individually).
 
 </details>
@@ -126,9 +128,9 @@ Run `dokar --help` for full flag details.
 <details>
 <summary>Low-level runtime helpers</summary>
 
-- `dokar boot [options]` — Boot an ARM64 Linux kernel `Image` and `initramfs.cpio` directly and measure `/init` readiness.
-- `dokar mkrootfs --tar <rootfs.tar.gz> --out <image.img> [--size <MiB>]` — Materialize a rootfs tarball into an `ext2` image.
-- `dokar pack-initrd --init <path> [--modules-dir <dir>] --out <path>` — Pack the static guest `/init` and optional modules into `initramfs.cpio`.
+- `dokar boot [options]`: Boot an ARM64 Linux kernel `Image` and `initramfs.cpio` directly and measure `/init` readiness.
+- `dokar mkrootfs --tar <rootfs.tar.gz> --out <image.img> [--size <MiB>]`: Materialize a rootfs tarball into an `ext2` image.
+- `dokar pack-initrd --init <path> [--modules-dir <dir>] --out <path>`: Pack the static guest `/init` and optional modules into `initramfs.cpio`.
 
 </details>
 
@@ -163,8 +165,8 @@ Prefer `make install` or `scripts/install.sh` for day-to-day local installation 
 ## Current Scope
 
 <!-- dowel:claim key=readme-current-scope kind=derived_fact supports=entity-c4c6056d283a213b,entity-8e8c15e191376c91,entity-74f0fa2c30ca917f,entity-c5e42bec914f9954,entity-b0863dc5fabb7803,entity-382d62a870611837,entity-bfa0164a7e699201,entity-2fed6a4cfe743961,entity-4acf268e3130bf2b,entity-9a7ed24c7825a780,entity-1efa81ced2f7d64a,entity-7a5cc9b590723bb5,entity-a0072b89fac1fe9e,entity-ce0e504afe5183d6,entity-618acd6e19df8917,entity-62205a5e87c7a0f1,entity-90bf7080ffbae0a2,entity-8efeb66f068a0f90 relies=behavior tests=entity-9d10b474e6465169,entity-42e11b002655b77c,entity-a45e04afb6687258,entity-4550057b0b5a7c8e,entity-4668e22229081715,entity-fc424482ab8018aa -->
-- **Platform:** Apple Silicon Macs (`darwin/arm64`) running `linux/arm64` images only — no `linux/amd64` / Rosetta 2 translation, Intel Macs, Linux, or Windows hosts.
-- **Resources:** Per-container memory ceiling is set at launch (host-aware default 2–4 GiB) with automatic downward memory reclaim via `virtio-balloon`, and `1–16` vCPUs per microVM.
+- **Platform:** Apple Silicon Macs (`darwin/arm64`) running `linux/arm64` images only (no `linux/amd64` / Rosetta 2 translation, Intel Macs, Linux, or Windows hosts).
+- **Resources:** Per-container memory ceiling is set at launch (host-aware default 2-4 GiB) with automatic downward memory reclaim via `virtio-balloon`, and `1-16` vCPUs per microVM.
 - **Networking:** IPv4 user-space NAT (with TCP/UDP port publishing and `host.docker.internal`) and daemonless user-defined bridge networks with peer DNS; no IPv6, `--network=host`, or attaching a container to multiple networks (`network connect`/`disconnect`) yet.
 - **Builds & Compose:** Local multi-stage `dokar build` (with `.dockerignore`, BuildKit cache/bind/tmpfs mounts, step cache, and `builder prune`) and single-replica `dokar compose` stacks (including healthcheck-gated `depends_on`); no `buildx`, `--secret`/`--ssh`, or `compose --scale` yet.
 - **Registries & Storage:** Authenticated pulls and single-platform (`linux/arm64`) `dokar push` via `dokar login`/`logout` and `~/.docker/config.json` (`credsStore` and `credHelpers` included); warm VM snapshots require VMs without active host bind or volume mounts; `commit`, `save`, and `load` are not implemented yet.
