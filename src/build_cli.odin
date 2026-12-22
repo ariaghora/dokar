@@ -16,7 +16,13 @@ import "oci"
 import "vmm"
 
 DEFAULT_BUILD_MEM_MIB :: u64(4096)
-DEFAULT_BUILD_CPUS    :: u32(1)
+DEFAULT_BUILD_CPUS    :: u32(4)
+
+// Resolves default vCPU count for standalone `dokar build` RUN microVMs from host online CPUs.
+resolve_default_build_cpus :: proc() -> u32 {
+	host_cpus := detect_compose_cpu_count()
+	return u32(clamp(host_cpus, 2, 6))
+}
 
 // =============================================================================
 // `dokar tag` / `dokar image tag` CLI
@@ -171,7 +177,7 @@ Options:
   --platform <os/arch>      Target platform (only linux/arm64 is supported)
   -q, --quiet               Suppress build output and print image digest on success
   --progress <mode>         Progress output format: auto, plain, or quiet (default: auto)
-  --cpus <N>                Guest vCPUs for RUN steps, 1..16 (default: 1)
+  --cpus <N>                Guest vCPUs for RUN steps, 1..16 (default: auto up to 6)
   --mem, --memory, -m <sz>  Guest RAM for RUN steps in MiB or m/g suffix (default: 4096)
   --kernel <path>           Override ARM64 Linux kernel Image path
   --initrd <path>           Override initramfs.cpio path
@@ -185,7 +191,7 @@ parse_build_args_with_env :: proc(
 	allocator := context.allocator,
 ) -> (opts: Build_CLI_Options, ok: bool) {
 	opts.platform = "linux/arm64"
-	opts.cpus = DEFAULT_BUILD_CPUS
+	opts.cpus = resolve_default_build_cpus()
 	opts.mem_mib = DEFAULT_BUILD_MEM_MIB
 	opts.allocator = allocator
 	opts.tags = make([dynamic]string, 0, 2, allocator)
@@ -1504,6 +1510,7 @@ build_microvm_run_step :: proc(
 			guest_path = m.guest_path,
 			read_only  = m.read_only,
 			is_file    = m.is_file,
+			cache_mode = true,
 		})
 	}
 

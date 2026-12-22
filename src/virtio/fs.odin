@@ -27,12 +27,13 @@ FS_TAG_MAX_LEN   :: 36
 MAX_FS_INODES      :: 4096
 MAX_FS_INODES_HARD :: 262144
 MAX_FS_HANDLES   :: 2048
-FS_MAX_WRITE     :: u32(64 * 1024)
-FS_MAX_PAGES     :: u16(16)
+FS_MAX_WRITE     :: u32(256 * 1024)
+FS_MAX_PAGES     :: u16(64)
 FS_REQ_BUF_SIZE  :: 64 * 1024
 FS_RESP_BUF_SIZE :: 64 * 1024 + 256
 FS_SINGLE_FILE_ENTRY :: "file"
 FS_UGID_XATTR_NAME   :: "com.dokar.ugid"
+FOPEN_KEEP_CACHE     :: u32(1 << 1)
 
 FUSE_KERNEL_VERSION       :: u32(7)
 FUSE_KERNEL_MINOR_VERSION :: u32(31)
@@ -227,6 +228,7 @@ FS_Device :: struct {
 	host_uid:             u32,
 	host_gid:             u32,
 	read_only:            bool,
+	cache_mode:           bool, // Build cache/bind mounts: longer entry/attr TTL, FOPEN_KEEP_CACHE, skip ugid xattr
 	single_file:          bool,
 	single_file_name_len: u16,
 	single_file_name:     [256]u8,
@@ -1092,7 +1094,7 @@ fs_grow_inodes :: proc(d: ^FS_Device) -> bool {
 
 @(private)
 fs_load_virt_ugid :: proc(d: ^FS_Device, slot: int, fd: posix.FD) {
-	if fd < 0 || d.inodes.is_symlink[slot] {
+	if d.cache_mode || fd < 0 || d.inodes.is_symlink[slot] {
 		return
 	}
 	buf: [8]u8
@@ -1109,7 +1111,7 @@ fs_load_virt_ugid :: proc(d: ^FS_Device, slot: int, fd: posix.FD) {
 
 @(private)
 fs_save_virt_ugid :: proc(d: ^FS_Device, slot: int, fd: posix.FD) {
-	if d.read_only || fd < 0 || d.inodes.is_symlink[slot] {
+	if d.read_only || d.cache_mode || fd < 0 || d.inodes.is_symlink[slot] {
 		return
 	}
 	buf: [8]u8
@@ -1246,10 +1248,11 @@ fs_encode_entry_out :: proc(d: ^FS_Device, dst: []u8, slot: int, st: ^posix.stat
 	for i in 0 ..< 40 {
 		dst[i] = 0
 	}
+	ttl := u64(60) if d.cache_mode else u64(1)
 	endian.put_u64(dst[0:8], .Little, node_id)
 	endian.put_u64(dst[8:16], .Little, 0)   // generation
-	endian.put_u64(dst[16:24], .Little, 1)  // entry_valid = 1s
-	endian.put_u64(dst[24:32], .Little, 1)  // attr_valid = 1s
+	endian.put_u64(dst[16:24], .Little, ttl) // entry_valid
+	endian.put_u64(dst[24:32], .Little, ttl) // attr_valid
 	fs_encode_attr(dst[40:128], node_id, st, uid, gid)
 }
 
@@ -1259,7 +1262,8 @@ fs_encode_attr_out :: proc(d: ^FS_Device, dst: []u8, slot: int, node_id: u64, st
 	for i in 0 ..< 16 {
 		dst[i] = 0
 	}
-	endian.put_u64(dst[0:8], .Little, 1) // attr_valid = 1s
+	ttl := u64(60) if d.cache_mode else u64(1)
+	endian.put_u64(dst[0:8], .Little, ttl) // attr_valid
 	fs_encode_attr(dst[16:104], node_id, st, uid, gid)
 }
 
@@ -1417,7 +1421,7 @@ fs_handle_init :: proc(d: ^FS_Device, body: []u8) -> (resp_len: int, err: i32) {
 		FUSE_MAX_PAGES
 	out_flags := in_flags & supported_flags
 	neg_minor := min(minor, FUSE_KERNEL_MINOR_VERSION)
-	ra := min(max_readahead, u32(131072))
+	ra := min(max_readahead, u32(1024 * 1024))
 
 	out := d.resp_buf[:FUSE_INIT_OUT_SIZE]
 	for i in 0 ..< len(out) {
@@ -1427,8 +1431,8 @@ fs_handle_init :: proc(d: ^FS_Device, body: []u8) -> (resp_len: int, err: i32) {
 	endian.put_u32(out[4:8], .Little, neg_minor)
 	endian.put_u32(out[8:12], .Little, ra)
 	endian.put_u32(out[12:16], .Little, out_flags)
-	endian.put_u16(out[16:18], .Little, 16)          // max_background
-	endian.put_u16(out[18:20], .Little, 12)          // congestion_threshold
+	endian.put_u16(out[16:18], .Little, 64)          // max_background
+	endian.put_u16(out[18:20], .Little, 48)          // congestion_threshold
 	endian.put_u32(out[20:24], .Little, FS_MAX_WRITE) // max_write
 	endian.put_u32(out[24:28], .Little, 1)           // time_gran (1ns)
 	endian.put_u16(out[28:30], .Little, FS_MAX_PAGES) // max_pages
@@ -1734,7 +1738,8 @@ fs_handle_open :: proc(d: ^FS_Device, node_id: u64, body: []u8) -> (resp_len: in
 		_ = posix.close(fd)
 		return 0, -LINUX_EMFILE
 	}
-	fs_encode_open_out(d.resp_buf[:FUSE_OPEN_OUT_SIZE], fh, 0)
+	oflags := FOPEN_KEEP_CACHE if d.cache_mode else u32(0)
+	fs_encode_open_out(d.resp_buf[:FUSE_OPEN_OUT_SIZE], fh, oflags)
 	return FUSE_OPEN_OUT_SIZE, 0
 }
 

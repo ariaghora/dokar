@@ -5,13 +5,13 @@ import "core:sys/posix"
 import "core:time"
 
 FRAME_BUF_SIZE    :: 2048
-RX_RING_CAP       :: 256
+RX_RING_CAP       :: 512
 RX_RING_MASK      :: RX_RING_CAP - 1
 MAX_UDP_FLOWS     :: 128
 MAX_ICMP_FLOWS    :: 32
 MAX_TCP_FLOWS     :: 128
 MAX_PORT_FORWARDS :: 32
-TCP_TX_BUF_SIZE   :: 4096
+TCP_TX_BUF_SIZE   :: 32768
 MAX_POLL_FDS      :: MAX_UDP_FLOWS + MAX_ICMP_FLOWS + MAX_TCP_FLOWS + MAX_PORT_FORWARDS + 1
 
 // Pre-allocated fixed 2 KiB packet buffer ring pool (zero heap allocs on TX/RX).

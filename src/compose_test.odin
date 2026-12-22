@@ -1043,8 +1043,9 @@ test_compose_parallel_build_concurrency_dedup_fault_isolation_and_output :: proc
 	testing.expect_value(t, resolve_compose_build_concurrency(5, true, limit_env, 10), 3)
 	testing.expect_value(t, resolve_compose_build_concurrency(2, true, limit_env, 10), 2)
 	testing.expect_value(t, resolve_compose_build_concurrency(5, false, limit_env, 10), 1)
-	testing.expect_value(t, resolve_compose_build_concurrency(6, true, nil_env, 10), 4)
-	testing.expect_value(t, resolve_compose_build_concurrency(6, true, nil_env, 4), 2)
+	testing.expect_value(t, resolve_compose_build_concurrency(6, true, nil_env, 10), 6)
+	testing.expect_value(t, resolve_compose_build_concurrency(10, true, nil_env, 10), 8)
+	testing.expect_value(t, resolve_compose_build_concurrency(6, true, nil_env, 4), 4)
 
 	// 2. Plan deduplication: web + worker share image `shared-app:latest`, api + metrics have distinct images,
 	//    db has no build section.

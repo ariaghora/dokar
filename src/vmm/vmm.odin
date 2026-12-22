@@ -126,6 +126,7 @@ Bind_Mount :: struct {
 	guest_path:   string,
 	read_only:    bool,
 	is_file:      bool,
+	cache_mode:   bool, // Enables aggressive FUSE entry/attr/page caching & skips ugid xattr (build cache mounts)
 	is_anonymous: bool,
 }
 
@@ -1358,6 +1359,7 @@ boot :: proc(cfg: Boot_Config) -> (res: Boot_Result) {
 			res.err_msg = fmt.tprintf("failed to initialize virtio-fs bind mount '%s' -> '%s'", m.host_path, m.guest_path)
 			return
 		}
+		dev.cache_mode = m.cache_mode
 		fs_devs[i] = dev
 	}
 

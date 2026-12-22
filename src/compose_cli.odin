@@ -1408,7 +1408,7 @@ destroy_compose_build_jobs :: proc(jobs: ^[dynamic]Compose_Build_Job, allocator 
 	jobs^ = nil
 }
 
-@(private = "file")
+@(private)
 detect_compose_cpu_count :: proc() -> int {
 	n := sysconf(COMPOSE_SC_NPROCESSORS_ONLN)
 	if n < 1 {
@@ -1420,7 +1420,7 @@ detect_compose_cpu_count :: proc() -> int {
 // Resolves bounded parallel Compose build concurrency:
 // !parallel or <= 1 job -> 1;
 // COMPOSE_PARALLEL_LIMIT env var (if valid positive int) -> min(job_count, clamp(limit, 1, 32));
-// default -> min(job_count, clamp(cpu_count/2, 2, 4)) to avoid RAM/Hypervisor thrashing.
+// default -> min(job_count, clamp(cpu_count, 2, 8)) so multi-service stacks launch concurrently.
 resolve_compose_build_concurrency :: proc(
 	job_count: int,
 	parallel: bool,
@@ -1439,7 +1439,7 @@ resolve_compose_build_concurrency :: proc(
 		}
 	}
 	cpus := cpu_count if cpu_count > 0 else detect_compose_cpu_count()
-	default_cap := clamp(cpus / 2, 2, 4)
+	default_cap := clamp(cpus, 2, 8)
 	return min(job_count, default_cap)
 }
 
@@ -1888,10 +1888,11 @@ compose_run_parallel_builds :: proc(
 
 @(private = "file")
 Compose_Child_Build_Ctx :: struct {
-	exe_path:         string,
-	proj:             ^Compose_Project,
-	no_cache:         bool,
-	extra_build_args: []string,
+	exe_path:           string,
+	proj:               ^Compose_Project,
+	no_cache:           bool,
+	extra_build_args:   []string,
+	per_job_build_cpus: u32,
 }
 
 @(private = "file")
@@ -1928,8 +1929,12 @@ compose_build_child_exec :: proc(
 
 	// Always force child `dokar build` to emit `--progress=plain` over our pipe so concurrent
 	// child processes never contend for direct TTY ANSI cursor movement.
-	cmd := make([dynamic]string, 0, len(bargs) + 4, a)
+	cmd := make([dynamic]string, 0, len(bargs) + 6, a)
 	append(&cmd, ctx.exe_path, "build", "--progress=plain")
+	if ctx.per_job_build_cpus > 0 {
+		cpus_s := fmt.aprintf("--cpus=%d", ctx.per_job_build_cpus, allocator = a)
+		append(&cmd, cpus_s)
+	}
 	for arg in bargs {
 		append(&cmd, arg)
 	}
@@ -2047,11 +2052,21 @@ compose_build_services_parallel :: proc(
 		posix.signal(.SIGTERM, cast(proc "c" (posix.Signal))posix.SIG_DFL)
 	}
 
+	// Budget guest vCPUs across concurrent Compose build workers so CPU-heavy steps
+	// (Python bytecode compile, Vite/esbuild, Go compiler, dpkg) burst across multiple cores
+	// without severe Hypervisor oversubscription.
+	host_cpus := detect_compose_cpu_count()
+	eff_workers := resolve_compose_build_concurrency(len(jobs), parallel, os.lookup_env, host_cpus)
+	per_job_cpus := u32(clamp(host_cpus, 2, 6))
+	if eff_workers >= 2 {
+		per_job_cpus = u32(clamp(max(host_cpus / min(eff_workers, 3), 4), 2, 6))
+	}
 	child_ctx := Compose_Child_Build_Ctx{
-		exe_path         = exe_path,
-		proj             = proj,
-		no_cache         = no_cache,
-		extra_build_args = extra_build_args,
+		exe_path           = exe_path,
+		proj               = proj,
+		no_cache           = no_cache,
+		extra_build_args   = extra_build_args,
+		per_job_build_cpus = per_job_cpus,
 	}
 	return compose_run_parallel_builds(
 		proj,

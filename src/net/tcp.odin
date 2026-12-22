@@ -27,6 +27,8 @@ TCP_Flow :: struct {
 	dst_ip:         [4]u8,
 	dst_port:       u16,
 	mss:            u16,
+	snd_wscale:     u8,   // Peer (guest) RFC 7323 window scale shift
+	wscale_enabled: bool,
 	snd_nxt:        u32, // Next sequence number we will send to guest
 	snd_una:        u32, // Oldest unacknowledged sequence number from guest
 	rcv_nxt:        u32, // Next sequence number expected from guest
@@ -72,6 +74,8 @@ tcp_close_slot :: proc(s: ^Stack, i: int) {
 	s.tcp_flows.host_shut_wr[i] = false
 	s.tcp_flows.tx_head[i] = 0
 	s.tcp_flows.tx_tail[i] = 0
+	s.tcp_flows.snd_wscale[i] = 0
+	s.tcp_flows.wscale_enabled[i] = false
 }
 
 @(private)
@@ -84,6 +88,7 @@ tcp_emit :: proc(
 	window: u16,
 	mss: u16,
 	payload: []u8,
+	send_wscale := false,
 ) -> bool {
 	slot_buf, slot_ok := rx_ring_alloc(&s.rx_ring)
 	if !slot_ok {
@@ -105,6 +110,7 @@ tcp_emit :: proc(
 		mss,
 		payload,
 		next_ip_id(s),
+		send_wscale,
 	)
 	if n <= 0 {
 		return false
@@ -121,6 +127,7 @@ tcp_emit :: proc(
 @(private)
 tcp_emit_flow :: proc(s: ^Stack, i: int, flags: u8, mss: u16, payload: []u8) -> bool {
 	wnd := u16(min(tcp_tx_free(s, i), u32(65535)))
+	send_ws := ((flags & TCP_SYN) != 0) && s.tcp_flows.wscale_enabled[i]
 	return tcp_emit(
 		s,
 		s.tcp_flows.dst_ip[i],
@@ -133,6 +140,7 @@ tcp_emit_flow :: proc(s: ^Stack, i: int, flags: u8, mss: u16, payload: []u8) -> 
 		wnd,
 		mss,
 		payload,
+		send_ws,
 	)
 }
 
@@ -268,6 +276,7 @@ handle_tcp :: proc(s: ^Stack, ip_hdr: IPv4_Header, raw_tcp: []u8) {
 					wnd,
 					TCP_MSS,
 					nil,
+					s.tcp_flows.wscale_enabled[slot],
 				)
 			}
 			return
@@ -301,6 +310,8 @@ handle_tcp :: proc(s: ^Stack, ip_hdr: IPv4_Header, raw_tcp: []u8) {
 		s.tcp_flows.dst_ip[slot] = ip_hdr.dst_ip
 		s.tcp_flows.dst_port[slot] = hdr.dst_port
 		s.tcp_flows.mss[slot] = hdr.mss
+		s.tcp_flows.snd_wscale[slot] = hdr.wscale if hdr.has_wscale else 0
+		s.tcp_flows.wscale_enabled[slot] = hdr.has_wscale
 		s.tcp_flows.snd_nxt[slot] = isn
 		s.tcp_flows.snd_una[slot] = isn
 		s.tcp_flows.rcv_nxt[slot] = hdr.seq + 1
@@ -343,6 +354,10 @@ handle_tcp :: proc(s: ^Stack, ip_hdr: IPv4_Header, raw_tcp: []u8) {
 		if (hdr.flags & (TCP_SYN | TCP_ACK)) == (TCP_SYN | TCP_ACK) && hdr.ack == s.tcp_flows.snd_nxt[slot] {
 			s.tcp_flows.rcv_nxt[slot] = hdr.seq + 1
 			s.tcp_flows.snd_una[slot] = hdr.ack
+			if hdr.has_wscale {
+				s.tcp_flows.snd_wscale[slot] = hdr.wscale
+				s.tcp_flows.wscale_enabled[slot] = true
+			}
 			s.tcp_flows.snd_wnd[slot] = u32(hdr.window)
 			if hdr.mss >= 536 && hdr.mss < s.tcp_flows.mss[slot] {
 				s.tcp_flows.mss[slot] = hdr.mss
@@ -358,7 +373,8 @@ handle_tcp :: proc(s: ^Stack, ip_hdr: IPv4_Header, raw_tcp: []u8) {
 		if i32(hdr.ack - s.tcp_flows.snd_una[slot]) > 0 && i32(s.tcp_flows.snd_nxt[slot] - hdr.ack) >= 0 {
 			s.tcp_flows.snd_una[slot] = hdr.ack
 		}
-		s.tcp_flows.snd_wnd[slot] = u32(hdr.window)
+		ws := s.tcp_flows.snd_wscale[slot] if s.tcp_flows.wscale_enabled[slot] else 0
+		s.tcp_flows.snd_wnd[slot] = u32(hdr.window) << ws
 	}
 
 	if state == .Syn_Rcvd {
@@ -483,7 +499,7 @@ tcp_poll_event :: proc(s: ^Stack, slot: int, revents: posix.Poll_Event, now_ns: 
 	// 3. Read host -> guest RX bytes if readable and connection can send to guest
 	if (.IN in revents || .HUP in revents || .ERR in revents) && (state == .Established || state == .Close_Wait) {
 		buf: [TCP_MSS]u8
-		for _ in 0 ..< 4 {
+		for _ in 0 ..< 64 {
 			if rx_ring_free(&s.rx_ring) < 2 {
 				break
 			}
@@ -579,6 +595,8 @@ port_forward_accept :: proc(s: ^Stack, pf_slot: int, now_ns: i64) -> int {
 		s.tcp_flows.dst_ip[slot] = s.gateway_ip
 		s.tcp_flows.dst_port[slot] = peer_port
 		s.tcp_flows.mss[slot] = TCP_MSS
+		s.tcp_flows.snd_wscale[slot] = 0
+		s.tcp_flows.wscale_enabled[slot] = true
 		s.tcp_flows.snd_nxt[slot] = isn
 		s.tcp_flows.snd_una[slot] = isn
 		s.tcp_flows.rcv_nxt[slot] = 0

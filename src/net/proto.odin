@@ -99,16 +99,18 @@ UDP_Header :: struct {
 }
 
 TCP_Header :: struct {
-	src_port: u16,
-	dst_port: u16,
-	seq:      u32,
-	ack:      u32,
-	data_off: u8,
-	flags:    u8,
-	window:   u16,
-	checksum: u16,
-	urgent:   u16,
-	mss:      u16,
+	src_port:   u16,
+	dst_port:   u16,
+	seq:        u32,
+	ack:        u32,
+	data_off:   u8,
+	flags:      u8,
+	window:     u16,
+	checksum:   u16,
+	urgent:     u16,
+	mss:        u16,
+	wscale:     u8,
+	has_wscale: bool,
 }
 
 // RFC 1071 one's complement accumulator over big-endian 16-bit words.
@@ -294,6 +296,9 @@ parse_tcp :: proc(src_ip, dst_ip: [4]u8, data: []u8) -> (hdr: TCP_Header, payloa
 			if m >= 536 && m < hdr.mss {
 				hdr.mss = m
 			}
+		} else if kind == 3 && olen == 3 {
+			hdr.has_wscale = true
+			hdr.wscale = min(data[i + 2], u8(14))
 		}
 		i += olen
 	}
@@ -430,8 +435,9 @@ build_tcp_frame :: proc(
 	mss: u16,
 	payload: []u8,
 	ip_id: u16,
+	send_wscale := false,
 ) -> int {
-	opt_len := 4 if mss != 0 else 0
+	opt_len := (4 if mss != 0 else 0) + (4 if send_wscale else 0)
 	hdr_len := TCP_MIN_HDR_LEN + opt_len
 	tcp_len := hdr_len + len(payload)
 	total := ETH_HDR_LEN + IPV4_MIN_HDR_LEN + tcp_len
@@ -453,10 +459,19 @@ build_tcp_frame :: proc(
 	t[17] = 0
 	t[18] = 0
 	t[19] = 0
+	opt_pos := 20
 	if mss != 0 {
-		t[20] = 2
-		t[21] = 4
-		endian.put_u16(t[22:24], .Big, mss)
+		t[opt_pos] = 2
+		t[opt_pos + 1] = 4
+		endian.put_u16(t[opt_pos + 2 : opt_pos + 4], .Big, mss)
+		opt_pos += 4
+	}
+	if send_wscale {
+		// RFC 7323 Window Scale option (NOP + Kind=3, Len=3, Shift=0) enables guest RX window scaling.
+		t[opt_pos] = 1
+		t[opt_pos + 1] = 3
+		t[opt_pos + 2] = 3
+		t[opt_pos + 3] = 0
 	}
 	copy(t[hdr_len:], payload)
 	csum := transport_checksum(src_ip, dst_ip, IP_PROTO_TCP, t)
