@@ -502,6 +502,7 @@ run_container :: proc "contextless" () -> ! {
 	if sys_stat("/lib/modules", &mod_st) == 0 {
 		load_module_if_present("/lib/modules/virtio_mmio.ko")
 		load_module_if_present("/lib/modules/virtio_blk.ko")
+		load_module_if_present("/lib/modules/virtio_balloon.ko")
 		load_module_if_present("/lib/modules/crc16.ko")
 		load_module_if_present("/lib/modules/mbcache.ko")
 		load_module_if_present("/lib/modules/jbd2.ko")

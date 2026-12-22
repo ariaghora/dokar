@@ -18,7 +18,7 @@ if [ -f "${OUT_IMAGE}" ] && [ -f "${CACHE_DIR}/kernel.version" ] && [ "${FORCE_F
     esac
 fi
 
-REQUIRED_MODS="virtio_mmio.ko virtio_blk.ko failover.ko net_failover.ko virtio_net.ko fuse.ko virtiofs.ko crc16.ko mbcache.ko jbd2.ko ext4.ko overlay.ko"
+REQUIRED_MODS="virtio_mmio.ko virtio_blk.ko virtio_balloon.ko failover.ko net_failover.ko virtio_net.ko fuse.ko virtiofs.ko crc16.ko mbcache.ko jbd2.ko ext4.ko overlay.ko"
 have_all_mods=1
 for m in ${REQUIRED_MODS}; do
     if [ ! -f "${MOD_DIR}/${m}" ]; then
@@ -98,7 +98,7 @@ mv "${TMPDIR_WORK}/Image" "${OUT_IMAGE}"
 # Extract only the minimal required .ko.gz modules and decompress to .ko (out-of-tree).
 echo "Extracting minimal virtio, net, virtiofs & ext4 kernel modules..."
 mkdir -p "${TMPDIR_WORK}/mods_out"
-MOD_PATHS="$(tar -tzf "${TMPDIR_WORK}/${APK_NAME}" | grep -E '/(virtio_mmio|virtio_blk|failover|net_failover|virtio_net|fuse|virtiofs|crc16|mbcache|jbd2|ext4|overlay)\.ko(\.gz)?$' || true)"
+MOD_PATHS="$(tar -tzf "${TMPDIR_WORK}/${APK_NAME}" | grep -E '/(virtio_mmio|virtio_blk|virtio_balloon|failover|net_failover|virtio_net|fuse|virtiofs|crc16|mbcache|jbd2|ext4|overlay)\.ko(\.gz)?$' || true)"
 if [ -n "${MOD_PATHS}" ]; then
     # shellcheck disable=SC2086
     tar -xzf "${TMPDIR_WORK}/${APK_NAME}" -C "${TMPDIR_WORK}" ${MOD_PATHS}
