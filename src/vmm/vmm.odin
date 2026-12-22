@@ -541,6 +541,8 @@ build_run_cfg_payload :: proc(
 		append(&buf, ..transmute([]u8)mode)
 		if m.is_file {
 			append(&buf, ..transmute([]u8)string(",file"))
+		} else if m.kind == .Volume {
+			append(&buf, ..transmute([]u8)string(",vol"))
 		}
 		append(&buf, ':')
 		append(&buf, ..transmute([]u8)m.guest_path)
@@ -606,7 +608,7 @@ raise_nofile_rlimit :: proc() {
 	if posix.getrlimit(.NOFILE, &rl) != .OK {
 		return
 	}
-	targets := [?]posix.rlim_t{65536, 32768, 24576, 16384, 10240, 8192, 4096}
+	targets := [?]posix.rlim_t{92160, 65536, 32768, 24576, 16384, 10240, 8192, 4096}
 	for target in targets {
 		cand := target
 		if rl.rlim_max != posix.RLIM_INFINITY && cand > rl.rlim_max {

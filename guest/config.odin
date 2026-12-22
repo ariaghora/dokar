@@ -17,6 +17,7 @@ Bind_Mount :: struct {
 	guest_path: cstring,
 	read_only:  bool,
 	is_file:    bool,
+	is_volume:  bool,
 }
 
 Extra_Host :: struct {
@@ -240,6 +241,7 @@ parse_run_config :: proc "contextless" (path: cstring, cfg: ^Run_Config) -> bool
 						m.tag = cstring(&cfg.raw[rec_start + 6])
 						m.read_only = has_prefix(mode_slice, "ro")
 						m.is_file = (len(mode_slice) == 7 && has_prefix(mode_slice[2:], ",file"))
+						m.is_volume = (len(mode_slice) == 6 && has_prefix(mode_slice[2:], ",vol"))
 						m.guest_path = cstring(&cfg.raw[c2_abs + 1])
 					}
 				}

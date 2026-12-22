@@ -7,6 +7,7 @@ g_sigchld_write_fd: i32 = -1
 g_cfg: Run_Config
 g_exec_rx: Exec_Rx_Parser
 g_exec_table: Exec_Session_Table
+g_vol_copy_buf: [16384]u8
 
 on_sigchld :: proc "c" (signo: i32) {
 	_ = signo
@@ -164,6 +165,158 @@ mount_virtiofs_retry :: proc "contextless" (tag, target: cstring, read_only: boo
 		_ = sys_nanosleep(&ts)
 	}
 	return -ENODEV
+}
+
+dir_is_empty :: proc "contextless" (dir_path: cstring) -> bool {
+	fd := sys_open(dir_path, O_RDONLY | O_CLOEXEC)
+	if fd < 0 {
+		return false
+	}
+	defer _ = sys_close(fd)
+	dbuf: [1024]u8
+	for {
+		n := sys_getdents64(fd, &dbuf[0], len(dbuf))
+		if n <= 0 {
+			return true
+		}
+		pos := 0
+		for pos + 19 <= n {
+			reclen := int(u16(dbuf[pos + 16]) | (u16(dbuf[pos + 17]) << 8))
+			if reclen <= 0 || pos + reclen > n {
+				break
+			}
+			name_ptr := cstring(&dbuf[pos + 19])
+			nb := cstr_bytes(name_ptr)
+			is_dot := (len(nb) == 1 && nb[0] == '.') || (len(nb) == 2 && nb[0] == '.' && nb[1] == '.')
+			if !is_dot && len(nb) > 0 {
+				return false
+			}
+			pos += reclen
+		}
+	}
+	return true
+}
+
+copy_file_to_volume :: proc "contextless" (src_path, dst_path: cstring, mode, uid, gid: u32) {
+	sfd := sys_open(src_path, O_RDONLY | O_CLOEXEC)
+	if sfd < 0 {
+		return
+	}
+	defer _ = sys_close(sfd)
+	dfd := sys_open(dst_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, mode & 0o7777)
+	if dfd < 0 {
+		return
+	}
+	for {
+		n := sys_read(sfd, &g_vol_copy_buf[0], len(g_vol_copy_buf))
+		if n < 0 {
+			if -n == EINTR {
+				continue
+			}
+			break
+		}
+		if n == 0 {
+			break
+		}
+		off := 0
+		for off < n {
+			w := sys_write(dfd, &g_vol_copy_buf[off], n - off)
+			if w < 0 {
+				if -w == EINTR {
+					continue
+				}
+				off = n
+				break
+			}
+			if w == 0 {
+				break
+			}
+			off += w
+		}
+	}
+	_ = sys_close(dfd)
+	_ = sys_chown(dst_path, uid, gid)
+	_ = sys_chmod(dst_path, mode & 0o7777)
+}
+
+copy_dir_contents_to_volume :: proc "contextless" (src_dir, dst_dir: cstring, depth: int) {
+	if depth >= 32 {
+		return
+	}
+	fd := sys_open(src_dir, O_RDONLY | O_CLOEXEC)
+	if fd < 0 {
+		return
+	}
+	defer _ = sys_close(fd)
+	dbuf: [2048]u8
+	for {
+		n := sys_getdents64(fd, &dbuf[0], len(dbuf))
+		if n <= 0 {
+			break
+		}
+		pos := 0
+		for pos + 19 <= n {
+			reclen := int(u16(dbuf[pos + 16]) | (u16(dbuf[pos + 17]) << 8))
+			if reclen <= 0 || pos + reclen > n {
+				break
+			}
+			name_ptr := cstring(&dbuf[pos + 19])
+			nb := cstr_bytes(name_ptr)
+			pos += reclen
+			is_dot := (len(nb) == 1 && nb[0] == '.') || (len(nb) == 2 && nb[0] == '.' && nb[1] == '.')
+			if is_dot || len(nb) == 0 {
+				continue
+			}
+
+			src_child: [1024]u8
+			sp := append_cstr(src_child[:], 0, src_dir)
+			if sp > 0 && src_child[sp - 1] != '/' && sp < len(src_child) - 1 {
+				src_child[sp] = '/'
+				sp += 1
+			}
+			sp = append_bytes(src_child[:], sp, nb)
+			if sp >= len(src_child) - 1 {
+				continue
+			}
+			src_child[sp] = 0
+
+			dst_child: [1024]u8
+			dp := append_cstr(dst_child[:], 0, dst_dir)
+			if dp > 0 && dst_child[dp - 1] != '/' && dp < len(dst_child) - 1 {
+				dst_child[dp] = '/'
+				dp += 1
+			}
+			dp = append_bytes(dst_child[:], dp, nb)
+			if dp >= len(dst_child) - 1 {
+				continue
+			}
+			dst_child[dp] = 0
+
+			sc := cstring(&src_child[0])
+			dc := cstring(&dst_child[0])
+			st: Stat
+			if sys_lstat(sc, &st) != 0 {
+				continue
+			}
+			ftype := st.st_mode & S_IFMT
+			if ftype == S_IFDIR {
+				_ = sys_mkdir(dc, st.st_mode & 0o7777)
+				copy_dir_contents_to_volume(sc, dc, depth + 1)
+				_ = sys_chown(dc, st.st_uid, st.st_gid)
+				_ = sys_chmod(dc, st.st_mode & 0o7777)
+			} else if ftype == S_IFREG {
+				copy_file_to_volume(sc, dc, st.st_mode, st.st_uid, st.st_gid)
+			} else if ftype == S_IFLNK {
+				lbuf: [1024]u8
+				ln := sys_readlink(sc, &lbuf[0], len(lbuf) - 1)
+				if ln > 0 {
+					lbuf[ln] = 0
+					_ = sys_symlink(cstring(&lbuf[0]), dc)
+					_ = sys_lchown(dc, st.st_uid, st.st_gid)
+				}
+			}
+		}
+	}
 }
 
 path_is_existing_dir :: proc "contextless" (root, guest_path: cstring) -> bool {
@@ -484,6 +637,19 @@ run_container :: proc "contextless" () -> ! {
 		_ = sys_mkdir(p, 0o755)
 		_ = sys_mount("devpts", p, "devpts", 0, "gid=5,mode=620,ptmxmode=0666")
 
+		p = join_root_path(mp[:], new_root, "/dev/shm")
+		_ = sys_mkdir(p, 0o1777)
+		_ = sys_mount("tmpfs", p, "tmpfs", MS_NOSUID | MS_NODEV, "mode=1777,size=256m")
+
+		p = join_root_path(mp[:], new_root, "/dev/fd")
+		_ = sys_symlink("/proc/self/fd", p)
+		p = join_root_path(mp[:], new_root, "/dev/stdin")
+		_ = sys_symlink("/proc/self/fd/0", p)
+		p = join_root_path(mp[:], new_root, "/dev/stdout")
+		_ = sys_symlink("/proc/self/fd/1", p)
+		p = join_root_path(mp[:], new_root, "/dev/stderr")
+		_ = sys_symlink("/proc/self/fd/2", p)
+
 		p = join_root_path(mp[:], new_root, "/proc")
 		_ = sys_mkdir(p, 0o755)
 		_ = sys_mount("proc", p, "proc", 0, nil)
@@ -548,6 +714,20 @@ run_container :: proc "contextless" () -> ! {
 				_ = sys_mount(nil, cstring(&target[0]), nil, MS_BIND | MS_REMOUNT | MS_RDONLY, nil)
 			}
 		} else {
+			orig_st: Stat
+			has_orig_dir := false
+			if m.is_volume && !m.read_only {
+				rb := cstr_bytes(new_root)
+				gb := cstr_bytes(m.guest_path)
+				if len(rb) + len(gb) + 1 <= len(target) {
+					copy_bytes(target[:], rb)
+					copy_bytes(target[len(rb):], gb)
+					target[len(rb) + len(gb)] = 0
+					if sys_stat(cstring(&target[0]), &orig_st) == 0 && is_dir_mode(orig_st.st_mode) {
+						has_orig_dir = true
+					}
+				}
+			}
 			if r := ensure_mount_dir(new_root, m.guest_path, target[:]); r != 0 {
 				log_fd := (app_fd >= 0) ? app_fd : ctrl_fd
 				if log_fd >= 0 {
@@ -559,7 +739,39 @@ run_container :: proc "contextless" () -> ! {
 				}
 				report_exit_and_poweroff(ctrl_fd, 125)
 			}
-			if r := mount_virtiofs_retry(m.tag, cstring(&target[0]), m.read_only); r != 0 {
+			if has_orig_dir {
+				// Docker volume initialization: stage mount, copy-up image dir contents + ownership/mode if volume is empty.
+				_ = sys_mkdir("/dokar-vol", 0o755)
+				stage_dir: [64]u8
+				sp := append_str(stage_dir[:], 0, "/dokar-vol/")
+				sp = append_u64(stage_dir[:], sp, u64(i))
+				stage_dir[sp] = 0
+				_ = sys_mkdir(cstring(&stage_dir[0]), 0o755)
+				if r := mount_virtiofs_retry(m.tag, cstring(&stage_dir[0]), false); r != 0 {
+					log_fd := (app_fd >= 0) ? app_fd : ctrl_fd
+					if log_fd >= 0 {
+						emsg: [256]u8
+						ep := append_str(emsg[:], 0, "failed to mount virtiofs ")
+						ep = append_cstr(emsg[:], ep, m.tag)
+						ep = append_str(emsg[:], ep, " at ")
+						ep = append_cstr(emsg[:], ep, m.guest_path)
+						log_err_bytes_errno_fd(log_fd, emsg[:ep], -r)
+						tcdrain(log_fd)
+					}
+					report_exit_and_poweroff(ctrl_fd, 125)
+				}
+				if dir_is_empty(cstring(&stage_dir[0])) {
+					copy_dir_contents_to_volume(cstring(&target[0]), cstring(&stage_dir[0]), 0)
+					_ = sys_chown(cstring(&stage_dir[0]), orig_st.st_uid, orig_st.st_gid)
+					_ = sys_chmod(cstring(&stage_dir[0]), orig_st.st_mode & 0o7777)
+				}
+				if sys_mount(cstring(&stage_dir[0]), cstring(&target[0]), nil, MS_MOVE, nil) != 0 {
+					_ = sys_umount2(cstring(&stage_dir[0]), 0)
+					if r := mount_virtiofs_retry(m.tag, cstring(&target[0]), m.read_only); r != 0 {
+						report_exit_and_poweroff(ctrl_fd, 125)
+					}
+				}
+			} else if r := mount_virtiofs_retry(m.tag, cstring(&target[0]), m.read_only); r != 0 {
 				log_fd := (app_fd >= 0) ? app_fd : ctrl_fd
 				if log_fd >= 0 {
 					emsg: [256]u8

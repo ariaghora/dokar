@@ -8,17 +8,22 @@ SYS_fcntl         :: uintptr(25)
 SYS_ioctl         :: uintptr(29)
 SYS_mkdirat       :: uintptr(34)
 SYS_unlinkat      :: uintptr(35)
+SYS_symlinkat     :: uintptr(36)
+SYS_umount2       :: uintptr(39)
 SYS_mount         :: uintptr(40)
 SYS_faccessat     :: uintptr(48)
 SYS_chdir         :: uintptr(49)
 SYS_chroot        :: uintptr(51)
 SYS_fchmodat      :: uintptr(53)
+SYS_fchownat      :: uintptr(54)
 SYS_openat        :: uintptr(56)
 SYS_close         :: uintptr(57)
 SYS_pipe2         :: uintptr(59)
+SYS_getdents64    :: uintptr(61)
 SYS_read          :: uintptr(63)
 SYS_write         :: uintptr(64)
 SYS_ppoll         :: uintptr(73)
+SYS_readlinkat    :: uintptr(78)
 SYS_fstatat       :: uintptr(79)
 SYS_sync          :: uintptr(81)
 SYS_exit_group    :: uintptr(94)
@@ -51,6 +56,7 @@ STDOUT_FILENO :: i32(1)
 STDERR_FILENO :: i32(2)
 
 AT_FDCWD :: ~uintptr(99)
+AT_SYMLINK_NOFOLLOW :: uintptr(0x100)
 R_OK     :: i32(4)
 
 // Open flags (Linux ARM64 asm-generic/fcntl.h).
@@ -77,6 +83,7 @@ MS_NODEV   :: uintptr(4)
 MS_NOEXEC  :: uintptr(8)
 MS_REMOUNT :: uintptr(32)
 MS_BIND    :: uintptr(4096)
+MS_MOVE    :: uintptr(8192)
 
 // Reboot magic & command (linux/reboot.h).
 LINUX_REBOOT_MAGIC1        :: uintptr(0xfee1dead)
@@ -108,6 +115,8 @@ POLLHUP :: i16(0x0010)
 // Stat mode masks.
 S_IFMT  :: u32(0o170000)
 S_IFDIR :: u32(0o040000)
+S_IFREG :: u32(0o100000)
+S_IFLNK :: u32(0o120000)
 
 // TTY / PTY ioctl requests (Linux asm-generic/ioctls.h).
 TCGETS     :: uintptr(0x5401)
@@ -348,6 +357,10 @@ sys_stat :: proc "contextless" (path: cstring, st: ^Stat) -> int {
 	return int(intrinsics.syscall(SYS_fstatat, AT_FDCWD, uintptr(rawptr(path)), uintptr(st), 0))
 }
 
+sys_lstat :: proc "contextless" (path: cstring, st: ^Stat) -> int {
+	return int(intrinsics.syscall(SYS_fstatat, AT_FDCWD, uintptr(rawptr(path)), uintptr(st), AT_SYMLINK_NOFOLLOW))
+}
+
 sys_mkdir :: proc "contextless" (path: cstring, mode: u32) -> int {
 	return int(intrinsics.syscall(SYS_mkdirat, AT_FDCWD, uintptr(rawptr(path)), uintptr(mode)))
 }
@@ -356,8 +369,32 @@ sys_unlink :: proc "contextless" (path: cstring) -> int {
 	return int(intrinsics.syscall(SYS_unlinkat, AT_FDCWD, uintptr(rawptr(path)), 0))
 }
 
+sys_symlink :: proc "contextless" (target, linkpath: cstring) -> int {
+	return int(intrinsics.syscall(SYS_symlinkat, uintptr(rawptr(target)), AT_FDCWD, uintptr(rawptr(linkpath))))
+}
+
+sys_readlink :: proc "contextless" (path: cstring, buf: rawptr, bufsiz: int) -> int {
+	return int(intrinsics.syscall(SYS_readlinkat, AT_FDCWD, uintptr(rawptr(path)), uintptr(buf), uintptr(bufsiz)))
+}
+
 sys_chmod :: proc "contextless" (path: cstring, mode: u32) -> int {
 	return int(intrinsics.syscall(SYS_fchmodat, AT_FDCWD, uintptr(rawptr(path)), uintptr(mode), 0))
+}
+
+sys_chown :: proc "contextless" (path: cstring, uid, gid: u32) -> int {
+	return int(intrinsics.syscall(SYS_fchownat, AT_FDCWD, uintptr(rawptr(path)), uintptr(uid), uintptr(gid), 0))
+}
+
+sys_lchown :: proc "contextless" (path: cstring, uid, gid: u32) -> int {
+	return int(intrinsics.syscall(SYS_fchownat, AT_FDCWD, uintptr(rawptr(path)), uintptr(uid), uintptr(gid), AT_SYMLINK_NOFOLLOW))
+}
+
+sys_getdents64 :: proc "contextless" (fd: i32, buf: rawptr, count: int) -> int {
+	return int(intrinsics.syscall(SYS_getdents64, uintptr(fd), uintptr(buf), uintptr(count)))
+}
+
+sys_umount2 :: proc "contextless" (target: cstring, flags: uintptr = 0) -> int {
+	return int(intrinsics.syscall(SYS_umount2, uintptr(rawptr(target)), flags))
 }
 
 sys_chdir :: proc "contextless" (path: cstring) -> int {
