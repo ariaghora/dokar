@@ -1001,7 +1001,8 @@ test_stats_snapshot_codec_and_publisher_lifecycle :: proc(t: ^testing.T) {
 	defer delete(stats_path)
 
 	blk0: virtio.Blk_Device
-	extra_blks: [MAX_EXTRA_BLK_DISKS]virtio.Blk_Device
+	extra_blks := new([MAX_EXTRA_BLK_DISKS]virtio.Blk_Device)
+	defer free(extra_blks)
 	net0: virtio.Net_Device
 	sync.atomic_store_explicit(&blk0.stats.bytes_read, 4096, .Relaxed)
 	sync.atomic_store_explicit(&extra_blks[0].stats.bytes_written, 8192, .Relaxed)
@@ -1009,7 +1010,7 @@ test_stats_snapshot_codec_and_publisher_lifecycle :: proc(t: ^testing.T) {
 	sync.atomic_store_explicit(&net0.stats.tx_bytes, 500, .Relaxed)
 
 	pub: Stats_Publisher
-	started := stats_publisher_start(&pub, stats_path, true, &blk0, 1, &extra_blks, true, &net0, false, 15)
+	started := stats_publisher_start(&pub, stats_path, true, &blk0, 1, extra_blks, true, &net0, false, 15)
 	testing.expect(t, started, "stats_publisher_start succeeds")
 
 	time.sleep(60 * time.Millisecond)
