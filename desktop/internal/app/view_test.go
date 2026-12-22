@@ -803,7 +803,11 @@ func TestBulkActionsAsyncExecutionProgressPruningAndErrors(t *testing.T) {
 	writeContainer("c3", "gamma", "exited", 0)
 
 	logFile := filepath.Join(dataDir, "cli.log")
-	fakeBin := filepath.Join(dataDir, "dokar")
+	binDir := filepath.Join(dataDir, "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fakeBin := filepath.Join(binDir, "dokar")
 	script := `#!/bin/sh
 printf '%s\n' "$*" >> ` + dokar.ShellQuote(logFile) + `
 case "$1" in
@@ -830,7 +834,7 @@ esac
 		t.Fatal(err)
 	}
 
-	a := New(dokar.EnvPaths{DokarHome: dataDir, Home: t.TempDir()})
+	a := New(dokar.EnvPaths{DokarHome: dataDir, Home: t.TempDir(), DokarBinDir: binDir, PathEnv: binDir})
 	defer a.Stop()
 	a.client.Binary = fakeBin
 
