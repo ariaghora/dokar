@@ -41,11 +41,44 @@ func (a *App) ViewMain(c *ui.Context) {
 		if c.Shortcut(ui.Cmd, ui.KeyBackslash) {
 			a.sidebarCollapsed = !a.sidebarCollapsed
 		}
-		if !c.FocusTakesText() && c.Shortcut(ui.Cmd, ui.KeyA) {
-			if a.page == PageContainers && (a.isContainerMultiSelect() || a.containerTab != TabTerminal) {
-				a.selectAllVisibleContainers()
-			} else if a.page == PageImages {
-				a.selectAllVisibleImages()
+		if !c.FocusTakesText() {
+			onContainersList := a.page == PageContainers && (a.isContainerMultiSelect() || a.containerTab != TabTerminal)
+			onImagesList := a.page == PageImages
+
+			if c.Shortcut(ui.Cmd, ui.KeyA) {
+				if onContainersList {
+					a.selectAllVisibleContainers()
+				} else if onImagesList {
+					a.selectAllVisibleImages()
+				}
+			}
+			if c.Shortcut(0, ui.KeyUp) {
+				if onContainersList {
+					a.stepContainerSelection(-1, false)
+				} else if onImagesList {
+					a.stepImageSelection(-1, false)
+				}
+			}
+			if c.Shortcut(0, ui.KeyDown) {
+				if onContainersList {
+					a.stepContainerSelection(1, false)
+				} else if onImagesList {
+					a.stepImageSelection(1, false)
+				}
+			}
+			if c.Shortcut(ui.Shift, ui.KeyUp) {
+				if onContainersList {
+					a.stepContainerSelection(-1, true)
+				} else if onImagesList {
+					a.stepImageSelection(-1, true)
+				}
+			}
+			if c.Shortcut(ui.Shift, ui.KeyDown) {
+				if onContainersList {
+					a.stepContainerSelection(1, true)
+				} else if onImagesList {
+					a.stepImageSelection(1, true)
+				}
 			}
 		}
 		if c.Shortcut(0, ui.KeyEscape) {
@@ -54,12 +87,12 @@ func (a *App) ViewMain(c *ui.Context) {
 				a.filterQuery = ""
 			} else if a.page == PageContainers && a.containerBulkDeleteConfirm {
 				a.containerBulkDeleteConfirm = false
-			} else if a.page == PageContainers && (a.isContainerMultiSelect() || a.containerSelectMode) {
+			} else if a.page == PageContainers && a.isContainerMultiSelect() {
 				a.exitContainerMultiSelect()
 			} else if a.page == PageImages && a.imageBulkDeleteConfirm {
 				a.imageBulkDeleteConfirm = false
 				a.imageBulkDeleteForce = false
-			} else if a.page == PageImages && (a.isImageMultiSelect() || a.imageSelectMode) {
+			} else if a.page == PageImages && a.isImageMultiSelect() {
 				a.exitImageMultiSelect()
 			} else if a.filterOpen {
 				a.filterOpen = false

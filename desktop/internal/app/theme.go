@@ -162,32 +162,6 @@ func dangerChipButton(c *ui.Context, svg *ui.SVG, label string) ui.Element {
 	return b
 }
 
-// selectionCheckIndicator renders a quiet 16x16 monochrome check indicator used in multi-select mode.
-func selectionCheckIndicator(c *ui.Context, checked bool, label string) ui.Element {
-	b := ui.ButtonBase(c).
-		Size(16, 16).
-		Shrink(0).
-		Radius(4).
-		AlignItems(ui.Center).
-		Justify(ui.Center).
-		Cursor(ui.CursorPointer).
-		Label(label)
-	if checked {
-		b.Background(colText)
-	} else {
-		b.Border(1, colChipLine)
-		if b.Hovered() {
-			b.Background(colChip)
-		}
-	}
-	b.Children(func() {
-		if checked {
-			ui.Icon(c, iconCheckBold).Size(10, 10).TextColor(colOnWhite)
-		}
-	})
-	return b
-}
-
 // ghostButton renders a minimal frameless action button that reveals a subtle fill on hover.
 func ghostButton(c *ui.Context, label string, textColor ui.Color) ui.Element {
 	b := ui.ButtonBase(c).

@@ -64,21 +64,6 @@ func (a *App) viewContainersListIsland(c *ui.Context) {
 					})
 
 					ui.Row(c).Gap(4).AlignItems(ui.Center).Children(func() {
-						selActive := a.showContainerCheckboxes()
-						selCol := colMuted
-						selTip := "Select Multiple"
-						if selActive {
-							selCol = colText
-							selTip = "Done Selecting (Esc)"
-						}
-						selBtn := iconButton(c.Key("containers-select"), iconSquareChk, 16, selCol, selTip)
-						if selActive {
-							selBtn.Background(colRowActive)
-						}
-						if selBtn.Disabled(len(a.containers) == 0 || a.isBusy()).Clicked() {
-							a.toggleContainerSelectMode()
-						}
-
 						searchCol := colMuted
 						if a.filterOpen {
 							searchCol = colText
@@ -138,7 +123,7 @@ func (a *App) viewContainersListIsland(c *ui.Context) {
 				})
 			}
 
-			if a.showContainerCheckboxes() {
+			if a.isContainerMultiSelect() {
 				viewSelectionFooter(
 					c,
 					"containers",
@@ -155,7 +140,6 @@ func (a *App) viewContainersListIsland(c *ui.Context) {
 
 func (a *App) viewContainerRow(c *ui.Context, rec dokar.ContainerRecord) {
 	selected := a.isContainerSelected(rec.ID)
-	showCheck := a.showContainerCheckboxes()
 	running := rec.IsRunning()
 	ports := rec.ParsedPorts()
 
@@ -176,16 +160,7 @@ func (a *App) viewContainerRow(c *ui.Context, rec dokar.ContainerRecord) {
 	}
 
 	var portClicked bool
-	var checkClicked bool
 	row.Children(func() {
-		if showCheck {
-			chk := selectionCheckIndicator(c.Key("chk-c-"+rec.ID), selected, "Select "+rec.Name)
-			if chk.Clicked() {
-				checkClicked = true
-				a.handleContainerRowClick(rec.ID, chk.ClickModifiers(), true)
-			}
-		}
-
 		ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Gap(1).Children(func() {
 			nameCol := colText
 			fw := 500
@@ -250,8 +225,8 @@ func (a *App) viewContainerRow(c *ui.Context, rec dokar.ContainerRecord) {
 		}
 	})
 
-	if !portClicked && !checkClicked && row.Clicked() {
-		a.handleContainerRowClick(rec.ID, row.ClickModifiers(), false)
+	if !portClicked && row.Clicked() {
+		a.handleContainerRowClick(rec.ID, row.ClickModifiers())
 	}
 }
 
@@ -269,18 +244,6 @@ func (a *App) viewContainerInspectorIsland(c *ui.Context) {
 		Children(func() {
 			if a.isContainerMultiSelect() {
 				a.viewContainersBulkInspector(c)
-				return
-			}
-
-			if a.containerSelectMode && a.selectedContainerCount() == 0 {
-				ui.Column(c).Grow(1).Center().Gap(8).Padding(32).Children(func() {
-					ui.Text(c, "No containers selected").FontSize(14).FontWeight(500).TextColor(colMuted)
-					ui.Text(c, "Select 2 or more containers from the list to run bulk actions.").FontSize(12.5).TextColor(colDim)
-					ui.Box(c).Height(6)
-					if quietButton(c.Key("c-sel-done"), "Done").Clicked() {
-						a.exitContainerMultiSelect()
-					}
-				})
 				return
 			}
 

@@ -511,8 +511,15 @@ func TestMultiSelectContainersInteractionsAndInspector(t *testing.T) {
 	if _, ok := tt.Find("Select api"); ok {
 		t.Fatalf("expected no row checkboxes in default single-select mode")
 	}
+	if _, ok := tt.Find("Select Multiple"); ok {
+		t.Fatalf("expected no modal Select Multiple header button")
+	}
 	if tt.HasText("selected") {
 		t.Fatalf("expected no selection footer in default single-select mode; texts: %v", tt.Texts())
+	}
+	apiSingleRect, ok := tt.Find("api")
+	if !ok {
+		t.Fatalf("expected api row rect")
 	}
 
 	// 2. Plain click selects a single container and opens its single-item inspector.
@@ -540,6 +547,14 @@ func TestMultiSelectContainersInteractionsAndInspector(t *testing.T) {
 			t.Fatalf("containers bulk inspector missing %q; texts: %v", want, tt.Texts())
 		}
 	}
+	// Native macOS multi-select: zero checkboxes and zero horizontal layout shift when entering multi-select.
+	if _, ok := tt.Find("Select api"); ok {
+		t.Fatalf("expected zero row checkboxes even in multi-select mode")
+	}
+	apiMultiRect, ok := tt.Find("api")
+	if !ok || apiMultiRect.X != apiSingleRect.X {
+		t.Fatalf("expected zero horizontal shift on row text in multi-select (single X=%v, multi X=%v)", apiSingleRect.X, apiMultiRect.X)
+	}
 
 	// Cmd-clicking api again removes it and collapses back to single-item inspector.
 	if err := tt.ClickWith(ui.Cmd, "api"); err != nil {
@@ -548,6 +563,14 @@ func TestMultiSelectContainersInteractionsAndInspector(t *testing.T) {
 	tt.Frame()
 	if a.selectedContainerCount() != 1 || a.isContainerMultiSelect() || a.selectedContainerID != "c-migrate" {
 		t.Fatalf("expected collapse back to single c-migrate, got count=%d id=%q", a.selectedContainerCount(), a.selectedContainerID)
+	}
+	// Cmd-clicking the sole remaining selected container keeps it selected cleanly.
+	if err := tt.ClickWith(ui.Cmd, "migrate"); err != nil {
+		t.Fatalf("cmd-click sole selected container: %v", err)
+	}
+	tt.Frame()
+	if a.selectedContainerCount() != 1 || a.selectedContainerID != "c-migrate" {
+		t.Fatalf("expected sole selected container to remain selected, got count=%d id=%q", a.selectedContainerCount(), a.selectedContainerID)
 	}
 
 	// 4. Shift-click selects contiguous range in visible display order (running first: api, web, migrate, worker).
@@ -568,6 +591,33 @@ func TestMultiSelectContainersInteractionsAndInspector(t *testing.T) {
 		}
 	}
 
+	// 4b. Cmd+Shift-click adds a contiguous range to an existing selection without dropping prior rows.
+	if err := tt.Click("api"); err != nil {
+		t.Fatalf("click api: %v", err)
+	}
+	tt.Frame()
+	if err := tt.ClickWith(ui.Cmd, "migrate"); err != nil {
+		t.Fatalf("cmd-click migrate: %v", err)
+	}
+	tt.Frame()
+	if err := tt.ClickWith(ui.Cmd|ui.Shift, "worker"); err != nil {
+		t.Fatalf("cmd+shift-click worker: %v", err)
+	}
+	tt.Frame()
+	if a.selectedContainerCount() != 3 || !a.isContainerSelected("c-api") || a.isContainerSelected("c-web") || !a.isContainerSelected("c-migrate") || !a.isContainerSelected("c-worker") {
+		t.Fatalf("unexpected Cmd+Shift-click additive selection: %+v", a.selectedContainerIDs)
+	}
+
+	// Re-select api..migrate for mixed delete confirmation test.
+	if err := tt.Click("api"); err != nil {
+		t.Fatalf("click api: %v", err)
+	}
+	tt.Frame()
+	if err := tt.ClickWith(ui.Shift, "migrate"); err != nil {
+		t.Fatalf("shift-click migrate: %v", err)
+	}
+	tt.Frame()
+
 	// 5. Delete confirmation for mixed running+stopped offers both stopped-only and force-delete-all; Esc cancels confirmation first, then exits multi-select.
 	if err := tt.Click("Delete (3)"); err != nil {
 		t.Fatalf("click Delete (3): %v", err)
@@ -583,7 +633,7 @@ func TestMultiSelectContainersInteractionsAndInspector(t *testing.T) {
 	}
 	tt.Key(0, ui.KeyEscape)
 	tt.Frame()
-	if a.isContainerMultiSelect() || a.containerSelectMode {
+	if a.isContainerMultiSelect() {
 		t.Fatalf("second Esc should exit multi-select cleanly")
 	}
 
@@ -611,36 +661,52 @@ func TestMultiSelectContainersInteractionsAndInspector(t *testing.T) {
 	tt.Key(0, ui.KeyEscape)
 	tt.Frame()
 
-	// 7. Discoverable mouse-only Select mode toggle in list header.
-	if err := tt.Click("Select Multiple"); err != nil {
-		t.Fatalf("click Select Multiple: %v", err)
+	// 7. Native macOS keyboard navigation: Up/Down moves single selection; Shift+Up/Down extends & contracts range.
+	if err := tt.Click("api"); err != nil {
+		t.Fatalf("click api: %v", err)
 	}
 	tt.Frame()
-	if !a.containerSelectMode {
-		t.Fatalf("expected containerSelectMode=true after header toggle")
-	}
-	if _, ok := tt.Find("Select api"); !ok {
-		t.Fatalf("expected quiet row checkboxes in select mode")
-	}
-	// Plain click on another row in select mode toggles it without Cmd/Shift.
-	if err := tt.Click("worker"); err != nil {
-		t.Fatalf("click worker in select mode: %v", err)
-	}
+	tt.Key(0, ui.KeyDown)
 	tt.Frame()
-	if a.selectedContainerCount() != 2 || !a.isContainerSelected("c-worker") {
-		t.Fatalf("expected 2 selected after plain click in select mode, got %d (%+v)", a.selectedContainerCount(), a.selectedContainerIDs)
+	if a.isContainerMultiSelect() || a.selectedContainerID != "c-web" {
+		t.Fatalf("Down should move single selection to c-web; multi=%v id=%q", a.isContainerMultiSelect(), a.selectedContainerID)
+	}
+	tt.Key(ui.Shift, ui.KeyDown)
+	tt.Frame()
+	if a.selectedContainerCount() != 2 || !a.isContainerSelected("c-web") || !a.isContainerSelected("c-migrate") {
+		t.Fatalf("Shift+Down should extend range to {web, migrate}; got %+v", a.selectedContainerIDs)
+	}
+	tt.Key(ui.Shift, ui.KeyDown)
+	tt.Frame()
+	if a.selectedContainerCount() != 3 || !a.isContainerSelected("c-worker") {
+		t.Fatalf("second Shift+Down should extend range to {web, migrate, worker}; got %+v", a.selectedContainerIDs)
+	}
+	tt.Key(ui.Shift, ui.KeyUp)
+	tt.Frame()
+	if a.selectedContainerCount() != 2 || a.isContainerSelected("c-worker") || !a.isContainerSelected("c-migrate") {
+		t.Fatalf("Shift+Up should contract range back to {web, migrate}; got %+v", a.selectedContainerIDs)
+	}
+	tt.Key(ui.Shift, ui.KeyUp)
+	tt.Frame()
+	if a.isContainerMultiSelect() || a.selectedContainerID != "c-web" {
+		t.Fatalf("second Shift+Up should contract back to single c-web; multi=%v id=%q", a.isContainerMultiSelect(), a.selectedContainerID)
+	}
+	tt.Key(ui.Shift, ui.KeyUp)
+	tt.Frame()
+	if a.selectedContainerCount() != 2 || !a.isContainerSelected("c-api") || !a.isContainerSelected("c-web") {
+		t.Fatalf("Shift+Up past anchor should extend upward to {api, web}; got %+v", a.selectedContainerIDs)
 	}
 	if err := tt.Click("Clear"); err != nil {
 		t.Fatalf("click Clear in footer: %v", err)
 	}
 	tt.Frame()
-	if a.containerSelectMode || a.isContainerMultiSelect() {
-		t.Fatalf("expected Clear to exit select mode and multi-select")
+	if a.isContainerMultiSelect() {
+		t.Fatalf("expected Clear to exit multi-select")
 	}
 
 	// 8. Verify applicable counts & disabled states for all-running vs all-stopped selections.
-	a.handleContainerRowClick("c-api", 0, false)
-	a.handleContainerRowClick("c-web", ui.Cmd, false)
+	a.handleContainerRowClick("c-api", 0)
+	a.handleContainerRowClick("c-web", ui.Cmd)
 	tt.Frame()
 	if !tt.HasText("2 running") || !tt.HasText("Start (0)") || !tt.HasText("Stop (2)") {
 		t.Fatalf("expected all-running counts; texts: %v", tt.Texts())
@@ -652,8 +718,8 @@ func TestMultiSelectContainersInteractionsAndInspector(t *testing.T) {
 		t.Fatalf("expected Stop (2) to be enabled for all-running selection (ok=%v disabled=%v)", ok, acc.Disabled)
 	}
 
-	a.handleContainerRowClick("c-migrate", 0, false)
-	a.handleContainerRowClick("c-worker", ui.Cmd, false)
+	a.handleContainerRowClick("c-migrate", 0)
+	a.handleContainerRowClick("c-worker", ui.Cmd)
 	tt.Frame()
 	if !tt.HasText("2 stopped") || !tt.HasText("Start (2)") || !tt.HasText("Stop (0)") {
 		t.Fatalf("expected all-stopped counts; texts: %v", tt.Texts())
@@ -681,8 +747,15 @@ func TestMultiSelectImagesInteractionsAndInspector(t *testing.T) {
 	if _, ok := tt.Find("Select nginx:alpine"); ok {
 		t.Fatalf("expected no checkboxes in default images mode")
 	}
+	if _, ok := tt.Find("Select Multiple"); ok {
+		t.Fatalf("expected no modal Select Multiple button on Images header")
+	}
 	if !tt.HasText("Prune") {
 		t.Fatalf("expected existing Prune footer")
+	}
+	nginxSingleRect, ok := tt.Find("nginx")
+	if !ok {
+		t.Fatalf("expected nginx row rect")
 	}
 
 	// 2. Cmd-click mixes in-use (nginx:alpine) and unused (alpine:3.21) images.
@@ -698,6 +771,14 @@ func TestMultiSelectImagesInteractionsAndInspector(t *testing.T) {
 			t.Fatalf("images bulk inspector missing %q; texts: %v", want, tt.Texts())
 		}
 	}
+	// Native macOS multi-select: zero checkboxes and zero horizontal shift in Images list.
+	if _, ok := tt.Find("Select nginx:alpine"); ok {
+		t.Fatalf("expected zero checkboxes in images multi-select")
+	}
+	nginxMultiRect, ok := tt.Find("nginx")
+	if !ok || nginxMultiRect.X != nginxSingleRect.X {
+		t.Fatalf("expected zero horizontal shift on image row text (single X=%v, multi X=%v)", nginxSingleRect.X, nginxMultiRect.X)
+	}
 
 	// 3. Cmd+A selects all 4 local cached images and never includes in-flight pull job.
 	tt.Key(ui.Cmd, ui.KeyA)
@@ -710,8 +791,8 @@ func TestMultiSelectImagesInteractionsAndInspector(t *testing.T) {
 	}
 
 	// 4. Independent selection state preserved across page switch Containers <-> Images.
-	a.handleContainerRowClick("c-api", 0, false)
-	a.handleContainerRowClick("c-web", ui.Cmd, false)
+	a.handleContainerRowClick("c-api", 0)
+	a.handleContainerRowClick("c-web", ui.Cmd)
 	if err := tt.Click("Containers"); err != nil {
 		t.Fatalf("switch to Containers: %v", err)
 	}
@@ -737,8 +818,8 @@ func TestMultiSelectImagesInteractionsAndInspector(t *testing.T) {
 	}
 
 	// 6. All-in-use selection disables Delete Unused (0) and offers Force Delete (2) with confirmation.
-	a.handleImageRowClick(a.imageStore.Images[0].CanonicalRef, 0, false)
-	a.handleImageRowClick(a.imageStore.Images[1].CanonicalRef, ui.Shift, false)
+	a.handleImageRowClick(a.imageStore.Images[0].CanonicalRef, 0)
+	a.handleImageRowClick(a.imageStore.Images[1].CanonicalRef, ui.Shift)
 	tt.Frame()
 	if a.selectedImageCount() != 2 || !tt.HasText("2 in use") {
 		t.Fatalf("expected 2 in-use images selected via Shift-click; count=%d texts=%v", a.selectedImageCount(), tt.Texts())
@@ -762,24 +843,36 @@ func TestMultiSelectImagesInteractionsAndInspector(t *testing.T) {
 	}
 	tt.Key(0, ui.KeyEscape)
 	tt.Frame()
-	if a.isImageMultiSelect() || a.imageSelectMode {
+	if a.isImageMultiSelect() {
 		t.Fatalf("second Esc should exit image multi-select")
 	}
 
-	// 7. Select mode toggle works mouse-only on Images.
-	if err := tt.Click("Select Multiple"); err != nil {
-		t.Fatalf("click Images Select Multiple: %v", err)
-	}
+	// 7. Native macOS keyboard navigation on Images: Up/Down and Shift+Up/Down over local images.
+	a.handleImageRowClick(a.imageStore.Images[0].CanonicalRef, 0)
 	tt.Frame()
-	if !a.imageSelectMode {
-		t.Fatalf("expected imageSelectMode=true")
-	}
-	if err := tt.Click("redis"); err != nil {
-		t.Fatalf("plain click redis in image select mode: %v", err)
-	}
+	tt.Key(0, ui.KeyDown)
 	tt.Frame()
-	if a.selectedImageCount() != 2 {
-		t.Fatalf("expected 2 images selected in select mode, got %d", a.selectedImageCount())
+	if a.isImageMultiSelect() || a.selectedImageRef != a.imageStore.Images[1].CanonicalRef {
+		t.Fatalf("Down should move to postgres:16; multi=%v ref=%q", a.isImageMultiSelect(), a.selectedImageRef)
+	}
+	tt.Key(ui.Shift, ui.KeyDown)
+	tt.Frame()
+	if a.selectedImageCount() != 2 || !a.isImageSelected(a.imageStore.Images[1].CanonicalRef) || !a.isImageSelected(a.imageStore.Images[2].CanonicalRef) {
+		t.Fatalf("Shift+Down should select postgres:16 and alpine:3.21; got %+v", a.selectedImageRefs)
+	}
+	tt.Key(ui.Shift, ui.KeyUp)
+	tt.Frame()
+	if a.isImageMultiSelect() || a.selectedImageRef != a.imageStore.Images[1].CanonicalRef {
+		t.Fatalf("Shift+Up should contract back to single postgres:16; multi=%v ref=%q", a.isImageMultiSelect(), a.selectedImageRef)
+	}
+
+	// Cmd+Shift-click additive range on Images: nginx + (alpine..redis).
+	a.handleImageRowClick(a.imageStore.Images[0].CanonicalRef, 0)
+	a.handleImageRowClick(a.imageStore.Images[2].CanonicalRef, ui.Cmd)
+	a.handleImageRowClick(a.imageStore.Images[3].CanonicalRef, ui.Cmd|ui.Shift)
+	tt.Frame()
+	if a.selectedImageCount() != 3 || !a.isImageSelected(a.imageStore.Images[0].CanonicalRef) || a.isImageSelected(a.imageStore.Images[1].CanonicalRef) || !a.isImageSelected(a.imageStore.Images[2].CanonicalRef) || !a.isImageSelected(a.imageStore.Images[3].CanonicalRef) {
+		t.Fatalf("unexpected Cmd+Shift additive image selection: %+v", a.selectedImageRefs)
 	}
 }
 
@@ -1025,11 +1118,10 @@ func TestMultiSelectLayoutGeometryAndOffscreenRender(t *testing.T) {
 	// Collapsed sidebar header controls must still fit cleanly inside 296px list island (x 8..304).
 	a.sidebarCollapsed = true
 	tt.Frame()
-	hdrSel := mustRect(tt, "Done Selecting (Esc)")
 	hdrSearch := mustRect(tt, "Filter Containers (⌘F)")
 	hdrNew := mustRect(tt, "Run Container (⌘N)")
-	if hdrSel.X < 8 || hdrNew.X+hdrNew.W > 304 || overlaps(hdrSel, hdrSearch) || overlaps(hdrSearch, hdrNew) {
-		t.Fatalf("collapsed-sidebar header icons overlap/overflow: sel=%+v search=%+v new=%+v", hdrSel, hdrSearch, hdrNew)
+	if hdrSearch.X < 8 || hdrNew.X+hdrNew.W > 304 || overlaps(hdrSearch, hdrNew) {
+		t.Fatalf("collapsed-sidebar header icons overlap/overflow: search=%+v new=%+v", hdrSearch, hdrNew)
 	}
 	a.sidebarCollapsed = false
 

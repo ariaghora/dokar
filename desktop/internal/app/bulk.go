@@ -120,9 +120,6 @@ func (a *App) isContainerMultiSelect() bool {
 	return a.selectedContainerCount() >= 2
 }
 
-func (a *App) showContainerCheckboxes() bool {
-	return a.containerSelectMode || a.selectedContainerCount() >= 2
-}
 
 func (a *App) allVisibleContainersSelected() bool {
 	visible := a.visibleContainers()
@@ -154,7 +151,7 @@ func (a *App) selectedContainersInOrder() []dokar.ContainerRecord {
 	return out
 }
 
-func (a *App) handleContainerRowClick(id string, mods ui.Modifiers, fromCheckbox bool) {
+func (a *App) handleContainerRowClick(id string, mods ui.Modifiers) {
 	if id == "" {
 		return
 	}
@@ -195,7 +192,7 @@ func (a *App) handleContainerRowClick(id string, mods ui.Modifiers, fromCheckbox
 					next[k] = true
 				}
 			}
-			if len(next) == 0 && !a.containerSelectMode && a.selectedContainerID != "" {
+			if len(next) == 0 && a.selectedContainerID != "" {
 				next[a.selectedContainerID] = true
 			}
 		} else {
@@ -207,7 +204,7 @@ func (a *App) handleContainerRowClick(id string, mods ui.Modifiers, fromCheckbox
 		if a.containerAnchorID == "" {
 			a.containerAnchorID = visible[anchorIdx].ID
 		}
-		if len(next) == 1 && !a.containerSelectMode {
+		if len(next) == 1 {
 			a.selectedContainerIDs = nil
 			a.selectContainer(id)
 			return
@@ -217,25 +214,32 @@ func (a *App) handleContainerRowClick(id string, mods ui.Modifiers, fromCheckbox
 		return
 	}
 
-	// Cmd-click, direct checkbox click, or Select-mode click: toggle item in/out of selection set.
-	if mods&ui.Cmd != 0 || fromCheckbox || a.containerSelectMode {
+	// Cmd-click: toggle item in/out of selection set (keeping at least 1 selected item).
+	if mods&ui.Cmd != 0 {
 		if a.selectedContainerIDs == nil {
-			a.selectedContainerIDs = make(map[string]bool)
-			if !a.containerSelectMode && a.selectedContainerID != "" {
+			if a.selectedContainerID == id {
+				a.containerAnchorID = id
+				return
+			}
+			a.selectedContainerIDs = make(map[string]bool, 2)
+			if a.selectedContainerID != "" {
 				a.selectedContainerIDs[a.selectedContainerID] = true
 			}
 		}
 		if a.selectedContainerIDs[id] {
-			delete(a.selectedContainerIDs, id)
+			if len(a.selectedContainerIDs) > 1 {
+				delete(a.selectedContainerIDs, id)
+			}
 		} else {
 			a.selectedContainerIDs[id] = true
+			a.selectedContainerID = id
 			a.containerAnchorID = id
 		}
 		a.syncContainerPrimaryAfterToggle()
 		return
 	}
 
-	// Plain click in normal mode: single selection.
+	// Plain click: single selection.
 	a.selectedContainerIDs = nil
 	a.containerAnchorID = id
 	a.selectContainer(id)
@@ -245,9 +249,7 @@ func (a *App) syncContainerPrimaryAfterToggle() {
 	switch len(a.selectedContainerIDs) {
 	case 0:
 		a.selectedContainerID = ""
-		if !a.containerSelectMode {
-			a.selectedContainerIDs = nil
-		}
+		a.selectedContainerIDs = nil
 	case 1:
 		var only string
 		for k := range a.selectedContainerIDs {
@@ -255,9 +257,7 @@ func (a *App) syncContainerPrimaryAfterToggle() {
 		}
 		a.selectContainer(only)
 		a.containerAnchorID = only
-		if !a.containerSelectMode {
-			a.selectedContainerIDs = nil
-		}
+		a.selectedContainerIDs = nil
 	default:
 		if !a.selectedContainerIDs[a.selectedContainerID] {
 			for _, rec := range a.orderedContainers() {
@@ -267,21 +267,87 @@ func (a *App) syncContainerPrimaryAfterToggle() {
 				}
 			}
 		}
+		if !a.selectedContainerIDs[a.containerAnchorID] {
+			a.containerAnchorID = a.selectedContainerID
+		}
 	}
 }
 
-func (a *App) toggleContainerSelectMode() {
-	a.containerBulkDeleteConfirm = false
-	if a.containerSelectMode || a.isContainerMultiSelect() {
-		a.exitContainerMultiSelect()
+// stepContainerSelection implements native macOS Up/Down and Shift+Up/Shift+Down list navigation.
+func (a *App) stepContainerSelection(delta int, extend bool) {
+	visible := a.visibleContainers()
+	if len(visible) == 0 {
 		return
 	}
-	a.containerSelectMode = true
-	a.selectedContainerIDs = make(map[string]bool)
-	if a.selectedContainerID != "" {
-		a.selectedContainerIDs[a.selectedContainerID] = true
-		a.containerAnchorID = a.selectedContainerID
+	a.containerBulkDeleteConfirm = false
+
+	curIdx := -1
+	for i, rec := range visible {
+		if rec.ID == a.selectedContainerID {
+			curIdx = i
+			break
+		}
 	}
+
+	var nextIdx int
+	if curIdx < 0 {
+		if delta > 0 {
+			nextIdx = 0
+		} else {
+			nextIdx = len(visible) - 1
+		}
+	} else {
+		nextIdx = curIdx + delta
+		if nextIdx < 0 {
+			nextIdx = 0
+		} else if nextIdx >= len(visible) {
+			nextIdx = len(visible) - 1
+		}
+	}
+
+	nextID := visible[nextIdx].ID
+	if !extend {
+		a.selectedContainerIDs = nil
+		a.containerAnchorID = nextID
+		a.selectContainer(nextID)
+		return
+	}
+
+	anchor := a.containerAnchorID
+	if anchor == "" {
+		anchor = a.selectedContainerID
+	}
+	anchorIdx := -1
+	for i, rec := range visible {
+		if rec.ID == anchor {
+			anchorIdx = i
+			break
+		}
+	}
+	if anchorIdx < 0 {
+		anchorIdx = curIdx
+		if anchorIdx < 0 {
+			anchorIdx = nextIdx
+		}
+		a.containerAnchorID = visible[anchorIdx].ID
+	}
+
+	lo, hi := anchorIdx, nextIdx
+	if lo > hi {
+		lo, hi = hi, lo
+	}
+	if lo == hi {
+		a.selectedContainerIDs = nil
+		a.containerAnchorID = nextID
+		a.selectContainer(nextID)
+		return
+	}
+	next := make(map[string]bool, hi-lo+1)
+	for i := lo; i <= hi; i++ {
+		next[visible[i].ID] = true
+	}
+	a.selectedContainerIDs = next
+	a.selectedContainerID = nextID
 }
 
 func (a *App) selectAllVisibleContainers() {
@@ -293,11 +359,7 @@ func (a *App) selectAllVisibleContainers() {
 	if len(visible) == 1 {
 		a.selectContainer(visible[0].ID)
 		a.containerAnchorID = visible[0].ID
-		if a.containerSelectMode {
-			a.selectedContainerIDs = map[string]bool{visible[0].ID: true}
-		} else {
-			a.selectedContainerIDs = nil
-		}
+		a.selectedContainerIDs = nil
 		return
 	}
 	next := make(map[string]bool, len(visible))
@@ -312,7 +374,6 @@ func (a *App) selectAllVisibleContainers() {
 }
 
 func (a *App) exitContainerMultiSelect() {
-	a.containerSelectMode = false
 	a.containerBulkDeleteConfirm = false
 	target := a.selectedContainerID
 	if target != "" {
@@ -422,9 +483,6 @@ func (a *App) isImageMultiSelect() bool {
 	return a.selectedImageCount() >= 2
 }
 
-func (a *App) showImageCheckboxes() bool {
-	return a.imageSelectMode || a.selectedImageCount() >= 2
-}
 
 func (a *App) allVisibleImagesSelected() bool {
 	visible := a.visibleImages()
@@ -459,7 +517,7 @@ func (a *App) selectedImagesInOrder() []dokar.ImageRecord {
 	return out
 }
 
-func (a *App) handleImageRowClick(ref string, mods ui.Modifiers, fromCheckbox bool) {
+func (a *App) handleImageRowClick(ref string, mods ui.Modifiers) {
 	if ref == "" {
 		return
 	}
@@ -502,7 +560,7 @@ func (a *App) handleImageRowClick(ref string, mods ui.Modifiers, fromCheckbox bo
 					next[k] = true
 				}
 			}
-			if len(next) == 0 && !a.imageSelectMode && a.selectedImageRef != "" {
+			if len(next) == 0 && a.selectedImageRef != "" {
 				next[a.selectedImageRef] = true
 			}
 		} else {
@@ -514,7 +572,7 @@ func (a *App) handleImageRowClick(ref string, mods ui.Modifiers, fromCheckbox bo
 		if a.imageAnchorRef == "" {
 			a.imageAnchorRef = visible[anchorIdx].CanonicalRef
 		}
-		if len(next) == 1 && !a.imageSelectMode {
+		if len(next) == 1 {
 			a.selectedImageRefs = nil
 			a.selectedImageRef = ref
 			return
@@ -524,25 +582,32 @@ func (a *App) handleImageRowClick(ref string, mods ui.Modifiers, fromCheckbox bo
 		return
 	}
 
-	// Cmd-click, checkbox click, or Select-mode click: toggle local image.
-	if mods&ui.Cmd != 0 || fromCheckbox || a.imageSelectMode {
+	// Cmd-click: toggle local image in/out of selection set (keeping at least 1 selected item).
+	if mods&ui.Cmd != 0 {
 		if a.selectedImageRefs == nil {
-			a.selectedImageRefs = make(map[string]bool)
-			if !a.imageSelectMode && a.selectedImageRef != "" {
+			if a.selectedImageRef == ref {
+				a.imageAnchorRef = ref
+				return
+			}
+			a.selectedImageRefs = make(map[string]bool, 2)
+			if a.selectedImageRef != "" {
 				a.selectedImageRefs[a.selectedImageRef] = true
 			}
 		}
 		if a.selectedImageRefs[ref] {
-			delete(a.selectedImageRefs, ref)
+			if len(a.selectedImageRefs) > 1 {
+				delete(a.selectedImageRefs, ref)
+			}
 		} else {
 			a.selectedImageRefs[ref] = true
+			a.selectedImageRef = ref
 			a.imageAnchorRef = ref
 		}
 		a.syncImagePrimaryAfterToggle()
 		return
 	}
 
-	// Plain click in normal mode: single selection.
+	// Plain click: single selection.
 	a.selectedImageRefs = nil
 	a.imageAnchorRef = ref
 	a.selectedImageRef = ref
@@ -552,9 +617,7 @@ func (a *App) syncImagePrimaryAfterToggle() {
 	switch len(a.selectedImageRefs) {
 	case 0:
 		a.selectedImageRef = ""
-		if !a.imageSelectMode {
-			a.selectedImageRefs = nil
-		}
+		a.selectedImageRefs = nil
 	case 1:
 		var only string
 		for k := range a.selectedImageRefs {
@@ -562,9 +625,7 @@ func (a *App) syncImagePrimaryAfterToggle() {
 		}
 		a.selectedImageRef = only
 		a.imageAnchorRef = only
-		if !a.imageSelectMode {
-			a.selectedImageRefs = nil
-		}
+		a.selectedImageRefs = nil
 	default:
 		if !a.selectedImageRefs[a.selectedImageRef] {
 			for _, img := range a.orderedImages() {
@@ -574,23 +635,94 @@ func (a *App) syncImagePrimaryAfterToggle() {
 				}
 			}
 		}
+		if !a.selectedImageRefs[a.imageAnchorRef] {
+			a.imageAnchorRef = a.selectedImageRef
+		}
 	}
 }
 
-func (a *App) toggleImageSelectMode() {
-	a.imageBulkDeleteConfirm = false
-	a.imageBulkDeleteForce = false
-	if a.imageSelectMode || a.isImageMultiSelect() {
-		a.exitImageMultiSelect()
+// stepImageSelection implements native macOS Up/Down and Shift+Up/Shift+Down list navigation for local images.
+func (a *App) stepImageSelection(delta int, extend bool) {
+	visible := a.visibleImages()
+	if len(visible) == 0 {
 		return
 	}
+	wasPull := a.selectedPullID != ""
 	a.selectedPullID = ""
-	a.imageSelectMode = true
-	a.selectedImageRefs = make(map[string]bool)
-	if a.selectedImageRef != "" {
-		a.selectedImageRefs[a.selectedImageRef] = true
-		a.imageAnchorRef = a.selectedImageRef
+	a.imageBulkDeleteConfirm = false
+	a.imageBulkDeleteForce = false
+
+	curIdx := -1
+	if !wasPull {
+		for i, img := range visible {
+			if img.CanonicalRef == a.selectedImageRef {
+				curIdx = i
+				break
+			}
+		}
 	}
+
+	var nextIdx int
+	if curIdx < 0 {
+		if delta > 0 {
+			nextIdx = 0
+		} else {
+			nextIdx = len(visible) - 1
+		}
+	} else {
+		nextIdx = curIdx + delta
+		if nextIdx < 0 {
+			nextIdx = 0
+		} else if nextIdx >= len(visible) {
+			nextIdx = len(visible) - 1
+		}
+	}
+
+	nextRef := visible[nextIdx].CanonicalRef
+	if !extend {
+		a.selectedImageRefs = nil
+		a.imageAnchorRef = nextRef
+		a.selectedImageRef = nextRef
+		return
+	}
+
+	anchor := a.imageAnchorRef
+	if anchor == "" {
+		anchor = a.selectedImageRef
+	}
+	anchorIdx := -1
+	if !wasPull {
+		for i, img := range visible {
+			if img.CanonicalRef == anchor {
+				anchorIdx = i
+				break
+			}
+		}
+	}
+	if anchorIdx < 0 {
+		anchorIdx = curIdx
+		if anchorIdx < 0 {
+			anchorIdx = nextIdx
+		}
+		a.imageAnchorRef = visible[anchorIdx].CanonicalRef
+	}
+
+	lo, hi := anchorIdx, nextIdx
+	if lo > hi {
+		lo, hi = hi, lo
+	}
+	if lo == hi {
+		a.selectedImageRefs = nil
+		a.imageAnchorRef = nextRef
+		a.selectedImageRef = nextRef
+		return
+	}
+	next := make(map[string]bool, hi-lo+1)
+	for i := lo; i <= hi; i++ {
+		next[visible[i].CanonicalRef] = true
+	}
+	a.selectedImageRefs = next
+	a.selectedImageRef = nextRef
 }
 
 func (a *App) selectAllVisibleImages() {
@@ -604,11 +736,7 @@ func (a *App) selectAllVisibleImages() {
 	if len(visible) == 1 {
 		a.selectedImageRef = visible[0].CanonicalRef
 		a.imageAnchorRef = visible[0].CanonicalRef
-		if a.imageSelectMode {
-			a.selectedImageRefs = map[string]bool{visible[0].CanonicalRef: true}
-		} else {
-			a.selectedImageRefs = nil
-		}
+		a.selectedImageRefs = nil
 		return
 	}
 	next := make(map[string]bool, len(visible))
@@ -623,7 +751,6 @@ func (a *App) selectAllVisibleImages() {
 }
 
 func (a *App) exitImageMultiSelect() {
-	a.imageSelectMode = false
 	a.imageBulkDeleteConfirm = false
 	a.imageBulkDeleteForce = false
 	target := a.selectedImageRef

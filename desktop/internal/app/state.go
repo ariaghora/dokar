@@ -62,11 +62,9 @@ type App struct {
 	// Multi-selection state (independent for Containers and Images)
 	selectedContainerIDs       map[string]bool
 	containerAnchorID          string
-	containerSelectMode        bool
 	containerBulkDeleteConfirm bool
 	selectedImageRefs          map[string]bool
 	imageAnchorRef             string
-	imageSelectMode            bool
 	imageBulkDeleteConfirm     bool
 	imageBulkDeleteForce       bool
 
@@ -247,9 +245,8 @@ func (a *App) applySnapshot(snap snapshot) {
 		}
 		if len(a.selectedContainerIDs) == 0 {
 			a.selectedContainerIDs = nil
-			a.containerSelectMode = false
 			a.containerBulkDeleteConfirm = false
-		} else if len(a.selectedContainerIDs) == 1 && !a.containerSelectMode {
+		} else if len(a.selectedContainerIDs) == 1 {
 			for id := range a.selectedContainerIDs {
 				a.selectedContainerID = id
 			}
@@ -276,7 +273,7 @@ func (a *App) applySnapshot(snap snapshot) {
 			}
 		}
 	}
-	if a.selectedContainerID == "" && !a.containerSelectMode && len(a.containers) > 0 {
+	if a.selectedContainerID == "" && len(a.containers) > 0 {
 		a.selectContainer(a.containers[0].ID)
 	} else if sel := a.selectedContainer(); sel != nil {
 		a.ensureTailerFor(sel)
@@ -295,10 +292,9 @@ func (a *App) applySnapshot(snap snapshot) {
 		}
 		if len(a.selectedImageRefs) == 0 {
 			a.selectedImageRefs = nil
-			a.imageSelectMode = false
 			a.imageBulkDeleteConfirm = false
 			a.imageBulkDeleteForce = false
-		} else if len(a.selectedImageRefs) == 1 && !a.imageSelectMode {
+		} else if len(a.selectedImageRefs) == 1 {
 			for ref := range a.selectedImageRefs {
 				a.selectedImageRef = ref
 			}
@@ -325,7 +321,7 @@ func (a *App) applySnapshot(snap snapshot) {
 			}
 		}
 	}
-	if a.selectedImageRef == "" && !a.imageSelectMode && len(a.imageStore.Images) > 0 {
+	if a.selectedImageRef == "" && len(a.imageStore.Images) > 0 {
 		a.selectedImageRef = a.imageStore.Images[0].CanonicalRef
 	}
 }

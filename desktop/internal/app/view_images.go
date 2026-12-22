@@ -73,21 +73,6 @@ func (a *App) viewImagesListIsland(c *ui.Context) {
 					})
 
 					ui.Row(c).Gap(4).AlignItems(ui.Center).Children(func() {
-						selActive := a.showImageCheckboxes()
-						selCol := colMuted
-						selTip := "Select Multiple"
-						if selActive {
-							selCol = colText
-							selTip = "Done Selecting (Esc)"
-						}
-						selBtn := iconButton(c.Key("images-select"), iconSquareChk, 16, selCol, selTip)
-						if selActive {
-							selBtn.Background(colRowActive)
-						}
-						if selBtn.Disabled(len(a.imageStore.Images) == 0 || a.isBusy()).Clicked() {
-							a.toggleImageSelectMode()
-						}
-
 						searchCol := colMuted
 						if a.filterOpen {
 							searchCol = colText
@@ -170,7 +155,7 @@ func (a *App) viewImagesListIsland(c *ui.Context) {
 			}
 
 			// 40px Storage / Prune Footer matching frames 02 & 05 in design/dokar-desktop.design.json
-			if a.showImageCheckboxes() {
+			if a.isImageMultiSelect() {
 				viewSelectionFooter(
 					c,
 					"images",
@@ -318,7 +303,6 @@ func (a *App) viewPullingRow(c *ui.Context, job *pullJob) {
 	}
 	if row.Clicked() {
 		a.selectedPullID = job.id
-		a.imageSelectMode = false
 		a.selectedImageRefs = nil
 		a.imageBulkDeleteConfirm = false
 		a.imageBulkDeleteForce = false
@@ -327,7 +311,6 @@ func (a *App) viewPullingRow(c *ui.Context, job *pullJob) {
 
 func (a *App) viewImageRow(c *ui.Context, img dokar.ImageRecord, unused bool) {
 	selected := a.isImageSelected(img.CanonicalRef)
-	showCheck := a.showImageCheckboxes()
 	row := ui.Row(c.Key(img.CanonicalRef)).
 		FillWidth().
 		Height(48).
@@ -343,16 +326,7 @@ func (a *App) viewImageRow(c *ui.Context, img dokar.ImageRecord, unused bool) {
 		row.Background(colRowHover)
 	}
 
-	var checkClicked bool
 	row.Children(func() {
-		if showCheck {
-			chk := selectionCheckIndicator(c.Key("chk-i-"+img.CanonicalRef), selected, "Select "+img.DisplayRef)
-			if chk.Clicked() {
-				checkClicked = true
-				a.handleImageRowClick(img.CanonicalRef, chk.ClickModifiers(), true)
-			}
-		}
-
 		ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Gap(1).Children(func() {
 			repoCol := colText
 			fw := 500
@@ -388,8 +362,8 @@ func (a *App) viewImageRow(c *ui.Context, img dokar.ImageRecord, unused bool) {
 			FontSize(11).FontWeight(400).TextColor(szCol).FontFeatures("tnum").SingleLine()
 	})
 
-	if !checkClicked && row.Clicked() {
-		a.handleImageRowClick(img.CanonicalRef, row.ClickModifiers(), false)
+	if row.Clicked() {
+		a.handleImageRowClick(img.CanonicalRef, row.ClickModifiers())
 	}
 }
 
@@ -412,18 +386,6 @@ func (a *App) viewImageInspectorIsland(c *ui.Context) {
 
 			if a.isImageMultiSelect() {
 				a.viewImagesBulkInspector(c)
-				return
-			}
-
-			if a.imageSelectMode && a.selectedImageCount() == 0 {
-				ui.Column(c).Grow(1).Center().Gap(8).Padding(32).Children(func() {
-					ui.Text(c, "No images selected").FontSize(14).FontWeight(500).TextColor(colMuted)
-					ui.Text(c, "Select 2 or more local images from the list to run bulk actions.").FontSize(12.5).TextColor(colDim)
-					ui.Box(c).Height(6)
-					if quietButton(c.Key("i-sel-done"), "Done").Clicked() {
-						a.exitImageMultiSelect()
-					}
-				})
 				return
 			}
 
