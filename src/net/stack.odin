@@ -279,7 +279,7 @@ stack_add_port_forward :: proc(
 	s: ^Stack,
 	host_port: u16,
 	guest_port: u16,
-	bind_ip := [4]u8{127, 0, 0, 1},
+	bind_ip := [4]u8{0, 0, 0, 0},
 	proto := Port_Proto.TCP,
 ) -> (bound_port: u16, ok: bool) {
 	slot := -1

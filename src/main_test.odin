@@ -529,7 +529,8 @@ test_parse_run_args_network_and_publish_flags :: proc(t: ^testing.T) {
 		testing.expect_value(t, o_pf.port_forwards[0].host_port, u16(8080))
 		testing.expect_value(t, o_pf.port_forwards[0].guest_port, u16(80))
 		testing.expect_value(t, o_pf.port_forwards[0].proto, vmm.Port_Proto.TCP)
-		testing.expect_value(t, vmm.port_forward_bind_ip(o_pf.port_forwards[0]), [4]u8{127, 0, 0, 1})
+		testing.expect_value(t, vmm.port_forward_bind_ip(o_pf.port_forwards[0]), [4]u8{0, 0, 0, 0})
+		testing.expect_value(t, vmm.port_forward_bind_ip(o_pf.port_forwards[1]), [4]u8{127, 0, 0, 1})
 		testing.expect_value(t, o_pf.port_forwards[1].host_port, u16(9090))
 		testing.expect_value(t, o_pf.port_forwards[1].guest_port, u16(8080))
 		testing.expect_value(t, o_pf.port_forwards[2].host_port, u16(10080))
@@ -597,13 +598,13 @@ test_parse_port_forward_specs :: proc(t: ^testing.T) {
 		proto:      vmm.Port_Proto,
 	}
 	valid := [?]Valid_Case{
-		{"80", {127, 0, 0, 1}, 0, 80, .TCP},
-		{"80/tcp", {127, 0, 0, 1}, 0, 80, .TCP},
-		{"80/udp", {127, 0, 0, 1}, 0, 80, .UDP},
-		{"0:80", {127, 0, 0, 1}, 0, 80, .TCP},
-		{":80", {127, 0, 0, 1}, 0, 80, .TCP},
-		{"8080:80", {127, 0, 0, 1}, 8080, 80, .TCP},
-		{"5353:5353/udp", {127, 0, 0, 1}, 5353, 5353, .UDP},
+		{"80", {0, 0, 0, 0}, 0, 80, .TCP},
+		{"80/tcp", {0, 0, 0, 0}, 0, 80, .TCP},
+		{"80/udp", {0, 0, 0, 0}, 0, 80, .UDP},
+		{"0:80", {0, 0, 0, 0}, 0, 80, .TCP},
+		{":80", {0, 0, 0, 0}, 0, 80, .TCP},
+		{"8080:80", {0, 0, 0, 0}, 8080, 80, .TCP},
+		{"5353:5353/udp", {0, 0, 0, 0}, 5353, 5353, .UDP},
 		{"127.0.0.1:8080:80", {127, 0, 0, 1}, 8080, 80, .TCP},
 		{"localhost:8080:80", {127, 0, 0, 1}, 8080, 80, .TCP},
 		{"0.0.0.0:8080:80", {0, 0, 0, 0}, 8080, 80, .TCP},

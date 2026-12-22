@@ -1323,17 +1323,17 @@ test_udp_inbound_port_forward_round_trip :: proc(t: ^testing.T) {
 	stack_init(s, Stack_Config{upstream_dns_ip = {127, 0, 0, 1}, upstream_dns_port = 53})
 	defer stack_destroy(s)
 
-	bound_port, pf_ok := stack_add_port_forward(s, 0, 5353, {127, 0, 0, 1}, .UDP)
+	bound_port, pf_ok := stack_add_port_forward(s, 0, 5353, {0, 0, 0, 0}, .UDP)
 	testing.expect(t, pf_ok && bound_port > 0, "ephemeral UDP port forward must bind and return OS port")
 	if !pf_ok {
 		return
 	}
 
-	// Verify 0.0.0.0 binding succeeds for both TCP and UDP port forwards as well
-	any_tcp, tcp_ok := stack_add_port_forward(s, 0, 8081, {0, 0, 0, 0}, .TCP)
-	testing.expect(t, tcp_ok && any_tcp > 0, "0.0.0.0 ephemeral TCP port forward must bind")
-	any_udp, udp_ok := stack_add_port_forward(s, 0, 5354, {0, 0, 0, 0}, .UDP)
-	testing.expect(t, udp_ok && any_udp > 0, "0.0.0.0 ephemeral UDP port forward must bind")
+	// Verify explicit 127.0.0.1 binding succeeds for both TCP and UDP port forwards as well
+	lo_tcp, tcp_ok := stack_add_port_forward(s, 0, 8081, {127, 0, 0, 1}, .TCP)
+	testing.expect(t, tcp_ok && lo_tcp > 0, "127.0.0.1 ephemeral TCP port forward must bind")
+	lo_udp, udp_ok := stack_add_port_forward(s, 0, 5354, {127, 0, 0, 1}, .UDP)
+	testing.expect(t, udp_ok && lo_udp > 0, "127.0.0.1 ephemeral UDP port forward must bind")
 
 	// Two distinct host UDP clients send datagrams to 127.0.0.1:bound_port
 	cli1, _, ok1 := test_bind_udp_loopback()

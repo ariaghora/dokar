@@ -90,7 +90,7 @@ PSCI_ALREADY_ON         :: u64(0xFFFF_FFFF_FFFF_FFFC) // -4
 Port_Proto :: net.Port_Proto
 
 Port_Forward :: struct {
-	bind_ip:     [4]u8,      // Used when has_bind_ip is true; otherwise defaults to 127.0.0.1
+	bind_ip:     [4]u8,      // Used when has_bind_ip is true; otherwise defaults to 0.0.0.0
 	has_bind_ip: bool,
 	host_port:   u16,        // 0 = ephemeral OS-assigned host port
 	guest_port:  u16,
@@ -104,7 +104,7 @@ port_forward_bind_ip :: proc(pf: Port_Forward) -> [4]u8 {
 	if pf.has_bind_ip {
 		return pf.bind_ip
 	}
-	return {127, 0, 0, 1}
+	return {0, 0, 0, 0}
 }
 
 Mount_Kind :: enum {

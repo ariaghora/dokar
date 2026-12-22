@@ -833,15 +833,17 @@ test_update_container_ports_and_format :: proc(t: ^testing.T) {
 	initial_pfs := []vmm.Port_Forward{
 		{bind_ip = {127, 0, 0, 1}, has_bind_ip = true, host_port = 0, guest_port = 80, proto = .TCP},
 		{bind_ip = {0, 0, 0, 0}, has_bind_ip = true, host_port = 5353, guest_port = 5353, proto = .UDP},
+		{host_port = 80, guest_port = 80, proto = .TCP},
 	}
 	init_strs := format_port_forwards_for_state(initial_pfs)
 	defer {
 		for s in init_strs do delete(s)
 		delete(init_strs)
 	}
-	testing.expect_value(t, len(init_strs), 2)
+	testing.expect_value(t, len(init_strs), 3)
 	testing.expect_value(t, init_strs[0], "127.0.0.1:0->80/tcp")
 	testing.expect_value(t, init_strs[1], "0.0.0.0:5353->5353/udp")
+	testing.expect_value(t, init_strs[2], "0.0.0.0:80->80/tcp")
 
 	handle, reg_err, reg_msg := register_container_state(
 		cdir, "port-box", i32(posix.getpid()), "alpine:latest", "httpd", 128,

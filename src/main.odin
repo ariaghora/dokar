@@ -99,7 +99,7 @@ Run options:
   --entrypoint <prog> Override container entrypoint ("" clears entrypoint)
   --hostname <name>   Set container hostname (also sets default HOSTNAME env)
   -u, --user <u[:g]>  Run as user/uid or user:group/uid:gid (resolves /etc/passwd & /etc/group)
-  -p, --publish <spec> Publish container port: [[ip:][host]:]<guest>[/tcp|/udp] (default 127.0.0.1)
+  -p, --publish <spec> Publish container port: [[ip:][host]:]<guest>[/tcp|/udp] (default 0.0.0.0)
   --network, --net <n> Network: named network, bridge/default/user (default), or none
   --network-alias <a>  Add network-scoped DNS alias for container (repeatable)
   --restart <policy>  Restart policy: no (default), always, on-failure[:max-retries], unless-stopped
@@ -3016,7 +3016,8 @@ parse_port_forward :: proc(spec: string) -> (pf: vmm.Port_Forward, ok: bool) {
 		return {}, false
 	}
 
-	bind_ip := [4]u8{127, 0, 0, 1}
+	bind_ip := [4]u8{0, 0, 0, 0}
+	has_bind_ip := false
 	host_port: u16 = 0
 	guest_str: string
 
@@ -3039,6 +3040,7 @@ parse_port_forward :: proc(spec: string) -> (pf: vmm.Port_Forward, ok: bool) {
 			if !ip_ok {
 				return {}, false
 			}
+			has_bind_ip = true
 			host_str = rest[:c2]
 			guest_str = rest[c2 + 1:]
 			if strings.index_byte(guest_str, ':') >= 0 {
@@ -3060,7 +3062,7 @@ parse_port_forward :: proc(spec: string) -> (pf: vmm.Port_Forward, ok: bool) {
 	}
 	return vmm.Port_Forward{
 		bind_ip     = bind_ip,
-		has_bind_ip = true,
+		has_bind_ip = has_bind_ip,
 		host_port   = host_port,
 		guest_port  = gp,
 		proto       = proto,
