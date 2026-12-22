@@ -1706,10 +1706,14 @@ fi
 	if a.page != PageContainers {
 		t.Fatalf("expected launch from snapshot to navigate to PageContainers, got %d", a.page)
 	}
+	tt.Frame() // Flush unmount of closed Run sheet (mirrors invalidateMain in production).
 
 	// Back to Snapshots -> Cmd+N Create Snapshot sheet.
 	tt.Key(ui.Cmd, ui.Key5)
 	tt.Frame()
+	if a.page != PageSnapshots {
+		t.Fatalf("expected PageSnapshots after Cmd+5, got %d", a.page)
+	}
 	tt.Key(ui.Cmd, ui.KeyN)
 	tt.Frame()
 	if !a.snapshotSheetOpen || !tt.HasText("Create Snapshot") || a.snapshotSheetTarget != "web-api" {
