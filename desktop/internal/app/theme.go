@@ -496,6 +496,29 @@ func hairline(c *ui.Context) {
 	ui.Box(c).FillWidth().Height(1).Background(colHairline).Shrink(0)
 }
 
+// inlineDivider draws a crisp 1px × 10px vertical hairline for separating sibling tokens
+// that genuinely share an inline slot (zero text punctuation / middot spam).
+func inlineDivider(c *ui.Context) {
+	ui.Box(c).Width(1).Height(10).Background(colPaneLine).Shrink(0).IgnoreInput(true).AccessHidden(true)
+}
+
+// inlineTokenRow renders non-empty inline tokens separated by real 1px vertical hairlines.
+func inlineTokenRow(c *ui.Context, fontSize float32, color ui.Color, tokens ...string) {
+	ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+		emitted := 0
+		for _, tok := range tokens {
+			if tok == "" {
+				continue
+			}
+			if emitted > 0 {
+				inlineDivider(c)
+			}
+			ui.Text(c, tok).FontSize(fontSize).FontWeight(400).TextColor(color).FontFeatures("tnum").SingleLine()
+			emitted++
+		}
+	})
+}
+
 // trayIconPNG generates a minimal 32x32 monochrome template PNG (a crisp container box glyph)
 // for the macOS menu bar status item.
 func trayIconPNG() []byte {
