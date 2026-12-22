@@ -26,7 +26,7 @@ Every container runs in an isolated ARM64 Linux microVM directly atop macOS `Hyp
 | Capability | Details |
 | :--- | :--- |
 | **Zero-daemon architecture** | `0 B` idle footprint — every container runs as a self-contained microVM process with no background service. |
-| **Fast boot & warm snapshots** | ~100 ms cold boot directly on `Hypervisor.framework` with a static ARM64 `/init`, plus explicit VM snapshot capture and millisecond CoW warm restore (`dokar snapshot`, `run --from-snapshot`). |
+| **Fast boot & warm snapshots** | **~32 ms** cold boot with `dokar`'s custom stripped monolithic ARM64 Linux kernel (`make kernel-custom` / `--build-kernel`, `6.2 MiB` `Image`, `52.6 KiB` 0-module `initramfs`), ~107 ms with stock Alpine `linux-virt`, plus millisecond CoW warm restore (`dokar snapshot`, `run --from-snapshot`). |
 | **Pure-Odin VMM & guest `/init`** | Host VMM, VirtIO devices, user-space network stack, OCI client, Dockerfile builder, Compose runner, and `ext2` builder live in `src/`; freestanding Linux ARM64 PID 1 `/init` in `guest/` compiles with zero libc and zero heap allocations. |
 | **APFS CoW isolation & lifecycle** | Per-container APFS `clonefile` CoW rootfs clones (with automatic `overlayfs` + `tmpfs` fallback); `--rm` auto-cleans on exit while retained containers support in-place `start`/`restart`, `--restart` policies, and foreground/detached `logs`. |
 | **OCI store & Dockerfile builds** | Pulls `linux/arm64` images directly via OCI Registry v2 (`dokar pull`, `--pull missing\|always\|never`), supports `dokar tag`, and runs pure-Odin `dokar build` with `.dockerignore`, multi-stage builds, isolated microVM `RUN` steps, and content-addressed step caching. |
@@ -43,6 +43,7 @@ Every container runs in an isolated ARM64 Linux microVM directly atop macOS `Hyp
 | :--- | :--- | :--- |
 | **Full (`Dokar.app` + CLI)** | `make install` *(or `sh scripts/install.sh`)* | Self-contained `~/Applications/Dokar.app` (GUI, signed `dokar` CLI, guest kernel/initramfs) + `~/.local/bin/dokar` symlink |
 | **CLI-only** *(no Go needed)* | `make install-cli` *(or `sh scripts/install.sh --cli-only`)* | Standalone `~/.local/bin/dokar` + guest assets in `$DOKAR_HOME` (default `~/.local/share/dokar`) |
+| **Custom monolithic kernel** *(optional, one-time)* | `make kernel-custom` *(or `sh scripts/install.sh --build-kernel`)* | Builds & caches `6.2 MiB` stripped monolithic ARM64 Linux `6.12.123-dokar` in `~/.cache/dokar/kernel/` (~32 ms cold boot, zero `.ko` modules; reused automatically on future installs) |
 | **Optional `docker` shim** | `make install-docker-shim` *(or `sh scripts/install.sh --docker-shim`)* | Drop-in `~/.local/bin/docker -> dokar` symlink |
 | **Uninstall** | `make uninstall` | Removes installed binaries, `Dokar.app`, and dokar-managed files (`make uninstall-app` / `make uninstall-docker-shim` remove individually) |
 
@@ -161,8 +162,9 @@ Supported subcommands: `run`, `build`, `tag`, `pull`, `images`, `image <ls|rm|ta
 ├── assets/       # Project visual assets (Dokar.app icon)
 ├── src/          # Pure-Odin VMM, Hypervisor.framework bindings, VirtIO, user-space NAT/switch, ext2, OCI, build, compose, snapshots, CLI
 ├── guest/        # Freestanding pure-Odin Linux ARM64 PID 1 /init (no CRT, zero heap allocations)
+├── kernel/       # Phase 4 minimal monolithic ARM64 Linux kernel Kconfig fragment (dokar_arm64.config)
 ├── desktop/      # Native macOS desktop app (Dokar.app, Go + MyGo UI)
-├── scripts/      # Out-of-tree installer and Alpine ARM64 kernel/rootfs fetch scripts
+├── scripts/      # Out-of-tree installer, custom monolithic kernel builder, and Alpine kernel/rootfs fetch scripts
 ├── packaging/    # macOS Hypervisor.framework entitlements.plist
 ├── Makefile      # Build, test, initramfs, and install targets
 ├── LICENSE       # MIT License
