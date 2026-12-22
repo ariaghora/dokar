@@ -98,16 +98,21 @@ func quietButton(c *ui.Context, label string) ui.Element {
 		Radius(radiusSm).
 		AlignItems(ui.Center).
 		Justify(ui.Center).
-		Background(colChip).
-		Border(1, colChipLine).
 		Cursor(ui.CursorPointer).
 		Label(label)
-	if b.Hovered() {
-		b.Background(colChipHover)
-	}
+	bg := colChip
+	border := colChipLine
 	if b.Pressed() {
-		b.Background(colPaneLine)
+		bg = colPaneLine
+		border = colFocusRing
+	} else if b.Hovered() {
+		bg = colChipHover
+		border = colFocusRing
 	}
+	anim := buttonColorAnim(b)
+	b.Background(b.AnimateColor("bg", bg, anim)).
+		Border(1, b.AnimateColor("border", border, anim))
+	applyButtonPress(c, b, pressChip, false)
 	b.Children(func() {
 		ui.Text(c, label).FontSize(13).FontWeight(500).TextColor(colText).SingleLine()
 	})
@@ -123,16 +128,21 @@ func iconChipButton(c *ui.Context, svg *ui.SVG, label string) ui.Element {
 		Radius(radiusSm).
 		AlignItems(ui.Center).
 		Justify(ui.Center).
-		Background(colChip).
-		Border(1, colChipLine).
 		Cursor(ui.CursorPointer).
 		Label(label)
-	if b.Hovered() {
-		b.Background(colChipHover)
-	}
+	bg := colChip
+	border := colChipLine
 	if b.Pressed() {
-		b.Background(colPaneLine)
+		bg = colPaneLine
+		border = colFocusRing
+	} else if b.Hovered() {
+		bg = colChipHover
+		border = colFocusRing
 	}
+	anim := buttonColorAnim(b)
+	b.Background(b.AnimateColor("bg", bg, anim)).
+		Border(1, b.AnimateColor("border", border, anim))
+	applyButtonPress(c, b, pressChip, false)
 	b.Children(func() {
 		ui.Icon(c, svg).Size(12, 12).TextColor(colText)
 		ui.Text(c, label).FontSize(13).FontWeight(500).TextColor(colText).SingleLine()
@@ -149,21 +159,30 @@ func dangerChipButton(c *ui.Context, svg *ui.SVG, label string) ui.Element {
 		Radius(radiusSm).
 		AlignItems(ui.Center).
 		Justify(ui.Center).
-		Background(ui.Hex("#20181A")).
-		Border(1, ui.Hex("#3F282E")).
 		Cursor(ui.CursorPointer).
 		Label(label)
-	if b.Hovered() {
-		b.Background(ui.Hex("#2C1B20"))
-	}
+	bg := ui.Hex("#20181A")
+	border := ui.Hex("#3F282E")
+	fg := colDanger
 	if b.Pressed() {
-		b.Background(ui.Hex("#361E24"))
+		bg = ui.Hex("#361E24")
+		border = ui.Hex("#5A343E")
+		fg = ui.Hex("#E68080")
+	} else if b.Hovered() {
+		bg = ui.Hex("#2C1B20")
+		border = ui.Hex("#54313A")
+		fg = ui.Hex("#E37A7A")
 	}
+	anim := buttonColorAnim(b)
+	b.Background(b.AnimateColor("bg", bg, anim)).
+		Border(1, b.AnimateColor("border", border, anim))
+	fgCol := b.AnimateColor("fg", fg, hoverColorAnim)
+	applyButtonPress(c, b, pressChip, false)
 	b.Children(func() {
 		if svg != nil {
-			ui.Icon(c, svg).Size(12, 12).TextColor(colDanger)
+			ui.Icon(c, svg).Size(12, 12).TextColor(fgCol)
 		}
-		ui.Text(c, label).FontSize(13).FontWeight(500).TextColor(colDanger).SingleLine()
+		ui.Text(c, label).FontSize(13).FontWeight(500).TextColor(fgCol).SingleLine()
 	})
 	return b
 }
@@ -178,18 +197,21 @@ func ghostButton(c *ui.Context, label string, textColor ui.Color) ui.Element {
 		Justify(ui.Center).
 		Cursor(ui.CursorPointer).
 		Label(label)
-	if b.Hovered() {
-		b.Background(colRowHover)
-	}
+	bg := ui.Transparent
+	tc := textColor
 	if b.Pressed() {
-		b.Background(colRowActive)
+		bg = colRowActive
+		tc = colText
+	} else if b.Hovered() {
+		bg = colRowHover
+		tc = colText
 	}
+	anim := buttonColorAnim(b)
+	b.Background(b.AnimateColor("bg", bg, anim))
+	fgCol := b.AnimateColor("fg", tc, hoverColorAnim)
+	applyButtonPress(c, b, pressChip, false)
 	b.Children(func() {
-		tc := textColor
-		if b.Hovered() {
-			tc = colText
-		}
-		ui.Text(c, label).FontSize(12.5).FontWeight(500).TextColor(tc).SingleLine()
+		ui.Text(c, label).FontSize(12.5).FontWeight(500).TextColor(fgCol).SingleLine()
 	})
 	return b
 }
@@ -202,15 +224,16 @@ func primaryCTA(c *ui.Context, label string) ui.Element {
 		Radius(radiusSm).
 		AlignItems(ui.Center).
 		Justify(ui.Center).
-		Background(colAccent).
 		Cursor(ui.CursorPointer).
 		Label(label)
-	if b.Hovered() {
-		b.Background(colAccentHover)
-	}
+	bg := colAccent
 	if b.Pressed() {
-		b.Background(colAccentPressed)
+		bg = colAccentPressed
+	} else if b.Hovered() {
+		bg = colAccentHover
 	}
+	b.Background(b.AnimateColor("bg", bg, buttonColorAnim(b)))
+	applyButtonPress(c, b, pressChip, false)
 	b.Children(func() {
 		ui.Text(c, label).FontSize(13).FontWeight(600).TextColor(ui.Hex("#FFFFFF")).SingleLine()
 	})
@@ -219,10 +242,14 @@ func primaryCTA(c *ui.Context, label string) ui.Element {
 
 // pillTabTrack renders the exact centered pill tab track from design/dokar-desktop.design.json:
 // trackBg (#141417 in inspector toolbar, #1D1D21 inside #16161A Run Sheet group), radius 20, height 32,
-// with solid white active pill (#F2F2F5 bg, #16161A w600 text, radius 16).
+// with a single gliding solid white active pill (#F2F2F5 bg, #16161A w600 text, radius 16)
+// moving smoothly on pillSpring behind the labels.
 func pillTabTrack(c *ui.Context, trackBg ui.Color, selected *int, labels ...string) bool {
 	changed := false
 	seg := ui.SegmentedBase(c, selected, len(labels))
+	place := newGlidePlacer(c, seg.Track)
+	placed := place.box.W > 0 || place.box.H > 0
+
 	seg.Track.
 		Height(32).
 		Padding(4).
@@ -231,6 +258,7 @@ func pillTabTrack(c *ui.Context, trackBg ui.Color, selected *int, labels ...stri
 		Gap(4).
 		AlignItems(ui.Center).
 		Children(func() {
+			var activeEl ui.Element
 			for i, lbl := range labels {
 				active := i == *selected
 				item := seg.Segment(i).
@@ -242,22 +270,60 @@ func pillTabTrack(c *ui.Context, trackBg ui.Color, selected *int, labels ...stri
 					Cursor(ui.CursorPointer).
 					Label(lbl)
 				if active {
-					item.Background(colText)
-				} else if item.Hovered() {
-					item.Background(colRowHover)
-				}
-				item.Children(func() {
-					tc := colSecondary
-					fw := 400
-					if active {
-						tc = colOnWhite
-						fw = 600
+					activeEl = item
+					if !placed {
+						// Fallback on unplaced frame 0 so single-frame renders stay crisp.
+						item.Background(colText)
+					} else {
+						item.Background(item.AnimateColor("hover", ui.Transparent, hoverColorAnim))
 					}
+				} else {
+					hoverBg := ui.Transparent
+					if item.Pressed() {
+						hoverBg = colRowActive
+					} else if item.Hovered() {
+						hoverBg = colRowHover
+					}
+					item.Background(item.AnimateColor("hover", hoverBg, buttonColorAnim(item)))
+					applyButtonPress(c, item, pressChip, false)
+				}
+				tcTarget := colSecondary
+				fw := 400
+				if active {
+					tcTarget = colOnWhite
+					fw = 600
+				} else if item.Hovered() {
+					tcTarget = colText
+				}
+				tc := item.AnimateColor("tc", tcTarget, hoverColorAnim)
+				item.Children(func() {
 					ui.Text(c, lbl).FontSize(13).FontWeight(fw).TextColor(tc).SingleLine()
 				})
 				if item.Clicked() && *selected != i {
 					*selected = i
 					changed = true
+				}
+			}
+
+			// Single gliding white pill behind the active segment label.
+			if activeEl.Valid() {
+				aim := place.toward(true, activeEl)
+				if aim.kind == glideAimRow {
+					pill := ui.Box(c).Key("pill-active").Absolute().IgnoreInput(true).AccessHidden(true)
+					if c.Preferences().ReduceMotion {
+						pill.Jump("x", aim.at.X)
+						pill.Jump("y", aim.at.Y)
+						pill.Jump("w", aim.at.W)
+						pill.Jump("h", aim.at.H)
+					}
+					x := pill.AnimateTo("x", aim.at.X, pillSpring)
+					y := pill.AnimateTo("y", aim.at.Y, pillSpring)
+					w := pill.AnimateTo("w", aim.at.W, pillSpring)
+					h := pill.AnimateTo("h", aim.at.H, pillSpring)
+					pill.Left(x).Top(y).Width(w).Height(h).
+						Radius(16).
+						ZIndex(-1).
+						Background(colText)
 				}
 			}
 		})
@@ -330,30 +396,21 @@ func groupCustomRow(c *ui.Context, label string, topDivider bool, right func()) 
 
 // progressBar renders a rounded graphical progress bar (#25252B track, radius 4)
 // matching frames 05 and 07 in design/dokar-desktop.design.json.
-// When indeterminate is true, renders a subtle pulsing/gliding #484854 segment.
+// When indeterminate is true, renders a continuous smooth 30fps gliding segment
+// (gated on ReduceMotion). Determinate widths interpolate smoothly via progressBarAnim.
 func progressBar(c *ui.Context, height float32, pct float64, indeterminate bool, fillColor ui.Color, animTick int) {
+	_ = animTick
+	if indeterminate {
+		indeterminateGlideBar(c, height, colLayerCached)
+		return
+	}
+
 	track := ui.Row(c).
 		FillWidth().
 		Height(height).
 		Radius(4).
 		Clip().
 		Background(colGroupLine)
-
-	if indeterminate {
-		// Gentle horizontal glide across 0%..76% in 12 steps (starts at 0% on tick 0 to match frame 05).
-		phase := animTick % 16
-		if phase > 8 {
-			phase = 16 - phase
-		}
-		leadPct := float32(phase) * 9.0
-		track.Children(func() {
-			if leadPct > 0 {
-				ui.Box(c).WidthPercent(leadPct).FillHeight()
-			}
-			ui.Box(c).WidthPercent(24).FillHeight().Radius(4).Background(colLayerCached)
-		})
-		return
-	}
 
 	if pct < 0 {
 		pct = 0
@@ -362,8 +419,13 @@ func progressBar(c *ui.Context, height float32, pct float64, indeterminate bool,
 		pct = 100
 	}
 	track.Children(func() {
-		if pct > 0 {
-			ui.Box(c).WidthPercent(float32(pct)).FillHeight().Radius(4).Background(fillColor)
+		fill := ui.Box(c.Key("bar-fill")).FillHeight().Radius(4)
+		w := fill.AnimateTo("pct", float32(pct), progressBarAnim)
+		col := fill.AnimateColor("col", fillColor, hoverColorAnim)
+		if w > 0.01 {
+			fill.WidthPercent(w).Background(col)
+		} else {
+			fill.Width(0)
 		}
 	})
 }

@@ -48,6 +48,12 @@ var (
 // iconButton renders a quiet monochrome 28x28 icon-only action button (radius 8)
 // matching the toolbar and header controls in design/dokar-desktop.design.json.
 func iconButton(c *ui.Context, svg *ui.SVG, iconSize float32, iconColor ui.Color, label string) ui.Element {
+	return iconButtonSpin(c, svg, iconSize, iconColor, label, 0)
+}
+
+// iconButtonSpin renders iconButton with an optional smooth clockwise spin target
+// (used for clean single-turn feedback on Restart / Refresh clicks).
+func iconButtonSpin(c *ui.Context, svg *ui.SVG, iconSize float32, iconColor ui.Color, label string, spinDeg float32) ui.Element {
 	b := ui.ButtonBase(c).
 		Size(28, 28).
 		Radius(radiusSm).
@@ -56,17 +62,26 @@ func iconButton(c *ui.Context, svg *ui.SVG, iconSize float32, iconColor ui.Color
 		Cursor(ui.CursorPointer).
 		Label(label).
 		Tooltip(label)
+	bg := ui.Transparent
 	ic := iconColor
-	if b.Hovered() {
-		b.Background(colRowHover)
-		ic = colText
-	}
 	if b.Pressed() {
-		b.Background(colRowActive)
+		bg = colRowActive
+		ic = colText
+	} else if b.Hovered() {
+		bg = colRowHover
 		ic = colText
 	}
+	b.Background(b.AnimateColor("bg", bg, buttonColorAnim(b)))
+	icCol := b.AnimateColor("ic", ic, hoverColorAnim)
+	applyButtonPress(c, b, pressSmall, false)
 	b.Children(func() {
-		ui.Icon(c, svg).Size(iconSize, iconSize).TextColor(ic)
+		el := ui.Icon(c, svg).Size(iconSize, iconSize).TextColor(icCol)
+		if !c.Preferences().ReduceMotion && spinDeg != 0 {
+			deg := el.AnimateTo("spin", spinDeg, refreshSpinAnim)
+			if deg != 0 {
+				el.Rotate(deg)
+			}
+		}
 	})
 	return b
 }
