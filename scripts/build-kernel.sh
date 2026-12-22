@@ -236,7 +236,7 @@ fi
 echo "[kbuild] Installing build toolchain inside ARM64 container..."
 if command -v apk >/dev/null 2>&1; then
     apk add --no-cache \
-        build-base linux-headers bc bison flex perl bash diffutils findutils xz tar grep sed gawk >/dev/null
+        build-base linux-headers coreutils gzip bc bison flex perl bash diffutils findutils xz tar grep sed gawk >/dev/null
 elif command -v apt-get >/dev/null 2>&1; then
     export DEBIAN_FRONTEND=noninteractive
     apt-get update -qq >/dev/null
