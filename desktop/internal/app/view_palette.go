@@ -830,6 +830,22 @@ func (a *App) executePaletteCommand(cmd paletteCommand) {
 	}
 }
 
+func (a *App) stepPaletteSelectionForQuery(query string, delta int) {
+	if query != a.palettePrevQuery {
+		a.palettePrevQuery = query
+		a.paletteActiveIdx = 0
+	}
+	items := a.filteredPaletteCommands(query)
+	if len(items) == 0 {
+		a.paletteActiveIdx = 0
+		return
+	}
+	n := len(items)
+	next := ((a.paletteActiveIdx+delta)%n + n) % n
+	a.paletteActiveIdx = next
+	a.paletteScrollToSel = true
+}
+
 // viewCommandPalette renders the native Raycast/Spotlight-style Cmd+K overlay.
 func (a *App) viewCommandPalette(c *ui.Context) {
 	ui.DialogBase(c, &a.paletteOpen, func(backdrop, panel ui.Element) {
@@ -912,6 +928,18 @@ func (a *App) viewCommandPalette(c *ui.Context) {
 					Placeholder("Type a command or search containers, images, snapshots…").
 					AutoFocus().
 					Label("Command Palette Search")
+				// Intercept macOS Emacs Ctrl+N / Ctrl+P before TextInput consumes them.
+				in.OnTextKey(func(k ui.TextKey) bool {
+					if k.Mods == ui.Ctrl && k.Key == ui.KeyN {
+						a.stepPaletteSelectionForQuery(k.Text(), 1)
+						return true
+					}
+					if k.Mods == ui.Ctrl && k.Key == ui.KeyP {
+						a.stepPaletteSelectionForQuery(k.Text(), -1)
+						return true
+					}
+					return false
+				})
 				if in.Submitted() {
 					submitted = true
 				}
