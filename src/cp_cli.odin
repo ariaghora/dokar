@@ -1919,11 +1919,8 @@ cp_running_to_container :: proc(
 
 	// Guest receiver: creates target dir if needed, cd's into extract_base_dir,
 	// reads ACK-paced chunks (`<n>\n` + `<n bytes>`) via `head -c "$n"`, and pipes to `tar -x`.
-	tar_flags := "-xpf -" if (opts.archive || opts.host_path != "-") else "-xpof -"
-	recv_script: string
-	if plan.create_dst_dir {
-		recv_script = fmt.aprintf(
-`set -e
+	tar_flag := "-xpf" if (opts.archive || opts.host_path != "-") else "-xpof"
+	RECV_SCRIPT_MKDIR :: `set -e
 mkdir -- "$1"
 cd -- "$1"
 exec 3>&1
@@ -1934,13 +1931,8 @@ umask 0
     head -c "$n" || exit 1
     printf . >&3
   done
-} | tar %s`,
-			tar_flags,
-			allocator = allocator,
-		)
-	} else {
-		recv_script = fmt.aprintf(
-`set -e
+} | tar "$2" -`
+	RECV_SCRIPT_EXISTING :: `set -e
 cd -- "$1"
 exec 3>&1
 umask 0
@@ -1950,14 +1942,10 @@ umask 0
     head -c "$n" || exit 1
     printf . >&3
   done
-} | tar %s`,
-			tar_flags,
-			allocator = allocator,
-		)
-	}
-	defer delete(recv_script, allocator)
+} | tar "$2" -`
+	recv_script := RECV_SCRIPT_MKDIR if plan.create_dst_dir else RECV_SCRIPT_EXISTING
 
-	argv := []string{"/bin/sh", "-c", recv_script, "_", plan.extract_base_dir}
+	argv := []string{"/bin/sh", "-c", recv_script, "_", plan.extract_base_dir, tar_flag}
 
 	sfd, cok := exec_connect_with_retry(sock_path, rec.pid)
 	if !cok {
