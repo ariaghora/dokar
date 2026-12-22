@@ -1157,8 +1157,11 @@ restore_from_snapshot :: proc(cfg: Restore_Config) -> (res: Boot_Result) {
 
 	balloon_dev: virtio.Balloon_Device
 	balloon_irq_ctx := UART_IRQ_Ctx{intid = balloon_intid}
+	balloon_reclaim_ctx := Balloon_HV_Reclaim_Ctx{ram_ptr = mapped_mem.ptr, ram_base = RAM_BASE, ram_size = ram_size}
 	if has_balloon {
 		virtio.balloon_init(&balloon_dev, ram_size, uart_on_irq, &balloon_irq_ctx)
+		balloon_dev.reclaim_fn = vmm_balloon_hv_reclaim
+		balloon_dev.reclaim_ctx = &balloon_reclaim_ctx
 		restore_virtio_mmio_snapshot(&balloon_dev.transport, &dm.virtio_balloon)
 		virtio.balloon_restore_state(
 			&balloon_dev,

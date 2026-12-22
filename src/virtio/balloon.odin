@@ -16,9 +16,7 @@ when ODIN_OS == .Darwin {
 	@(private)
 	DARWIN_MADV_DONTNEED :: c.int(4)
 	@(private)
-	DARWIN_MADV_FREE_REUSABLE :: c.int(7)
-	@(private)
-	DARWIN_MADV_FREE_REUSE    :: c.int(8)
+	DARWIN_MADV_FREE :: c.int(5)
 }
 
 // VirtIO 1.2 §5.5.3 Traditional Memory Balloon feature bits
@@ -325,18 +323,18 @@ balloon_restore_state :: proc(
 	endian.put_u32(b.transport.config[4:8], .Little, actual_pages)
 }
 
-@(private)
-default_reclaim_madvise :: proc(ptr: rawptr, length: u64) -> bool {
+// Advises the host OS that an aligned 16 KiB host page range can be reclaimed.
+// On macOS XNU, MADV_DONTNEED deactivates pages and MADV_FREE clears dirty bits
+// without leaving sticky VM_BEHAVIOR_REUSABLE state. When running under Apple's
+// Hypervisor.framework, the VMM wraps this with hv_vm_protect(0) / MEMORY_RWX so
+// Stage-2 EPT references are also dropped immediately.
+balloon_madvise_reclaim :: proc(ptr: rawptr, length: u64) -> bool {
 	if ptr == nil || length == 0 {
 		return true
 	}
 	when ODIN_OS == .Darwin {
 		rc := madvise(ptr, c.size_t(length), DARWIN_MADV_DONTNEED)
-		// On macOS XNU, MADV_DONTNEED deactivates pages while MADV_FREE_REUSABLE
-		// clears dirty bits and drops phys_footprint immediately so XNU can discard
-		// anonymous pages cleanly without swap/compression while remaining safe on
-		// subsequent guest writes via hardware dirty-bit tracking.
-		_ = madvise(ptr, c.size_t(length), DARWIN_MADV_FREE_REUSABLE)
+		_ = madvise(ptr, c.size_t(length), DARWIN_MADV_FREE)
 		return rc == 0
 	} else {
 		return posix.posix_madvise(ptr, c.size_t(length), .DONTNEED) == .NONE
@@ -361,7 +359,7 @@ balloon_reclaim_range :: proc(b: ^Balloon_Device, gmem: Guest_Mem, offset: u64, 
 	if b.reclaim_fn != nil {
 		ok = b.reclaim_fn(b.reclaim_ctx, target_ptr, length)
 	} else {
-		ok = default_reclaim_madvise(target_ptr, length)
+		ok = balloon_madvise_reclaim(target_ptr, length)
 	}
 	if !ok {
 		b.stats.madvise_errors += 1
@@ -505,18 +503,8 @@ balloon_deflate_pfn :: proc(b: ^Balloon_Device, gmem: Guest_Mem, pfn: u32) {
 	if b.stats.current_inflated_guest_pages > 0 {
 		b.stats.current_inflated_guest_pages -= 1
 	}
-	if was_full {
-		if b.stats.current_reclaimed_host_pages > 0 {
-			b.stats.current_reclaimed_host_pages -= 1
-		}
-		when ODIN_OS == .Darwin {
-			if b.reclaim_fn == nil && gmem.ptr != nil {
-				h_off := hpage << BALLOON_HOST_PAGE_SHIFT
-				if h_off + BALLOON_HOST_PAGE_SIZE <= gmem.size {
-					_ = madvise(rawptr(uintptr(gmem.ptr) + uintptr(h_off)), c.size_t(BALLOON_HOST_PAGE_SIZE), DARWIN_MADV_FREE_REUSE)
-				}
-			}
-		}
+	if was_full && b.stats.current_reclaimed_host_pages > 0 {
+		b.stats.current_reclaimed_host_pages -= 1
 	}
 }
 

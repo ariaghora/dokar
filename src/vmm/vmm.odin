@@ -416,6 +416,43 @@ uart_on_irq :: proc(ctx: rawptr, level: bool) {
 }
 
 @(private)
+Balloon_HV_Reclaim_Ctx :: struct {
+	ram_ptr:  rawptr,
+	ram_base: u64,
+	ram_size: u64,
+}
+
+// Reclaims an aligned 16 KiB guest RAM range back to macOS physical RAM.
+// On Apple Silicon Hypervisor.framework, Stage-2 EPT mappings keep guest-faulted
+// physical pages resident across madvise() alone; temporarily clearing Stage-2
+// permissions via hv_vm_protect(ipa, len, 0), calling madvise(MADV_DONTNEED +
+// MADV_FREE), and unconditionally restoring MEMORY_RWX drops both host RSS and
+// phys_footprint immediately without splitting the host VMA.
+@(private)
+vmm_balloon_hv_reclaim :: proc(ctx: rawptr, ptr: rawptr, length: u64) -> bool {
+	c_ctx := (^Balloon_HV_Reclaim_Ctx)(ctx)
+	if c_ctx == nil || c_ctx.ram_ptr == nil || ptr == nil || length == 0 {
+		return false
+	}
+	base_u := uintptr(c_ctx.ram_ptr)
+	ptr_u := uintptr(ptr)
+	if ptr_u < base_u {
+		return false
+	}
+	off := u64(ptr_u - base_u)
+	if length > c_ctx.ram_size || off > c_ctx.ram_size - length {
+		return false
+	}
+	ipa := hv.IPA(c_ctx.ram_base + off)
+	prot_ok := hv.hv_vm_protect(ipa, c.size_t(length), hv.Memory_Flags(0)) == .Success
+	madv_ok := virtio.balloon_madvise_reclaim(ptr, length)
+	if prot_ok {
+		_ = hv.hv_vm_protect(ipa, c.size_t(length), hv.MEMORY_RWX)
+	}
+	return prot_ok && madv_ok
+}
+
+@(private)
 sign_extend :: proc(val: u64, access_bytes: u64, is_64bit: bool) -> u64 {
 	res: u64 = val
 	switch access_bytes {
@@ -1277,8 +1314,11 @@ boot :: proc(cfg: Boot_Config) -> (res: Boot_Result) {
 
 	balloon_dev: virtio.Balloon_Device
 	balloon_irq_ctx := UART_IRQ_Ctx{intid = balloon_intid}
+	balloon_reclaim_ctx := Balloon_HV_Reclaim_Ctx{ram_ptr = ram_ptr, ram_base = RAM_BASE, ram_size = ram_size}
 	if has_balloon {
 		virtio.balloon_init(&balloon_dev, ram_size, uart_on_irq, &balloon_irq_ctx)
+		balloon_dev.reclaim_fn = vmm_balloon_hv_reclaim
+		balloon_dev.reclaim_ctx = &balloon_reclaim_ctx
 	}
 	defer if has_balloon { virtio.balloon_destroy(&balloon_dev) }
 
