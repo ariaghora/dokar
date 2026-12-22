@@ -94,6 +94,21 @@ func LogsDir(dataDir string) string {
 	return filepath.Join(dataDir, "run", "logs")
 }
 
+// VolumesDir returns <dataDir>/volumes.
+func VolumesDir(dataDir string) string {
+	return filepath.Join(dataDir, "volumes")
+}
+
+// NetworksDir returns <dataDir>/networks.
+func NetworksDir(dataDir string) string {
+	return filepath.Join(dataDir, "networks")
+}
+
+// SnapshotsDir returns <dataDir>/snapshots.
+func SnapshotsDir(dataDir string) string {
+	return filepath.Join(dataDir, "snapshots")
+}
+
 // ExecDir returns <dataDir>/run/exec.
 func ExecDir(dataDir string) string {
 	return filepath.Join(dataDir, "run", "exec")
