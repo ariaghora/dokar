@@ -597,7 +597,9 @@ func TestMultiSelectContainersInteractionsAndInspector(t *testing.T) {
 	if a.isContainerMultiSelect() {
 		t.Fatalf("Cmd+A must not select list rows while filter TextInput is focused")
 	}
-	a.filterHandle.CancelFocus()
+	if err := tt.Click("web"); err != nil {
+		t.Fatalf("click filtered row web to move focus out of filter: %v", err)
+	}
 	tt.Frame()
 	tt.Key(ui.Cmd, ui.KeyA)
 	tt.Frame()
@@ -783,7 +785,7 @@ func TestMultiSelectImagesInteractionsAndInspector(t *testing.T) {
 
 func TestBulkActionsAsyncExecutionProgressPruningAndErrors(t *testing.T) {
 	dataDir := t.TempDir()
-	containersDir := filepath.Join(dataDir, "containers")
+	containersDir := dokar.ContainersDir(dataDir)
 	if err := os.MkdirAll(containersDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
