@@ -88,11 +88,21 @@ func (a *App) viewSnapshotsListIsland(c *ui.Context) {
 					} else {
 						ui.Text(c, "No VM snapshots").FontSize(13).FontWeight(500).TextColor(colMuted)
 						hint := ui.ButtonBase(c).Padding(4, 10).Radius(radiusSm).Cursor(ui.CursorPointer).Label("Create snapshot")
+						hintBg := ui.Transparent
+						hintFg := colDim
 						if hint.Hovered() {
-							hint.Background(colRowHover)
+							hintBg = colRowHover
+							hintFg = colSecondary
 						}
+						if hint.Pressed() {
+							hintBg = colRowActive
+							hintFg = colText
+						}
+						hint.Background(hint.AnimateColor("bg", hintBg, buttonColorAnim(hint)))
+						fgCol := hint.AnimateColor("fg", hintFg, hoverColorAnim)
+						applyButtonPress(c, hint, pressChip, false)
 						hint.Children(func() {
-							ui.Text(c, "+ Create snapshot…").FontSize(12).TextColor(colDim)
+							ui.Text(c, "+ Create snapshot…").FontSize(12).TextColor(fgCol)
 						})
 						if hint.Clicked() {
 							a.openSnapshotSheet("")
@@ -100,10 +110,13 @@ func (a *App) viewSnapshotsListIsland(c *ui.Context) {
 					}
 				})
 			} else {
-				ui.Scroll(c.Key("snapshots-list")).Grow(1).Padding(8, 8, 12, 8).Gap(4).Children(func() {
-					for _, snap := range visible {
-						a.viewSnapshotRow(c, snap)
-					}
+				ui.Scroll(c.Key("snapshots-list")).Grow(1).Padding(8, 8, 12, 8).Children(func() {
+					listCol := ui.Column(c.Key("snapshots-rows")).FillWidth().Gap(4)
+					a.snapshotsGlide.column(c, listCol, listRowGlideLook(), func(r *rowGlideSet) {
+						for _, snap := range visible {
+							a.viewSnapshotRow(c, r, snap)
+						}
+					})
 				})
 			}
 
@@ -122,7 +135,7 @@ func (a *App) viewSnapshotsListIsland(c *ui.Context) {
 		})
 }
 
-func (a *App) viewSnapshotRow(c *ui.Context, snap dokar.SnapshotRecord) {
+func (a *App) viewSnapshotRow(c *ui.Context, r *rowGlideSet, snap dokar.SnapshotRecord) {
 	selected := a.isSnapshotSelected(snap.Info.Name)
 
 	row := ui.Row(c.Key("snap-" + snap.Info.Name)).
@@ -134,12 +147,16 @@ func (a *App) viewSnapshotRow(c *ui.Context, snap dokar.SnapshotRecord) {
 		AlignItems(ui.Center).
 		Radius(radiusSm).
 		Cursor(ui.CursorPointer)
-
+	r.track(row)
 	if selected {
-		row.Background(colRowActive)
-	} else if row.Hovered() {
-		row.Background(colRowHover)
+		r.mark(snap.Info.Name, row)
 	}
+
+	sizeTarget := colMuted
+	if selected {
+		sizeTarget = colSecondary
+	}
+	sizeCol := row.AnimateColor("sz", sizeTarget, hoverColorAnim)
 
 	row.Children(func() {
 		ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Gap(1).Children(func() {
@@ -155,10 +172,6 @@ func (a *App) viewSnapshotRow(c *ui.Context, snap dokar.SnapshotRecord) {
 			ui.Text(c, sub).FontSize(11).FontWeight(400).TextColor(colMuted).FontFeatures("tnum").SingleLine()
 		})
 
-		sizeCol := colMuted
-		if selected {
-			sizeCol = colSecondary
-		}
 		ui.Text(c, dokar.FormatStorageBytes(snap.DiskBytes)).
 			Font(monoFont).
 			FontSize(11).
@@ -169,7 +182,7 @@ func (a *App) viewSnapshotRow(c *ui.Context, snap dokar.SnapshotRecord) {
 			Shrink(0)
 	})
 
-	if row.Clicked() {
+	if r.clicked(row) {
 		a.handleSnapshotRowClick(snap.Info.Name, row.ClickModifiers())
 	}
 }
@@ -226,7 +239,10 @@ func (a *App) viewSnapshotInspectorIsland(c *ui.Context) {
 
 					ui.Row(c).Gap(8).AlignItems(ui.Center).Shrink(0).Children(func() {
 						if a.busyAction != "" {
-							ui.Text(c, a.busyAction).FontSize(11.5).TextColor(colMuted).SingleLine()
+							ui.Row(c).Gap(6).AlignItems(ui.Center).Shrink(0).Children(func() {
+								liveSpinner(c.Key("snap-busy-spin"), 12, 1.4, colMuted)
+								ui.Text(c, a.busyAction).FontSize(11.5).TextColor(colMuted).SingleLine()
+							})
 						}
 						if iconChipButton(c.Key("snap-toolbar-launch"), iconPlay, "Launch").Disabled(busy).Clicked() {
 							a.openRunFromSnapshotSheet(*snap)
@@ -238,7 +254,7 @@ func (a *App) viewSnapshotInspectorIsland(c *ui.Context) {
 				a.viewErrorBanner(c)
 			}
 
-			ui.Scroll(c.Key("snap-detail-"+snap.Info.Name)).Grow(1).Padding(20, 24, 24, 24).Gap(16).Children(func() {
+			ui.Scroll(c.Key("snap-detail-"+snap.Info.Name)).Grow(1).Padding(20, 24, 24, 24).Gap(16).Transition(inspectorEnterTransition(c)).Children(func() {
 				// 1. Overview Card
 				groupSection(c, "Overview", func() {
 					groupKVRow(c, "Name", snap.Info.Name, true, false)
@@ -295,13 +311,14 @@ func (a *App) viewSnapshotInspectorIsland(c *ui.Context) {
 					})
 
 					if a.snapshotDeleteConfirm {
-						ui.Column(c).
+						ui.Column(c.Key("snap-del-confirm-strip")).
 							FillWidth().
 							Padding(12, 16).
 							Gap(10).
 							Background(ui.Hex("#20181A")).
 							BorderWidth(1, 0, 0, 0).
 							BorderColor(ui.Hex("#3F282E")).
+							Transition(confirmStripTransition(c)).
 							Children(func() {
 								ui.Textf(c, "Permanently delete snapshot '%s' (%s)? Saved memory and rootfs files will be removed.", snap.Info.Name, dokar.FormatStorageBytes(snap.DiskBytes)).
 									FontSize(12).TextColor(colSecondary)
@@ -323,7 +340,7 @@ func (a *App) viewSnapshotInspectorIsland(c *ui.Context) {
 // viewSnapshotSheet renders the Create Snapshot modal sheet.
 func (a *App) viewSnapshotSheet(c *ui.Context) {
 	ui.DialogBase(c, &a.snapshotSheetOpen, func(backdrop, panel ui.Element) {
-		backdrop.Background(ui.RGBA(0, 0, 0, 0.58))
+		applyModalSheetMotion(c, backdrop, panel)
 		panel.
 			Width(520).
 			Padding(0).
@@ -377,21 +394,29 @@ func (a *App) viewSnapshotSheet(c *ui.Context) {
 									Height(24).
 									Padding(0, 8).
 									Radius(6).
-									Border(1, colChipLine).
 									Cursor(ui.CursorPointer).
 									Label("Select " + r.Name)
+								cBg := colPane
+								cBorder := colChipLine
+								cFg := colMuted
 								if active {
-									chip.Background(colRowActive).Border(1, colFocusRing)
+									cBg = colRowActive
+									cBorder = colFocusRing
+									cFg = colText
+								} else if chip.Pressed() {
+									cBg = colRowActive
+									cBorder = colFocusRing
+									cFg = colText
 								} else if chip.Hovered() {
-									chip.Background(colRowHover)
-								} else {
-									chip.Background(colPane)
+									cBg = colRowHover
+									cBorder = colFocusRing
+									cFg = colText
 								}
+								chip.Background(chip.AnimateColor("bg", cBg, buttonColorAnim(chip))).
+									Border(1, chip.AnimateColor("border", cBorder, hoverColorAnim))
+								tc := chip.AnimateColor("fg", cFg, hoverColorAnim)
+								applyButtonPress(c, chip, pressSmall, false)
 								chip.Children(func() {
-									tc := colMuted
-									if active || chip.Hovered() {
-										tc = colText
-									}
 									ui.Text(c, r.Name).Font(monoFont).FontSize(11).TextColor(tc).SingleLine()
 								})
 								if chip.Clicked() {

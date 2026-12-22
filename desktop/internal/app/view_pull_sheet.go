@@ -12,7 +12,7 @@ import (
 // matching design/dokar-desktop.design.json verbatim.
 func (a *App) viewPullSheet(c *ui.Context) {
 	ui.DialogBase(c, &a.pullSheetOpen, func(backdrop, panel ui.Element) {
-		backdrop.Background(ui.RGBA(0, 0, 0, 0.58))
+		applyModalSheetMotion(c, backdrop, panel)
 		panel.
 			Width(480).
 			Padding(0).
@@ -140,22 +140,29 @@ func (a *App) viewPullSheet(c *ui.Context) {
 								Justify(ui.Center).
 								Cursor(ui.CursorPointer).
 								Label("Tag " + tag)
+							cBg := colChip
+							cBorder := colChipLine
+							cFg := colSecondary
+							fw := 400
 							if active {
-								chip.Background(colRowActive).Border(1, colFocusRing)
+								cBg = colRowActive
+								cBorder = colFocusRing
+								cFg = colText
+								fw = 500
+							} else if chip.Pressed() {
+								cBg = colPaneLine
+								cBorder = colFocusRing
+								cFg = colText
 							} else if chip.Hovered() {
-								chip.Background(colChipHover).Border(1, colFocusRing)
-							} else {
-								chip.Background(colChip).Border(1, colChipLine)
+								cBg = colChipHover
+								cBorder = colFocusRing
+								cFg = colText
 							}
+							chip.Background(chip.AnimateColor("bg", cBg, buttonColorAnim(chip))).
+								Border(1, chip.AnimateColor("border", cBorder, hoverColorAnim))
+							tc := chip.AnimateColor("fg", cFg, hoverColorAnim)
+							applyButtonPress(c, chip, pressSmall, false)
 							chip.Children(func() {
-								tc := colSecondary
-								fw := 400
-								if active {
-									tc = colText
-									fw = 500
-								} else if chip.Hovered() {
-									tc = colText
-								}
 								ui.Text(c, tag).FontSize(11).FontWeight(fw).TextColor(tc).SingleLine()
 							})
 							if chip.Clicked() {
@@ -194,18 +201,25 @@ func (a *App) viewPullSheet(c *ui.Context) {
 						Radius(radiusSm).
 						AlignItems(ui.Center).
 						Justify(ui.Center).
-						Background(colChip).
-						Border(1, colChipLine).
 						Cursor(ui.CursorPointer).
 						Label("Cancel")
-					if cancelBtn.Hovered() {
-						cancelBtn.Background(colChipHover)
+					cBg := colChip
+					cBorder := colChipLine
+					cFg := colSecondary
+					if cancelBtn.Pressed() {
+						cBg = colPaneLine
+						cBorder = colFocusRing
+						cFg = colText
+					} else if cancelBtn.Hovered() {
+						cBg = colChipHover
+						cBorder = colFocusRing
+						cFg = colText
 					}
+					cancelBtn.Background(cancelBtn.AnimateColor("bg", cBg, buttonColorAnim(cancelBtn))).
+						Border(1, cancelBtn.AnimateColor("border", cBorder, hoverColorAnim))
+					tc := cancelBtn.AnimateColor("fg", cFg, hoverColorAnim)
+					applyButtonPress(c, cancelBtn, pressChip, false)
 					cancelBtn.Children(func() {
-						tc := colSecondary
-						if cancelBtn.Hovered() {
-							tc = colText
-						}
 						ui.Text(c, "Cancel").FontSize(13).FontWeight(500).TextColor(tc).SingleLine()
 					})
 					if cancelBtn.Clicked() {

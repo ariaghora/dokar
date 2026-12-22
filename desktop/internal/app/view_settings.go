@@ -56,7 +56,38 @@ func (a *App) viewSettingsIsland(c *ui.Context) {
 						ui.Text(c, "Settings").FontSize(13).FontWeight(600).TextColor(colText).SingleLine()
 					})
 
-					if quietButton(c.Key("settings-recheck"), "Re-check").Clicked() {
+					recheckBtn := ui.ButtonBase(c.Key("settings-recheck")).
+						Height(28).
+						Padding(0, 12).
+						Gap(6).
+						Radius(radiusSm).
+						AlignItems(ui.Center).
+						Justify(ui.Center).
+						Cursor(ui.CursorPointer).
+						Label("Re-check")
+					rBg := colChip
+					rBorder := colChipLine
+					if recheckBtn.Pressed() {
+						rBg = colPaneLine
+						rBorder = colFocusRing
+					} else if recheckBtn.Hovered() {
+						rBg = colChipHover
+						rBorder = colFocusRing
+					}
+					recheckBtn.Background(recheckBtn.AnimateColor("bg", rBg, buttonColorAnim(recheckBtn))).
+						Border(1, recheckBtn.AnimateColor("border", rBorder, hoverColorAnim))
+					applyButtonPress(c, recheckBtn, pressChip, false)
+					recheckBtn.Children(func() {
+						ic := ui.Icon(c.Key("recheck-ic"), iconRotateCW).Size(12, 12).TextColor(colSecondary)
+						if !c.Preferences().ReduceMotion {
+							if deg := ic.AnimateTo("spin", a.spinDegrees("settings-recheck"), refreshSpinAnim); deg != 0 {
+								ic.Rotate(deg)
+							}
+						}
+						ui.Text(c, "Re-check").FontSize(13).FontWeight(500).TextColor(colText).SingleLine()
+					})
+					if recheckBtn.Clicked() {
+						a.triggerSpin("settings-recheck")
 						a.envStatus = dokar.CheckEnvironment(a.env)
 						a.refreshStorageUsageAsync()
 						a.settingsNotice = "Checked CLI, guest assets, and storage usage."
@@ -112,13 +143,14 @@ func (a *App) viewSettingsIsland(c *ui.Context) {
 							})
 
 							if conflict {
-								ui.Column(c).
+								ui.Column(c.Key("shim-conflict-strip")).
 									FillWidth().
 									Padding(12, 16).
 									Gap(8).
 									Background(ui.Hex("#20181A")).
 									BorderWidth(1, 0, 0, 0).
 									BorderColor(ui.Hex("#3F282E")).
+									Transition(confirmStripTransition(c)).
 									Children(func() {
 										ui.Text(c, "Dokar will not overwrite an existing non-dokar docker binary automatically.").FontSize(12).TextColor(colSecondary)
 										if !a.settingsShimConflictConfirm {
@@ -188,13 +220,14 @@ func (a *App) viewSettingsIsland(c *ui.Context) {
 							}
 
 							if a.envStatus.BundledBinary != "" && a.envStatus.CLILink == dokar.CLILinkConflict {
-								ui.Column(c).
+								ui.Column(c.Key("cli-conflict-strip")).
 									FillWidth().
 									Padding(12, 16).
 									Gap(8).
 									Background(ui.Hex("#20181A")).
 									BorderWidth(1, 0, 0, 0).
 									BorderColor(ui.Hex("#3F282E")).
+									Transition(confirmStripTransition(c)).
 									Children(func() {
 										ui.Text(c, "Dokar will not overwrite an existing dokar binary automatically.").FontSize(12).TextColor(colSecondary)
 										if !a.settingsCLIConflictConfirm {
@@ -410,10 +443,16 @@ func (a *App) viewSettingsStorageSection(c *ui.Context) {
 				ui.Row(c).Gap(12).AlignItems(ui.Center).Shrink(0).Children(func() {
 					switch {
 					case a.storageScanning && !a.storageScanned:
-						ui.Text(c, "Calculating…").FontSize(12).TextColor(colMuted).SingleLine()
+						ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
+							liveSpinner(c.Key("storage-scan-spin"), 12, 1.4, colMuted)
+							ui.Text(c, "Calculating…").FontSize(12).TextColor(colMuted).SingleLine()
+						})
 					case a.storageScanning:
-						ui.Text(c, dokar.FormatStorageBytes(usage.TotalBytes)+" · Calculating…").
-							Font(monoFont).FontSize(12).TextColor(colMuted).FontFeatures("tnum").SingleLine()
+						ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
+							liveSpinner(c.Key("storage-scan-spin"), 12, 1.4, colMuted)
+							ui.Text(c, dokar.FormatStorageBytes(usage.TotalBytes)+" · Calculating…").
+								Font(monoFont).FontSize(12).TextColor(colMuted).FontFeatures("tnum").SingleLine()
+						})
 					default:
 						ui.Text(c, dokar.FormatStorageBytes(usage.TotalBytes)).
 							Font(monoFont).FontSize(13).FontWeight(600).TextColor(colText).FontFeatures("tnum").SingleLine()
@@ -494,7 +533,10 @@ func (a *App) viewSettingsStorageSection(c *ui.Context) {
 			BorderColor(colHairline).
 			Children(func() {
 				if a.storageBusyAction != "" {
-					ui.Text(c, a.storageBusyAction).FontSize(12).TextColor(colSecondary).Grow(1).SingleLine()
+					ui.Row(c).Grow(1).Gap(6).AlignItems(ui.Center).Children(func() {
+						liveSpinner(c.Key("storage-busy-spin"), 12, 1.4, colSecondary)
+						ui.Text(c, a.storageBusyAction).FontSize(12).TextColor(colSecondary).SingleLine()
+					})
 				} else {
 					ui.Text(c, "Stopped containers, unused images, and build cache. Named volumes are preserved.").
 						FontSize(11.5).TextColor(colMuted).Grow(1)
@@ -520,6 +562,7 @@ func (a *App) viewStorageConfirmStrip(c *ui.Context, kind storageCleanupKind, bu
 		Background(ui.Hex("#20181A")).
 		BorderWidth(1, 0, 0, 0).
 		BorderColor(ui.Hex("#3F282E")).
+		Transition(confirmStripTransition(c)).
 		Children(func() {
 			ui.Text(c, msg).FontSize(12).TextColor(colSecondary)
 			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
@@ -560,23 +603,22 @@ func renderStorageSegmentedBar(c *ui.Context, usage dokar.StorageUsage) {
 		{key: "other", bytes: usage.Other.Bytes, color: colStorageOther},
 	}
 
-	var active []storageBarSegment
 	var total int64
 	for _, seg := range raw {
 		if seg.bytes > 0 {
-			active = append(active, seg)
 			total += seg.bytes
 		}
 	}
 
-	ui.Row(c).FillWidth().Height(6).Radius(3).Clip().Background(colHairline).Gap(1).Children(func() {
-		if total <= 0 || len(active) == 0 {
-			return
-		}
+	targets := make([]float32, len(raw))
+	if total > 0 {
 		const minPct = 1.5
-		pcts := make([]float64, len(active))
 		var sum float64
-		for i, seg := range active {
+		pcts := make([]float64, len(raw))
+		for i, seg := range raw {
+			if seg.bytes <= 0 {
+				continue
+			}
 			p := float64(seg.bytes) * 100.0 / float64(total)
 			if p < minPct {
 				p = minPct
@@ -585,11 +627,20 @@ func renderStorageSegmentedBar(c *ui.Context, usage dokar.StorageUsage) {
 			sum += p
 		}
 		scale := 100.0 / sum
-		for i, seg := range active {
-			ui.Box(c.Key("storage-seg-"+seg.key)).
-				WidthPercent(float32(pcts[i] * scale)).
-				FillHeight().
-				Background(seg.color)
+		for i, p := range pcts {
+			targets[i] = float32(p * scale)
+		}
+	}
+
+	ui.Row(c).FillWidth().Height(6).Radius(3).Clip().Background(colHairline).Gap(1).Children(func() {
+		for i, seg := range raw {
+			box := ui.Box(c.Key("storage-seg-"+seg.key)).FillHeight().Background(seg.color)
+			w := box.AnimateTo("pct", targets[i], progressBarAnim)
+			if w > 0.01 {
+				box.WidthPercent(w)
+			} else {
+				box.Width(0)
+			}
 		}
 	})
 }
@@ -611,23 +662,31 @@ func quietActionButton(c *ui.Context, text, a11yLabel string, disabled bool) ui.
 		Radius(radiusSm).
 		AlignItems(ui.Center).
 		Justify(ui.Center).
-		Background(colChip).
-		Border(1, colChipLine).
 		Disabled(disabled).
 		Label(a11yLabel)
-	if !disabled {
-		b.Cursor(ui.CursorPointer)
-		if b.Hovered() {
-			b.Background(colChipHover)
-		}
-		if b.Pressed() {
-			b.Background(colPaneLine)
-		}
-	}
-	tc := colText
+	bg := colChip
+	border := colChipLine
+	tcTarget := colText
 	if disabled {
-		tc = colDim
+		tcTarget = colDim
+	} else {
+		b.Cursor(ui.CursorPointer)
+		if b.Pressed() {
+			bg = colPaneLine
+			border = colFocusRing
+		} else if b.Hovered() {
+			bg = colChipHover
+			border = colFocusRing
+		}
 	}
+	if !disabled {
+		b.Background(b.AnimateColor("bg", bg, buttonColorAnim(b))).
+			Border(1, b.AnimateColor("border", border, hoverColorAnim))
+		applyButtonPress(c, b, pressChip, false)
+	} else {
+		b.Background(bg).Border(1, border)
+	}
+	tc := b.AnimateColor("fg", tcTarget, hoverColorAnim)
 	b.Children(func() {
 		ui.Text(c, text).FontSize(12).FontWeight(500).TextColor(tc).SingleLine()
 	})

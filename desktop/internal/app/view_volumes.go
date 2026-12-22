@@ -93,11 +93,21 @@ func (a *App) viewVolumesListIsland(c *ui.Context) {
 					} else {
 						ui.Text(c, "No named volumes").FontSize(13).FontWeight(500).TextColor(colMuted)
 						hint := ui.ButtonBase(c).Padding(4, 10).Radius(radiusSm).Cursor(ui.CursorPointer).Label("Create volume")
+						hintBg := ui.Transparent
+						hintFg := colDim
 						if hint.Hovered() {
-							hint.Background(colRowHover)
+							hintBg = colRowHover
+							hintFg = colSecondary
 						}
+						if hint.Pressed() {
+							hintBg = colRowActive
+							hintFg = colText
+						}
+						hint.Background(hint.AnimateColor("bg", hintBg, buttonColorAnim(hint)))
+						fgCol := hint.AnimateColor("fg", hintFg, hoverColorAnim)
+						applyButtonPress(c, hint, pressChip, false)
 						hint.Children(func() {
-							ui.Text(c, "+ Create volume…").FontSize(12).TextColor(colDim)
+							ui.Text(c, "+ Create volume…").FontSize(12).TextColor(fgCol)
 						})
 						if hint.Clicked() {
 							a.openVolumeSheet()
@@ -105,10 +115,13 @@ func (a *App) viewVolumesListIsland(c *ui.Context) {
 					}
 				})
 			} else {
-				ui.Scroll(c.Key("volumes-list")).Grow(1).Padding(8, 8, 12, 8).Gap(4).Children(func() {
-					for _, vol := range visible {
-						a.viewVolumeRow(c, vol)
-					}
+				ui.Scroll(c.Key("volumes-list")).Grow(1).Padding(8, 8, 12, 8).Children(func() {
+					listCol := ui.Column(c.Key("volumes-rows")).FillWidth().Gap(4)
+					a.volumesGlide.column(c, listCol, listRowGlideLook(), func(r *rowGlideSet) {
+						for _, vol := range visible {
+							a.viewVolumeRow(c, r, vol)
+						}
+					})
 				})
 			}
 
@@ -143,22 +156,28 @@ func (a *App) viewVolumesListIsland(c *ui.Context) {
 						ui.Textf(c, "%s on disk", dokar.FormatStorageBytes(totalBytes)).
 							FontSize(11).FontWeight(400).TextColor(colMuted).FontFeatures("tnum").SingleLine()
 					}
+					pruneDisabled := unusedCount == 0 || a.isBusy()
 					pruneBtn := ui.ButtonBase(c.Key("volumes-footer-prune")).
 						Padding(4, 8).
 						Radius(6).
 						Cursor(ui.CursorPointer).
-						Disabled(unusedCount == 0 || a.isBusy()).
+						Disabled(pruneDisabled).
 						Label("Prune")
-					if pruneBtn.Hovered() && unusedCount > 0 {
-						pruneBtn.Background(colRowHover)
+					pBg := ui.Transparent
+					pFg := colSecondary
+					if pruneDisabled {
+						pFg = colDim
+					} else if pruneBtn.Pressed() {
+						pBg = colRowActive
+						pFg = colText
+					} else if pruneBtn.Hovered() {
+						pBg = colRowHover
+						pFg = colText
 					}
+					pruneBtn.Background(pruneBtn.AnimateColor("bg", pBg, buttonColorAnim(pruneBtn)))
+					tc := pruneBtn.AnimateColor("fg", pFg, hoverColorAnim)
+					applyButtonPress(c, pruneBtn, pressSmall, pruneDisabled)
 					pruneBtn.Children(func() {
-						tc := colSecondary
-						if unusedCount == 0 {
-							tc = colDim
-						} else if pruneBtn.Hovered() {
-							tc = colText
-						}
 						ui.Text(c, "Prune").FontSize(13).FontWeight(500).TextColor(tc).SingleLine()
 					})
 					if pruneBtn.Clicked() {
@@ -168,7 +187,7 @@ func (a *App) viewVolumesListIsland(c *ui.Context) {
 		})
 }
 
-func (a *App) viewVolumeRow(c *ui.Context, vol dokar.VolumeRecord) {
+func (a *App) viewVolumeRow(c *ui.Context, r *rowGlideSet, vol dokar.VolumeRecord) {
 	selected := a.isVolumeSelected(vol.Name)
 	inUse := vol.InUse()
 
@@ -181,44 +200,47 @@ func (a *App) viewVolumeRow(c *ui.Context, vol dokar.VolumeRecord) {
 		AlignItems(ui.Center).
 		Radius(radiusSm).
 		Cursor(ui.CursorPointer)
-
+	r.track(row)
 	if selected {
-		row.Background(colRowActive)
-	} else if row.Hovered() {
-		row.Background(colRowHover)
+		r.mark(vol.Name, row)
 	}
+
+	nameTarget := colText
+	fw := 500
+	if selected {
+		fw = 600
+	} else if !inUse {
+		nameTarget = colSecondary
+	}
+	nameCol := row.AnimateColor("name", nameTarget, hoverColorAnim)
+
+	sub := "Unused"
+	subTarget := colDim
+	if inUse {
+		unit := "containers"
+		if len(vol.UsedBy) == 1 {
+			unit = "container"
+		}
+		sub = fmt.Sprintf("In Use · %d %s", len(vol.UsedBy), unit)
+		subTarget = colMuted
+	}
+	subCol := row.AnimateColor("sub", subTarget, hoverColorAnim)
+
+	sizeTarget := colMuted
+	if selected {
+		sizeTarget = colSecondary
+	}
+	sizeCol := row.AnimateColor("sz", sizeTarget, hoverColorAnim)
 
 	row.Children(func() {
 		ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Gap(1).Children(func() {
-			nameCol := colText
-			fw := 500
-			if selected {
-				fw = 600
-			} else if !inUse {
-				nameCol = colSecondary
-			}
 			nameEl := ui.Text(c, vol.Name).FontSize(13).FontWeight(fw).TextColor(nameCol).SingleLine()
 			if nameEl.Truncated() {
 				nameEl.Tooltip(vol.Name)
 			}
-
-			sub := "Unused"
-			subCol := colDim
-			if inUse {
-				unit := "containers"
-				if len(vol.UsedBy) == 1 {
-					unit = "container"
-				}
-				sub = fmt.Sprintf("In Use · %d %s", len(vol.UsedBy), unit)
-				subCol = colMuted
-			}
 			ui.Text(c, sub).FontSize(11).FontWeight(400).TextColor(subCol).FontFeatures("tnum").SingleLine()
 		})
 
-		sizeCol := colMuted
-		if selected {
-			sizeCol = colSecondary
-		}
 		ui.Text(c, dokar.FormatStorageBytes(vol.DiskBytes)).
 			Font(monoFont).
 			FontSize(11).
@@ -229,7 +251,7 @@ func (a *App) viewVolumeRow(c *ui.Context, vol dokar.VolumeRecord) {
 			Shrink(0)
 	})
 
-	if row.Clicked() {
+	if r.clicked(row) {
 		a.handleVolumeRowClick(vol.Name, row.ClickModifiers())
 	}
 }
@@ -299,7 +321,10 @@ func (a *App) viewVolumeInspectorIsland(c *ui.Context) {
 
 					ui.Row(c).Gap(8).AlignItems(ui.Center).Shrink(0).Children(func() {
 						if a.busyAction != "" {
-							ui.Text(c, a.busyAction).FontSize(11.5).TextColor(colMuted).SingleLine()
+							ui.Row(c).Gap(6).AlignItems(ui.Center).Shrink(0).Children(func() {
+								liveSpinner(c.Key("vol-busy-spin"), 12, 1.4, colMuted)
+								ui.Text(c, a.busyAction).FontSize(11.5).TextColor(colMuted).SingleLine()
+							})
 						}
 						if quietButton(c.Key("vol-toolbar-reveal"), "Reveal in Finder").Clicked() {
 							a.revealInFinder(vol.Mountpoint)
@@ -311,7 +336,7 @@ func (a *App) viewVolumeInspectorIsland(c *ui.Context) {
 				a.viewErrorBanner(c)
 			}
 
-			ui.Scroll(c.Key("vol-detail-"+vol.Name)).Grow(1).Padding(20, 24, 24, 24).Gap(16).Children(func() {
+			ui.Scroll(c.Key("vol-detail-"+vol.Name)).Grow(1).Padding(20, 24, 24, 24).Gap(16).Transition(inspectorEnterTransition(c)).Children(func() {
 				// 1. Overview Card
 				groupSection(c, "Overview", func() {
 					groupKVRow(c, "Name", vol.Name, true, false)
@@ -370,9 +395,17 @@ func (a *App) viewVolumeInspectorIsland(c *ui.Context) {
 							if i > 0 {
 								row.BorderWidth(1, 0, 0, 0).BorderColor(colHairline)
 							}
-							if row.Hovered() {
-								row.Background(colRowHover)
+							rBg := ui.Transparent
+							icTarget := colMuted
+							if row.Pressed() {
+								rBg = colRowActive
+								icTarget = colText
+							} else if row.Hovered() {
+								rBg = colRowHover
+								icTarget = colText
 							}
+							row.Background(row.AnimateColor("bg", rBg, buttonColorAnim(row)))
+							icCol := row.AnimateColor("ic", icTarget, hoverColorAnim)
 							row.Children(func() {
 								ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Gap(1).Children(func() {
 									ui.Text(c, r.Container.Name).FontSize(13).FontWeight(500).TextColor(colText).SingleLine()
@@ -390,7 +423,7 @@ func (a *App) viewVolumeInspectorIsland(c *ui.Context) {
 										stateCol = colSecondary
 									}
 									ui.Text(c, stateLbl).FontSize(11).TextColor(stateCol).SingleLine()
-									ui.Icon(c, iconArrowUR).Size(12, 12).TextColor(colMuted)
+									ui.Icon(c, iconArrowUR).Size(12, 12).TextColor(icCol)
 								})
 							})
 							if row.Clicked() {
@@ -420,13 +453,14 @@ func (a *App) viewVolumeInspectorIsland(c *ui.Context) {
 					})
 
 					if a.volumeDeleteConfirm {
-						ui.Column(c).
+						ui.Column(c.Key("vol-del-confirm-strip")).
 							FillWidth().
 							Padding(12, 16).
 							Gap(10).
 							Background(ui.Hex("#20181A")).
 							BorderWidth(1, 0, 0, 0).
 							BorderColor(ui.Hex("#3F282E")).
+							Transition(confirmStripTransition(c)).
 							Children(func() {
 								warn := fmt.Sprintf("Permanently remove volume '%s' (%s)? Data under _data cannot be recovered.", vol.Name, dokar.FormatStorageBytes(vol.DiskBytes))
 								if vol.RunningCount > 0 {
@@ -449,13 +483,14 @@ func (a *App) viewVolumeInspectorIsland(c *ui.Context) {
 					}
 
 					if a.volumePruneConfirm && unusedCount > 0 {
-						ui.Column(c).
+						ui.Column(c.Key("vol-prune-confirm-strip")).
 							FillWidth().
 							Padding(12, 16).
 							Gap(10).
 							Background(ui.Hex("#20181A")).
 							BorderWidth(1, 0, 0, 0).
 							BorderColor(ui.Hex("#3F282E")).
+							Transition(confirmStripTransition(c)).
 							Children(func() {
 								ui.Textf(c, "Remove all %d unused local volumes? Data in unused volumes will be permanently deleted.", unusedCount).
 									FontSize(12).TextColor(colSecondary)
@@ -478,7 +513,7 @@ func (a *App) viewVolumeInspectorIsland(c *ui.Context) {
 // viewVolumeSheet renders the Create Volume modal sheet.
 func (a *App) viewVolumeSheet(c *ui.Context) {
 	ui.DialogBase(c, &a.volumeSheetOpen, func(backdrop, panel ui.Element) {
-		backdrop.Background(ui.RGBA(0, 0, 0, 0.58))
+		applyModalSheetMotion(c, backdrop, panel)
 		panel.
 			Width(480).
 			Padding(0).

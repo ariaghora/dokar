@@ -13,7 +13,7 @@ import (
 // viewRunSheet renders the 04 — Run Container modal sheet matching design/dokar-desktop.design.json.
 func (a *App) viewRunSheet(c *ui.Context) {
 	ui.DialogBase(c, &a.runSheetOpen, func(backdrop, panel ui.Element) {
-		backdrop.Background(ui.RGBA(0, 0, 0, 0.58))
+		applyModalSheetMotion(c, backdrop, panel)
 		panel.
 			Width(600).
 			MaxHeight(680).
@@ -102,21 +102,29 @@ func (a *App) viewRunSheet(c *ui.Context) {
 										Height(22).
 										Padding(0, 8).
 										Radius(6).
-										Border(1, colChipLine).
 										Cursor(ui.CursorPointer).
 										Label("Use " + r)
+									cBg := colPane
+									cBorder := colChipLine
+									cFg := colMuted
 									if active {
-										chip.Background(colRowActive)
+										cBg = colRowActive
+										cBorder = colFocusRing
+										cFg = colText
+									} else if chip.Pressed() {
+										cBg = colRowActive
+										cBorder = colFocusRing
+										cFg = colText
 									} else if chip.Hovered() {
-										chip.Background(colRowHover)
-									} else {
-										chip.Background(colPane)
+										cBg = colRowHover
+										cBorder = colFocusRing
+										cFg = colText
 									}
+									chip.Background(chip.AnimateColor("bg", cBg, buttonColorAnim(chip))).
+										Border(1, chip.AnimateColor("border", cBorder, hoverColorAnim))
+									tc := chip.AnimateColor("fg", cFg, hoverColorAnim)
+									applyButtonPress(c, chip, pressSmall, false)
 									chip.Children(func() {
-										tc := colMuted
-										if active || chip.Hovered() {
-											tc = colText
-										}
 										ui.Text(c, r).Font(monoFont).FontSize(11).TextColor(tc).SingleLine()
 									})
 									if chip.Clicked() {
@@ -251,7 +259,10 @@ func (a *App) viewRunSheet(c *ui.Context) {
 					ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Gap(8).Children(func() {
 						ui.Row(c).FillWidth().Gap(8).Justify(ui.SpaceBetween).AlignItems(ui.Baseline).Children(func() {
 							phaseLbl := formatRunPullPhaseLabel(p)
-							ui.Text(c, phaseLbl).Grow(1).Shrink(1).MinWidth(0).FontSize(13).FontWeight(400).TextColor(colText).SingleLine()
+							ui.Row(c).Grow(1).Shrink(1).MinWidth(0).Gap(6).AlignItems(ui.Center).Children(func() {
+								liveSpinner(c.Key("run-pull-spin"), 12, 1.4, colAccent)
+								ui.Text(c, phaseLbl).Grow(1).Shrink(1).MinWidth(0).FontSize(13).FontWeight(400).TextColor(colText).SingleLine()
+							})
 							rightMetric := formatRunPullMetric(p)
 							if rightMetric != "" {
 								ui.Text(c, rightMetric).FontSize(11).FontWeight(500).TextColor(colSecondary).FontFeatures("tnum").SingleLine().Shrink(0)
@@ -270,19 +281,26 @@ func (a *App) viewRunSheet(c *ui.Context) {
 						Radius(radiusSm).
 						AlignItems(ui.Center).
 						Justify(ui.Center).
-						Background(colChip).
-						Border(1, colChipLine).
 						Cursor(ui.CursorPointer).
 						Shrink(0).
 						Label("Cancel")
-					if cancelBtn.Hovered() {
-						cancelBtn.Background(colChipHover)
+					cBg := colChip
+					cBorder := colChipLine
+					cFg := colSecondary
+					if cancelBtn.Pressed() {
+						cBg = colPaneLine
+						cBorder = colFocusRing
+						cFg = colText
+					} else if cancelBtn.Hovered() {
+						cBg = colChipHover
+						cBorder = colFocusRing
+						cFg = colText
 					}
+					cancelBtn.Background(cancelBtn.AnimateColor("bg", cBg, buttonColorAnim(cancelBtn))).
+						Border(1, cancelBtn.AnimateColor("border", cBorder, hoverColorAnim))
+					tc := cancelBtn.AnimateColor("fg", cFg, hoverColorAnim)
+					applyButtonPress(c, cancelBtn, pressChip, false)
 					cancelBtn.Children(func() {
-						tc := colSecondary
-						if cancelBtn.Hovered() {
-							tc = colText
-						}
 						ui.Text(c, "Cancel").FontSize(13).FontWeight(500).TextColor(tc).SingleLine()
 					})
 					if cancelBtn.Clicked() {
@@ -306,18 +324,25 @@ func (a *App) viewRunSheet(c *ui.Context) {
 						Radius(radiusSm).
 						AlignItems(ui.Center).
 						Justify(ui.Center).
-						Background(colChip).
-						Border(1, colChipLine).
 						Cursor(ui.CursorPointer).
 						Label("Cancel")
-					if cancelBtn.Hovered() {
-						cancelBtn.Background(colChipHover)
+					cBg := colChip
+					cBorder := colChipLine
+					cFg := colSecondary
+					if cancelBtn.Pressed() {
+						cBg = colPaneLine
+						cBorder = colFocusRing
+						cFg = colText
+					} else if cancelBtn.Hovered() {
+						cBg = colChipHover
+						cBorder = colFocusRing
+						cFg = colText
 					}
+					cancelBtn.Background(cancelBtn.AnimateColor("bg", cBg, buttonColorAnim(cancelBtn))).
+						Border(1, cancelBtn.AnimateColor("border", cBorder, hoverColorAnim))
+					tc := cancelBtn.AnimateColor("fg", cFg, hoverColorAnim)
+					applyButtonPress(c, cancelBtn, pressChip, false)
 					cancelBtn.Children(func() {
-						tc := colSecondary
-						if cancelBtn.Hovered() {
-							tc = colText
-						}
 						ui.Text(c, "Cancel").FontSize(13).FontWeight(500).TextColor(tc).SingleLine()
 					})
 					if cancelBtn.Clicked() {
@@ -407,10 +432,15 @@ func sheetTextInput(c *ui.Context, key string, val *string, placeholder string, 
 	if autoFocus {
 		in.AutoFocus()
 	}
+	inBg := ui.Transparent
+	inBorder := ui.Transparent
 	if in.Focused() {
-		in.Background(colWindow).Border(1, colFocusRing)
+		inBg = colWindow
+		inBorder = colFocusRing
 	} else if in.Hovered() {
-		in.Background(ui.Hex("#1A1A1F"))
+		inBg = ui.Hex("#1A1A1F")
 	}
+	in.Background(in.AnimateColor("bg", inBg, hoverColorAnim)).
+		Border(1, in.AnimateColor("border", inBorder, hoverColorAnim))
 	return in
 }
