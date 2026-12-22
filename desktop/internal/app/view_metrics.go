@@ -122,7 +122,7 @@ func (a *App) viewContainerLiveResources(c *ui.Context, rec dokar.ContainerRecor
 						if hasSample {
 							ui.Text(c, dokar.FormatMemBytes(m.MemBytes)).
 								FontSize(18).FontWeight(600).TextColor(colText).FontFeatures("tnum").SingleLine().Selectable()
-							ui.Textf(c, "/ %s · %s", dokar.FormatMemBytes(memLimitBytes), dokar.FormatPercent(m.MemPercent)).
+							ui.Textf(c, "/ %s", dokar.FormatMemBytes(memLimitBytes)).
 								Shrink(1).MinWidth(0).FontSize(11.5).FontWeight(400).TextColor(colMuted).FontFeatures("tnum").SingleLine()
 						} else {
 							ui.Text(c, "—").

@@ -354,10 +354,15 @@ func (a *App) viewContainerRow(c *ui.Context, r *rowGlideSet, rec dokar.Containe
 			ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
 				if running {
 					dotCol := colSecondary
-					if healthStatus != "" {
-						dotCol, _, _, _ = healthStatusPalette(healthStatus)
+					pulse := false
+					switch healthStatus {
+					case "unhealthy":
+						dotCol = colDanger
+					case "starting":
+						dotCol = colHealthStarting
+						pulse = true
 					}
-					livePulseDot(c.Key("dot-"+rec.ID), dotCol, 4.5, 9, true)
+					livePulseDot(c.Key("dot-"+rec.ID), dotCol, 4.5, 9, pulse)
 				}
 				nameEl := ui.Text(c, rec.Name).Grow(1).Shrink(1).MinWidth(0).FontSize(13).FontWeight(fw).TextColor(nameCol).SingleLine()
 				if nameEl.Truncated() {
@@ -369,17 +374,29 @@ func (a *App) viewContainerRow(c *ui.Context, r *rowGlideSet, rec dokar.Containe
 			if imgLabel == "" {
 				imgLabel = "alpine"
 			}
-			subLine := imgLabel
 			if svc := rec.ComposeService(); inStack && svc != "" && svc != rec.Name {
-				subLine = svc + " · " + imgLabel
+				svcCol := colSecondary
+				if !running && !selected {
+					svcCol = colMuted
+				}
+				ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
+					ui.Text(c, svc).FontSize(11).FontWeight(500).TextColor(svcCol).SingleLine().Shrink(0)
+					ui.Text(c, imgLabel).Grow(1).Shrink(1).MinWidth(0).FontSize(11).FontWeight(400).TextColor(subCol).SingleLine()
+				})
+			} else {
+				ui.Text(c, imgLabel).FontSize(11).FontWeight(400).TextColor(subCol).SingleLine()
 			}
-			ui.Text(c, subLine).FontSize(11).FontWeight(400).TextColor(subCol).SingleLine()
 		})
 
-		// Right trailing indicators: quiet health badge (when configured) plus :port or `exit N`.
+		// Right trailing indicators: exception/transition health state only (never "healthy") plus :port or `exit N`.
 		ui.Row(c).Gap(6).AlignItems(ui.Center).Shrink(0).Children(func() {
-			if healthStatus != "" {
-				healthStatusPill(c.Key("row-health-"+rec.ID), healthStatus, true)
+			switch healthStatus {
+			case "unhealthy":
+				healthStatusPill(c.Key("row-health-"+rec.ID), "unhealthy", true)
+			case "starting":
+				if running {
+					ui.Text(c, "starting").FontSize(10.5).FontWeight(500).TextColor(colHealthStarting).SingleLine()
+				}
 			}
 			if running && len(ports) > 0 && ports[0].HostPort > 0 {
 				pm := ports[0]
@@ -483,25 +500,46 @@ func (a *App) viewContainerInspectorIsland(c *ui.Context) {
 							if nameEl.Truncated() {
 								nameEl.Tooltip(rec.Name)
 							}
-							if hs := rec.HealthStatus(); hs != "" {
-								healthStatusPill(c.Key("hdr-health-"+rec.ID), hs, false)
+							switch rec.HealthStatus() {
+							case "unhealthy":
+								ui.Row(c.Key("hdr-health-"+rec.ID)).
+									Height(19).
+									Padding(0, 6).
+									Radius(5).
+									Shrink(0).
+									AlignItems(ui.Center).
+									Background(colHealthUnhealthyBg).
+									Border(1, colHealthUnhealthyLine).
+									Children(func() {
+										ui.Text(c, "Unhealthy").FontSize(11).FontWeight(500).TextColor(colDanger).SingleLine()
+									})
+							case "starting":
+								if running {
+									ui.Text(c, "Starting").FontSize(11).FontWeight(500).TextColor(colHealthStarting).SingleLine().Shrink(0)
+								}
+							default:
+								if !running && rec.ExitCode != 0 {
+									ui.Text(c, "Exited").FontSize(11).FontWeight(500).TextColor(colDanger).SingleLine().Shrink(0)
+								}
 							}
 						})
 						img := rec.Image
 						if img == "" {
 							img = "alpine"
 						}
-						sub := fmt.Sprintf("%s · %d MiB", img, rec.EffectiveMemMiB())
 						if running {
-							if m, ok := a.metrics.ForContainer(rec.ID); ok && m.HasSample {
-								sub = fmt.Sprintf("%s · %s · %s CPU", img, dokar.FormatMemBytes(m.MemBytes), dokar.FormatCPUPercent(m.CPUPercent))
-							}
-						} else if rec.ExitCode != 0 {
-							sub = fmt.Sprintf("%s · exit %d", img, rec.ExitCode)
+							ui.Text(c, img).FontSize(11).FontWeight(400).TextColor(colMuted).SingleLine()
 						} else {
-							sub = fmt.Sprintf("%s · exited", img)
+							ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
+								ui.Text(c, img).Shrink(1).MinWidth(0).FontSize(11).FontWeight(400).TextColor(colMuted).SingleLine()
+								inlineDivider(c)
+								if rec.ExitCode != 0 {
+									ui.Textf(c, "exit %d", rec.ExitCode).FontSize(11).FontWeight(400).TextColor(colDanger).FontFeatures("tnum").SingleLine().Shrink(0)
+								} else {
+									ui.Text(c, "exited").FontSize(11).FontWeight(400).TextColor(colDim).SingleLine().Shrink(0)
+								}
+							})
 						}
-						ui.Text(c, sub).FontSize(11).FontWeight(400).TextColor(colMuted).FontFeatures("tnum").SingleLine()
 					})
 
 					// Center slot: Pill Tab Track (Info default | Logs | Terminal)
@@ -594,14 +632,39 @@ func (a *App) viewContainerInfo(c *ui.Context, rec dokar.ContainerRecord) {
 				ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
 					if rec.IsRunning() {
 						dotCol := colSecondary
-						if healthStatus != "" {
-							dotCol, _, _, _ = healthStatusPalette(healthStatus)
+						pulse := false
+						switch healthStatus {
+						case "unhealthy":
+							dotCol = colDanger
+						case "starting":
+							dotCol = colHealthStarting
+							pulse = true
 						}
-						livePulseDot(c.Key("info-dot-"+rec.ID), dotCol, 5, 10, true)
+						livePulseDot(c.Key("info-dot-"+rec.ID), dotCol, 5, 10, pulse)
+						switch healthStatus {
+						case "healthy":
+							ui.Text(c, "Running (healthy)").FontSize(13).FontWeight(400).TextColor(colText).SingleLine().Selectable()
+						case "unhealthy":
+							ui.Text(c, "Running").FontSize(13).FontWeight(400).TextColor(colText).SingleLine().Selectable()
+							inlineDivider(c)
+							ui.Text(c, "Unhealthy").FontSize(13).FontWeight(500).TextColor(colDanger).SingleLine()
+						case "starting":
+							ui.Text(c, "Running").FontSize(13).FontWeight(400).TextColor(colText).SingleLine().Selectable()
+							inlineDivider(c)
+							ui.Text(c, "Starting").FontSize(13).FontWeight(500).TextColor(colHealthStarting).SingleLine()
+						default:
+							ui.Text(c, "Running").FontSize(13).FontWeight(400).TextColor(colText).SingleLine().Selectable()
+						}
+					} else {
+						exitCol := colText
+						if rec.ExitCode != 0 {
+							exitCol = colDanger
+						}
+						ui.Textf(c, "Exited (%d)", rec.ExitCode).FontSize(13).FontWeight(400).TextColor(exitCol).FontFeatures("tnum").SingleLine().Selectable()
 					}
-					ui.Text(c, rec.StatusSummary(now)).FontSize(13).FontWeight(400).TextColor(colText).SingleLine().Selectable()
-					if healthStatus != "" {
-						healthStatusPill(c.Key("info-health-"+rec.ID), healthStatus, false)
+					if dur := rec.StatusDuration(now); dur != "" {
+						inlineDivider(c)
+						ui.Text(c, dur).FontSize(13).FontWeight(400).TextColor(colMuted).FontFeatures("tnum").SingleLine()
 					}
 				})
 			})
@@ -620,13 +683,20 @@ func (a *App) viewContainerInfo(c *ui.Context, rec dokar.ContainerRecord) {
 						if rec.RestartCount == 1 {
 							unit = "restart"
 						}
-						ui.Textf(c, "· %d %s", rec.RestartCount, unit).
+						inlineDivider(c)
+						ui.Textf(c, "%d %s", rec.RestartCount, unit).
 							FontSize(12).TextColor(colMuted).FontFeatures("tnum").SingleLine()
 					}
 				})
 			})
 			groupKVRow(c, "Rootfs", rec.RootfsModeLabel(), false, true)
-			groupKVRow(c, "Resources", fmt.Sprintf("%d vCPU · %d MiB", rec.EffectiveVCPUs(), rec.EffectiveMemMiB()), false, true)
+			groupCustomRow(c, "Resources", true, func() {
+				ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+					ui.Textf(c, "%d vCPU", rec.EffectiveVCPUs()).FontSize(13).FontWeight(400).TextColor(colText).FontFeatures("tnum").SingleLine()
+					inlineDivider(c)
+					ui.Text(c, dokar.FormatMemLimitMiB(rec.EffectiveMemMiB())).FontSize(13).FontWeight(400).TextColor(colText).FontFeatures("tnum").SingleLine()
+				})
+			})
 			pidVal := "—"
 			if rec.IsRunning() && rec.PID > 0 {
 				pidVal = fmt.Sprintf("%d", rec.PID)
@@ -640,14 +710,16 @@ func (a *App) viewContainerInfo(c *ui.Context, rec dokar.ContainerRecord) {
 			groupSection(c, "Healthcheck", func() {
 				rowIdx := 0
 				if healthStatus != "" {
+					fg, _, _, title := healthStatusPalette(healthStatus)
 					groupCustomRow(c, "State", false, func() {
 						ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-							healthStatusPill(c.Key("hc-pill-"+rec.ID), healthStatus, false)
+							ui.Text(c, title).FontSize(13).FontWeight(500).TextColor(fg).SingleLine()
 							if streak := rec.HealthFailingStreak(); streak > 0 {
 								unit := "failures"
 								if streak == 1 {
 									unit = "failure"
 								}
+								inlineDivider(c)
 								ui.Textf(c, "%d consecutive %s", streak, unit).
 									FontSize(12).TextColor(colDanger).FontFeatures("tnum").SingleLine()
 							}
@@ -660,14 +732,48 @@ func (a *App) viewContainerInfo(c *ui.Context, rec dokar.ContainerRecord) {
 						groupKVRow(c, "Probe", cmdSummary, true, rowIdx > 0)
 						rowIdx++
 					}
-					if sched := rec.Healthcheck.ScheduleSummary(); sched != "" {
-						groupKVRow(c, "Schedule", sched, false, rowIdx > 0)
+					if rec.Healthcheck.IsConfigured() {
+						interval, timeout, startPeriod, retries := rec.Healthcheck.ScheduleFields()
+						strip := ui.Row(c.Key("hc-sched-" + rec.ID)).FillWidth()
+						if rowIdx > 0 {
+							strip.BorderWidth(1, 0, 0, 0).BorderColor(colHairline)
+						}
+						cols := []struct {
+							label string
+							val   string
+						}{
+							{"Interval", interval},
+							{"Timeout", timeout},
+							{"Start Period", startPeriod},
+							{"Retries", retries},
+						}
+						strip.Children(func() {
+							for i, col := range cols {
+								cell := ui.Column(c.Key(fmt.Sprintf("hc-col-%d", i))).
+									Grow(1).
+									Shrink(1).
+									MinWidth(0).
+									Padding(10, 16).
+									Gap(3)
+								if i > 0 {
+									cell.BorderWidth(0, 0, 0, 1).BorderColor(colHairline)
+								}
+								valCol := colText
+								if col.val == "—" {
+									valCol = colDim
+								}
+								cell.Children(func() {
+									ui.Text(c, col.label).FontSize(11).FontWeight(400).TextColor(colMuted).SingleLine()
+									ui.Text(c, col.val).FontSize(13).FontWeight(500).TextColor(valCol).FontFeatures("tnum").SingleLine()
+								})
+							}
+						})
 						rowIdx++
 					}
 				}
 				if latest := rec.LatestHealthLog(); latest != nil {
 					groupCustomRow(c, "Latest Probe", rowIdx > 0, func() {
-						ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
+						ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
 							exitCol := colHealthHealthy
 							if latest.ExitCode != 0 {
 								exitCol = colDanger
@@ -675,6 +781,7 @@ func (a *App) viewContainerInfo(c *ui.Context, rec dokar.ContainerRecord) {
 							ui.Textf(c, "exit %d", latest.ExitCode).
 								Font(monoFont).FontSize(12).FontWeight(500).TextColor(exitCol).FontFeatures("tnum").SingleLine()
 							if tsLabel, tsRaw := formatHealthProbeTime(*latest, now); tsLabel != "" {
+								inlineDivider(c)
 								tsEl := ui.Text(c, tsLabel).FontSize(12).TextColor(colMuted).FontFeatures("tnum").SingleLine()
 								if tsRaw != "" && tsRaw != tsLabel {
 									tsEl.Tooltip(tsRaw)
