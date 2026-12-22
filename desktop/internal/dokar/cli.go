@@ -10,14 +10,31 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
 
 // Client invokes the real dokar CLI binary for container and image lifecycle mutations.
 type Client struct {
+	mu      sync.RWMutex
 	Binary  string
 	DataDir string
+}
+
+// SetBinary updates the resolved CLI binary path safely across concurrent callers.
+func (c *Client) SetBinary(path string) {
+	c.mu.Lock()
+	c.Binary = path
+	c.mu.Unlock()
+}
+
+// GetBinary returns the configured CLI binary path safely across concurrent callers.
+func (c *Client) GetBinary() string {
+	c.mu.RLock()
+	bin := c.Binary
+	c.mu.RUnlock()
+	return bin
 }
 
 // NewClient creates a CLI client using resolved environment defaults.
@@ -29,6 +46,8 @@ func NewClient(env EnvPaths) *Client {
 }
 
 func (c *Client) ensureBinary() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	if c.Binary == "" {
 		c.Binary = ResolveBinary(CurrentEnv())
 	}
@@ -39,7 +58,11 @@ func (c *Client) ensureBinary() error {
 }
 
 func (c *Client) command(ctx context.Context, args ...string) *exec.Cmd {
-	cmd := exec.CommandContext(ctx, c.Binary, args...)
+	c.mu.RLock()
+	bin := c.Binary
+	dataDir := c.DataDir
+	c.mu.RUnlock()
+	cmd := exec.CommandContext(ctx, bin, args...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error {
 		if cmd.Process == nil {
@@ -50,8 +73,8 @@ func (c *Client) command(ctx context.Context, args ...string) *exec.Cmd {
 	}
 	cmd.WaitDelay = 2 * time.Second
 	env := os.Environ()
-	if NeedsDokarHomeEnv(CurrentEnv(), c.DataDir) {
-		env = append(env, "DOKAR_HOME="+c.DataDir)
+	if NeedsDokarHomeEnv(CurrentEnv(), dataDir) {
+		env = append(env, "DOKAR_HOME="+dataDir)
 	}
 	cmd.Env = env
 	return cmd

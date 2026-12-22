@@ -322,7 +322,7 @@ func (a *App) applySnapshot(snap snapshot) {
 	a.snapshots = snap.snapshots
 	a.envStatus = snap.envStatus
 	a.lastFingerprint = snap.fingerprint
-	a.client.Binary = snap.envStatus.BinaryPath
+	a.client.SetBinary(snap.envStatus.BinaryPath)
 
 	// Keep container selection valid; auto-select first container if none selected.
 	validContainers := make(map[string]struct{}, len(a.containers))
@@ -1528,7 +1528,7 @@ func (a *App) removeSnapshot(name string) {
 }
 
 func (a *App) openExternalTerminal(containerRef string) {
-	bin := a.client.Binary
+	bin := a.client.GetBinary()
 	if bin == "" {
 		bin = dokar.ResolveBinary(a.env)
 	}
@@ -1557,7 +1557,7 @@ func (a *App) ensureEmbeddedTerminal(rec dokar.ContainerRecord) {
 	a.termErr = ""
 	a.termStarting = true
 
-	bin := a.client.Binary
+	bin := a.client.GetBinary()
 	if bin == "" {
 		bin = dokar.ResolveBinary(a.env)
 	}
