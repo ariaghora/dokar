@@ -972,3 +972,122 @@ esac
 		t.Fatalf("non-force Delete Unused must never invoke rmi on in-use image")
 	}
 }
+
+func TestMultiSelectLayoutGeometryAndOffscreenRender(t *testing.T) {
+	a := newMultiSelectTestApp(t)
+
+	overlaps := func(r1, r2 ui.Rect) bool {
+		return r1.X < r2.X+r2.W && r2.X < r1.X+r1.W && r1.Y < r2.Y+r2.H && r2.Y < r1.Y+r1.H
+	}
+	mustRect := func(tt *ui.Tester, label string) ui.Rect {
+		t.Helper()
+		r, ok := tt.Find(label)
+		if !ok {
+			t.Fatalf("missing element %q in view; texts: %v", label, tt.Texts())
+		}
+		if r.W <= 0 || r.H <= 0 {
+			t.Fatalf("element %q has degenerate bounds %+v", label, r)
+		}
+		return r
+	}
+
+	// 1. Containers multi-select geometry at 1280x800 (and with collapsed sidebar).
+	a.page = PageContainers
+	a.selectAllVisibleContainers()
+	tt := ui.NewTester(a.ViewMain, 1280, 800)
+	tt.Frame()
+
+	// Island 2 bounds: padding(8) + sidebar(180) + gap(8) = x 196..492
+	selCountR := mustRect(tt, "4 selected")
+	selAllR := mustRect(tt, "Select All")
+	clearR := mustRect(tt, "Clear")
+	if selCountR.X < 196 || clearR.X+clearR.W > 492 {
+		t.Fatalf("containers selection footer overflows Island 2 (196..492): count=%+v clear=%+v", selCountR, clearR)
+	}
+	if overlaps(selCountR, selAllR) || overlaps(selAllR, clearR) {
+		t.Fatalf("containers selection footer controls overlap: count=%+v all=%+v clear=%+v", selCountR, selAllR, clearR)
+	}
+
+	// Island 3 bulk action buttons must sit cleanly inside x 500..1272 without overlapping.
+	startR := mustRect(tt, "Start (2)")
+	stopR := mustRect(tt, "Stop (2)")
+	restartR := mustRect(tt, "Restart (4)")
+	deleteR := mustRect(tt, "Delete (4)")
+	for name, r := range map[string]ui.Rect{"Start": startR, "Stop": stopR, "Restart": restartR, "Delete": deleteR} {
+		if r.X < 500 || r.X+r.W > 1272 {
+			t.Fatalf("container bulk button %s outside Island 3: %+v", name, r)
+		}
+	}
+	if overlaps(startR, stopR) || overlaps(stopR, restartR) || overlaps(restartR, deleteR) {
+		t.Fatalf("container bulk action buttons overlap: start=%+v stop=%+v restart=%+v del=%+v", startR, stopR, restartR, deleteR)
+	}
+
+	// Collapsed sidebar header controls must still fit cleanly inside 296px list island (x 8..304).
+	a.sidebarCollapsed = true
+	tt.Frame()
+	hdrSel := mustRect(tt, "Done Selecting (Esc)")
+	hdrSearch := mustRect(tt, "Filter Containers (⌘F)")
+	hdrNew := mustRect(tt, "Run Container (⌘N)")
+	if hdrSel.X < 8 || hdrNew.X+hdrNew.W > 304 || overlaps(hdrSel, hdrSearch) || overlaps(hdrSearch, hdrNew) {
+		t.Fatalf("collapsed-sidebar header icons overlap/overflow: sel=%+v search=%+v new=%+v", hdrSel, hdrSearch, hdrNew)
+	}
+	a.sidebarCollapsed = false
+
+	// 2. Images multi-select geometry: selection footer coexists cleanly ABOVE Prune footer.
+	a.page = PageImages
+	a.selectAllVisibleImages()
+	tt.Frame()
+
+	imgSelCountR := mustRect(tt, "4 selected")
+	imgClearR := mustRect(tt, "Clear")
+	pruneR := mustRect(tt, "Prune")
+	if imgSelCountR.Y+imgSelCountR.H > pruneR.Y {
+		t.Fatalf("images selection footer overlaps Prune footer: sel=%+v prune=%+v", imgSelCountR, pruneR)
+	}
+	if imgClearR.X+imgClearR.W > 492 || pruneR.Y+pruneR.H > 792 {
+		t.Fatalf("images footers overflow Island 2 bounds: clear=%+v prune=%+v", imgClearR, pruneR)
+	}
+	delUnusedR := mustRect(tt, "Delete Unused (2)")
+	forceDelR := mustRect(tt, "Force Delete All (4)")
+	if delUnusedR.X < 500 || forceDelR.X+forceDelR.W > 1272 || overlaps(delUnusedR, forceDelR) {
+		t.Fatalf("images bulk action buttons overlap/overflow Island 3: unused=%+v force=%+v", delUnusedR, forceDelR)
+	}
+
+	// 3. Offscreen PNG render check via MyGo plugins/render for both Containers & Images multi-select states.
+	renderCheck := func(label string) {
+		t.Helper()
+		comp := render.Composition{
+			Width:      1280,
+			Height:     800,
+			Scale:      1,
+			Frames:     1,
+			Dark:       true,
+			Background: colWindow,
+			View: func(c *ui.Context, _ render.Frame) {
+				a.ViewMain(c)
+			},
+		}
+		img, err := render.Still(comp, 0, render.Options{})
+		if err != nil {
+			t.Fatalf("offscreen render %s failed: %v", label, err)
+		}
+		if img.Bounds().Dx() != 1280 || img.Bounds().Dy() != 800 {
+			t.Fatalf("offscreen render %s unexpected bounds %v", label, img.Bounds())
+		}
+	}
+
+	a.page = PageContainers
+	a.containerBulkDeleteConfirm = true
+	renderCheck("containers-multiselect-confirm")
+	a.containerBulkDeleteConfirm = false
+	a.bulk = &bulkOp{page: PageContainers, verb: "Starting", total: 4, completed: 2, current: "worker"}
+	renderCheck("containers-multiselect-progress")
+	a.bulk = nil
+
+	a.page = PageImages
+	a.imageBulkDeleteConfirm = true
+	a.imageBulkDeleteForce = true
+	renderCheck("images-multiselect-force-confirm")
+	a.imageBulkDeleteConfirm = false
+	a.imageBulkDeleteForce = false
+}

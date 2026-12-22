@@ -119,25 +119,24 @@ func (a *App) viewContainersListIsland(c *ui.Context) {
 						}
 					}
 				})
-				return
-			}
-
-			ui.Scroll(c.Key("containers-list")).Grow(1).Padding(8, 8, 12, 8).Gap(4).Children(func() {
-				for _, rec := range running {
-					a.viewContainerRow(c, rec)
-				}
-				if len(exited) > 0 {
-					exitedWrap := ui.Column(c).FillWidth().Gap(4)
-					if len(running) > 0 {
-						exitedWrap.Padding(8, 0, 0, 0).BorderWidth(1, 0, 0, 0).BorderColor(colHairline)
+			} else {
+				ui.Scroll(c.Key("containers-list")).Grow(1).Padding(8, 8, 12, 8).Gap(4).Children(func() {
+					for _, rec := range running {
+						a.viewContainerRow(c, rec)
 					}
-					exitedWrap.Children(func() {
-						for _, rec := range exited {
-							a.viewContainerRow(c, rec)
+					if len(exited) > 0 {
+						exitedWrap := ui.Column(c).FillWidth().Gap(4)
+						if len(running) > 0 {
+							exitedWrap.Padding(8, 0, 0, 0).BorderWidth(1, 0, 0, 0).BorderColor(colHairline)
 						}
-					})
-				}
-			})
+						exitedWrap.Children(func() {
+							for _, rec := range exited {
+								a.viewContainerRow(c, rec)
+							}
+						})
+					}
+				})
+			}
 
 			if a.showContainerCheckboxes() {
 				viewSelectionFooter(
