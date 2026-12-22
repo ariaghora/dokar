@@ -660,6 +660,7 @@ Cp_Host_Tar_Extractor :: struct {
 	root_dir:       string,
 	single_rebase:  string, // non-empty when extracting a single file/symlink with rename
 	single_handled: bool,
+	update_root_meta: bool, // only chmod/utimes root_dir when newly created
 	archive:        bool,
 	cur_fd:         posix.FD,
 	cur_path:       string,
@@ -677,13 +678,15 @@ cp_host_extractor_init :: proc(
 	ex: ^Cp_Host_Tar_Extractor,
 	root_dir: string,
 	single_rebase: string,
+	update_root_meta: bool,
 	archive: bool,
 	allocator := context.allocator,
 ) {
 	ex^ = Cp_Host_Tar_Extractor{
-		root_dir      = root_dir,
-		single_rebase = single_rebase,
-		archive       = archive,
+		root_dir         = root_dir,
+		single_rebase    = single_rebase,
+		update_root_meta = update_root_meta,
+		archive          = archive,
 		cur_fd        = -1,
 		deferred_dirs = make([dynamic]Cp_Deferred_Host_Dir, 0, 16, allocator),
 		allocator     = allocator,
@@ -738,6 +741,9 @@ cp_host_ex_on_dir :: proc(ctx: rawptr, path: string, mode: u16, uid: u16, gid: u
 
 	full: string
 	if len(rel) == 0 {
+		if !ex.update_root_meta {
+			return true
+		}
 		full = strings.clone(ex.root_dir, ex.allocator)
 	} else {
 		full = join_dir_file(ex.root_dir, rel, ex.allocator)
@@ -1744,10 +1750,11 @@ cp_running_from_container :: proc(
 					return 1
 				}
 			}
-			cp_host_extractor_init(&host_ex, extract_root, "", opts.archive, allocator)
+			update_root := plan.create_dst_dir || !plan.copy_contents_only
+			cp_host_extractor_init(&host_ex, extract_root, "", update_root, opts.archive, allocator)
 		} else {
 			extract_root = strings.clone(plan.extract_base_dir, allocator)
-			cp_host_extractor_init(&host_ex, extract_root, plan.rebase_name, opts.archive, allocator)
+			cp_host_extractor_init(&host_ex, extract_root, plan.rebase_name, false, opts.archive, allocator)
 		}
 		has_host_ex = true
 		ext2.tar_stream_init(&tar_parser, ext2.Tar_Stream_Callbacks{
