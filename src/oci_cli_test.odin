@@ -1258,3 +1258,155 @@ test_rmi_sweeps_orphans_and_respects_container_protected_rootfs :: proc(t: ^test
 	testing.expect(t, !os.is_file(dead_part), "dead-PID .part swept during rmi")
 	testing.expect(t, os.is_file(live_part), "live-PID .part preserved during rmi")
 }
+
+@(test)
+test_parse_login_logout_push_cli_args :: proc(t: ^testing.T) {
+	// login defaults to Docker Hub
+	{
+		o, ok := parse_login_args([]string{})
+		testing.expect(t, ok, "bare login valid")
+		testing.expect_value(t, o.server, "")
+		testing.expect(t, !o.has_username && !o.has_password && !o.password_stdin, "no flags")
+	}
+	{
+		o, ok := parse_login_args([]string{"-u", "alice", "-p", "secret", "ghcr.io"})
+		testing.expect(t, ok, "login -u -p server")
+		testing.expect_value(t, o.username, "alice")
+		testing.expect_value(t, o.password, "secret")
+		testing.expect_value(t, o.server, "ghcr.io")
+	}
+	{
+		o, ok := parse_login_args([]string{"--username=bob", "--password-stdin", "gcr.io"})
+		testing.expect(t, ok, "login --username= --password-stdin")
+		testing.expect_value(t, o.username, "bob")
+		testing.expect(t, o.password_stdin, "password_stdin set")
+		testing.expect_value(t, o.server, "gcr.io")
+	}
+	{
+		_, ok := parse_login_args([]string{"-u", "bob", "-p", "pw", "--password-stdin"})
+		testing.expect(t, !ok, "-p and --password-stdin mutually exclusive")
+	}
+	{
+		_, ok := parse_login_args([]string{"--password-stdin"})
+		testing.expect(t, !ok, "--password-stdin requires --username")
+	}
+	{
+		_, ok := parse_login_args([]string{"ghcr.io", "extra"})
+		testing.expect(t, !ok, "login rejects multiple servers")
+	}
+
+	// logout
+	{
+		o, ok := parse_logout_args([]string{})
+		testing.expect(t, ok, "bare logout valid")
+		testing.expect_value(t, o.server, "")
+	}
+	{
+		o, ok := parse_logout_args([]string{"ghcr.io"})
+		testing.expect(t, ok, "logout ghcr.io valid")
+		testing.expect_value(t, o.server, "ghcr.io")
+	}
+	{
+		_, ok := parse_logout_args([]string{"ghcr.io", "extra"})
+		testing.expect(t, !ok, "logout rejects extra args")
+	}
+
+	// push
+	{
+		o, ok := parse_push_args([]string{"ghcr.io/org/app:v1"})
+		testing.expect(t, ok, "push ref valid")
+		testing.expect_value(t, o.image_ref, "ghcr.io/org/app:v1")
+		testing.expect(t, !o.quiet && !o.has_progress_mode, "defaults")
+	}
+	{
+		o, ok := parse_push_args([]string{"-q", "--progress=json", "localhost:5000/app:dev"})
+		testing.expect(t, ok, "push -q --progress=json")
+		testing.expect(t, o.quiet, "quiet set")
+		testing.expect(t, o.has_progress_mode, "has_progress_mode")
+		testing.expect_value(t, o.progress_mode, Progress_Mode.JSON)
+		testing.expect_value(t, o.image_ref, "localhost:5000/app:dev")
+	}
+	{
+		_, ok := parse_push_args([]string{})
+		testing.expect(t, !ok, "push requires image ref")
+	}
+	{
+		_, ok := parse_push_args([]string{"a:1", "b:2"})
+		testing.expect(t, !ok, "push rejects multiple image refs")
+	}
+}
+
+@(test)
+test_progress_push_rendering_tty_pipe_and_json :: proc(t: ^testing.T) {
+	Push_Sink :: struct {
+		out:    [dynamic]u8,
+		now_ns: i64,
+	}
+	write_fn :: proc(ud: rawptr, data: []u8) {
+		s := (^Push_Sink)(ud)
+		append(&s.out, ..data)
+	}
+	clock_fn :: proc(ud: rawptr) -> i64 {
+		return (^Push_Sink)(ud).now_ns
+	}
+
+	// 1. TTY mode: progress bar + bytes + % + speed + dedup + manifest push
+	{
+		sink := Push_Sink{now_ns = 1_000_000_000}
+		defer delete(sink.out)
+		rep := Progress_Reporter{
+			is_tty         = true,
+			last_emit_pct  = -1,
+			write_fn       = write_fn,
+			write_userdata = &sink,
+			clock_fn       = clock_fn,
+			clock_userdata = &sink,
+		}
+		progress_reporter_on_event(&rep, oci.Progress_Event{phase = .Push_Start, ref_input = "ghcr.io/org/app:v1", canonical_ref = "ghcr.io/org/app:v1", detail = "ghcr.io", total = 2})
+		progress_reporter_on_event(&rep, oci.Progress_Event{phase = .Blob_Check, blob_kind = .Layer, digest = "sha256:aaaa1111bbbb2222", index = 0, total = 2, bytes_total = 1_000_000})
+		progress_reporter_on_event(&rep, oci.Progress_Event{phase = .Blob_Exists, blob_kind = .Layer, digest = "sha256:aaaa1111bbbb2222", index = 0, total = 2, bytes_done = 1_000_000, bytes_total = 1_000_000, cached = true, done = true})
+		progress_reporter_on_event(&rep, oci.Progress_Event{phase = .Blob_Upload_Start, blob_kind = .Layer, digest = "sha256:cccc3333dddd4444", index = 1, total = 2, bytes_total = 10_000_000})
+		sink.now_ns += 500_000_000 // +500ms -> 5MB => 10.0 MB/s
+		progress_reporter_on_event(&rep, oci.Progress_Event{phase = .Blob_Upload_Progress, blob_kind = .Layer, digest = "sha256:cccc3333dddd4444", index = 1, total = 2, bytes_done = 5_000_000, bytes_total = 10_000_000})
+		sink.now_ns += 500_000_000
+		progress_reporter_on_event(&rep, oci.Progress_Event{phase = .Blob_Uploaded, blob_kind = .Layer, digest = "sha256:cccc3333dddd4444", index = 1, total = 2, bytes_done = 10_000_000, bytes_total = 10_000_000, done = true})
+		progress_reporter_on_event(&rep, oci.Progress_Event{phase = .Manifest_Push_Start, digest = "sha256:eeee5555ffff6666", bytes_total = 512})
+		progress_reporter_on_event(&rep, oci.Progress_Event{phase = .Manifest_Push_Done, digest = "sha256:eeee5555ffff6666", bytes_done = 512, bytes_total = 512, done = true})
+		progress_reporter_finish(&rep)
+
+		txt := string(sink.out[:])
+		testing.expect(t, strings.contains(txt, "Pushing ghcr.io/org/app:v1"), "Push_Start rendered")
+		testing.expect(t, strings.contains(txt, "Layer already exists"), "Blob_Exists rendered")
+		testing.expect(t, strings.contains(txt, "50%"), "50% upload progress rendered")
+		testing.expect(t, strings.contains(txt, "MB/s"), "upload speed rendered")
+		testing.expect(t, strings.contains(txt, "Pushed"), "Blob_Uploaded rendered")
+		testing.expect(t, strings.contains(txt, "Pushed manifest eeee5555ffff"), "Manifest_Push_Done rendered")
+	}
+
+	// 2. JSON mode: NDJSON events + push_complete
+	{
+		sink := Push_Sink{now_ns = 1_000_000_000}
+		defer delete(sink.out)
+		rep := Progress_Reporter{
+			is_tty         = false,
+			json_mode      = true,
+			last_emit_pct  = -1,
+			write_fn       = write_fn,
+			write_userdata = &sink,
+			clock_fn       = clock_fn,
+			clock_userdata = &sink,
+		}
+		progress_reporter_on_event(&rep, oci.Progress_Event{phase = .Push_Start, ref_input = "ghcr.io/org/app:v1", canonical_ref = "ghcr.io/org/app:v1", detail = "ghcr.io", total = 1})
+		progress_reporter_on_event(&rep, oci.Progress_Event{phase = .Blob_Upload_Start, blob_kind = .Layer, digest = "sha256:cccc3333dddd4444", index = 0, total = 1, bytes_total = 4_000_000})
+		sink.now_ns += 200_000_000
+		progress_reporter_on_event(&rep, oci.Progress_Event{phase = .Blob_Upload_Progress, blob_kind = .Layer, digest = "sha256:cccc3333dddd4444", index = 0, total = 1, bytes_done = 2_000_000, bytes_total = 4_000_000})
+		progress_reporter_on_event(&rep, oci.Progress_Event{phase = .Blob_Uploaded, blob_kind = .Layer, digest = "sha256:cccc3333dddd4444", index = 0, total = 1, bytes_done = 4_000_000, bytes_total = 4_000_000, done = true})
+		progress_reporter_emit_push_complete(&rep, "ghcr.io/org/app:v1", "sha256:eeee5555ffff6666", 1, 2, 0, 4_000_512)
+		progress_reporter_finish(&rep)
+
+		txt := string(sink.out[:])
+		testing.expect(t, strings.contains(txt, `"event":"push_start"`), "json push_start")
+		testing.expect(t, strings.contains(txt, `"event":"blob_upload_progress"`), "json blob_upload_progress")
+		testing.expect(t, strings.contains(txt, `"event":"push_complete"`), "json push_complete")
+	}
+}
