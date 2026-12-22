@@ -13,6 +13,7 @@ SYS_umount2       :: uintptr(39)
 SYS_mount         :: uintptr(40)
 SYS_faccessat     :: uintptr(48)
 SYS_chdir         :: uintptr(49)
+SYS_fchdir        :: uintptr(50)
 SYS_chroot        :: uintptr(51)
 SYS_fchmodat      :: uintptr(53)
 SYS_fchownat      :: uintptr(54)
@@ -84,6 +85,7 @@ MS_NOEXEC  :: uintptr(8)
 MS_REMOUNT :: uintptr(32)
 MS_BIND    :: uintptr(4096)
 MS_MOVE    :: uintptr(8192)
+MNT_DETACH :: uintptr(2)
 
 // Reboot magic & command (linux/reboot.h).
 LINUX_REBOOT_MAGIC1        :: uintptr(0xfee1dead)
@@ -399,6 +401,10 @@ sys_umount2 :: proc "contextless" (target: cstring, flags: uintptr = 0) -> int {
 
 sys_chdir :: proc "contextless" (path: cstring) -> int {
 	return int(intrinsics.syscall(SYS_chdir, uintptr(rawptr(path))))
+}
+
+sys_fchdir :: proc "contextless" (fd: i32) -> int {
+	return int(intrinsics.syscall(SYS_fchdir, uintptr(fd)))
 }
 
 sys_chroot :: proc "contextless" (path: cstring) -> int {

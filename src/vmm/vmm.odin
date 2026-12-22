@@ -47,10 +47,13 @@ VIRTIO_BLK_SLOT      :: u8(0)
 VIRTIO_NET_SLOT      :: u8(1)
 VIRTIO_FS_SLOT_BASE  :: u8(2)
 VIRTIO_BALLOON_SLOT  :: u8(VIRTIO_FS_SLOT_BASE + MAX_BIND_MOUNTS) // slot 10
+VIRTIO_BLK1_SLOT     :: u8(VIRTIO_BALLOON_SLOT + 1)                // slot 11 (optional overlay upper blk -> /dev/vdb)
 VIRTIO_NET_MMIO_BASE :: VIRTIO_MMIO_BASE + VIRTIO_MMIO_SIZE // 0x0910_1000
 VIRTIO_NET_SPI_IRQ   :: VIRTIO_SPI_BASE + 1                 // GIC SPI 17 -> INTID 49
 VIRTIO_BALLOON_MMIO_BASE :: VIRTIO_MMIO_BASE + u64(VIRTIO_BALLOON_SLOT) * VIRTIO_MMIO_SIZE // 0x0910_A000
 VIRTIO_BALLOON_SPI_IRQ   :: VIRTIO_SPI_BASE + u32(VIRTIO_BALLOON_SLOT)                     // GIC SPI 26 -> INTID 58
+VIRTIO_BLK1_MMIO_BASE    :: VIRTIO_MMIO_BASE + u64(VIRTIO_BLK1_SLOT) * VIRTIO_MMIO_SIZE    // 0x0910_B000
+VIRTIO_BLK1_SPI_IRQ      :: VIRTIO_SPI_BASE + u32(VIRTIO_BLK1_SLOT)                        // GIC SPI 27 -> INTID 59
 GIC_RDIST_BASE   :: u64(0x0A00_0000)
 RAM_BASE         :: u64(0x4000_0000)
 
@@ -145,6 +148,7 @@ Boot_Config :: struct {
 	kernel_path:    string,
 	initrd_path:    string,
 	rootfs_path:    string,
+	upper_rootfs_path: string, // Optional RW ext2 upperdir disk (/dev/vdb) for OverlayFS; forces rootfs_path (/dev/vda) RO
 	cmdline:        string,
 	mem_mib:        u64,
 	vcpu_count:     u32,
@@ -499,11 +503,15 @@ build_run_cfg_payload :: proc(
 		append(buf, ..transmute([]u8)val)
 		append(buf, 0)
 	}
-	use_overlay := cfg.use_overlay && !cfg.read_only
+	has_upper := len(cfg.upper_rootfs_path) > 0
+	use_overlay := (cfg.use_overlay || has_upper) && !cfg.read_only
 	append_rec(&buf, "MODE=run")
 	append_rec(&buf, "ROOT=/dev/vda")
 	append_rec(&buf, cfg.read_only ? "RO=1" : "RO=0")
 	append_rec(&buf, use_overlay ? "OVERLAY=1" : "OVERLAY=0")
+	if has_upper {
+		append_rec(&buf, "OVERLAY_UPPER_DEV=/dev/vdb")
+	}
 	append_rec(&buf, cfg.enable_net ? "NET=1" : "NET=0")
 	if cfg.snapshot_idle_mode {
 		append_rec(&buf, "SNAP_IDLE=1")
@@ -667,7 +675,7 @@ raise_nofile_rlimit :: proc() {
 }
 
 @(private)
-setup_mmio_bus :: proc(bus: ^device.MMIO_Bus, run_mode, has_blk, has_net: bool, fs_count: int = 0, has_exec: bool = false, has_balloon: bool = false) {
+setup_mmio_bus :: proc(bus: ^device.MMIO_Bus, run_mode, has_blk, has_net: bool, fs_count: int = 0, has_exec: bool = false, has_balloon: bool = false, has_blk1: bool = false) {
 	device.mmio_bus_init(bus)
 	_ = device.mmio_bus_register(bus, UART0_BASE, UART0_SIZE, .PL011, 0, UART0_SPI_IRQ)
 	_ = device.mmio_bus_register(bus, GUEST_CTRL_BASE, GUEST_CTRL_SIZE, .Guest_Control, 0, 0)
@@ -704,6 +712,16 @@ setup_mmio_bus :: proc(bus: ^device.MMIO_Bus, run_mode, has_blk, has_net: bool, 
 			.Virtio_MMIO,
 			VIRTIO_BALLOON_SLOT,
 			VIRTIO_BALLOON_SPI_IRQ,
+		)
+	}
+	if has_blk1 {
+		_ = device.mmio_bus_register(
+			bus,
+			VIRTIO_BLK1_MMIO_BASE,
+			VIRTIO_MMIO_SIZE,
+			.Virtio_MMIO,
+			VIRTIO_BLK1_SLOT,
+			VIRTIO_BLK1_SPI_IRQ,
 		)
 	}
 }
@@ -857,6 +875,14 @@ run_vcpu_loop :: proc(rt: ^VM_Runtime, v: ^VCPU_State) -> Stop_Reason {
 									}
 									if multi { sync.mutex_unlock(&rt.blk_mu) }
 								}
+							case VIRTIO_BLK1_SLOT:
+								if rt.has_blk1 && rt.blk1_dev != nil {
+									if multi { sync.mutex_lock(&rt.blk1_mu) }
+									if q_idx, kicked := virtio.mmio_write(&rt.blk1_dev.transport, off, val, access_bytes); kicked && q_idx == 0 {
+										virtio.blk_process_queue(rt.blk1_dev, rt.guest_mem)
+									}
+									if multi { sync.mutex_unlock(&rt.blk1_mu) }
+								}
 							case VIRTIO_NET_SLOT:
 								if rt.has_net {
 									sync.mutex_lock(rt.net_mu)
@@ -910,6 +936,12 @@ run_vcpu_loop :: proc(rt: ^VM_Runtime, v: ^VCPU_State) -> Stop_Reason {
 									if multi { sync.mutex_lock(&rt.blk_mu) }
 									val = virtio.mmio_read(&rt.blk_dev.transport, off, access_bytes)
 									if multi { sync.mutex_unlock(&rt.blk_mu) }
+								}
+							case VIRTIO_BLK1_SLOT:
+								if rt.has_blk1 && rt.blk1_dev != nil {
+									if multi { sync.mutex_lock(&rt.blk1_mu) }
+									val = virtio.mmio_read(&rt.blk1_dev.transport, off, access_bytes)
+									if multi { sync.mutex_unlock(&rt.blk1_mu) }
 								}
 							case VIRTIO_NET_SLOT:
 								if rt.has_net {
@@ -1124,13 +1156,18 @@ boot :: proc(cfg: Boot_Config) -> (res: Boot_Result) {
 	blk_intid := spi_base + VIRTIO_SPI_BASE
 	net_intid := spi_base + VIRTIO_NET_SPI_IRQ
 	balloon_intid := spi_base + VIRTIO_BALLOON_SPI_IRQ
+	blk1_intid := spi_base + VIRTIO_BLK1_SPI_IRQ
 	has_balloon := cfg.run_mode && !cfg.disable_balloon
+	has_blk1_early := len(cfg.rootfs_path) > 0 && len(cfg.upper_rootfs_path) > 0
 	max_spi_irq := VIRTIO_NET_SPI_IRQ
 	if mount_count > 0 {
 		max_spi_irq = virtio_fs_spi_irq(mount_count - 1)
 	}
 	if has_balloon && VIRTIO_BALLOON_SPI_IRQ > max_spi_irq {
 		max_spi_irq = VIRTIO_BALLOON_SPI_IRQ
+	}
+	if has_blk1_early && VIRTIO_BLK1_SPI_IRQ > max_spi_irq {
+		max_spi_irq = VIRTIO_BLK1_SPI_IRQ
 	}
 	if spi_base + max_spi_irq >= spi_base + spi_count {
 		res.stop_reason = .Error
@@ -1218,10 +1255,11 @@ boot :: proc(cfg: Boot_Config) -> (res: Boot_Result) {
 	// Flat #soa MMIO Bus Registration & Device Setup
 	// =========================================================================
 	has_blk := len(cfg.rootfs_path) > 0
+	has_blk1 := has_blk && len(cfg.upper_rootfs_path) > 0
 	blk_dev: virtio.Blk_Device
 	blk_irq_ctx := UART_IRQ_Ctx{intid = blk_intid}
 	if has_blk {
-		blk_read_only := cfg.read_only || cfg.use_overlay
+		blk_read_only := cfg.read_only || cfg.use_overlay || has_blk1
 		if !virtio.blk_open(&blk_dev, cfg.rootfs_path, blk_read_only, uart_on_irq, &blk_irq_ctx) {
 			res.stop_reason = .Error
 			res.err_msg = fmt.tprintf("failed to open rootfs block image '%s'", cfg.rootfs_path)
@@ -1229,6 +1267,17 @@ boot :: proc(cfg: Boot_Config) -> (res: Boot_Result) {
 		}
 	}
 	defer if has_blk { virtio.blk_destroy(&blk_dev) }
+
+	blk1_dev: virtio.Blk_Device
+	blk1_irq_ctx := UART_IRQ_Ctx{intid = blk1_intid}
+	if has_blk1 {
+		if !virtio.blk_open(&blk1_dev, cfg.upper_rootfs_path, false, uart_on_irq, &blk1_irq_ctx) {
+			res.stop_reason = .Error
+			res.err_msg = fmt.tprintf("failed to open overlay upper block image '%s'", cfg.upper_rootfs_path)
+			return
+		}
+	}
+	defer if has_blk1 { virtio.blk_destroy(&blk1_dev) }
 
 	has_net := cfg.enable_net
 	net_stack: ^net.Stack = nil
@@ -1326,7 +1375,7 @@ boot :: proc(cfg: Boot_Config) -> (res: Boot_Result) {
 	has_docker_sock := cfg.run_mode && (has_docker_sock_mount || cfg.docker_sock_handler.on_frame != nil)
 	has_uart2 := has_exec || has_docker_sock || (cfg.run_mode && (cfg.enable_uart2 || cfg.snapshot_on_ready))
 	mmio_bus: device.MMIO_Bus
-	setup_mmio_bus(&mmio_bus, cfg.run_mode, has_blk, has_net, mount_count, has_uart2, has_balloon)
+	setup_mmio_bus(&mmio_bus, cfg.run_mode, has_blk, has_net, mount_count, has_uart2, has_balloon, has_blk1)
 
 	// =========================================================================
 	// Phase 2: Kernel, Initrd, and Arena-Built FDT Loading
@@ -1578,6 +1627,8 @@ boot :: proc(cfg: Boot_Config) -> (res: Boot_Result) {
 	rt.guest_ctrl = &guest_ctrl
 	rt.has_blk = has_blk
 	rt.blk_dev = &blk_dev
+	rt.has_blk1 = has_blk1
+	rt.blk1_dev = &blk1_dev
 	rt.has_net = has_net
 	rt.net_dev = &net_dev
 	rt.net_mu = &net_mu

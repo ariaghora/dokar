@@ -35,6 +35,7 @@ Run_Config :: struct {
 	raw:         [MAX_CFG_BYTES]u8,
 	raw_len:     int,
 	root_dev:    cstring,
+	overlay_upper_dev: cstring,
 	read_only:   bool,
 	use_overlay: bool,
 	enable_net:  bool,
@@ -155,6 +156,10 @@ parse_run_config :: proc "contextless" (path: cstring, cfg: ^Run_Config) -> bool
 			cfg.read_only = (rlen > 3 && rec[3] == '1')
 		} else if has_prefix(rec, "OVERLAY=") {
 			cfg.use_overlay = (rlen > 8 && rec[8] == '1')
+		} else if has_prefix(rec, "OVERLAY_UPPER_DEV=") {
+			if rlen > 18 {
+				cfg.overlay_upper_dev = cstring(&cfg.raw[rec_start + 18])
+			}
 		} else if has_prefix(rec, "NET=") {
 			cfg.enable_net = (rlen > 4 && rec[4] == '1')
 		} else if has_prefix(rec, "SNAP_IDLE=") {

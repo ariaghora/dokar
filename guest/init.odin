@@ -8,6 +8,8 @@ g_cfg: Run_Config
 g_exec_rx: Exec_Rx_Parser
 g_exec_table: Exec_Session_Table
 g_vol_copy_buf: [16384]u8
+g_initramfs_root_fd: i32 = -1
+g_overlay_upper_mounted: bool = false
 
 on_sigchld :: proc "c" (signo: i32) {
 	_ = signo
@@ -20,6 +22,22 @@ on_sigchld :: proc "c" (signo: i32) {
 
 poweroff_now :: proc "contextless" () -> ! {
 	sys_sync()
+	if g_overlay_upper_mounted && g_initramfs_root_fd >= 0 {
+		g_overlay_upper_mounted = false
+		fd := g_initramfs_root_fd
+		g_initramfs_root_fd = -1
+		if sys_fchdir(fd) == 0 && sys_chroot(".") == 0 {
+			_ = sys_chdir("/")
+			_ = sys_close(fd)
+			_ = sys_umount2("/mnt/root", MNT_DETACH)
+			if sys_umount2("/mnt/upper", 0) != 0 {
+				_ = sys_umount2("/mnt/upper", MNT_DETACH)
+			}
+			sys_sync()
+		} else {
+			_ = sys_close(fd)
+		}
+	}
 	_ = sys_reboot_poweroff()
 	for {
 		sys_pause()
@@ -497,7 +515,8 @@ run_container :: proc "contextless" () -> ! {
 		app_fd = sys_open("/dev/console", O_RDWR | O_NOCTTY)
 	}
 
-	want_overlay := g_cfg.use_overlay && !g_cfg.read_only
+	has_upper_dev := g_cfg.overlay_upper_dev != nil
+	want_overlay := (g_cfg.use_overlay || has_upper_dev) && !g_cfg.read_only
 	mod_st: Stat
 	if sys_stat("/lib/modules", &mod_st) == 0 {
 		load_module_if_present("/lib/modules/virtio_mmio.ko")
@@ -544,6 +563,29 @@ run_container :: proc "contextless" () -> ! {
 		report_exit_and_poweroff(ctrl_fd, 125)
 	}
 
+	if has_upper_dev {
+		upper_ready := false
+		for attempt := 0; attempt < 2000; attempt += 1 {
+			if sys_stat(g_cfg.overlay_upper_dev, &st) == 0 {
+				upper_ready = true
+				break
+			}
+			ts := Timespec{tv_sec = 0, tv_nsec = 1_000_000}
+			_ = sys_nanosleep(&ts)
+		}
+		if !upper_ready {
+			if app_fd >= 0 {
+				emsg: [128]u8
+				p := append_str(emsg[:], 0, "overlay upper block device ")
+				p = append_cstr(emsg[:], p, g_cfg.overlay_upper_dev)
+				p = append_str(emsg[:], p, " did not appear")
+				log_err_bytes_fd(app_fd, emsg[:p])
+				tcdrain(app_fd)
+			}
+			report_exit_and_poweroff(ctrl_fd, 125)
+		}
+	}
+
 	new_root: cstring = want_overlay ? "/mnt/root" : "/mnt"
 
 	if want_overlay {
@@ -558,12 +600,23 @@ run_container :: proc "contextless" () -> ! {
 			}
 			report_exit_and_poweroff(ctrl_fd, 125)
 		}
-		if r := sys_mount("tmpfs", "/mnt/upper", "tmpfs", 0, nil); r != 0 {
-			if app_fd >= 0 {
-				log_err_errno_fd(app_fd, "failed to mount tmpfs for overlay upper", -r)
-				tcdrain(app_fd)
+		if has_upper_dev {
+			if r := mount_root_blk(g_cfg.overlay_upper_dev, "/mnt/upper", 0); r != 0 {
+				if app_fd >= 0 {
+					log_err_errno_fd(app_fd, "failed to mount block overlay upper rw", -r)
+					tcdrain(app_fd)
+				}
+				report_exit_and_poweroff(ctrl_fd, 125)
 			}
-			report_exit_and_poweroff(ctrl_fd, 125)
+			g_overlay_upper_mounted = true
+		} else {
+			if r := sys_mount("tmpfs", "/mnt/upper", "tmpfs", 0, nil); r != 0 {
+				if app_fd >= 0 {
+					log_err_errno_fd(app_fd, "failed to mount tmpfs for overlay upper", -r)
+					tcdrain(app_fd)
+				}
+				report_exit_and_poweroff(ctrl_fd, 125)
+			}
 		}
 		r1 := sys_mkdir("/mnt/upper/upper", 0o755)
 		r2 := sys_mkdir("/mnt/upper/work", 0o755)
@@ -876,6 +929,10 @@ run_container :: proc "contextless" () -> ! {
 	if ctrl_fd >= 0 {
 		write_all_str(ctrl_fd, "\nDOKAR_READY\n")
 		tcdrain(ctrl_fd)
+	}
+
+	if g_overlay_upper_mounted {
+		g_initramfs_root_fd = sys_open("/", O_RDONLY | O_CLOEXEC)
 	}
 
 	if r1 := sys_chdir(new_root); r1 != 0 {

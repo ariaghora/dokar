@@ -2,7 +2,7 @@ package device
 
 // Maximum number of MMIO device regions in a VM.
 // Fits the entire #soa table comfortably inside L1 cache (< 512 bytes).
-MAX_MMIO_REGIONS :: 16
+MAX_MMIO_REGIONS :: 20
 
 MMIO_Kind :: enum u8 {
 	None = 0,
