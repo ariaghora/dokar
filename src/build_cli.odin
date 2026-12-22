@@ -1240,20 +1240,21 @@ Build_Run_Subproc_Tmpfs_Mount :: struct {
 }
 
 Build_Run_Subproc_Spec :: struct {
-	kernel_path:  string                          `json:"kernel_path"`,
-	initrd_path:  string                          `json:"initrd_path"`,
-	rootfs_path:  string                          `json:"rootfs_path"`,
-	result_path:  string                          `json:"result_path"`,
-	cpus:         u32                             `json:"cpus"`,
-	mem_mib:      u64                             `json:"mem_mib"`,
-	verbose_boot: bool                            `json:"verbose_boot"`,
-	workdir:      string                          `json:"workdir"`,
-	user:         string                          `json:"user"`,
-	disable_net:  bool                            `json:"disable_net"`,
-	argv:         []string                        `json:"argv"`,
-	env:          []string                        `json:"env"`,
-	mounts:       []Build_Run_Subproc_Bind_Mount  `json:"mounts"`,
-	tmpfs_mounts: []Build_Run_Subproc_Tmpfs_Mount `json:"tmpfs_mounts"`,
+	kernel_path:       string                          `json:"kernel_path"`,
+	initrd_path:       string                          `json:"initrd_path"`,
+	rootfs_path:       string                          `json:"rootfs_path"`,
+	upper_rootfs_path: string                          `json:"upper_rootfs_path"`,
+	result_path:       string                          `json:"result_path"`,
+	cpus:              u32                             `json:"cpus"`,
+	mem_mib:           u64                             `json:"mem_mib"`,
+	verbose_boot:      bool                            `json:"verbose_boot"`,
+	workdir:           string                          `json:"workdir"`,
+	user:              string                          `json:"user"`,
+	disable_net:       bool                            `json:"disable_net"`,
+	argv:              []string                        `json:"argv"`,
+	env:               []string                        `json:"env"`,
+	mounts:            []Build_Run_Subproc_Bind_Mount  `json:"mounts"`,
+	tmpfs_mounts:      []Build_Run_Subproc_Tmpfs_Mount `json:"tmpfs_mounts"`,
 }
 
 Build_Run_Subproc_Result :: struct {
@@ -1357,20 +1358,21 @@ build_microvm_run_step_subprocess :: proc(
 	}
 
 	spec := Build_Run_Subproc_Spec{
-		kernel_path  = vm.kernel_path,
-		initrd_path  = vm.initrd_path,
-		rootfs_path  = req.rootfs_path,
-		result_path  = res_path,
-		cpus         = vm.cpus,
-		mem_mib      = vm.mem_mib,
-		verbose_boot = vm.verbose_boot,
-		workdir      = req.workdir,
-		user         = req.user,
-		disable_net  = req.disable_net,
-		argv         = req.argv,
-		env          = req.env,
-		mounts       = bm_list,
-		tmpfs_mounts = tm_list,
+		kernel_path       = vm.kernel_path,
+		initrd_path       = vm.initrd_path,
+		rootfs_path       = req.rootfs_path,
+		upper_rootfs_path = req.upper_rootfs_path,
+		result_path       = res_path,
+		cpus              = vm.cpus,
+		mem_mib           = vm.mem_mib,
+		verbose_boot      = vm.verbose_boot,
+		workdir           = req.workdir,
+		user              = req.user,
+		disable_net       = req.disable_net,
+		argv              = req.argv,
+		env               = req.env,
+		mounts            = bm_list,
+		tmpfs_mounts      = tm_list,
 	}
 	spec_json, merr := json.marshal(spec, {}, allocator)
 	if merr != nil {
@@ -1521,16 +1523,18 @@ build_microvm_run_step :: proc(
 		})
 	}
 
+	use_overlay_upper := len(req.upper_rootfs_path) > 0
 	cfg := vmm.Boot_Config{
 		kernel_path       = vm.kernel_path,
 		initrd_path       = vm.initrd_path,
 		rootfs_path       = req.rootfs_path,
+		upper_rootfs_path = req.upper_rootfs_path,
 		cmdline           = RUN_CMDLINE_VERBOSE if vm.verbose_boot else RUN_CMDLINE_QUIET,
 		mem_mib           = vm.mem_mib,
 		vcpu_count        = vm.cpus,
 		run_mode          = true,
 		read_only         = false,
-		use_overlay       = false, // Write directly to per-step temporary ext2 image for diff capture
+		use_overlay       = use_overlay_upper, // Dual-blk OverlayFS upperdir capture when upper_rootfs_path is set
 		enable_net        = !req.disable_net,
 		mounts            = vmm_mounts[:],
 		tmpfs_mounts      = vmm_tmpfs[:],
@@ -1609,15 +1613,16 @@ cmd_build_run_internal :: proc(args: []string) -> int {
 		verbose_boot = spec.verbose_boot,
 	}
 	step_res := build_microvm_run_step(&vm, build.Run_Step_Request{
-		rootfs_path  = spec.rootfs_path,
-		argv         = spec.argv,
-		env          = spec.env,
-		workdir      = spec.workdir,
-		user         = spec.user,
-		mounts       = mounts,
-		tmpfs_mounts = tmpfs,
-		disable_net  = spec.disable_net,
-		output_cb    = build_subproc_stdout_cb,
+		rootfs_path       = spec.rootfs_path,
+		upper_rootfs_path = spec.upper_rootfs_path,
+		argv              = spec.argv,
+		env               = spec.env,
+		workdir           = spec.workdir,
+		user              = spec.user,
+		mounts            = mounts,
+		tmpfs_mounts      = tmpfs,
+		disable_net       = spec.disable_net,
+		output_cb         = build_subproc_stdout_cb,
 	}, a)
 
 	out_payload := Build_Run_Subproc_Result{
@@ -1826,6 +1831,7 @@ cmd_build :: proc(args: []string) -> int {
 		pull_always        = opts.pull_always,
 		cache_dir          = cache_dir,
 		run_tmp_dir        = run_tmp_dir,
+		supports_overlay_upper = true,
 		run_fn             = build_microvm_run_step,
 		run_userdata       = &vm_ctx,
 		pull_fn            = build_pull_base_image,
