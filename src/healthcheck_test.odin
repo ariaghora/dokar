@@ -482,7 +482,7 @@ test_healthcheck_ps_formatting_filter_and_inspect :: proc(t: ^testing.T) {
 		delete(ierrs2)
 	}
 	testing.expect_value(t, icode2, 0)
-	jval, jerr := json.parse(transmute([]u8)insp_full)
+	jval, jerr := json.parse(transmute([]u8)insp_full, parse_integers = true)
 	testing.expectf(t, jerr == .None, "inspect JSON must be valid: %v", jerr)
 	if jerr == .None {
 		defer json.destroy_value(jval)
