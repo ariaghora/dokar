@@ -41,9 +41,10 @@ Every container runs in an isolated ARM64 Linux microVM directly atop macOS `Hyp
 
 | Mode | Command | Installs |
 | :--- | :--- | :--- |
-| **Full (`Dokar.app` + CLI)** | `make install` *(or `sh scripts/install.sh`)* | Self-contained `~/Applications/Dokar.app` (GUI, signed `dokar` CLI, guest kernel/initramfs) + `~/.local/bin/dokar` symlink |
+| **Full (`Dokar.app` + CLI)** | `make install` *(or `sh scripts/install.sh`)* | Self-contained `~/Applications/Dokar.app` (GUI, signed `dokar` CLI, bundled `libghostty-vt.dylib`, guest kernel/initramfs) + `~/.local/bin/dokar` symlink |
 | **CLI-only** *(no Go needed)* | `make install-cli` *(or `sh scripts/install.sh --cli-only`)* | Standalone `~/.local/bin/dokar` + guest assets in `$DOKAR_HOME` (default `~/.local/share/dokar`) |
 | **Custom monolithic kernel** *(optional, one-time)* | `make kernel-custom` *(or `sh scripts/install.sh --build-kernel`)* | Builds & caches `6.2 MiB` stripped monolithic ARM64 Linux `6.12.123-dokar` in `~/.cache/dokar/kernel/` (~32 ms cold boot, zero `.ko` modules; reused automatically on future installs) |
+| **Notarized macOS `.dmg` release** | `make release` *(or `bash scripts/release-app.sh`)* | Hardened-Runtime signed, Apple-notarized, and stapled `Dokar-<version>-<build>-arm64.dmg` + `SHA256SUMS` out-of-tree in `~/.cache/dokar/releases/` (uses `~/.config/dokar/apple-credentials` and requires the custom monolithic kernel) |
 | **Optional `docker` shim** | `make install-docker-shim` *(or `sh scripts/install.sh --docker-shim`)* | Drop-in `~/.local/bin/docker -> dokar` symlink |
 | **Uninstall** | `make uninstall` | Removes installed binaries, `Dokar.app`, and dokar-managed files (`make uninstall-app` / `make uninstall-docker-shim` remove individually) |
 
@@ -53,11 +54,11 @@ Every container runs in an isolated ARM64 Linux microVM directly atop macOS `Hyp
 ### Requirements
 
 <!-- dowel:claim key=readme-requirements-and-install kind=derived_fact supports=entity-4e2b9c3353f2a22f,entity-59c00905373921b6,entity-8d78cc4bf581423f,entity-1b1da42ab888764c -->
-- **Host:** Apple Silicon Mac (`darwin/arm64`) running macOS 13+ with Xcode Command Line Tools (`codesign`)
+- **Host:** Apple Silicon Mac (`darwin/arm64`) running macOS 15+ with Xcode Command Line Tools (`codesign`, `otool`, `plutil`)
 - **Odin:** `brew install odin`
 - **LLVM `ld.lld`:** `brew install lld` (for cross-linking the static ARM64 Linux guest `/init`; auto-discovered in `PATH` and standard Homebrew `lld` paths)
-- **Go 1.27+:** Required only for building `Dokar.app` (not needed with `--cli-only` / `make install-cli`)
-- **`curl` and `tar`:** Used by the installer to fetch the Alpine ARM64 guest kernel (and optional `--with-alpine` local rootfs)
+- **Go 1.27+ & `python3`:** Required only for building `Dokar.app` (not needed with `--cli-only` / `make install-cli`)
+- **`curl` and `tar`:** Used by the installer to fetch `libghostty-vt.dylib` and the Alpine ARM64 guest kernel (and optional `--with-alpine` local rootfs)
 
 ## Quick Start
 
@@ -164,7 +165,7 @@ Supported subcommands: `run`, `build`, `tag`, `pull`, `images`, `image <ls|rm|ta
 ├── guest/        # Freestanding pure-Odin Linux ARM64 PID 1 /init (no CRT, zero heap allocations)
 ├── kernel/       # Phase 4 minimal monolithic ARM64 Linux kernel Kconfig fragment (dokar_arm64.config)
 ├── desktop/      # Native macOS desktop app (Dokar.app, Go + MyGo UI)
-├── scripts/      # Out-of-tree installer, custom monolithic kernel builder, and Alpine kernel/rootfs fetch scripts
+├── scripts/      # Out-of-tree installer, notarized DMG release pipeline, custom monolithic kernel builder, and kernel/rootfs fetch scripts
 ├── packaging/    # macOS Hypervisor.framework entitlements.plist
 ├── Makefile      # Build, test, initramfs, and install targets
 ├── LICENSE       # MIT License
@@ -177,11 +178,12 @@ Supported subcommands: `run`, `build`, `tag`, `pull`, `images`, `image <ls|rm|ta
 make build         # Compile build/dokar and ad-hoc sign with packaging/entitlements.plist
 make test          # Run all Odin package tests (0 failures, 0 leaks)
 make test-desktop  # Run all Go desktop tests
+make release       # Build, sign (Hardened Runtime), notarize, staple, and DMG-package Dokar.app out-of-tree
 make clean         # Remove build/ (use make clean-all to also remove .cache/)
 ```
 
 > [!TIP]
-> Prefer `make install` or `scripts/install.sh` for day-to-day local installation so the repository working tree stays free of build and cache artifacts.
+> Prefer `make install` or `scripts/install.sh` for day-to-day local installation so the repository working tree stays free of build and cache artifacts. For signed/notarized `.dmg` releases, place your Developer ID and App Store Connect API credentials (`0600`) in `~/.config/dokar/apple-credentials` (or set `DOKAR_APPLE_CREDENTIALS`) and run `make release` (pass `bash scripts/release-app.sh --build-kernel` if the monolithic kernel is not yet cached).
 
 ## Current Scope
 
@@ -190,7 +192,7 @@ make clean         # Remove build/ (use make clean-all to also remove .cache/)
 - **Networking:** IPv4 user-space NAT (`10.0.2.15/24`, `host.docker.internal` / `host.dokar.internal`, startup `scutil --dns` snapshot, TCP/UDP `-p` port publishing) and daemonless user-defined bridge networks (up to 64 peers per network, single network attachment per container); no IPv6, `--network=host`, or `network connect`/`disconnect`.
 - **Builds & Compose:** Local pure-Odin `dokar build` (multi-stage, `.dockerignore`, step cache) and single-replica `dokar compose` stacks; no BuildKit extensions (`--mount`/`--secret`/`buildx`), `builder prune`, `compose --scale`, or `service_healthy` dependency gating yet.
 - **Snapshots & storage:** Explicit warm snapshots (`dokar snapshot` / `run --from-snapshot`) for VMs without active `virtio-fs` mounts; up to 8 bind/volume mounts and 16 `tmpfs` mounts per container; fixed-size materialized `ext2` rootfs; no `dokar commit`, `push`, `save`, or `load`.
-- **Distribution & auth:** Installed from source via `scripts/install.sh` (no Homebrew formula/cask or notarized `.dmg` binary releases yet); OCI registry auth reads plaintext `auths` from `~/.docker/config.json` without credential helpers.
+- **Distribution & auth:** Installed from source via `scripts/install.sh` or packaged into signed, Apple-notarized `.dmg` releases via `make release` / `scripts/release-app.sh` (no Homebrew formula/cask or CI-hosted binary downloads yet); OCI registry auth reads plaintext `auths` from `~/.docker/config.json` without credential helpers.
 
 ## License
 
