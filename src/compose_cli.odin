@@ -1304,6 +1304,202 @@ compose_build_one_service :: proc(
 // Subcommand Implementations
 // =============================================================================
 
+Compose_Dep_Wait_Status :: enum {
+	Ready,
+	Unhealthy,
+	Exited,
+	No_Healthcheck,
+	Not_Found,
+	Failed_Exit,
+	Interrupted,
+}
+
+Compose_Dep_Wait_Result :: struct {
+	status:    Compose_Dep_Wait_Status,
+	exit_code: int,
+	err_msg:   string,
+}
+
+destroy_compose_dep_wait_result :: proc(res: ^Compose_Dep_Wait_Result, allocator := context.allocator) {
+	delete(res.err_msg, allocator)
+	res^ = {}
+}
+
+@(private = "file")
+compose_wait_sleep :: proc(d: time.Duration, stop_flag: ^bool) -> bool {
+	rem_ms := i64(time.duration_milliseconds(d))
+	if rem_ms <= 0 {
+		return stop_flag == nil || !sync.atomic_load(stop_flag)
+	}
+	for rem_ms > 0 {
+		if stop_flag != nil && sync.atomic_load(stop_flag) {
+			return false
+		}
+		step := min(i64(50), rem_ms)
+		time.sleep(time.Duration(step) * time.Millisecond)
+		rem_ms -= step
+	}
+	return stop_flag == nil || !sync.atomic_load(stop_flag)
+}
+
+compose_wait_for_service_healthy_in_dir :: proc(
+	containers_dir: string,
+	dep_service: string,
+	dep_container_name: string,
+	alive_fn: PID_Alive_Fn = nil,
+	stop_flag: ^bool = nil,
+	poll_interval := 100 * time.Millisecond,
+	print_progress := true,
+	allocator := context.allocator,
+) -> Compose_Dep_Wait_Result {
+	eff_alive: PID_Alive_Fn = alive_fn if alive_fn != nil else is_pid_alive
+	printed_waiting := false
+
+	for {
+		if stop_flag != nil && sync.atomic_load(stop_flag) {
+			return Compose_Dep_Wait_Result{
+				status  = .Interrupted,
+				err_msg = fmt.aprintf("interrupted while waiting for dependency '%s' to become healthy", dep_service, allocator = allocator),
+			}
+		}
+
+		recs := list_all_containers_with(containers_dir, eff_alive, allocator)
+		idx, st := resolve_container_target(recs, dep_container_name)
+		if st != .Found {
+			destroy_container_records(recs, allocator)
+			return Compose_Dep_Wait_Result{
+				status  = .Not_Found,
+				err_msg = fmt.aprintf("dependency service '%s' (container '%s') is not running", dep_service, dep_container_name, allocator = allocator),
+			}
+		}
+
+		rec := recs[idx]
+		c_status := strings.clone(rec.status, allocator)
+		c_pid := rec.pid
+		c_exit := rec.exit_code
+		c_hc_active := healthcheck_is_active(rec.healthcheck)
+		c_health_status := strings.clone(rec.health.status, allocator)
+		destroy_container_records(recs, allocator)
+		defer delete(c_status, allocator)
+		defer delete(c_health_status, allocator)
+
+		if c_status == "exited" {
+			return Compose_Dep_Wait_Result{
+				status    = .Exited,
+				exit_code = c_exit,
+				err_msg   = fmt.aprintf("dependency service '%s' exited unexpectedly (exit code %d) while waiting to become healthy", dep_service, c_exit, allocator = allocator),
+			}
+		}
+		if !eff_alive(c_pid) {
+			return Compose_Dep_Wait_Result{
+				status  = .Exited,
+				err_msg = fmt.aprintf("dependency service '%s' died unexpectedly while waiting to become healthy", dep_service, allocator = allocator),
+			}
+		}
+		if !c_hc_active && len(c_health_status) == 0 {
+			return Compose_Dep_Wait_Result{
+				status  = .No_Healthcheck,
+				err_msg = fmt.aprintf("dependency service '%s' is required to be healthy (condition: service_healthy), but has no healthcheck configured", dep_service, allocator = allocator),
+			}
+		}
+		if c_health_status == "healthy" {
+			if print_progress && printed_waiting {
+				fmt.eprintf("Dependency '%s' (%s) is healthy.\n", dep_service, dep_container_name)
+			}
+			return Compose_Dep_Wait_Result{status = .Ready}
+		}
+		if c_health_status == "unhealthy" {
+			return Compose_Dep_Wait_Result{
+				status  = .Unhealthy,
+				err_msg = fmt.aprintf("dependency service '%s' (container '%s') became unhealthy", dep_service, dep_container_name, allocator = allocator),
+			}
+		}
+
+		if print_progress && !printed_waiting {
+			fmt.eprintf("Waiting for dependency '%s' (%s) to become healthy...\n", dep_service, dep_container_name)
+			printed_waiting = true
+		}
+		if !compose_wait_sleep(poll_interval, stop_flag) {
+			return Compose_Dep_Wait_Result{
+				status  = .Interrupted,
+				err_msg = fmt.aprintf("interrupted while waiting for dependency '%s' to become healthy", dep_service, allocator = allocator),
+			}
+		}
+	}
+}
+
+compose_wait_for_service_completed_in_dir :: proc(
+	containers_dir: string,
+	dep_service: string,
+	dep_container_name: string,
+	alive_fn: PID_Alive_Fn = nil,
+	stop_flag: ^bool = nil,
+	poll_interval := 100 * time.Millisecond,
+	print_progress := true,
+	allocator := context.allocator,
+) -> Compose_Dep_Wait_Result {
+	eff_alive: PID_Alive_Fn = alive_fn if alive_fn != nil else is_pid_alive
+	printed_waiting := false
+
+	for {
+		if stop_flag != nil && sync.atomic_load(stop_flag) {
+			return Compose_Dep_Wait_Result{
+				status  = .Interrupted,
+				err_msg = fmt.aprintf("interrupted while waiting for dependency '%s' to complete", dep_service, allocator = allocator),
+			}
+		}
+
+		recs := list_all_containers_with(containers_dir, eff_alive, allocator)
+		idx, st := resolve_container_target(recs, dep_container_name)
+		if st != .Found {
+			destroy_container_records(recs, allocator)
+			return Compose_Dep_Wait_Result{
+				status  = .Not_Found,
+				err_msg = fmt.aprintf("dependency service '%s' (container '%s') not found", dep_service, dep_container_name, allocator = allocator),
+			}
+		}
+
+		rec := recs[idx]
+		c_status := strings.clone(rec.status, allocator)
+		c_pid := rec.pid
+		c_exit := rec.exit_code
+		destroy_container_records(recs, allocator)
+		defer delete(c_status, allocator)
+
+		if c_status == "exited" {
+			if c_exit == 0 {
+				if print_progress && printed_waiting {
+					fmt.eprintf("Dependency '%s' (%s) completed successfully.\n", dep_service, dep_container_name)
+				}
+				return Compose_Dep_Wait_Result{status = .Ready}
+			}
+			return Compose_Dep_Wait_Result{
+				status    = .Failed_Exit,
+				exit_code = c_exit,
+				err_msg   = fmt.aprintf("dependency service '%s' exited with code %d (expected 0)", dep_service, c_exit, allocator = allocator),
+			}
+		}
+		if !eff_alive(c_pid) {
+			return Compose_Dep_Wait_Result{
+				status    = .Failed_Exit,
+				exit_code = 1,
+				err_msg   = fmt.aprintf("dependency service '%s' terminated unexpectedly while waiting for completion", dep_service, allocator = allocator),
+			}
+		}
+
+		if print_progress && !printed_waiting {
+			fmt.eprintf("Waiting for dependency '%s' (%s) to complete...\n", dep_service, dep_container_name)
+			printed_waiting = true
+		}
+		if !compose_wait_sleep(poll_interval, stop_flag) {
+			return Compose_Dep_Wait_Result{
+				status  = .Interrupted,
+				err_msg = fmt.aprintf("interrupted while waiting for dependency '%s' to complete", dep_service, allocator = allocator),
+			}
+		}
+	}
+}
+
 @(private = "file")
 cmd_compose_up :: proc(gopts: Compose_Global_Options, cwd: string) -> int {
 	opts, ok := parse_compose_up_args(gopts.sub_args, context.allocator)
@@ -1443,17 +1639,52 @@ cmd_compose_up :: proc(gopts: Compose_Global_Options, cwd: string) -> int {
 
 		// Respect dependency completion conditions before starting this service.
 		if !opts.no_deps {
+			need_wait := false
 			for dep in svc.depends_on {
-				if dep.condition == "service_completed_successfully" {
-					dep_svc, has_dep := compose_find_service(&proj, dep.service)
-					if has_dep {
+				if dep.condition == "service_healthy" || dep.condition == "service_completed_successfully" {
+					need_wait = true
+					break
+				}
+			}
+			if need_wait {
+				sync.atomic_store(&g_compose_signal_stop, false)
+				posix.signal(.SIGINT, on_compose_signal)
+				posix.signal(.SIGTERM, on_compose_signal)
+				defer {
+					posix.signal(.SIGINT, cast(proc "c" (posix.Signal))posix.SIG_DFL)
+					posix.signal(.SIGTERM, cast(proc "c" (posix.Signal))posix.SIG_DFL)
+				}
+				for dep in svc.depends_on {
+					if dep.condition == "service_healthy" {
+						dep_svc, has_dep := compose_find_service(&proj, dep.service)
+						if !has_dep {
+							continue
+						}
 						dep_cname := compose_service_container_name(&proj, dep_svc, context.allocator)
 						defer delete(dep_cname)
-						w_outcomes, w_code := wait_containers_in_dir(cdir, []string{dep_cname}, context.allocator)
-						defer destroy_wait_outcomes(w_outcomes, context.allocator)
-						if w_code != 0 || len(w_outcomes) == 0 || !w_outcomes[0].ok || w_outcomes[0].exit_code != 0 {
-							exit_c := w_outcomes[0].exit_code if len(w_outcomes) > 0 else 1
-							fmt.eprintf("error: dependency service '%s' exited with code %d (expected 0)\n", dep.service, exit_c)
+						wres := compose_wait_for_service_healthy_in_dir(cdir, dep.service, dep_cname, is_pid_alive, &g_compose_signal_stop, 100 * time.Millisecond, true, context.allocator)
+						defer destroy_compose_dep_wait_result(&wres, context.allocator)
+						if wres.status != .Ready {
+							fmt.eprintf("error: %s\n", wres.err_msg)
+							if wres.status == .Interrupted {
+								return 130
+							}
+							return 1
+						}
+					} else if dep.condition == "service_completed_successfully" {
+						dep_svc, has_dep := compose_find_service(&proj, dep.service)
+						if !has_dep {
+							continue
+						}
+						dep_cname := compose_service_container_name(&proj, dep_svc, context.allocator)
+						defer delete(dep_cname)
+						wres := compose_wait_for_service_completed_in_dir(cdir, dep.service, dep_cname, is_pid_alive, &g_compose_signal_stop, 100 * time.Millisecond, true, context.allocator)
+						defer destroy_compose_dep_wait_result(&wres, context.allocator)
+						if wres.status != .Ready {
+							fmt.eprintf("error: %s\n", wres.err_msg)
+							if wres.status == .Interrupted {
+								return 130
+							}
 							return 1
 						}
 					}

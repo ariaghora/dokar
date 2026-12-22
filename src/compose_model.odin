@@ -73,6 +73,7 @@ Compose_Healthcheck :: struct {
 	timeout:         string,
 	retries:         int,
 	start_period:    string,
+	start_interval:  string,
 }
 
 Compose_Network_Def :: struct {
@@ -228,6 +229,7 @@ destroy_compose_service :: proc(svc: ^Compose_Service, allocator := context.allo
 	delete(svc.healthcheck.interval, allocator)
 	delete(svc.healthcheck.timeout, allocator)
 	delete(svc.healthcheck.start_period, allocator)
+	delete(svc.healthcheck.start_interval, allocator)
 	svc^ = {}
 }
 
@@ -1174,6 +1176,10 @@ parse_compose_service_node :: proc(
 					delete(svc.healthcheck.start_period, allocator)
 					svc.healthcheck.start_period = strings.clone(sp_n.scalar, allocator)
 				}
+				if si_n, has_si := yaml_map_get(v, "start_interval"); has_si && si_n.kind == .Scalar {
+					delete(svc.healthcheck.start_interval, allocator)
+					svc.healthcheck.start_interval = strings.clone(si_n.scalar, allocator)
+				}
 			}
 		}
 	}
@@ -1946,6 +1952,52 @@ build_service_run_args :: proc(
 			append(&argv, strings.clone("-l", allocator), strings.clone(kv.key, allocator))
 		}
 	}
+
+	// Healthcheck configuration
+	if svc.healthcheck.has_healthcheck {
+		hc_disabled := svc.healthcheck.disabled || (len(svc.healthcheck.test) == 1 && svc.healthcheck.test[0] == "NONE")
+		if hc_disabled {
+			append(&argv, strings.clone("--no-healthcheck", allocator))
+		} else {
+			if len(svc.healthcheck.test) == 1 && len(svc.healthcheck.test[0]) > 0 {
+				append(&argv, strings.clone("--health-cmd", allocator), strings.clone(svc.healthcheck.test[0], allocator))
+			} else if len(svc.healthcheck.test) == 2 && svc.healthcheck.test[0] == "CMD-SHELL" {
+				append(&argv, strings.clone("--health-cmd", allocator), strings.clone(svc.healthcheck.test[1], allocator))
+			} else if len(svc.healthcheck.test) >= 2 {
+				jsb := strings.builder_make(allocator)
+				strings.write_byte(&jsb, '[')
+				has_verb := svc.healthcheck.test[0] == "CMD" || svc.healthcheck.test[0] == "CMD-SHELL"
+				written := 0
+				if !has_verb {
+					write_json_escaped_string(&jsb, "CMD")
+					written += 1
+				}
+				for item in svc.healthcheck.test {
+					if written > 0 do strings.write_byte(&jsb, ',')
+					write_json_escaped_string(&jsb, item)
+					written += 1
+				}
+				strings.write_byte(&jsb, ']')
+				append(&argv, strings.clone("--health-test-json", allocator), strings.to_string(jsb))
+			}
+			if len(svc.healthcheck.interval) > 0 {
+				append(&argv, strings.clone("--health-interval", allocator), strings.clone(svc.healthcheck.interval, allocator))
+			}
+			if len(svc.healthcheck.timeout) > 0 {
+				append(&argv, strings.clone("--health-timeout", allocator), strings.clone(svc.healthcheck.timeout, allocator))
+			}
+			if len(svc.healthcheck.start_period) > 0 {
+				append(&argv, strings.clone("--health-start-period", allocator), strings.clone(svc.healthcheck.start_period, allocator))
+			}
+			if len(svc.healthcheck.start_interval) > 0 {
+				append(&argv, strings.clone("--health-start-interval", allocator), strings.clone(svc.healthcheck.start_interval, allocator))
+			}
+			if svc.healthcheck.retries > 0 {
+				append(&argv, strings.clone("--health-retries", allocator), fmt.aprintf("%d", svc.healthcheck.retries, allocator = allocator))
+			}
+		}
+	}
+
 	for p in svc.ports {
 		append(&argv, strings.clone("-p", allocator), format_compose_port_spec(p, allocator))
 	}
@@ -2260,6 +2312,43 @@ render_compose_config_yaml :: proc(proj: ^Compose_Project, allocator := context.
 				fmt.sbprintf(&sb, "      %s: ", kv.key)
 				write_yaml_quoted(&sb, kv.value)
 				strings.write_byte(&sb, '\n')
+			}
+		}
+		if svc.healthcheck.has_healthcheck {
+			strings.write_string(&sb, "    healthcheck:\n")
+			if svc.healthcheck.disabled {
+				strings.write_string(&sb, "      disable: true\n")
+			}
+			if len(svc.healthcheck.test) > 0 {
+				strings.write_string(&sb, "      test:\n")
+				for item in svc.healthcheck.test {
+					strings.write_string(&sb, "        - ")
+					write_yaml_quoted(&sb, item)
+					strings.write_byte(&sb, '\n')
+				}
+			}
+			if len(svc.healthcheck.interval) > 0 {
+				strings.write_string(&sb, "      interval: ")
+				write_yaml_quoted(&sb, svc.healthcheck.interval)
+				strings.write_byte(&sb, '\n')
+			}
+			if len(svc.healthcheck.timeout) > 0 {
+				strings.write_string(&sb, "      timeout: ")
+				write_yaml_quoted(&sb, svc.healthcheck.timeout)
+				strings.write_byte(&sb, '\n')
+			}
+			if len(svc.healthcheck.start_period) > 0 {
+				strings.write_string(&sb, "      start_period: ")
+				write_yaml_quoted(&sb, svc.healthcheck.start_period)
+				strings.write_byte(&sb, '\n')
+			}
+			if len(svc.healthcheck.start_interval) > 0 {
+				strings.write_string(&sb, "      start_interval: ")
+				write_yaml_quoted(&sb, svc.healthcheck.start_interval)
+				strings.write_byte(&sb, '\n')
+			}
+			if svc.healthcheck.retries > 0 {
+				fmt.sbprintf(&sb, "      retries: %d\n", svc.healthcheck.retries)
 			}
 		}
 	}
