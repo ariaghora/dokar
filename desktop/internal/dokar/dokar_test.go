@@ -329,6 +329,25 @@ func TestBuildRunArgsAndFormatPreview(t *testing.T) {
 	if !strings.Contains(preview, `'/Users/dev/my app:/workspace:ro'`) {
 		t.Fatalf("expected quoted mount path in preview: %q", preview)
 	}
+
+	// Explicit small-VM values (1 vCPU, 128 MiB) must be passed through so raised CLI defaults
+	// do not silently override a user's explicit small-VM choice.
+	smallArgs := BuildRunArgs(RunSpec{
+		Image:     "alpine:3.21",
+		VCPUs:     1,
+		MemoryMiB: 128,
+		Detached:  true,
+	})
+	wantSmall := []string{"run", "-d", "--cpus", "1", "--mem", "128", "alpine:3.21"}
+	if !reflect.DeepEqual(smallArgs, wantSmall) {
+		t.Fatalf("BuildRunArgs(1 vCPU, 128 MiB) mismatch:\ngot:  %#v\nwant: %#v", smallArgs, wantSmall)
+	}
+
+	// Zero values omit --cpus and --mem so dokar CLI applies its host-aware defaults.
+	zeroArgs := BuildRunArgs(RunSpec{Image: "alpine:3.21", Detached: true})
+	if !reflect.DeepEqual(zeroArgs, []string{"run", "-d", "alpine:3.21"}) {
+		t.Fatalf("BuildRunArgs(zero resources) mismatch: %#v", zeroArgs)
+	}
 }
 
 func TestRunSpecFromContainerRoundTrip(t *testing.T) {
@@ -640,5 +659,112 @@ fi
 	}
 	if !reflect.DeepEqual(gotLines, wantLines) {
 		t.Fatalf("CLI invocations mismatch:\ngot:  %#v\nwant: %#v", gotLines, wantLines)
+	}
+}
+
+func TestPreferencesHostAwareDefaultsAndMigration(t *testing.T) {
+	// Deterministic vCPU clamping: clamp(host_cpus, 1, 8), fallback 4 on <= 0.
+	cpuCases := []struct {
+		host int
+		want int
+	}{
+		{-1, 4},
+		{0, 4},
+		{1, 1},
+		{4, 4},
+		{8, 8},
+		{10, 8},
+		{16, 8},
+		{32, 8},
+	}
+	for _, tc := range cpuCases {
+		if got := ComputeDefaultVCPUs(tc.host); got != tc.want {
+			t.Fatalf("ComputeDefaultVCPUs(%d) = %d, want %d", tc.host, got, tc.want)
+		}
+	}
+
+	// Deterministic RAM clamping: clamp(host_ram_mib / 4, 2048, 4096), fallback 2048 on 0.
+	const GiB = uint64(1024 * 1024 * 1024)
+	memCases := []struct {
+		bytes uint64
+		want  int
+	}{
+		{0, 2048},
+		{4 * GiB, 2048},
+		{8 * GiB, 2048},
+		{12 * GiB, 3072},
+		{16 * GiB, 4096},
+		{24 * GiB, 4096},
+		{64 * GiB, 4096},
+	}
+	for _, tc := range memCases {
+		if got := ComputeDefaultMemoryMiB(tc.bytes); got != tc.want {
+			t.Fatalf("ComputeDefaultMemoryMiB(%d) = %d, want %d", tc.bytes, got, tc.want)
+		}
+	}
+
+	// Live host defaults stay within valid host-aware bounds.
+	def := DefaultPreferences()
+	if def.PrefsVersion != CurrentPrefsVersion {
+		t.Fatalf("expected PrefsVersion=%d, got %d", CurrentPrefsVersion, def.PrefsVersion)
+	}
+	if def.DefaultVCPUs < 1 || def.DefaultVCPUs > 8 {
+		t.Fatalf("DefaultVCPUs out of bounds: %d", def.DefaultVCPUs)
+	}
+	if def.DefaultMemoryMiB < 2048 || def.DefaultMemoryMiB > 4096 {
+		t.Fatalf("DefaultMemoryMiB out of bounds: %d", def.DefaultMemoryMiB)
+	}
+	if detectHostMemoryBytes() == 0 {
+		t.Fatalf("expected non-zero host memory detection on macOS")
+	}
+
+	// EffectiveVCPUs / EffectiveMemMiB fall back to host-aware defaults when zero.
+	var emptyRec ContainerRecord
+	if int(emptyRec.EffectiveVCPUs()) != def.DefaultVCPUs || int(emptyRec.EffectiveMemMiB()) != def.DefaultMemoryMiB {
+		t.Fatalf("empty ContainerRecord effective resources = (%d, %d), want (%d, %d)",
+			emptyRec.EffectiveVCPUs(), emptyRec.EffectiveMemMiB(), def.DefaultVCPUs, def.DefaultMemoryMiB)
+	}
+	var emptySnap SnapshotRecord
+	if int(emptySnap.EffectiveVCPUs()) != def.DefaultVCPUs || int(emptySnap.EffectiveMemMiB()) != def.DefaultMemoryMiB {
+		t.Fatalf("empty SnapshotRecord effective resources = (%d, %d), want (%d, %d)",
+			emptySnap.EffectiveVCPUs(), emptySnap.EffectiveMemMiB(), def.DefaultVCPUs, def.DefaultMemoryMiB)
+	}
+
+	// 1. Legacy unversioned untouched defaults (1 vCPU, 128 MiB) auto-migrate to v2 host-aware defaults.
+	dir1 := t.TempDir()
+	legacyUntouched := `{"default_vcpus": 1, "default_memory_mib": 128, "preferred_terminal": "Ghostty"}`
+	if err := os.WriteFile(PrefsPath(dir1), []byte(legacyUntouched), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	loaded1 := LoadPreferences(dir1)
+	if loaded1.DefaultVCPUs != def.DefaultVCPUs || loaded1.DefaultMemoryMiB != def.DefaultMemoryMiB || loaded1.PreferredTerminal != "Ghostty" || loaded1.PrefsVersion != CurrentPrefsVersion {
+		t.Fatalf("legacy untouched prefs failed to migrate: %+v (want vcpus=%d mem=%d term=Ghostty ver=%d)",
+			loaded1, def.DefaultVCPUs, def.DefaultMemoryMiB, CurrentPrefsVersion)
+	}
+
+	// 2. Legacy unversioned customized user choices are preserved (not clobbered).
+	dir2 := t.TempDir()
+	legacyCustom := `{"default_vcpus": 2, "default_memory_mib": 512, "preferred_terminal": "iTerm2"}`
+	if err := os.WriteFile(PrefsPath(dir2), []byte(legacyCustom), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	loaded2 := LoadPreferences(dir2)
+	if loaded2.DefaultVCPUs != 2 || loaded2.DefaultMemoryMiB != 512 || loaded2.PreferredTerminal != "iTerm2" || loaded2.PrefsVersion != CurrentPrefsVersion {
+		t.Fatalf("legacy custom prefs were clobbered: %+v", loaded2)
+	}
+
+	// 3. v2 explicit small-VM choice (1 vCPU, 128 MiB) is preserved on reload.
+	dir3 := t.TempDir()
+	if err := SavePreferences(dir3, Preferences{
+		PrefsVersion:      CurrentPrefsVersion,
+		DefaultVCPUs:      1,
+		DefaultMemoryMiB:  128,
+		PreferredTerminal: "WezTerm",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	loaded3 := LoadPreferences(dir3)
+	if loaded3.DefaultVCPUs != 1 || loaded3.DefaultMemoryMiB != 128 || loaded3.PreferredTerminal != "WezTerm" {
+		t.Fatalf("explicit v2 small-VM prefs were clobbered: %+v", loaded3)
 	}
 }

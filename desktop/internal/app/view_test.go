@@ -125,7 +125,8 @@ func TestViewsInteractiveAndNoPanic(t *testing.T) {
 	}
 	a.openRunSheet("alpine:3.21")
 	tt.Frame()
-	if !tt.HasText("Run Container") || !tt.HasText("dokar run -d alpine:3.21") {
+	wantPreview := fmt.Sprintf("dokar run -d --cpus %d --mem %d alpine:3.21", a.prefs.DefaultVCPUs, a.prefs.DefaultMemoryMiB)
+	if !tt.HasText("Run Container") || !tt.HasText(wantPreview) {
 		t.Fatalf("expected Run Container sheet and live CLI preview; got texts: %v", tt.Texts())
 	}
 	a.runSheetOpen = false

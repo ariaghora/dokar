@@ -233,6 +233,8 @@ func (a *App) viewSettingsIsland(c *ui.Context) {
 
 						// 3. Defaults (vCPU, Memory, External Terminal)
 						groupSection(c, "Defaults", func() {
+							autoVCPUs := dokar.DefaultVCPUs()
+							autoMemMiB := dokar.DefaultMemoryMiB()
 							groupCustomRow(c, "Default vCPUs", false, func() {
 								ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
 									in := ui.TextInput(c.Key("pref-vcpu"), &a.settingsVCPUsText).
@@ -241,7 +243,7 @@ func (a *App) viewSettingsIsland(c *ui.Context) {
 										Font(monoFont).
 										FontSize(12).
 										Label("Default vCPUs")
-									ui.Text(c, "1–16").FontSize(11.5).TextColor(colDim)
+									ui.Text(c, fmt.Sprintf("1–16 (auto: %d)", autoVCPUs)).FontSize(11.5).TextColor(colDim)
 									if in.Changed() || in.Submitted() {
 										if n, err := strconv.Atoi(strings.TrimSpace(a.settingsVCPUsText)); err == nil && n >= 1 && n <= 16 {
 											a.prefs.DefaultVCPUs = n
@@ -259,7 +261,7 @@ func (a *App) viewSettingsIsland(c *ui.Context) {
 										Font(monoFont).
 										FontSize(12).
 										Label("Default Memory MiB")
-									ui.Text(c, "MiB (min 32)").FontSize(11.5).TextColor(colDim)
+									ui.Text(c, fmt.Sprintf("MiB (min 32, auto: %d)", autoMemMiB)).FontSize(11.5).TextColor(colDim)
 									if in.Changed() || in.Submitted() {
 										if n, err := strconv.Atoi(strings.TrimSpace(a.settingsMemText)); err == nil && n >= 32 {
 											a.prefs.DefaultMemoryMiB = n

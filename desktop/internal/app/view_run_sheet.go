@@ -174,11 +174,11 @@ func (a *App) viewRunSheet(c *ui.Context) {
 						})
 						if !fromSnap {
 							sheetFieldRow(c, "vCPU", true, func() {
-								sheetTextInput(c, "run-vcpus", &a.runVCPUs, "1", true, false)
+								sheetTextInput(c, "run-vcpus", &a.runVCPUs, fmt.Sprintf("%d", a.prefs.DefaultVCPUs), true, false)
 							})
 							sheetFieldRow(c, "Memory", true, func() {
 								ui.Row(c).Grow(1).Gap(8).AlignItems(ui.Center).Children(func() {
-									sheetTextInput(c, "run-mem", &a.runMemMiB, "128", true, false)
+									sheetTextInput(c, "run-mem", &a.runMemMiB, fmt.Sprintf("%d", a.prefs.DefaultMemoryMiB), true, false)
 									ui.Text(c, "MiB").FontSize(12).TextColor(colMuted).Shrink(0)
 								})
 							})
