@@ -1,16 +1,25 @@
 package ext2
 
+import "core:c"
 import "core:fmt"
 import "core:mem"
 import "core:slice"
 import "core:strings"
+import "core:sys/posix"
 
 // Pure-Odin deterministic POSIX ustar/PAX tar writer, VFS diff generator (with OCI
-// .wh.<name> whiteouts), and gzip OCI layer compressor.
+// .wh.<name> / .wh..wh..opq whiteouts), OverlayFS upperdir serializer, and single-pass
+// streaming OCI layer encoder (tar -> CC_SHA256 diff_id -> libz gzip -> CC_SHA256 blob_digest -> fd).
+
+Tar_Sink_Proc :: #type proc(user_data: rawptr, data: []u8) -> bool
 
 Tar_Writer :: struct {
-	buf:       [dynamic]u8,
-	allocator: mem.Allocator,
+	buf:           [dynamic]u8, // populated in in-memory mode (sink_fn == nil)
+	sink_fn:       Tar_Sink_Proc,
+	sink_userdata: rawptr,
+	bytes_written: u64,
+	had_error:     bool,
+	allocator:     mem.Allocator,
 }
 
 tar_writer_init :: proc(w: ^Tar_Writer, allocator := context.allocator) {
@@ -20,9 +29,32 @@ tar_writer_init :: proc(w: ^Tar_Writer, allocator := context.allocator) {
 	}
 }
 
+tar_writer_init_sink :: proc(w: ^Tar_Writer, sink_fn: Tar_Sink_Proc, sink_userdata: rawptr, allocator := context.allocator) {
+	w^ = Tar_Writer{
+		sink_fn       = sink_fn,
+		sink_userdata = sink_userdata,
+		allocator     = allocator,
+	}
+}
+
 tar_writer_destroy :: proc(w: ^Tar_Writer) {
 	delete(w.buf)
 	w^ = {}
+}
+
+@(private = "file")
+tar_writer_emit :: proc(w: ^Tar_Writer, data: []u8) {
+	if len(data) == 0 || w.had_error {
+		return
+	}
+	w.bytes_written += u64(len(data))
+	if w.sink_fn != nil {
+		if !w.sink_fn(w.sink_userdata, data) {
+			w.had_error = true
+		}
+	} else {
+		append(&w.buf, ..data)
+	}
 }
 
 @(private = "file")
@@ -107,7 +139,7 @@ write_raw_header :: proc(
 	write_octal_field(hdr[148:155], sum)
 	hdr[155] = ' '
 
-	append(&w.buf, ..hdr[:])
+	tar_writer_emit(w, hdr[:])
 }
 
 @(private = "file")
@@ -115,12 +147,12 @@ append_padded_payload :: proc(w: ^Tar_Writer, data: []u8) {
 	if len(data) == 0 {
 		return
 	}
-	append(&w.buf, ..data)
+	tar_writer_emit(w, data)
 	rem := len(data) & 511
 	if rem != 0 {
 		pad := 512 - rem
 		zeros: [512]u8
-		append(&w.buf, ..zeros[:pad])
+		tar_writer_emit(w, zeros[:pad])
 	}
 }
 
@@ -182,6 +214,10 @@ tar_writer_add_symlink :: proc(w: ^Tar_Writer, path: string, target: string, uid
 	write_entry_with_pax(w, path, 0o777, uid, gid, mtime, '2', target, nil)
 }
 
+tar_writer_add_hardlink :: proc(w: ^Tar_Writer, path: string, target: string) {
+	write_entry_with_pax(w, path, 0o644, 0, 0, 0, '1', strings.trim_left(target, "/"), nil)
+}
+
 tar_writer_add_whiteout :: proc(w: ^Tar_Writer, parent_dir: string, name: string) {
 	trimmed_parent := strings.trim(parent_dir, "/")
 	wh_path: string
@@ -194,10 +230,22 @@ tar_writer_add_whiteout :: proc(w: ^Tar_Writer, parent_dir: string, name: string
 	write_entry_with_pax(w, wh_path, 0o644, 0, 0, 0, '0', "", nil)
 }
 
+tar_writer_add_opaque_whiteout :: proc(w: ^Tar_Writer, dir_path: string) {
+	trimmed := strings.trim(dir_path, "/")
+	wh_path: string
+	if len(trimmed) == 0 {
+		wh_path = strings.clone(".wh..wh..opq", w.allocator)
+	} else {
+		wh_path = fmt.aprintf("%s/.wh..wh..opq", trimmed, allocator = w.allocator)
+	}
+	defer delete(wh_path, w.allocator)
+	write_entry_with_pax(w, wh_path, 0o644, 0, 0, 0, '0', "", nil)
+}
+
 // Appends the standard 1024-byte EOF trailer and transfers ownership of the tar buffer to caller.
 tar_writer_finish :: proc(w: ^Tar_Writer) -> []u8 {
 	eof: [1024]u8
-	append(&w.buf, ..eof[:])
+	tar_writer_emit(w, eof[:])
 	out := w.buf[:]
 	w.buf = nil
 	return out
@@ -412,4 +460,483 @@ compress_tar_to_oci_layer :: proc(
 	allocator := context.allocator,
 ) -> (gz_bytes: []u8, ok: bool) {
 	return gzip_compress(tar_bytes, GZIP_DEFAULT_LEVEL, allocator)
+}
+
+// =============================================================================
+// Single-Pass Streaming OCI Layer Pipeline
+// tar chunk -> CC_SHA256(diff_id) -> libz deflate (64 KiB scratch) ->
+// CC_SHA256(blob_digest) -> write(fd). Zero full-tar or full-gzip RAM buffering.
+// =============================================================================
+
+OCI_Layer_Stream_Writer :: struct {
+	tar:               Tar_Writer,
+	diff_sha:          SHA256_Stream,
+	blob_sha:          SHA256_Stream,
+	gz:                Gzip_Stream_Encoder,
+	fd:                posix.FD,
+	owns_fd:           bool,
+	compressed_size:   i64,
+	uncompressed_size: u64,
+	io_failed:         bool,
+	finished:          bool,
+	allocator:         mem.Allocator,
+}
+
+@(private = "file")
+write_all_fd :: proc(fd: posix.FD, data: []u8) -> bool {
+	written := 0
+	for written < len(data) {
+		rem := len(data) - written
+		n := posix.write(fd, raw_data(data[written:]), c.size_t(rem))
+		if n < 0 {
+			if posix.errno() == .EINTR {
+				continue
+			}
+			return false
+		}
+		if n == 0 {
+			return false
+		}
+		written += int(n)
+	}
+	return true
+}
+
+@(private = "file")
+oci_layer_stream_gz_sink :: proc(user_data: rawptr, chunk: []u8) -> bool {
+	sw := (^OCI_Layer_Stream_Writer)(user_data)
+	if sw.io_failed {
+		return false
+	}
+	sha256_update(&sw.blob_sha, chunk)
+	if !write_all_fd(sw.fd, chunk) {
+		sw.io_failed = true
+		return false
+	}
+	sw.compressed_size += i64(len(chunk))
+	return true
+}
+
+@(private = "file")
+oci_layer_stream_tar_sink :: proc(user_data: rawptr, chunk: []u8) -> bool {
+	sw := (^OCI_Layer_Stream_Writer)(user_data)
+	if sw.io_failed {
+		return false
+	}
+	sha256_update(&sw.diff_sha, chunk)
+	sw.uncompressed_size += u64(len(chunk))
+	if !gzip_stream_write(&sw.gz, chunk, oci_layer_stream_gz_sink, sw) {
+		sw.io_failed = true
+		return false
+	}
+	return true
+}
+
+oci_layer_stream_init_file :: proc(
+	sw: ^OCI_Layer_Stream_Writer,
+	out_path: string,
+	level: c.int = GZIP_DEFAULT_LEVEL,
+	allocator := context.allocator,
+) -> bool {
+	sw^ = OCI_Layer_Stream_Writer{
+		fd        = -1,
+		allocator = allocator,
+	}
+	cpath := strings.clone_to_cstring(out_path, allocator)
+	defer delete(cpath, allocator)
+	fd := posix.open(cpath, {.RDWR, .CREAT, .TRUNC, .CLOEXEC}, {.IRUSR, .IWUSR, .IRGRP, .IROTH})
+	if fd < 0 {
+		return false
+	}
+	if !gzip_stream_init(&sw.gz, level) {
+		posix.close(fd)
+		return false
+	}
+	sw.fd = fd
+	sw.owns_fd = true
+	sha256_init(&sw.diff_sha)
+	sha256_init(&sw.blob_sha)
+	tar_writer_init_sink(&sw.tar, oci_layer_stream_tar_sink, sw, allocator)
+	return true
+}
+
+oci_layer_stream_destroy :: proc(sw: ^OCI_Layer_Stream_Writer) {
+	gzip_stream_destroy(&sw.gz)
+	if sw.owns_fd && sw.fd >= 0 {
+		posix.close(sw.fd)
+		sw.fd = -1
+		sw.owns_fd = false
+	}
+	tar_writer_destroy(&sw.tar)
+}
+
+// Writes the 1024-byte tar EOF trailer, flushes libz, closes the output file, and returns
+// both the uncompressed tar `diff_id` and compressed gzip `blob_digest` ("sha256:<hex>").
+oci_layer_stream_finish :: proc(
+	sw: ^OCI_Layer_Stream_Writer,
+	allocator := context.allocator,
+) -> (diff_id: string, blob_digest: string, blob_size: i64, ok: bool) {
+	if sw.finished || sw.io_failed || sw.tar.had_error {
+		return "", "", 0, false
+	}
+	eof: [1024]u8
+	tar_writer_emit(&sw.tar, eof[:])
+	if sw.io_failed || sw.tar.had_error {
+		return "", "", 0, false
+	}
+	if !gzip_stream_finish(&sw.gz, oci_layer_stream_gz_sink, sw) || sw.io_failed {
+		return "", "", 0, false
+	}
+	gzip_stream_destroy(&sw.gz)
+	if sw.owns_fd && sw.fd >= 0 {
+		posix.close(sw.fd)
+		sw.fd = -1
+		sw.owns_fd = false
+	}
+	sw.finished = true
+	diff_id = sha256_final_digest(&sw.diff_sha, allocator)
+	blob_digest = sha256_final_digest(&sw.blob_sha, allocator)
+	return diff_id, blob_digest, sw.compressed_size, true
+}
+
+// Streams `before` vs `after` VFS diff directly through tar -> CC_SHA256(diff_id) ->
+// libz gzip -> CC_SHA256(blob_digest) -> `out_path` without buffering the tar or gzip in RAM.
+// If there are zero differences, returns `has_changes = false, ok = true` and leaves no file.
+stream_vfs_diff_to_oci_file :: proc(
+	before: ^VFS_Tree,
+	after: ^VFS_Tree,
+	out_path: string,
+	opts := Diff_Options{},
+	allocator := context.allocator,
+) -> (diff_id: string, blob_digest: string, blob_size: i64, stats: Diff_Stats, has_changes: bool, ok: bool) {
+	sw: OCI_Layer_Stream_Writer
+	if !oci_layer_stream_init_file(&sw, out_path, GZIP_DEFAULT_LEVEL, allocator) {
+		return "", "", 0, stats, false, false
+	}
+	defer oci_layer_stream_destroy(&sw)
+
+	diff_dirs_recursive(&sw.tar, before, before.root_id, after, after.root_id, "", opts, &stats, allocator)
+	if sw.io_failed || sw.tar.had_error {
+		return "", "", 0, stats, false, false
+	}
+	if sw.uncompressed_size == 0 {
+		return "", "", 0, stats, false, true
+	}
+	did, bdig, bsz, fok := oci_layer_stream_finish(&sw, allocator)
+	if !fok {
+		return "", "", 0, stats, false, false
+	}
+	return did, bdig, bsz, stats, true, true
+}
+
+// =============================================================================
+// OverlayFS Upperdir Pruning, Single-Pass OCI Streaming & In-Memory Delta Apply
+// =============================================================================
+
+// Strips ignored default `/etc/resolv.conf` and empty unchanged copy-up directories from an
+// OverlayFS upperdir tree so no-op RUN steps emit zero entries (`empty_layer = true`).
+prune_overlay_upper_dir :: proc(
+	base: ^VFS_Tree,
+	base_dir_id: i64,
+	upper: ^VFS_Tree,
+	upper_dir_id: u32,
+	rel_dir: string,
+	opts: Diff_Options,
+	allocator: mem.Allocator,
+) {
+	udir := &upper.nodes[upper_dir_id]
+	if udir.kind != .Dir {
+		return
+	}
+	i := 0
+	for i < len(udir.children) {
+		ch := udir.children[i]
+		unode := &upper.nodes[ch.node_id]
+		child_path := fmt.aprintf("%s/%s", rel_dir, ch.name, allocator = allocator) if len(rel_dir) > 0 else strings.clone(ch.name, allocator)
+
+		if opts.ignore_default_resolv_conf && child_path == "etc/resolv.conf" && unode.kind == .File {
+			if string(unode.data) == DEFAULT_GUEST_RESOLV_CONF {
+				delete(child_path, allocator)
+				vfs_unlink_child(upper, upper_dir_id, ch.name)
+				udir = &upper.nodes[upper_dir_id]
+				continue
+			}
+		}
+
+		if unode.kind == .Dir {
+			b_child_id := i64(-1)
+			if base_dir_id >= 0 && !unode.is_opaque {
+				if bidx := vfs_find_child_index(base, u32(base_dir_id), ch.name); bidx >= 0 {
+					bid := base.nodes[u32(base_dir_id)].children[bidx].node_id
+					if base.nodes[bid].kind == .Dir {
+						b_child_id = i64(bid)
+					}
+				}
+			}
+			prune_overlay_upper_dir(base, b_child_id, upper, ch.node_id, child_path, opts, allocator)
+			unode = &upper.nodes[ch.node_id]
+			// Prune empty non-opaque copy-up directory whose metadata matches base exactly.
+			if !unode.is_opaque && len(unode.children) == 0 && b_child_id >= 0 {
+				bnode := &base.nodes[u32(b_child_id)]
+				if (bnode.mode & 0o7777) == (unode.mode & 0o7777) && bnode.uid == unode.uid && bnode.gid == unode.gid {
+					delete(child_path, allocator)
+					vfs_unlink_child(upper, upper_dir_id, ch.name)
+					udir = &upper.nodes[upper_dir_id]
+					continue
+				}
+			}
+		}
+		delete(child_path, allocator)
+		i += 1
+	}
+}
+
+@(private = "file")
+emit_overlay_upper_dir :: proc(
+	w: ^Tar_Writer,
+	base: ^VFS_Tree,
+	base_dir_id: i64,
+	upper: ^VFS_Tree,
+	upper_dir_id: u32,
+	rel_dir: string,
+	emitted_inodes: ^map[u32]string,
+	stats: ^Diff_Stats,
+	allocator: mem.Allocator,
+) {
+	udir := &upper.nodes[upper_dir_id]
+	order := sorted_children_copy(udir.children[:], allocator)
+	defer delete(order, allocator)
+
+	for ch in order {
+		unode := &upper.nodes[ch.node_id]
+		child_path := fmt.aprintf("%s/%s", rel_dir, ch.name, allocator = allocator) if len(rel_dir) > 0 else strings.clone(ch.name, allocator)
+
+		b_exists := false
+		b_id: u32 = 0
+		if base_dir_id >= 0 {
+			if bidx := vfs_find_child_index(base, u32(base_dir_id), ch.name); bidx >= 0 {
+				b_exists = true
+				b_id = base.nodes[u32(base_dir_id)].children[bidx].node_id
+			}
+		}
+
+		switch unode.kind {
+		case .Whiteout:
+			tar_writer_add_whiteout(w, rel_dir, ch.name)
+			stats.deleted += 1
+			stats.whiteouts += 1
+
+		case .File:
+			if b_exists && base.nodes[b_id].kind == .Dir {
+				tar_writer_add_whiteout(w, rel_dir, ch.name)
+				stats.whiteouts += 1
+			}
+			if prev_path, seen := emitted_inodes[ch.node_id]; seen {
+				tar_writer_add_hardlink(w, child_path, prev_path)
+			} else {
+				tar_writer_add_file(w, child_path, unode.data, unode.mode, unode.uid, unode.gid, unode.mtime)
+				if unode.ref_count > 1 {
+					emitted_inodes[ch.node_id] = strings.clone(child_path, allocator)
+				}
+			}
+			if b_exists {
+				stats.modified += 1
+			} else {
+				stats.added += 1
+			}
+
+		case .Symlink:
+			if b_exists && base.nodes[b_id].kind == .Dir {
+				tar_writer_add_whiteout(w, rel_dir, ch.name)
+				stats.whiteouts += 1
+			}
+			if prev_path, seen := emitted_inodes[ch.node_id]; seen {
+				tar_writer_add_hardlink(w, child_path, prev_path)
+			} else {
+				tar_writer_add_symlink(w, child_path, unode.target, unode.uid, unode.gid, unode.mtime)
+				if unode.ref_count > 1 {
+					emitted_inodes[ch.node_id] = strings.clone(child_path, allocator)
+				}
+			}
+			if b_exists {
+				stats.modified += 1
+			} else {
+				stats.added += 1
+			}
+
+		case .Dir:
+			if b_exists && base.nodes[b_id].kind != .Dir {
+				tar_writer_add_whiteout(w, rel_dir, ch.name)
+				stats.whiteouts += 1
+			}
+			tar_writer_add_dir(w, child_path, unode.mode, unode.uid, unode.gid, unode.mtime)
+			if unode.is_opaque {
+				tar_writer_add_opaque_whiteout(w, child_path)
+				stats.whiteouts += 1
+			}
+			if b_exists {
+				stats.modified += 1
+			} else {
+				stats.added += 1
+			}
+			next_base := i64(b_id) if (b_exists && base.nodes[b_id].kind == .Dir && !unode.is_opaque) else i64(-1)
+			emit_overlay_upper_dir(w, base, next_base, upper, ch.node_id, child_path, emitted_inodes, stats, allocator)
+
+		case .Free:
+		}
+		delete(child_path, allocator)
+	}
+}
+
+// Streams an OverlayFS `/upper` VFS tree directly through tar -> CC_SHA256(diff_id) ->
+// libz gzip -> CC_SHA256(blob_digest) -> `out_path`. Mutates `upper` by pruning ignored
+// default `/etc/resolv.conf` and empty unchanged copy-up directories first.
+stream_overlay_upper_to_oci_file :: proc(
+	base: ^VFS_Tree,
+	upper: ^VFS_Tree,
+	out_path: string,
+	opts := Diff_Options{},
+	allocator := context.allocator,
+) -> (diff_id: string, blob_digest: string, blob_size: i64, stats: Diff_Stats, has_changes: bool, ok: bool) {
+	prune_overlay_upper_dir(base, i64(base.root_id), upper, upper.root_id, "", opts, allocator)
+	if len(upper.nodes[upper.root_id].children) == 0 {
+		return "", "", 0, stats, false, true
+	}
+
+	sw: OCI_Layer_Stream_Writer
+	if !oci_layer_stream_init_file(&sw, out_path, GZIP_DEFAULT_LEVEL, allocator) {
+		return "", "", 0, stats, false, false
+	}
+	defer oci_layer_stream_destroy(&sw)
+
+	emitted_inodes := make(map[u32]string, 16, allocator)
+	defer {
+		for _, p in emitted_inodes {
+			delete(p, allocator)
+		}
+		delete(emitted_inodes)
+	}
+
+	emit_overlay_upper_dir(&sw.tar, base, i64(base.root_id), upper, upper.root_id, "", &emitted_inodes, &stats, allocator)
+	if sw.io_failed || sw.tar.had_error {
+		return "", "", 0, stats, false, false
+	}
+	if sw.uncompressed_size == 0 {
+		return "", "", 0, stats, false, true
+	}
+	did, bdig, bsz, fok := oci_layer_stream_finish(&sw, allocator)
+	if !fok {
+		return "", "", 0, stats, false, false
+	}
+	return did, bdig, bsz, stats, true, true
+}
+
+@(private = "file")
+apply_overlay_upper_dir_in_place :: proc(
+	base: ^VFS_Tree,
+	base_dir_id: u32,
+	upper: ^VFS_Tree,
+	upper_dir_id: u32,
+	node_map: ^map[u32]u32,
+) {
+	udir := &upper.nodes[upper_dir_id]
+	for ch in udir.children {
+		unode := &upper.nodes[ch.node_id]
+		switch unode.kind {
+		case .Whiteout:
+			vfs_unlink_child(base, base_dir_id, ch.name)
+
+		case .Dir:
+			child_base_id: u32
+			have_dir := false
+			if bidx := vfs_find_child_index(base, base_dir_id, ch.name); bidx >= 0 {
+				existing_id := base.nodes[base_dir_id].children[bidx].node_id
+				if base.nodes[existing_id].kind == .Dir {
+					child_base_id = existing_id
+					have_dir = true
+					if unode.is_opaque {
+						vfs_clear_dir_children(base, child_base_id)
+					}
+				} else {
+					vfs_unlink_child(base, base_dir_id, ch.name)
+				}
+			}
+			if !have_dir {
+				child_base_id = vfs_alloc_node(base, VNode{
+					kind      = .Dir,
+					mode      = unode.mode & 0o7777,
+					uid       = unode.uid,
+					gid       = unode.gid,
+					mtime     = unode.mtime,
+					ref_count = 1,
+					children  = make([dynamic]VChild, 0, len(unode.children), base.allocator),
+				})
+				vfs_append_child(base, base_dir_id, ch.name, child_base_id)
+			} else {
+				bn := &base.nodes[child_base_id]
+				bn.mode = unode.mode & 0o7777
+				bn.uid = unode.uid
+				bn.gid = unode.gid
+				bn.mtime = unode.mtime
+			}
+			apply_overlay_upper_dir_in_place(base, child_base_id, upper, ch.node_id, node_map)
+
+		case .File:
+			vfs_unlink_child(base, base_dir_id, ch.name)
+			if existing_bid, seen := node_map[ch.node_id]; seen {
+				base.nodes[existing_bid].ref_count += 1
+				vfs_append_child(base, base_dir_id, ch.name, existing_bid)
+			} else {
+				dcopy: []u8
+				if len(unode.data) > 0 {
+					dcopy = make([]u8, len(unode.data), base.allocator)
+					copy(dcopy, unode.data)
+				}
+				new_id := vfs_alloc_node(base, VNode{
+					kind      = .File,
+					mode      = unode.mode & 0o7777,
+					uid       = unode.uid,
+					gid       = unode.gid,
+					mtime     = unode.mtime,
+					ref_count = 1,
+					data      = dcopy,
+				})
+				if unode.ref_count > 1 {
+					node_map[ch.node_id] = new_id
+				}
+				vfs_append_child(base, base_dir_id, ch.name, new_id)
+			}
+
+		case .Symlink:
+			vfs_unlink_child(base, base_dir_id, ch.name)
+			if existing_bid, seen := node_map[ch.node_id]; seen {
+				base.nodes[existing_bid].ref_count += 1
+				vfs_append_child(base, base_dir_id, ch.name, existing_bid)
+			} else {
+				new_id := vfs_alloc_node(base, VNode{
+					kind      = .Symlink,
+					mode      = 0o777,
+					uid       = unode.uid,
+					gid       = unode.gid,
+					mtime     = unode.mtime,
+					ref_count = 1,
+					target    = strings.clone(unode.target, base.allocator),
+				})
+				if unode.ref_count > 1 {
+					node_map[ch.node_id] = new_id
+				}
+				vfs_append_child(base, base_dir_id, ch.name, new_id)
+			}
+
+		case .Free:
+		}
+	}
+}
+
+// Applies a (pruned) OverlayFS upperdir delta directly onto `base` in O(|upper|) time,
+// preserving hardlinks, whiteouts, and opaque directories with zero decompression.
+vfs_apply_overlay_upper :: proc(base: ^VFS_Tree, upper: ^VFS_Tree, allocator := context.allocator) {
+	node_map := make(map[u32]u32, 16, allocator)
+	defer delete(node_map)
+	apply_overlay_upper_dir_in_place(base, base.root_id, upper, upper.root_id, &node_map)
 }
