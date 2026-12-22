@@ -749,7 +749,13 @@ read_images :: proc(cfg: Config, allocator := context.allocator) -> []Image_Info
 	for s in summaries {
 		img_id := s.config_digest if len(s.config_digest) > 0 else s.manifest_digest
 		tags := make([]string, 1, allocator)
-		tags[0] = strings.clone(s.display_name, allocator) if len(s.display_name) > 0 else strings.clone("<none>:<none>", allocator)
+		if len(s.display_name) > 0 && len(s.tag) > 0 && s.display_name != "<none>" && s.tag != "<none>" {
+			tags[0] = fmt.aprintf("%s:%s", s.display_name, s.tag, allocator = allocator)
+		} else if len(s.display_name) > 0 && s.display_name != "<none>" {
+			tags[0] = strings.clone(s.display_name, allocator)
+		} else {
+			tags[0] = strings.clone("<none>:<none>", allocator)
+		}
 
 		digests: []string
 		if len(s.repository) > 0 && len(s.manifest_digest) > 0 {
