@@ -701,14 +701,15 @@ parse_compose_service_volume :: proc(
 			return berr, false
 		}
 		defer destroy_bind_mount(&bm, allocator)
-		if bm.kind == .Bind {
+		switch bm.kind {
+		case .Bind, .Docker_Sock:
 			append(&svc.volumes, Compose_Volume_Mount{
 				mount_type = .Bind,
 				source     = strings.clone(bm.host_path, allocator),
 				target     = strings.clone(bm.guest_path, allocator),
 				read_only  = bm.read_only,
 			})
-		} else {
+		case .Volume:
 			append(&svc.volumes, Compose_Volume_Mount{
 				mount_type   = .Volume,
 				source       = strings.clone(bm.volume_name, allocator),
@@ -2003,12 +2004,23 @@ build_service_run_args :: proc(
 	}
 	for v in svc.volumes {
 		spec: string
-		if v.mount_type == .Volume && v.is_anonymous {
-			spec = strings.clone(v.target, allocator)
-		} else if v.read_only {
-			spec = fmt.aprintf("%s:%s:ro", v.source, v.target, allocator = allocator)
-		} else {
-			spec = fmt.aprintf("%s:%s", v.source, v.target, allocator = allocator)
+		switch v.mount_type {
+		case .Volume:
+			if v.is_anonymous {
+				spec = strings.clone(v.target, allocator)
+			} else if v.read_only {
+				spec = fmt.aprintf("%s:%s:ro", v.source, v.target, allocator = allocator)
+			} else {
+				spec = fmt.aprintf("%s:%s", v.source, v.target, allocator = allocator)
+			}
+		case .Bind:
+			if v.read_only {
+				spec = fmt.aprintf("%s:%s:ro", v.source, v.target, allocator = allocator)
+			} else {
+				spec = fmt.aprintf("%s:%s", v.source, v.target, allocator = allocator)
+			}
+		case .Tmpfs:
+			continue
 		}
 		append(&argv, strings.clone("-v", allocator), spec)
 	}
@@ -2250,7 +2262,14 @@ render_compose_config_yaml :: proc(proj: ^Compose_Project, allocator := context.
 			strings.write_string(&sb, "    volumes:\n")
 			for v in svc.volumes {
 				strings.write_string(&sb, "      - type: ")
-				strings.write_string(&sb, "bind\n" if v.mount_type == .Bind else "volume\n")
+				switch v.mount_type {
+				case .Bind:
+					strings.write_string(&sb, "bind\n")
+				case .Volume:
+					strings.write_string(&sb, "volume\n")
+				case .Tmpfs:
+					strings.write_string(&sb, "tmpfs\n")
+				}
 				if len(v.source) > 0 {
 					strings.write_string(&sb, "        source: ")
 					write_yaml_quoted(&sb, v.source)

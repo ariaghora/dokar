@@ -847,11 +847,15 @@ container_matches_filter_kv :: proc(rec: Container_Record, kv: Filter_KV, alloca
 		return ok && container_effective_status(rec) == "exited" && rec.exit_code == code
 	case "volume":
 		for m in rec.mounts {
-			if m.kind == .Volume && m.volume_name == kv.val {
-				return true
-			}
-			if m.host_path == kv.val || m.guest_path == kv.val {
-				return true
+			switch m.kind {
+			case .Volume:
+				if m.volume_name == kv.val || m.host_path == kv.val || m.guest_path == kv.val {
+					return true
+				}
+			case .Bind, .Docker_Sock:
+				if m.host_path == kv.val || m.guest_path == kv.val {
+					return true
+				}
 			}
 		}
 		return false
@@ -1017,10 +1021,11 @@ build_ps_row_json :: proc(
 	local_vols := 0
 	for m, mi in r.mounts {
 		if mi > 0 do strings.write_byte(&mounts_sb, ',')
-		if m.kind == .Volume {
+		switch m.kind {
+		case .Volume:
 			local_vols += 1
 			strings.write_string(&mounts_sb, m.volume_name if len(m.volume_name) > 0 else m.host_path)
-		} else {
+		case .Bind, .Docker_Sock:
 			strings.write_string(&mounts_sb, m.host_path)
 		}
 	}
@@ -1603,12 +1608,13 @@ append_container_inspect_json :: proc(sb: ^strings.Builder, rec: Container_Recor
 				strings.write_string(sb, ",\n")
 			}
 			strings.write_string(sb, "      {\n")
-			if m.kind == .Volume {
+			switch m.kind {
+			case .Volume:
 				strings.write_string(sb, "        \"Type\": \"volume\",\n")
 				strings.write_string(sb, `        "Name": `)
 				write_json_escaped_string(sb, m.volume_name)
 				strings.write_string(sb, ",\n")
-			} else {
+			case .Bind, .Docker_Sock:
 				strings.write_string(sb, "        \"Type\": \"bind\",\n")
 			}
 			strings.write_string(sb, `        "Source": `)

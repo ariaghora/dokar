@@ -496,9 +496,16 @@ validate_and_canonicalize_bind_mounts :: proc(
 	fs_count := 0
 	docker_sock_count := 0
 	for m in mounts {
-		if m.kind == .Docker_Sock || (m.kind == .Bind && is_docker_sock_host_path(m.host_path)) {
+		switch m.kind {
+		case .Docker_Sock:
 			docker_sock_count += 1
-		} else {
+		case .Bind:
+			if is_docker_sock_host_path(m.host_path) {
+				docker_sock_count += 1
+			} else {
+				fs_count += 1
+			}
+		case .Volume:
 			fs_count += 1
 		}
 	}
@@ -530,14 +537,15 @@ validate_and_canonicalize_bind_mounts :: proc(
 
 	out := make([dynamic]vmm.Bind_Mount, 0, len(mounts), allocator)
 	for m in mounts {
-		if m.kind == .Docker_Sock || (m.kind == .Bind && is_docker_sock_host_path(m.host_path)) {
+		switch m.kind {
+		case .Docker_Sock:
 			append(&out, vmm.Bind_Mount{
 				kind       = .Docker_Sock,
 				host_path  = strings.clone(m.host_path, allocator),
 				guest_path = strings.clone(m.guest_path, allocator),
 				read_only  = m.read_only,
 			})
-		} else if m.kind == .Volume {
+		case .Volume:
 			vol_name: string
 			if m.is_anonymous || len(m.volume_name) == 0 {
 				vol_name = generate_anonymous_volume_name(allocator) if materialize_volumes else strings.clone("", allocator)
@@ -569,7 +577,16 @@ validate_and_canonicalize_bind_mounts :: proc(
 				is_file      = false,
 				is_anonymous = m.is_anonymous,
 			})
-		} else {
+		case .Bind:
+			if is_docker_sock_host_path(m.host_path) {
+				append(&out, vmm.Bind_Mount{
+					kind       = .Docker_Sock,
+					host_path  = strings.clone(m.host_path, allocator),
+					guest_path = strings.clone(m.guest_path, allocator),
+					read_only  = m.read_only,
+				})
+				continue
+			}
 			canon_host, is_file, verr, vok := validate_bind_mount_host_path(m.host_path, allocator)
 			if !vok {
 				destroy_bind_mounts(out[:], allocator)

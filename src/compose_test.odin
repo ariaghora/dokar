@@ -791,3 +791,132 @@ networks:
 	// Empty `${BACKEND_COMMAND:-}` must NOT override image command
 	testing.expect(t, !proj.services[order[2]].has_command, "empty interpolated command is unset")
 }
+
+@(test)
+test_compose_docker_sock_volumes_short_long_argv_and_config :: proc(t: ^testing.T) {
+	dotenv := make(map[string]string, 2, context.allocator)
+	defer destroy_string_map(&dotenv, context.allocator)
+
+	yaml_src := `
+name: proxy-stack
+services:
+  traefik:
+    image: traefik:v3.0
+    container_name: traefik
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - ./traefik.yml:/etc/traefik/traefik.yml:ro
+  caddy:
+    image: caddy:2
+    volumes:
+      - /run/docker.sock:/var/run/docker.sock
+  long_ro:
+    image: alpine:3.21
+    volumes:
+      - type: bind
+        source: /var/run/docker.sock
+        target: /var/run/docker.sock
+        read_only: true
+  long_rw:
+    image: alpine:3.21
+    volumes:
+      - type: bind
+        source: /run/docker.sock
+        target: /run/docker.sock
+`
+	proj, perr, pok := parse_compose_documents(
+		[]string{yaml_src},
+		[]string{"/work/proxy"},
+		[]string{"/work/proxy/docker-compose.yml"},
+		"",
+		"/work/proxy",
+		dotenv,
+		nil,
+		context.allocator,
+	)
+	defer destroy_compose_project(&proj, context.allocator)
+	defer delete(perr)
+	testing.expectf(t, pok, "parse failed: %s", perr)
+	if !pok do return
+
+	// Docker socket mounts must NEVER be classified as named/anonymous project volumes.
+	testing.expect_value(t, len(proj.volumes), 0)
+
+	has_pair :: proc(args: []string, k, v: string) -> bool {
+		for i := 0; i + 1 < len(args); i += 1 {
+			if args[i] == k && args[i + 1] == v {
+				return true
+			}
+		}
+		return false
+	}
+
+	// 1. Short syntax: /var/run/docker.sock:/var/run/docker.sock:ro
+	traefik := &proj.services[0]
+	testing.expect_value(t, len(traefik.volumes), 2)
+	testing.expect_value(t, traefik.volumes[0].mount_type, Compose_Mount_Type.Bind)
+	testing.expect_value(t, traefik.volumes[0].source, "/var/run/docker.sock")
+	testing.expect_value(t, traefik.volumes[0].target, "/var/run/docker.sock")
+	testing.expect_value(t, traefik.volumes[0].volume_key, "")
+	testing.expect(t, traefik.volumes[0].read_only, "short ro docker.sock is read_only")
+	testing.expect(t, !traefik.volumes[0].is_anonymous, "short ro docker.sock is not anonymous")
+
+	t_argv, terr, tok := build_service_run_args(&proj, traefik, COMPOSE_FULL_CAPABILITIES, nil, context.allocator)
+	defer destroy_compose_string_list(&t_argv, context.allocator)
+	defer delete(terr)
+	testing.expectf(t, tok, "traefik build_service_run_args failed: %s", terr)
+	testing.expect(t, has_pair(t_argv[:], "-v", "/var/run/docker.sock:/var/run/docker.sock:ro"), "traefik emits -v /var/run/docker.sock:/var/run/docker.sock:ro")
+	testing.expect(t, has_pair(t_argv[:], "-v", "/work/proxy/traefik.yml:/etc/traefik/traefik.yml:ro"), "traefik preserves regular bind mount")
+
+	// 2. Short syntax: /run/docker.sock:/var/run/docker.sock (rw)
+	caddy := &proj.services[1]
+	testing.expect_value(t, len(caddy.volumes), 1)
+	testing.expect_value(t, caddy.volumes[0].mount_type, Compose_Mount_Type.Bind)
+	testing.expect_value(t, caddy.volumes[0].source, "/run/docker.sock")
+	testing.expect_value(t, caddy.volumes[0].target, "/var/run/docker.sock")
+	testing.expect(t, !caddy.volumes[0].read_only, "short rw /run/docker.sock is rw")
+
+	c_argv, cerr, cok := build_service_run_args(&proj, caddy, COMPOSE_FULL_CAPABILITIES, nil, context.allocator)
+	defer destroy_compose_string_list(&c_argv, context.allocator)
+	defer delete(cerr)
+	testing.expectf(t, cok, "caddy build_service_run_args failed: %s", cerr)
+	testing.expect(t, has_pair(c_argv[:], "-v", "/run/docker.sock:/var/run/docker.sock"), "caddy emits -v /run/docker.sock:/var/run/docker.sock")
+
+	// 3. Long syntax: type: bind, source: /var/run/docker.sock, read_only: true
+	long_ro := &proj.services[2]
+	testing.expect_value(t, len(long_ro.volumes), 1)
+	testing.expect_value(t, long_ro.volumes[0].mount_type, Compose_Mount_Type.Bind)
+	testing.expect_value(t, long_ro.volumes[0].source, "/var/run/docker.sock")
+	testing.expect_value(t, long_ro.volumes[0].target, "/var/run/docker.sock")
+	testing.expect(t, long_ro.volumes[0].read_only, "long ro docker.sock is read_only")
+
+	lro_argv, lro_err, lro_ok := build_service_run_args(&proj, long_ro, COMPOSE_FULL_CAPABILITIES, nil, context.allocator)
+	defer destroy_compose_string_list(&lro_argv, context.allocator)
+	defer delete(lro_err)
+	testing.expectf(t, lro_ok, "long_ro build_service_run_args failed: %s", lro_err)
+	testing.expect(t, has_pair(lro_argv[:], "-v", "/var/run/docker.sock:/var/run/docker.sock:ro"), "long_ro emits -v /var/run/docker.sock:/var/run/docker.sock:ro")
+
+	// 4. Long syntax: type: bind, source: /run/docker.sock (rw)
+	long_rw := &proj.services[3]
+	testing.expect_value(t, len(long_rw.volumes), 1)
+	testing.expect_value(t, long_rw.volumes[0].mount_type, Compose_Mount_Type.Bind)
+	testing.expect_value(t, long_rw.volumes[0].source, "/run/docker.sock")
+	testing.expect_value(t, long_rw.volumes[0].target, "/run/docker.sock")
+	testing.expect(t, !long_rw.volumes[0].read_only, "long rw /run/docker.sock is rw")
+
+	lrw_argv, lrw_err, lrw_ok := build_service_run_args(&proj, long_rw, COMPOSE_FULL_CAPABILITIES, nil, context.allocator)
+	defer destroy_compose_string_list(&lrw_argv, context.allocator)
+	defer delete(lrw_err)
+	testing.expectf(t, lrw_ok, "long_rw build_service_run_args failed: %s", lrw_err)
+	testing.expect(t, has_pair(lrw_argv[:], "-v", "/run/docker.sock:/run/docker.sock"), "long_rw emits -v /run/docker.sock:/run/docker.sock")
+
+	// 5. Render `dokar compose config` YAML and ensure it renders type: bind + source and re-parses cleanly.
+	rendered := render_compose_config_yaml(&proj, context.allocator)
+	defer delete(rendered)
+	testing.expect(t, strings.contains(rendered, "type: bind\n        source: \"/var/run/docker.sock\"\n        target: \"/var/run/docker.sock\"\n        read_only: true"), "config renders docker.sock as bind mount")
+	testing.expect(t, strings.contains(rendered, "type: bind\n        source: \"/run/docker.sock\"\n        target: \"/var/run/docker.sock\""), "config renders /run/docker.sock as bind mount")
+	reparsed, rerr, rok := yaml_parse(rendered, context.allocator)
+	defer yaml_node_destroy(&reparsed, context.allocator)
+	defer delete(rerr)
+	testing.expectf(t, rok, "rendered config YAML failed to re-parse: %s", rerr)
+}

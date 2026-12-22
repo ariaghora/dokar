@@ -1045,9 +1045,10 @@ finalize_run_opts :: proc(
 	fs_mount_cnt := 0
 	docker_sock_cnt := 0
 	for m in opts.mounts {
-		if m.kind == .Docker_Sock {
+		switch m.kind {
+		case .Docker_Sock:
 			docker_sock_cnt += 1
-		} else {
+		case .Bind, .Volume:
 			fs_mount_cnt += 1
 		}
 	}

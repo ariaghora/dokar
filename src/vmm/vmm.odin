@@ -520,11 +520,13 @@ build_run_cfg_payload :: proc(
 	}
 	fs_idx := 0
 	for m in cfg.mounts {
-		if m.kind == .Docker_Sock {
+		switch m.kind {
+		case .Docker_Sock:
 			if len(m.guest_path) > 0 {
 				append_kv(&buf, "DOCKER_SOCK=", m.guest_path)
 			}
 			continue
+		case .Bind, .Volume:
 		}
 		if fs_idx >= MAX_BIND_MOUNTS {
 			break
@@ -954,9 +956,10 @@ boot :: proc(cfg: Boot_Config) -> (res: Boot_Result) {
 	mount_count := 0
 	has_docker_sock_mount := false
 	for m in cfg.mounts {
-		if m.kind == .Docker_Sock {
+		switch m.kind {
+		case .Docker_Sock:
 			has_docker_sock_mount = true
-		} else {
+		case .Bind, .Volume:
 			mount_count += 1
 		}
 	}
@@ -1188,8 +1191,10 @@ boot :: proc(cfg: Boot_Config) -> (res: Boot_Result) {
 	}
 	fs_slot := 0
 	for m in cfg.mounts {
-		if m.kind == .Docker_Sock {
+		switch m.kind {
+		case .Docker_Sock:
 			continue
+		case .Bind, .Volume:
 		}
 		i := fs_slot
 		fs_slot += 1

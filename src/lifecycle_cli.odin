@@ -164,14 +164,15 @@ prepare_saved_mounts :: proc(
 	}
 	res := make([dynamic]vmm.Bind_Mount, 0, len(mounts), allocator)
 	for m in mounts {
-		if m.kind == .Docker_Sock || (m.kind == .Bind && is_docker_sock_host_path(m.host_path)) {
+		switch m.kind {
+		case .Docker_Sock:
 			append(&res, vmm.Bind_Mount{
 				kind       = .Docker_Sock,
 				host_path  = strings.clone(m.host_path, allocator),
 				guest_path = strings.clone(m.guest_path, allocator),
 				read_only  = m.read_only,
 			})
-		} else if m.kind == .Volume {
+		case .Volume:
 			host_mp := ""
 			if len(m.volume_name) > 0 {
 				mp, verr, vok := ensure_named_volume(volumes_dir, m.volume_name, allocator)
@@ -197,7 +198,16 @@ prepare_saved_mounts :: proc(
 				is_file      = false,
 				is_anonymous = m.is_anonymous,
 			})
-		} else {
+		case .Bind:
+			if is_docker_sock_host_path(m.host_path) {
+				append(&res, vmm.Bind_Mount{
+					kind       = .Docker_Sock,
+					host_path  = strings.clone(m.host_path, allocator),
+					guest_path = strings.clone(m.guest_path, allocator),
+					read_only  = m.read_only,
+				})
+				continue
+			}
 			canon, is_file, verr, vok := validate_bind_mount_host_path(m.host_path, allocator)
 			if !vok {
 				destroy_bind_mounts(res[:], allocator)

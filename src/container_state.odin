@@ -670,10 +670,13 @@ marshal_container_record_json :: proc(rec: Container_Record, allocator := contex
 			strings.write_string(&sb, ", ")
 		}
 		strings.write_string(&sb, `{"type": `)
-		mtype_s := "bind"
-		if m.kind == .Volume {
+		mtype_s: string
+		switch m.kind {
+		case .Bind:
+			mtype_s = "bind"
+		case .Volume:
 			mtype_s = "volume"
-		} else if m.kind == .Docker_Sock {
+		case .Docker_Sock:
 			mtype_s = "docker_sock"
 		}
 		write_json_escaped_string(&sb, mtype_s)

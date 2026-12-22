@@ -406,11 +406,20 @@ inspect_volumes_in_dir :: proc(
 @(private)
 container_uses_volume :: proc(rec: Container_Record, vol_name: string, vol_mountpoint: string) -> bool {
 	for m in rec.mounts {
-		if m.kind == .Volume && m.volume_name == vol_name {
-			return true
-		}
-		if len(vol_mountpoint) > 0 && m.host_path == vol_mountpoint {
-			return true
+		switch m.kind {
+		case .Volume:
+			if m.volume_name == vol_name {
+				return true
+			}
+			if len(vol_mountpoint) > 0 && m.host_path == vol_mountpoint {
+				return true
+			}
+		case .Bind:
+			if len(vol_mountpoint) > 0 && m.host_path == vol_mountpoint {
+				return true
+			}
+		case .Docker_Sock:
+			// In-VM Docker socket bridge does not reference host volume storage.
 		}
 	}
 	return false
