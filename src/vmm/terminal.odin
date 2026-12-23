@@ -396,3 +396,135 @@ stdin_pump_stop :: proc(p: ^Stdin_Pump) {
 	p.stop_pipe = {-1, -1}
 	p.started = false
 }
+
+// =============================================================================
+// Zero-Allocation Per-Line UTC RFC3339Nano Timestamped Log Writer
+// =============================================================================
+
+Log_Timestamp_Writer :: struct {
+	fd:            posix.FD,
+	active:        bool,
+	at_line_start: bool,
+}
+
+// Formats Unix epoch nanoseconds as fixed-width UTC RFC3339Nano:
+// "YYYY-MM-DDTHH:MM:SS.nnnnnnnnnZ" (30 bytes). Zero heap allocations.
+format_rfc3339_nano_buf :: proc(buf: []u8, unix_ns: i64) -> int {
+	if len(buf) < 30 {
+		return 0
+	}
+	sec := unix_ns / 1_000_000_000
+	nsec := unix_ns % 1_000_000_000
+	if nsec < 0 {
+		nsec += 1_000_000_000
+		sec -= 1
+	}
+	secs_per_day :: i64(86400)
+	z := sec / secs_per_day
+	rem := sec % secs_per_day
+	if rem < 0 {
+		rem += secs_per_day
+		z -= 1
+	}
+	// Howard Hinnant's civil-from-days algorithm.
+	z += 719468
+	era := (z if z >= 0 else z - 146096) / 146097
+	doe := z - era * 146097
+	yoe := (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+	y := yoe + era * 400
+	doy := doe - (365 * yoe + yoe / 4 - yoe / 100)
+	mp := (5 * doy + 2) / 153
+	d := doy - (153 * mp + 2) / 5 + 1
+	m := mp + (3 if mp < 10 else -9)
+	if m <= 2 {
+		y += 1
+	}
+	hh := rem / 3600
+	mm := (rem % 3600) / 60
+	ss := rem % 60
+
+	write_digits :: proc(dst: []u8, val: i64, width: int) {
+		v := val if val >= 0 else 0
+		for i := width - 1; i >= 0; i -= 1 {
+			dst[i] = u8('0' + (v % 10))
+			v /= 10
+		}
+	}
+
+	write_digits(buf[0:4], y, 4)
+	buf[4] = '-'
+	write_digits(buf[5:7], m, 2)
+	buf[7] = '-'
+	write_digits(buf[8:10], d, 2)
+	buf[10] = 'T'
+	write_digits(buf[11:13], hh, 2)
+	buf[13] = ':'
+	write_digits(buf[14:16], mm, 2)
+	buf[16] = ':'
+	write_digits(buf[17:19], ss, 2)
+	buf[19] = '.'
+	write_digits(buf[20:29], nsec, 9)
+	buf[29] = 'Z'
+	return 30
+}
+
+log_ts_writer_open :: proc(w: ^Log_Timestamp_Writer, path: string) -> bool {
+	w^ = Log_Timestamp_Writer{fd = -1, at_line_start = true}
+	if len(path) == 0 || len(path) >= 1024 {
+		return false
+	}
+	path_buf: [1024]u8
+	copy(path_buf[:len(path)], path)
+	path_buf[len(path)] = 0
+	fd := posix.open(cstring(&path_buf[0]), {.WRONLY, .CREAT, .APPEND, .CLOEXEC}, {.IRUSR, .IWUSR, .IRGRP, .IROTH})
+	if fd < 0 {
+		return false
+	}
+	w.fd = fd
+	w.active = true
+	w.at_line_start = true
+	return true
+}
+
+log_ts_writer_close :: proc(w: ^Log_Timestamp_Writer) {
+	if w.active && w.fd >= 0 {
+		posix.close(w.fd)
+	}
+	w.fd = -1
+	w.active = false
+	w.at_line_start = true
+}
+
+// Writes chunk to the companion timestamped log file, prefixing the start of each
+// line with "<RFC3339Nano> ". Zero heap allocations (hot-path safe).
+log_ts_writer_write :: proc(w: ^Log_Timestamp_Writer, chunk: []u8, now_ns: i64 = -1) {
+	if w == nil || !w.active || w.fd < 0 || len(chunk) == 0 {
+		return
+	}
+	ts_ns := now_ns if now_ns >= 0 else time.to_unix_nanoseconds(time.now())
+	ts_buf: [32]u8
+	ts_len := format_rfc3339_nano_buf(ts_buf[:], ts_ns)
+	ts_buf[ts_len] = ' '
+	ts_prefix := ts_buf[:ts_len + 1]
+
+	pos := 0
+	for pos < len(chunk) {
+		if w.at_line_start {
+			write_all_fd(w.fd, ts_prefix)
+			w.at_line_start = false
+		}
+		end := pos
+		for end < len(chunk) && chunk[end] != '\n' {
+			end += 1
+		}
+		if end < len(chunk) {
+			// Include '\n' and mark next byte as start of a new line.
+			end += 1
+			write_all_fd(w.fd, chunk[pos:end])
+			w.at_line_start = true
+		} else {
+			write_all_fd(w.fd, chunk[pos:end])
+		}
+		pos = end
+	}
+}

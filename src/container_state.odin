@@ -398,6 +398,13 @@ container_console_log_path :: proc(storage_root: string, id: string, allocator :
 	return join_dir_file(cdir, "console.log", allocator)
 }
 
+container_log_ts_path :: proc(log_path: string, allocator := context.allocator) -> string {
+	if len(log_path) == 0 {
+		return ""
+	}
+	return fmt.aprintf("%s.ts", log_path, allocator = allocator)
+}
+
 // Derives <data_dir>/containers/<id> from <data_dir>/run/containers when structured as standard layout.
 container_storage_dir_from_containers_dir :: proc(containers_dir: string, id: string, allocator := context.allocator) -> string {
 	trimmed := trim_trailing_slashes(containers_dir)
@@ -414,6 +421,9 @@ container_storage_dir_from_containers_dir :: proc(containers_dir: string, id: st
 cleanup_container_storage :: proc(containers_dir: string, rec: Container_Record, allocator := context.allocator) {
 	if len(rec.log_path) > 0 {
 		_ = os.remove(rec.log_path)
+		ts_path := container_log_ts_path(rec.log_path, allocator)
+		_ = os.remove(ts_path)
+		delete(ts_path, allocator)
 	}
 	if len(rec.exec_sock_path) > 0 {
 		_ = os.remove(rec.exec_sock_path)
@@ -1866,6 +1876,9 @@ finish_container_state :: proc(handle: ^Container_State_Handle, exit_code: int, 
 		}
 		if handle.remove_log_on_exit && len(handle.log_path) > 0 {
 			_ = os.remove(handle.log_path)
+			ts_path := container_log_ts_path(handle.log_path, allocator)
+			_ = os.remove(ts_path)
+			delete(ts_path, allocator)
 			if strings.has_suffix(handle.log_path, "/console.log") {
 				parent := handle.log_path[:len(handle.log_path) - len("/console.log")]
 				if len(handle.id) > 0 && strings.has_suffix(parent, handle.id) {

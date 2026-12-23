@@ -917,6 +917,8 @@ run_from_snapshot_internal :: proc(
 	defer delete(fg_log_path)
 	state_log_path := detached_ctx.log_path
 	vmm_console_log_path := ""
+	vmm_console_ts_log_path := ""
+	defer delete(vmm_console_ts_log_path)
 	if !detached_ctx.active {
 		storage_root := resolve_container_storage_root(env, context.allocator)
 		fg_log_path = container_console_log_path(storage_root, pre_id, context.allocator)
@@ -931,6 +933,8 @@ run_from_snapshot_internal :: proc(
 		} else {
 			state_log_path = ""
 		}
+	} else if len(state_log_path) > 0 {
+		vmm_console_ts_log_path = container_log_ts_path(state_log_path, context.allocator)
 	}
 
 	eff_healthcheck := resolve_effective_healthcheck(false, {}, opts.healthcheck, context.allocator)
@@ -997,6 +1001,7 @@ run_from_snapshot_internal :: proc(
 		net_config          = vmm_net_cfg,
 		extra_hosts         = opts.extra_hosts[:],
 		console_log_path    = vmm_console_log_path,
+		console_ts_log_path = vmm_console_ts_log_path,
 		no_tty              = opts.no_tty || detached_ctx.active,
 		verbose_boot        = opts.verbose_boot,
 		disable_stdin       = detached_ctx.active,

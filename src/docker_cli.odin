@@ -65,8 +65,13 @@ Signal_Target_Outcome :: struct {
 
 Logs_CLI_Options :: struct {
 	follow:     bool,
+	timestamps: bool,
 	tail_all:   bool,
 	tail_lines: int,
+	has_since:  bool,
+	since_raw:  string,
+	has_until:  bool,
+	until_raw:  string,
 	target:     string,
 	show_help:  bool,
 	err_msg:    string,
@@ -161,6 +166,7 @@ destroy_wait_outcomes :: proc(outcomes: []Wait_Target_Outcome, allocator := cont
 
 parse_logs_args :: proc(args: []string) -> (opts: Logs_CLI_Options, ok: bool) {
 	opts.tail_all = true
+	now_ns := time.to_unix_nanoseconds(time.now())
 	for i := 0; i < len(args); i += 1 {
 		arg := args[i]
 		if arg == "-h" || arg == "--help" {
@@ -176,6 +182,51 @@ parse_logs_args :: proc(args: []string) -> (opts: Logs_CLI_Options, ok: bool) {
 					return opts, false
 				}
 				opts.follow = true
+			case "-t", "--timestamps":
+				if has_eq {
+					opts.err_msg = arg
+					return opts, false
+				}
+				opts.timestamps = true
+			case "-ft", "-tf":
+				if has_eq {
+					opts.err_msg = arg
+					return opts, false
+				}
+				opts.follow = true
+				opts.timestamps = true
+			case "--since":
+				val := inline_val
+				if !has_eq {
+					if i + 1 >= len(args) {
+						opts.err_msg = "--since requires a timestamp or relative duration"
+						return opts, false
+					}
+					i += 1
+					val = args[i]
+				}
+				if _, tok := parse_log_timestamp_spec(val, now_ns); !tok {
+					opts.err_msg = "invalid --since value (expected RFC3339 timestamp, Unix seconds, or duration like 10m)"
+					return opts, false
+				}
+				opts.has_since = true
+				opts.since_raw = val
+			case "--until":
+				val := inline_val
+				if !has_eq {
+					if i + 1 >= len(args) {
+						opts.err_msg = "--until requires a timestamp or relative duration"
+						return opts, false
+					}
+					i += 1
+					val = args[i]
+				}
+				if _, tok := parse_log_timestamp_spec(val, now_ns); !tok {
+					opts.err_msg = "invalid --until value (expected RFC3339 timestamp, Unix seconds, or duration like 10m)"
+					return opts, false
+				}
+				opts.has_until = true
+				opts.until_raw = val
 			case "--tail", "-n":
 				val := inline_val
 				if !has_eq {
@@ -557,6 +608,431 @@ slice_tail_lines :: proc(data: []u8, n: int) -> []u8 {
 	return data
 }
 
+@(private)
+days_from_civil :: proc(y_in: i64, m: i64, d: i64) -> i64 {
+	// Howard Hinnant's civil-to-days algorithm (inverse of civil-from-days).
+	y := y_in - (1 if m <= 2 else 0)
+	era := (y if y >= 0 else y - 399) / 400
+	yoe := y - era * 400
+	mp := m + (-3 if m > 2 else 9)
+	doy := (153 * mp + 2) / 5 + d - 1
+	doe := yoe * 365 + yoe / 4 - yoe / 100 + doy
+	return era * 146097 + doe - 719468
+}
+
+@(private)
+is_leap_year :: proc(y: i64) -> bool {
+	return (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0)
+}
+
+@(private)
+days_in_month :: proc(y: i64, m: i64) -> i64 {
+	switch m {
+	case 1, 3, 5, 7, 8, 10, 12:
+		return 31
+	case 4, 6, 9, 11:
+		return 30
+	case 2:
+		return 29 if is_leap_year(y) else 28
+	}
+	return 0
+}
+
+@(private)
+parse_fixed_digits :: proc(s: string) -> (val: i64, ok: bool) {
+	if len(s) == 0 {
+		return 0, false
+	}
+	acc: i64 = 0
+	for i := 0; i < len(s); i += 1 {
+		ch := s[i]
+		if ch < '0' || ch > '9' {
+			return 0, false
+		}
+		acc = acc * 10 + i64(ch - '0')
+	}
+	return acc, true
+}
+
+// Parses an RFC3339 / RFC3339Nano / ISO-8601 date or timestamp into UTC Unix nanoseconds.
+// Accepts YYYY-MM-DD, YYYY-MM-DDTHH:MM:SS[.frac][Z|±HH:MM].
+parse_rfc3339_to_unix_ns :: proc(s: string) -> (unix_ns: i64, ok: bool) {
+	if len(s) < 10 {
+		return 0, false
+	}
+	if s[4] != '-' || s[7] != '-' {
+		return 0, false
+	}
+	y, yok := parse_fixed_digits(s[0:4])
+	mo, mook := parse_fixed_digits(s[5:7])
+	d, dok := parse_fixed_digits(s[8:10])
+	if !yok || !mook || !dok || mo < 1 || mo > 12 {
+		return 0, false
+	}
+	dim := days_in_month(y, mo)
+	if d < 1 || d > dim {
+		return 0, false
+	}
+
+	hh: i64 = 0
+	mm: i64 = 0
+	ss: i64 = 0
+	nsec: i64 = 0
+	tz_offset_sec: i64 = 0
+
+	if len(s) > 10 {
+		if len(s) < 19 || (s[10] != 'T' && s[10] != 't' && s[10] != ' ') || s[13] != ':' || s[16] != ':' {
+			return 0, false
+		}
+		hh_v, hok := parse_fixed_digits(s[11:13])
+		mm_v, mok := parse_fixed_digits(s[14:16])
+		ss_v, sok := parse_fixed_digits(s[17:19])
+		if !hok || !mok || !sok || hh_v > 23 || mm_v > 59 || ss_v > 59 {
+			return 0, false
+		}
+		hh, mm, ss = hh_v, mm_v, ss_v
+
+		pos := 19
+		if pos < len(s) && s[pos] == '.' {
+			pos += 1
+			frac_start := pos
+			for pos < len(s) && s[pos] >= '0' && s[pos] <= '9' {
+				pos += 1
+			}
+			if pos == frac_start {
+				return 0, false
+			}
+			digits := s[frac_start:pos]
+			scale: i64 = 100_000_000
+			for i := 0; i < len(digits) && scale > 0; i += 1 {
+				nsec += i64(digits[i] - '0') * scale
+				scale /= 10
+			}
+		}
+		if pos < len(s) {
+			if s[pos] == 'Z' || s[pos] == 'z' {
+				pos += 1
+				if pos != len(s) {
+					return 0, false
+				}
+			} else if s[pos] == '+' || s[pos] == '-' {
+				sign: i64 = 1 if s[pos] == '+' else -1
+				rem := s[pos + 1:]
+				if len(rem) != 5 || rem[2] != ':' {
+					return 0, false
+				}
+				tzh, tzhok := parse_fixed_digits(rem[0:2])
+				tzm, tzmok := parse_fixed_digits(rem[3:5])
+				if !tzhok || !tzmok || tzh > 23 || tzm > 59 {
+					return 0, false
+				}
+				tz_offset_sec = sign * (tzh * 3600 + tzm * 60)
+			} else {
+				return 0, false
+			}
+		}
+	}
+
+	days := days_from_civil(y, mo, d)
+	total_sec := days * 86400 + hh * 3600 + mm * 60 + ss - tz_offset_sec
+	return total_sec * 1_000_000_000 + nsec, true
+}
+
+// Parses Go-style relative durations with explicit unit suffixes (e.g. "42s", "10m", "1h30m", "500ms").
+// Bare numbers without a unit are intentionally rejected so Unix timestamps parse unambiguously.
+parse_log_relative_duration_ns :: proc(s: string) -> (dur_ns: i64, ok: bool) {
+	if len(s) == 0 {
+		return 0, false
+	}
+	has_unit := false
+	for i := 0; i < len(s); i += 1 {
+		ch := s[i]
+		if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch >= 0x80 {
+			has_unit = true
+			break
+		}
+	}
+	if !has_unit {
+		return 0, false
+	}
+	return parse_healthcheck_duration_ns(s)
+}
+
+// Parses a Docker `logs --since` / `--until` argument into UTC Unix nanoseconds:
+//   - Unix epoch seconds (integer or decimal fractional seconds, e.g. "1700000000", "1700000000.5", "0")
+//   - RFC3339 / RFC3339Nano / ISO-8601 date-time
+//   - Go-style relative duration (e.g. "10m", "1h30m", "42s") subtracted from `now_ns`.
+parse_log_timestamp_spec :: proc(raw: string, now_ns: i64) -> (unix_ns: i64, ok: bool) {
+	s := strings.trim_space(raw)
+	if len(s) == 0 {
+		return 0, false
+	}
+	// 1. Check pure Unix epoch seconds (digits, optional single '.').
+	all_num := true
+	dot_idx := -1
+	for i := 0; i < len(s); i += 1 {
+		ch := s[i]
+		if ch == '.' {
+			if dot_idx >= 0 {
+				all_num = false
+				break
+			}
+			dot_idx = i
+		} else if ch < '0' || ch > '9' {
+			all_num = false
+			break
+		}
+	}
+	if all_num {
+		sec_s := s if dot_idx < 0 else s[:dot_idx]
+		if len(sec_s) == 0 {
+			return 0, false
+		}
+		sec, sok := parse_fixed_digits(sec_s)
+		if !sok {
+			return 0, false
+		}
+		nsec: i64 = 0
+		if dot_idx >= 0 {
+			frac := s[dot_idx + 1:]
+			if len(frac) == 0 {
+				return 0, false
+			}
+			scale: i64 = 100_000_000
+			for i := 0; i < len(frac) && scale > 0; i += 1 {
+				nsec += i64(frac[i] - '0') * scale
+				scale /= 10
+			}
+		}
+		return sec * 1_000_000_000 + nsec, true
+	}
+	// 2. RFC3339 / ISO-8601 timestamp.
+	if len(s) >= 10 && s[4] == '-' && s[7] == '-' {
+		return parse_rfc3339_to_unix_ns(s)
+	}
+	// 3. Relative Go-style duration (relative to current host time).
+	dur_ns, dok := parse_log_relative_duration_ns(s)
+	if !dok {
+		return 0, false
+	}
+	return now_ns - dur_ns, true
+}
+
+// Parses a leading "<RFC3339Nano> " prefix from a single log line if present.
+// Plain untimestamped legacy lines return has_ts=false and payload=line unchanged.
+split_timestamped_log_line :: proc(line: []u8) -> (ts_ns: i64, ts_prefix: string, payload: []u8, has_ts: bool) {
+	if len(line) < 21 || line[4] != '-' || line[7] != '-' || (line[10] != 'T' && line[10] != 't') {
+		return 0, "", line, false
+	}
+	max_scan := min(len(line), 40)
+	sp := -1
+	for i := 19; i < max_scan; i += 1 {
+		if line[i] == ' ' {
+			sp = i
+			break
+		}
+	}
+	if sp < 20 {
+		return 0, "", line, false
+	}
+	prefix := string(line[:sp])
+	parsed_ns, ok := parse_rfc3339_to_unix_ns(prefix)
+	if !ok {
+		return 0, "", line, false
+	}
+	return parsed_ns, prefix, line[sp + 1:], true
+}
+
+@(private)
+file_mtime_unix_ns :: proc(path: string, allocator := context.allocator) -> (unix_ns: i64, ok: bool) {
+	if len(path) == 0 {
+		return 0, false
+	}
+	cpath := strings.clone_to_cstring(path, allocator)
+	defer delete(cpath, allocator)
+	st: posix.stat_t
+	if posix.stat(cpath, &st) != .OK {
+		return 0, false
+	}
+	return i64(st.st_mtim.tv_sec) * 1_000_000_000 + i64(st.st_mtim.tv_nsec), true
+}
+
+// Filters and formats container log bytes for `-t`/`--timestamps`, `--since`, `--until`, and `--tail`.
+// Handles both timestamped companion/inline lines and legacy untimestamped plain console.log files cleanly.
+filter_and_format_log_bytes :: proc(
+	raw: []u8,
+	show_timestamps: bool,
+	has_since: bool,
+	since_ns: i64,
+	has_until: bool,
+	until_ns: i64,
+	tail_all: bool,
+	tail_lines: int,
+	fallback_ts_ns: i64 = 0,
+	allocator := context.allocator,
+) -> []u8 {
+	if len(raw) == 0 {
+		return nil
+	}
+
+	Parsed_Line :: struct {
+		has_ts:    bool,
+		ts_prefix: string,
+		ts_ns:     i64,
+		payload:   []u8,
+	}
+
+	kept := make([dynamic]Parsed_Line, 0, 32, allocator)
+	defer delete(kept)
+
+	pos := 0
+	for pos < len(raw) {
+		end := pos
+		for end < len(raw) && raw[end] != '\n' {
+			end += 1
+		}
+		if end < len(raw) {
+			end += 1
+		}
+		line := raw[pos:end]
+		pos = end
+
+		ts_ns, ts_prefix, payload, has_ts := split_timestamped_log_line(line)
+		eff_ts := ts_ns if has_ts else fallback_ts_ns
+		if has_since && eff_ts < since_ns {
+			continue
+		}
+		if has_until && eff_ts > until_ns {
+			continue
+		}
+		append(&kept, Parsed_Line{
+			has_ts    = has_ts,
+			ts_prefix = ts_prefix,
+			ts_ns     = eff_ts,
+			payload   = payload,
+		})
+	}
+
+	start_idx := 0
+	if !tail_all {
+		if tail_lines <= 0 {
+			return nil
+		}
+		if len(kept) > tail_lines {
+			start_idx = len(kept) - tail_lines
+		}
+	}
+
+	fallback_prefix := ""
+	if show_timestamps && fallback_ts_ns > 0 {
+		fallback_prefix = format_unix_ns_rfc3339(fallback_ts_ns, allocator)
+	}
+	defer delete(fallback_prefix, allocator)
+
+	out := make([dynamic]u8, 0, len(raw), allocator)
+	for item in kept[start_idx:] {
+		if show_timestamps {
+			if item.has_ts {
+				append(&out, ..transmute([]u8)item.ts_prefix)
+				append(&out, ' ')
+			} else if len(fallback_prefix) > 0 {
+				append(&out, ..transmute([]u8)fallback_prefix)
+				append(&out, ' ')
+			}
+		}
+		append(&out, ..item.payload)
+	}
+	return out[:]
+}
+
+read_container_logs_in_dir_with_opts :: proc(
+	containers_dir: string,
+	opts: Logs_CLI_Options,
+	now_ns: i64 = -1,
+	allocator := context.allocator,
+) -> (content: []u8, err_msg: string, ok: bool) {
+	recs := list_all_containers(containers_dir, allocator)
+	defer destroy_container_records(recs, allocator)
+
+	idx, status := resolve_container_target(recs, opts.target)
+	if status != .Found {
+		if status == .Ambiguous {
+			return nil, fmt.aprintf("multiple containers match prefix '%s'", opts.target, allocator = allocator), false
+		}
+		return nil, fmt.aprintf("No such container: %s", opts.target, allocator = allocator), false
+	}
+
+	rec := recs[idx]
+	if len(rec.log_path) == 0 || !os.is_file(rec.log_path) {
+		return nil, fmt.aprintf("no log file recorded for container '%s'", opts.target, allocator = allocator), false
+	}
+
+	need_ts_processing := opts.timestamps || opts.has_since || opts.has_until
+	if !need_ts_processing {
+		raw, rerr := os.read_entire_file(rec.log_path, allocator)
+		if rerr != nil {
+			return nil, fmt.aprintf("failed to read log file '%s': %v", rec.log_path, rerr, allocator = allocator), false
+		}
+		if opts.tail_all {
+			return raw, "", true
+		}
+		sliced := slice_tail_lines(raw, opts.tail_lines)
+		out := make([]u8, len(sliced), allocator)
+		copy(out, sliced)
+		delete(raw, allocator)
+		return out, "", true
+	}
+
+	eff_now := now_ns if now_ns >= 0 else time.to_unix_nanoseconds(time.now())
+	since_ns: i64 = 0
+	if opts.has_since {
+		s, sok := parse_log_timestamp_spec(opts.since_raw, eff_now)
+		if !sok {
+			return nil, fmt.aprintf("invalid --since value '%s'", opts.since_raw, allocator = allocator), false
+		}
+		since_ns = s
+	}
+	until_ns: i64 = 0
+	if opts.has_until {
+		u, uok := parse_log_timestamp_spec(opts.until_raw, eff_now)
+		if !uok {
+			return nil, fmt.aprintf("invalid --until value '%s'", opts.until_raw, allocator = allocator), false
+		}
+		until_ns = u
+	}
+
+	ts_path := container_log_ts_path(rec.log_path, allocator)
+	defer delete(ts_path, allocator)
+	read_path := ts_path if (len(ts_path) > 0 && os.is_file(ts_path)) else rec.log_path
+
+	raw, rerr := os.read_entire_file(read_path, allocator)
+	if rerr != nil {
+		return nil, fmt.aprintf("failed to read log file '%s': %v", read_path, rerr, allocator = allocator), false
+	}
+	defer delete(raw, allocator)
+
+	fallback_ts_ns: i64 = 0
+	if mtime_ns, mok := file_mtime_unix_ns(read_path, allocator); mok {
+		fallback_ts_ns = mtime_ns
+	} else if rec.created_unix > 0 {
+		fallback_ts_ns = rec.created_unix * 1_000_000_000
+	}
+
+	formatted := filter_and_format_log_bytes(
+		raw,
+		opts.timestamps,
+		opts.has_since,
+		since_ns,
+		opts.has_until,
+		until_ns,
+		opts.tail_all,
+		opts.tail_lines,
+		fallback_ts_ns,
+		allocator,
+	)
+	return formatted, "", true
+}
+
 read_container_logs_in_dir :: proc(
 	containers_dir: string,
 	target: string,
@@ -564,34 +1040,12 @@ read_container_logs_in_dir :: proc(
 	tail_lines: int,
 	allocator := context.allocator,
 ) -> (content: []u8, err_msg: string, ok: bool) {
-	recs := list_all_containers(containers_dir, allocator)
-	defer destroy_container_records(recs, allocator)
-
-	idx, status := resolve_container_target(recs, target)
-	if status != .Found {
-		if status == .Ambiguous {
-			return nil, fmt.aprintf("multiple containers match prefix '%s'", target, allocator = allocator), false
-		}
-		return nil, fmt.aprintf("No such container: %s", target, allocator = allocator), false
+	opts := Logs_CLI_Options{
+		target     = target,
+		tail_all   = tail_all,
+		tail_lines = tail_lines,
 	}
-
-	rec := recs[idx]
-	if len(rec.log_path) == 0 || !os.is_file(rec.log_path) {
-		return nil, fmt.aprintf("no log file recorded for container '%s'", target, allocator = allocator), false
-	}
-
-	raw, rerr := os.read_entire_file(rec.log_path, allocator)
-	if rerr != nil {
-		return nil, fmt.aprintf("failed to read log file '%s': %v", rec.log_path, rerr, allocator = allocator), false
-	}
-	if tail_all {
-		return raw, "", true
-	}
-	sliced := slice_tail_lines(raw, tail_lines)
-	out := make([]u8, len(sliced), allocator)
-	copy(out, sliced)
-	delete(raw, allocator)
-	return out, "", true
+	return read_container_logs_in_dir_with_opts(containers_dir, opts, -1, allocator)
 }
 
 wait_containers_in_dir :: proc(
@@ -2790,11 +3244,11 @@ cmd_logs :: proc(args: []string) -> int {
 		} else {
 			fmt.eprintf("error: %s\n", opts.err_msg)
 		}
-		fmt.eprintln("Usage: dokar logs [-f|--follow] [--tail <N|all>] [-n <N>] <container>")
+		fmt.eprintln("Usage: dokar logs [-f|--follow] [-t|--timestamps] [--since <time|dur>] [--until <time|dur>] [--tail <N|all>] [-n <N>] <container>")
 		return 2
 	}
 	if opts.show_help {
-		fmt.println("Usage: dokar logs [-f|--follow] [--tail <N|all>] [-n <N>] <container>")
+		fmt.println("Usage: dokar logs [-f|--follow] [-t|--timestamps] [--since <time|dur>] [--until <time|dur>] [--tail <N|all>] [-n <N>] <container>")
 		fmt.println("Fetch or stream logs of a detached container.")
 		return 0
 	}
@@ -2806,7 +3260,7 @@ cmd_logs :: proc(args: []string) -> int {
 	defer delete(cdir)
 
 	if !opts.follow {
-		data, emsg, rok := read_container_logs_in_dir(cdir, opts.target, opts.tail_all, opts.tail_lines, context.allocator)
+		data, emsg, rok := read_container_logs_in_dir_with_opts(cdir, opts, -1, context.allocator)
 		defer delete(data)
 		defer delete(emsg)
 		if !rok {
@@ -2839,26 +3293,71 @@ cmd_logs :: proc(args: []string) -> int {
 		return 1
 	}
 
-	f, ferr := os.open(rec.log_path, {.Read})
+	need_ts_processing := opts.timestamps || opts.has_since || opts.has_until
+	eff_now := time.to_unix_nanoseconds(time.now())
+	since_ns: i64 = 0
+	if opts.has_since {
+		s, sok := parse_log_timestamp_spec(opts.since_raw, eff_now)
+		if !sok {
+			fmt.eprintf("error: invalid --since value '%s'\n", opts.since_raw)
+			return 1
+		}
+		since_ns = s
+	}
+	until_ns: i64 = 0
+	if opts.has_until {
+		u, uok := parse_log_timestamp_spec(opts.until_raw, eff_now)
+		if !uok {
+			fmt.eprintf("error: invalid --until value '%s'\n", opts.until_raw)
+			return 1
+		}
+		until_ns = u
+	}
+
+	ts_path := container_log_ts_path(rec.log_path, context.allocator)
+	defer delete(ts_path)
+	follow_path := ts_path if (need_ts_processing && len(ts_path) > 0 && os.is_file(ts_path)) else rec.log_path
+
+	f, ferr := os.open(follow_path, {.Read})
 	if ferr != nil {
-		fmt.eprintf("error: failed to open log file '%s': %v\n", rec.log_path, ferr)
+		fmt.eprintf("error: failed to open log file '%s': %v\n", follow_path, ferr)
 		return 1
 	}
 	defer os.close(f)
 
-	init_data, ierr := os.read_entire_file(rec.log_path, context.allocator)
+	init_data, ierr := os.read_entire_file(follow_path, context.allocator)
 	if ierr != nil {
-		fmt.eprintf("error: failed to read log file '%s': %v\n", rec.log_path, ierr)
+		fmt.eprintf("error: failed to read log file '%s': %v\n", follow_path, ierr)
 		return 1
 	}
 	offset := i64(len(init_data))
-	to_write := init_data if opts.tail_all else slice_tail_lines(init_data, opts.tail_lines)
-	if len(to_write) > 0 {
-		_, _ = os.write(os.stdout, to_write)
+	if need_ts_processing {
+		fallback_ts_ns: i64 = 0
+		if mtime_ns, mok := file_mtime_unix_ns(follow_path, context.allocator); mok {
+			fallback_ts_ns = mtime_ns
+		} else if rec.created_unix > 0 {
+			fallback_ts_ns = rec.created_unix * 1_000_000_000
+		}
+		filtered := filter_and_format_log_bytes(
+			init_data, opts.timestamps, opts.has_since, since_ns, opts.has_until, until_ns,
+			opts.tail_all, opts.tail_lines, fallback_ts_ns, context.allocator,
+		)
+		if len(filtered) > 0 {
+			_, _ = os.write(os.stdout, filtered)
+		}
+		delete(filtered)
+	} else {
+		to_write := init_data if opts.tail_all else slice_tail_lines(init_data, opts.tail_lines)
+		if len(to_write) > 0 {
+			_, _ = os.write(os.stdout, to_write)
+		}
 	}
 	delete(init_data)
 
 	if rec.status == "exited" || !is_pid_alive(rec.pid) {
+		return 0
+	}
+	if opts.has_until && time.to_unix_nanoseconds(time.now()) > until_ns {
 		return 0
 	}
 
@@ -2878,11 +3377,54 @@ cmd_logs :: proc(args: []string) -> int {
 	defer delete(fpath)
 
 	buf: [4096]u8
-	drain_log :: proc(f: ^os.File, buf: []u8) {
+	pending := make([dynamic]u8, 0, 512, context.allocator)
+	defer delete(pending)
+
+	emit_stream_line :: proc(line: []u8, show_ts: bool, has_since: bool, since_ns: i64, has_until: bool, until_ns: i64) {
+		if len(line) == 0 {
+			return
+		}
+		now_stream_ns := time.to_unix_nanoseconds(time.now())
+		out := filter_and_format_log_bytes(line, show_ts, has_since, since_ns, has_until, until_ns, true, 0, now_stream_ns, context.allocator)
+		if len(out) > 0 {
+			_, _ = os.write(os.stdout, out)
+		}
+		delete(out)
+	}
+
+	drain_log :: proc(
+		f: ^os.File,
+		buf: []u8,
+		pending: ^[dynamic]u8,
+		need_ts: bool,
+		show_ts: bool,
+		has_since: bool,
+		since_ns: i64,
+		has_until: bool,
+		until_ns: i64,
+	) {
 		for {
 			n, rerr := os.read(f, buf)
 			if n > 0 {
-				_, _ = os.write(os.stdout, buf[:n])
+				if !need_ts {
+					_, _ = os.write(os.stdout, buf[:n])
+				} else {
+					append(pending, ..buf[:n])
+					start := 0
+					for i := 0; i < len(pending); i += 1 {
+						if pending[i] == '\n' {
+							emit_stream_line(pending[start:i + 1], show_ts, has_since, since_ns, has_until, until_ns)
+							start = i + 1
+						}
+					}
+					if start > 0 {
+						rem := len(pending) - start
+						if rem > 0 {
+							copy(pending[:rem], pending[start:])
+						}
+						resize(pending, rem)
+					}
+				}
 			}
 			if n <= 0 || rerr != nil {
 				break
@@ -2891,7 +3433,10 @@ cmd_logs :: proc(args: []string) -> int {
 	}
 
 	for !sync.atomic_load(&g_logs_follow_stop) {
-		drain_log(f, buf[:])
+		drain_log(f, buf[:], &pending, need_ts_processing, opts.timestamps, opts.has_since, since_ns, opts.has_until, until_ns)
+		if opts.has_until && time.to_unix_nanoseconds(time.now()) > until_ns {
+			break
+		}
 		done := !is_pid_alive(rec.pid)
 		if !done {
 			if latest, lok := load_container_record(fpath, context.allocator); lok {
@@ -2900,10 +3445,13 @@ cmd_logs :: proc(args: []string) -> int {
 			}
 		}
 		if done {
-			drain_log(f, buf[:])
+			drain_log(f, buf[:], &pending, need_ts_processing, opts.timestamps, opts.has_since, since_ns, opts.has_until, until_ns)
 			break
 		}
 		time.sleep(25 * time.Millisecond)
+	}
+	if need_ts_processing && len(pending) > 0 {
+		emit_stream_line(pending[:], opts.timestamps, opts.has_since, since_ns, opts.has_until, until_ns)
 	}
 	return 0
 }
@@ -3024,7 +3572,7 @@ cmd_container :: proc(args: []string) -> int {
 		fmt.println("  dokar container restart [-t|--time <seconds>] <container...>")
 		fmt.println("  dokar container exec [options] <container> <command> [args...]")
 		fmt.println("  dokar container cp [-a|--archive] [-L|--follow-link] [-q|--quiet] <CONTAINER:SRC|SRC|-> <DEST|-|CONTAINER:DEST>")
-		fmt.println("  dokar container logs [-f|--follow] [--tail <N|all>] <container>")
+		fmt.println("  dokar container logs [-f|--follow] [-t|--timestamps] [--since <time|dur>] [--until <time|dur>] [--tail <N|all>] <container>")
 		fmt.println("  dokar container port <container> [private_port[/proto]]")
 		fmt.println("  dokar container wait <container...>")
 		fmt.println("  dokar container rm [-f|--force] <container...>")

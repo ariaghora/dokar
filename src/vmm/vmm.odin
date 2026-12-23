@@ -176,6 +176,7 @@ Boot_Config :: struct {
 	extra_hosts:    []Extra_Host,
 	tmpfs_mounts:   []Tmpfs_Mount,
 	console_log_path: string, // Optional host log file path to tee foreground serial output
+	console_ts_log_path: string, // Optional companion timestamped log file path (defaults to console_log_path + ".ts")
 	no_tty:         bool,
 	verbose_boot:   bool,
 	workdir:        string,
@@ -274,6 +275,7 @@ Serial_Tracker :: struct {
 	write_data:       rawptr,
 	has_tee_fd:       bool,
 	tee_fd:           posix.FD,
+	ts_writer:        ^Log_Timestamp_Writer,
 	snap_ready_flag:  ^bool,
 	total_bytes:      u64,
 	tx_buf:           [256]u8,
@@ -377,6 +379,9 @@ serial_flush :: proc(st: ^Serial_Tracker) {
 		}
 		if st.has_tee_fd && st.tee_fd >= 0 {
 			write_all_fd(st.tee_fd, chunk)
+		}
+		if st.ts_writer != nil {
+			log_ts_writer_write(st.ts_writer, chunk)
 		}
 		st.tx_len = 0
 	}
@@ -1593,6 +1598,22 @@ boot :: proc(cfg: Boot_Config) -> (res: Boot_Result) {
 		posix.close(tee_fd)
 	}
 
+	ts_writer: Log_Timestamp_Writer
+	eff_ts_path := cfg.console_ts_log_path
+	owns_ts_path := false
+	if len(eff_ts_path) == 0 && len(cfg.console_log_path) > 0 {
+		eff_ts_path = fmt.aprintf("%s.ts", cfg.console_log_path)
+		owns_ts_path = true
+	}
+	if len(eff_ts_path) > 0 {
+		if slash := strings.last_index_byte(eff_ts_path, '/'); slash > 0 {
+			_ = os.make_directory_all(eff_ts_path[:slash])
+		}
+		_ = log_ts_writer_open(&ts_writer, eff_ts_path)
+	}
+	if owns_ts_path do delete(eff_ts_path)
+	defer log_ts_writer_close(&ts_writer)
+
 	serial_tracker := Serial_Tracker{
 		marker          = cfg.init_marker,
 		quiet           = cfg.quiet_serial,
@@ -1601,6 +1622,7 @@ boot :: proc(cfg: Boot_Config) -> (res: Boot_Result) {
 		write_data      = cfg.serial_write_data,
 		has_tee_fd      = has_tee_fd,
 		tee_fd          = tee_fd,
+		ts_writer       = &ts_writer if ts_writer.active else nil,
 		snap_ready_flag = &rt.snap_ready_pending if cfg.snapshot_on_ready else nil,
 	}
 	guest_ready := false

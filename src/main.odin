@@ -53,7 +53,7 @@ Usage:
   dokar restart [-t|--time <seconds>] <container...>
   dokar exec [-i] [-t] [-d] [-e K[=V]] [--env-file <path>] [-w <dir>] [-u <u[:g]>] <container> [--] <cmd> [args...]
   dokar cp [-a|--archive] [-L|--follow-link] [-q|--quiet] <CONTAINER:SRC|SRC|-> <DEST|-|CONTAINER:DEST>
-  dokar logs [-f|--follow] [--tail <N|all>] [-n <N>] <container>
+  dokar logs [-f|--follow] [-t|--timestamps] [--since <time|dur>] [--until <time|dur>] [--tail <N|all>] [-n <N>] <container>
   dokar port <container> [private_port[/proto]]
   dokar wait <container...>
   dokar rm [-f|--force] <container...>
@@ -2571,6 +2571,8 @@ cmd_run_internal :: proc(args: []string, detached_ctx: Detached_Run_Ctx) -> int 
 	defer delete(fg_log_path)
 	state_log_path := detached_ctx.log_path
 	vmm_console_log_path := ""
+	vmm_console_ts_log_path := ""
+	defer delete(vmm_console_ts_log_path)
 	if !detached_ctx.active {
 		storage_root := resolve_container_storage_root(env, context.allocator)
 		fg_log_path = container_console_log_path(storage_root, pre_id, context.allocator)
@@ -2585,6 +2587,8 @@ cmd_run_internal :: proc(args: []string, detached_ctx: Detached_Run_Ctx) -> int 
 		} else {
 			state_log_path = ""
 		}
+	} else if len(state_log_path) > 0 {
+		vmm_console_ts_log_path = container_log_ts_path(state_log_path, context.allocator)
 	}
 
 	image_labels := oci_target.image_labels if (has_oci_target && !oci_target.used_local_fast) else nil
@@ -2727,6 +2731,7 @@ cmd_run_internal :: proc(args: []string, detached_ctx: Detached_Run_Ctx) -> int 
 		extra_hosts      = opts.extra_hosts[:],
 		tmpfs_mounts     = opts.tmpfs_mounts[:],
 		console_log_path = vmm_console_log_path,
+		console_ts_log_path = vmm_console_ts_log_path,
 		no_tty           = opts.no_tty,
 		verbose_boot     = opts.verbose_boot,
 		workdir        = cfg_workdir,

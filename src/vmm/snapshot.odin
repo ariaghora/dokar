@@ -465,6 +465,7 @@ Direct_Exec_Runner :: struct {
 	sync_on_exit:   bool,
 	tee_fd:         posix.FD,
 	has_tee_fd:     bool,
+	ts_writer:      ^Log_Timestamp_Writer,
 
 	exit_code:      int,
 	has_exit_code:  bool,
@@ -548,12 +549,18 @@ direct_exec_pump_proc :: proc(t: ^thread.Thread) {
 							if r.has_tee_fd && r.tee_fd >= 0 {
 								write_all_fd(r.tee_fd, frame.payload)
 							}
+							if r.ts_writer != nil {
+								log_ts_writer_write(r.ts_writer, frame.payload)
+							}
 						}
 					case .Stderr:
 						if len(frame.payload) > 0 {
 							write_all_fd(posix.STDERR_FILENO, frame.payload)
 							if r.has_tee_fd && r.tee_fd >= 0 {
 								write_all_fd(r.tee_fd, frame.payload)
+							}
+							if r.ts_writer != nil {
+								log_ts_writer_write(r.ts_writer, frame.payload)
 							}
 						}
 					case .Error:
@@ -743,6 +750,7 @@ direct_exec_runner_start :: proc(
 	sync_on_exit: bool,
 	has_tee_fd: bool,
 	tee_fd: posix.FD,
+	ts_writer: ^Log_Timestamp_Writer = nil,
 ) -> bool {
 	r^ = Direct_Exec_Runner{
 		rt             = rt,
@@ -754,6 +762,7 @@ direct_exec_runner_start :: proc(
 		wake_pipe      = {-1, -1},
 		sig_pipe       = {-1, -1},
 		session_id     = 1,
+		ts_writer      = ts_writer,
 		use_tty        = req.use_tty,
 		stdin_open     = req.stdin_open,
 		disable_stdin  = disable_stdin,
@@ -881,6 +890,7 @@ Restore_Config :: struct {
 	net_config:          net.Stack_Config,
 	extra_hosts:         []Extra_Host,
 	console_log_path:    string,
+	console_ts_log_path: string,
 	no_tty:              bool,
 	verbose_boot:        bool,
 	disable_stdin:       bool,
@@ -1195,6 +1205,22 @@ restore_from_snapshot :: proc(cfg: Restore_Config) -> (res: Boot_Result) {
 		posix.close(tee_fd)
 	}
 
+	ts_writer: Log_Timestamp_Writer
+	eff_ts_path := cfg.console_ts_log_path
+	owns_ts_path := false
+	if len(eff_ts_path) == 0 && len(cfg.console_log_path) > 0 {
+		eff_ts_path = fmt.aprintf("%s.ts", cfg.console_log_path)
+		owns_ts_path = true
+	}
+	if len(eff_ts_path) > 0 {
+		if slash := strings.last_index_byte(eff_ts_path, '/'); slash > 0 {
+			_ = os.make_directory_all(eff_ts_path[:slash])
+		}
+		_ = log_ts_writer_open(&ts_writer, eff_ts_path)
+	}
+	if owns_ts_path do delete(eff_ts_path)
+	defer log_ts_writer_close(&ts_writer)
+
 	use_tty := !cfg.no_tty && !cfg.disable_stdin && is_stdin_tty()
 	term_rows, term_cols := 24, 80
 	if use_tty {
@@ -1206,6 +1232,7 @@ restore_from_snapshot :: proc(cfg: Restore_Config) -> (res: Boot_Result) {
 		flush_immediate = rt.run_mode,
 		has_tee_fd      = has_tee_fd && !cfg.run_exec_cmd,
 		tee_fd          = tee_fd,
+		ts_writer       = (&ts_writer if ts_writer.active else nil) if !cfg.run_exec_cmd else nil,
 	}
 	guest_ready := true
 	ctrl_tracker := Ctrl_Tracker{
@@ -1339,6 +1366,7 @@ restore_from_snapshot :: proc(cfg: Restore_Config) -> (res: Boot_Result) {
 			cfg.sync_on_exit,
 			has_tee_fd,
 			tee_fd,
+			&ts_writer if ts_writer.active else nil,
 		) {
 			res.stop_reason = .Error
 			res.err_msg = "failed to start snapshot command runner"

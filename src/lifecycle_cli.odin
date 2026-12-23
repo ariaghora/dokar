@@ -331,6 +331,8 @@ run_saved_container :: proc(
 		delete(storage_root)
 	}
 	vmm_console_log := ""
+	vmm_console_ts_log := ""
+	defer delete(vmm_console_ts_log)
 	if attached && len(eff_log_path) > 0 {
 		if slash := strings.last_index_byte(eff_log_path, '/'); slash > 0 {
 			_ = os.make_directory_all(eff_log_path[:slash])
@@ -339,6 +341,8 @@ run_saved_container :: proc(
 			_ = os.close(lf)
 		}
 		vmm_console_log = eff_log_path
+	} else if !attached && len(eff_log_path) > 0 {
+		vmm_console_ts_log = container_log_ts_path(eff_log_path, context.allocator)
 	}
 
 	extra_hosts := parse_extra_hosts_from_state(rec.extra_hosts, context.allocator)
@@ -479,6 +483,7 @@ run_saved_container :: proc(
 		extra_hosts      = extra_hosts,
 		tmpfs_mounts     = tmpfs_mounts,
 		console_log_path = vmm_console_log,
+		console_ts_log_path = vmm_console_ts_log,
 		no_tty           = no_tty,
 		workdir          = rec.workdir,
 		hostname            = rec.hostname if len(rec.hostname) > 0 else rec.id,
