@@ -11,7 +11,7 @@ import (
 	"github.com/dokar/desktop/internal/dokar"
 )
 
-var iconPaletteLogs = lucideIcon("1.6", "M4 6L20 6M4 12L16 12M4 18L12 18")
+var iconPaletteLogs = lucideIcon(iconStrokeRegular, "M4 6L20 6M4 12L16 12M4 18L12 18")
 
 func (a *App) anyNonPaletteSheetOpen() bool {
 	return a.runSheetOpen || a.pullSheetOpen || a.volumeSheetOpen || a.networkSheetOpen || a.snapshotSheetOpen
@@ -184,7 +184,6 @@ type paletteCommand struct {
 	Keywords string
 	Icon     *ui.SVG
 	Badge    string
-	BadgeCol ui.Color
 	Shortcut string
 	Priority int
 	run      func()
@@ -424,7 +423,6 @@ func (a *App) buildPaletteCommands() []paletteCommand {
 				Keywords: strings.Join([]string{c.Name, c.ID, img, c.Command, "container", "info", "inspect", "jump"}, " "),
 				Icon:     iconBox,
 				Badge:    "Info",
-				BadgeCol: colMuted,
 				Shortcut: infoShortcut,
 				Priority: 42,
 				run:      func() { a.jumpToContainerTab(c.ID, TabInfo) },
@@ -437,7 +435,6 @@ func (a *App) buildPaletteCommands() []paletteCommand {
 				Keywords: strings.Join([]string{"open shell", "shell", "terminal", "exec", "sh", "bash", "attach", c.Name, c.ID, img}, " "),
 				Icon:     iconTerminal,
 				Badge:    "Shell",
-				BadgeCol: colMuted,
 				Shortcut: shellShortcut,
 				Priority: 26,
 				run:      func() { a.jumpToContainerTab(c.ID, TabTerminal) },
@@ -450,7 +447,6 @@ func (a *App) buildPaletteCommands() []paletteCommand {
 				Keywords: strings.Join([]string{"open logs", "logs", "stdout", "stderr", "tail", "output", c.Name, c.ID, img}, " "),
 				Icon:     iconPaletteLogs,
 				Badge:    "Logs",
-				BadgeCol: colMuted,
 				Shortcut: logsShortcut,
 				Priority: 25,
 				run:      func() { a.jumpToContainerTab(c.ID, TabLogs) },
@@ -467,7 +463,6 @@ func (a *App) buildPaletteCommands() []paletteCommand {
 					Keywords: strings.Join([]string{"stop", "halt", "kill", "container", c.Name, c.ID, img}, " "),
 					Icon:     iconSquare,
 					Badge:    "Stop",
-					BadgeCol: colMuted,
 					Priority: 22,
 					run: func() {
 						if !a.isBusy() {
@@ -483,7 +478,6 @@ func (a *App) buildPaletteCommands() []paletteCommand {
 					Keywords: strings.Join([]string{"restart", "reboot", "reload", "container", c.Name, c.ID, img}, " "),
 					Icon:     iconRotateCW,
 					Badge:    "Restart",
-					BadgeCol: colMuted,
 					Priority: 20,
 					run: func() {
 						if !a.isBusy() {
@@ -502,7 +496,6 @@ func (a *App) buildPaletteCommands() []paletteCommand {
 					Keywords: strings.Join([]string{"start", "boot", "resume", "container", c.Name, c.ID, img}, " "),
 					Icon:     iconPlay,
 					Badge:    "Start",
-					BadgeCol: colMuted,
 					Priority: 23,
 					run: func() {
 						if !a.isBusy() {
@@ -536,7 +529,6 @@ func (a *App) buildPaletteCommands() []paletteCommand {
 				Keywords: strings.Join([]string{label, img.CanonicalRef, img.DisplayName, img.Tag, img.Repository, "image", "inspect", "jump"}, " "),
 				Icon:     iconLayers,
 				Badge:    badge,
-				BadgeCol: colMuted,
 				Priority: 36,
 				run:      func() { a.jumpToImage(img.CanonicalRef) },
 			},
@@ -548,7 +540,6 @@ func (a *App) buildPaletteCommands() []paletteCommand {
 				Keywords: strings.Join([]string{"run", "launch", "create", "container", "from image", label, img.DisplayName, img.Tag}, " "),
 				Icon:     iconPlay,
 				Badge:    "Run",
-				BadgeCol: colMuted,
 				Priority: 21,
 				run:      func() { a.openRunSheet(label) },
 			},
@@ -570,7 +561,6 @@ func (a *App) buildPaletteCommands() []paletteCommand {
 			Keywords: strings.Join([]string{v.Name, v.Driver, v.Mountpoint, "volume", "storage", "jump"}, " "),
 			Icon:     iconDatabase,
 			Badge:    badge,
-			BadgeCol: colMuted,
 			Priority: 32,
 			run:      func() { a.jumpToVolume(v.Name) },
 		})
@@ -595,7 +585,6 @@ func (a *App) buildPaletteCommands() []paletteCommand {
 			Keywords: strings.Join([]string{n.Name, n.ID, n.Subnet, n.Gateway, n.Driver, "network", "bridge", "jump"}, " "),
 			Icon:     iconNetwork,
 			Badge:    badge,
-			BadgeCol: colMuted,
 			Priority: 32,
 			run:      func() { a.jumpToNetwork(n.Name) },
 		})
@@ -615,7 +604,6 @@ func (a *App) buildPaletteCommands() []paletteCommand {
 				Keywords: strings.Join([]string{s.Info.Name, s.EffectiveSource(), "snapshot", "vm", "jump"}, " "),
 				Icon:     iconCamera,
 				Badge:    "Snapshot",
-				BadgeCol: colMuted,
 				Priority: 34,
 				run:      func() { a.jumpToSnapshot(s.Info.Name) },
 			},
@@ -628,7 +616,6 @@ func (a *App) buildPaletteCommands() []paletteCommand {
 				Keywords: strings.Join([]string{"warm-run", "warm run", "launch", "restore", "from snapshot", "run", s.Info.Name, s.EffectiveSource()}, " "),
 				Icon:     iconPlay,
 				Badge:    "Warm-run",
-				BadgeCol: colSecondary,
 				Priority: 28,
 				run:      func() { a.openRunFromSnapshotSheet(s) },
 			},
@@ -875,17 +862,18 @@ func (a *App) viewCommandPalette(c *ui.Context) {
 			AlignItems(ui.Center).
 			Padding(76, 24, 24, 24)
 
-		panel.
-			Key("command-palette-panel").
-			Width(560).
-			MaxHeight(456).
-			Padding(0).
-			Gap(0).
-			Radius(radiusPane).
-			Background(colPane).
-			Border(1, colPaneLine).
-			Clip().
-			Shadow(0, 24, 64, 0, ui.RGBA(0, 0, 0, 0.64))
+		shadowSheet.apply(
+			panel.
+				Key("command-palette-panel").
+				Width(560).
+				MaxHeight(456).
+				Padding(0).
+				Gap(0).
+				Radius(radiusPane).
+				Background(colPane).
+				Border(1, colPaneLine).
+				Clip(),
+		)
 
 		// Pressing ⌘K while the palette is open toggles it closed cleanly.
 		if panel.Shortcut(ui.Cmd, ui.KeyK) || c.Shortcut(ui.Cmd, ui.KeyK) {
@@ -942,7 +930,7 @@ func (a *App) viewCommandPalette(c *ui.Context) {
 					Grow(1).
 					Height(30).
 					Padding(4, 0).
-					FontSize(14).
+					FontSize(textBody).
 					TextColor(colText).
 					Placeholder("Type a command or search containers, images, snapshots…").
 					AutoFocus().
@@ -963,13 +951,13 @@ func (a *App) viewCommandPalette(c *ui.Context) {
 					submitted = true
 				}
 				if a.paletteQuery != "" {
-					if iconButton(c.Key("palette-clear"), iconClose, 14, colMuted, "Clear search").Clicked() {
+					if iconButtonSized(c.Key("palette-clear"), iconClose, iconBtnSm, colMuted, "Clear search", false, 0).Clicked() {
 						a.paletteQuery = ""
 						a.paletteActiveIdx = 0
 						a.paletteInputHandle.Focus()
 					}
 				}
-				paletteKeycap(c, "Esc")
+				uiKeycap(c, "Esc")
 			})
 
 		// Also allow Enter even if focus moved off the input within the palette.
@@ -990,9 +978,9 @@ func (a *App) viewCommandPalette(c *ui.Context) {
 				Padding(24).
 				Gap(6).
 				Children(func() {
-					ui.Text(c, "No matching commands").FontSize(13.5).FontWeight(500).TextColor(colMuted)
+					ui.Text(c, "No matching commands").FontSize(textBody).FontWeight(500).TextColor(colMuted)
 					ui.Text(c, "Try searching by container, image, volume, network, snapshot, or action.").
-						FontSize(12).
+						FontSize(textSmall).
 						TextColor(colDim)
 				})
 		} else {
@@ -1018,7 +1006,7 @@ func (a *App) viewCommandPalette(c *ui.Context) {
 									Padding(topPad, 10, 4, 10).
 									Children(func() {
 										ui.Text(c, cmd.Category.label()).
-											FontSize(11).
+											FontSize(textCaption).
 											FontWeight(500).
 											TextColor(colDim).
 											SingleLine()
@@ -1048,7 +1036,7 @@ func (a *App) viewCommandPalette(c *ui.Context) {
 								}
 							}
 
-							icTarget := colIconMuted
+							icTarget := colMuted
 							titleTarget := colSecondary
 							titleWeight := 400
 							if active {
@@ -1068,7 +1056,7 @@ func (a *App) viewCommandPalette(c *ui.Context) {
 								}
 								ui.Row(c).Grow(1).Shrink(1).MinWidth(0).Gap(8).AlignItems(ui.Center).Children(func() {
 									ui.Text(c, cmd.Title).
-										FontSize(13).
+										FontSize(textBody).
 										FontWeight(titleWeight).
 										TextColor(titleCol).
 										SingleLine().
@@ -1078,7 +1066,7 @@ func (a *App) viewCommandPalette(c *ui.Context) {
 											Grow(1).
 											Shrink(1).
 											MinWidth(0).
-											FontSize(11.5).
+											FontSize(textCaption).
 											FontWeight(400).
 											TextColor(colMuted).
 											SingleLine()
@@ -1093,31 +1081,13 @@ func (a *App) viewCommandPalette(c *ui.Context) {
 											if mCol == (ui.Color{}) {
 												mCol = colDim
 											}
-											inlineTokenRow(c, 11, mCol, cmd.Meta...)
+											inlineTokenRow(c, textCaption, mCol, cmd.Meta...)
 										}
 										if cmd.Badge != "" {
-											bCol := cmd.BadgeCol
-											if bCol == (ui.Color{}) {
-												bCol = colMuted
-											}
-											ui.Row(c).
-												Height(20).
-												Padding(0, 6).
-												Radius(5).
-												AlignItems(ui.Center).
-												Background(colGroup).
-												Border(1, colGroupLine).
-												Children(func() {
-													ui.Text(c, cmd.Badge).
-														FontSize(10.5).
-														FontWeight(500).
-														TextColor(bCol).
-														FontFeatures("tnum").
-														SingleLine()
-												})
+											uiBadge(c, cmd.Badge, badgeNeutral)
 										}
 										if cmd.Shortcut != "" {
-											paletteKeycap(c, cmd.Shortcut)
+											uiKeycap(c, cmd.Shortcut)
 										}
 									})
 								}
@@ -1155,33 +1125,15 @@ func (a *App) viewCommandPalette(c *ui.Context) {
 						countLabel = fmt.Sprintf("%d matches", len(items))
 					}
 				}
-				ui.Text(c, countLabel).FontSize(11).TextColor(colDim).FontFeatures("tnum").SingleLine()
+				ui.Text(c, countLabel).FontSize(textCaption).TextColor(colDim).FontFeatures("tnum").SingleLine()
 			})
 	})
 }
 
-func paletteKeycap(c *ui.Context, text string) {
-	ui.Row(c).
-		Height(20).
-		Padding(0, 6).
-		Radius(5).
-		AlignItems(ui.Center).
-		Justify(ui.Center).
-		Background(colChip).
-		Border(1, colChipLine).
-		Shrink(0).
-		Children(func() {
-			ui.Text(c, text).
-				FontSize(10.5).
-				FontWeight(500).
-				TextColor(colSecondary).
-				SingleLine()
-		})
-}
 
 func paletteHint(c *ui.Context, key, desc string) {
 	ui.Row(c).Gap(5).AlignItems(ui.Center).Children(func() {
-		paletteKeycap(c, key)
-		ui.Text(c, desc).FontSize(11).TextColor(colDim).SingleLine()
+		uiKeycap(c, key)
+		ui.Text(c, desc).FontSize(textCaption).TextColor(colDim).SingleLine()
 	})
 }

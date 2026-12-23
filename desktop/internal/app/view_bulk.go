@@ -24,7 +24,7 @@ func viewSelectionFooter(c *ui.Context, keyPrefix string, selectedCount, visible
 		Transition(selectionFooterTransition(c)).
 		Children(func() {
 			ui.Textf(c, "%d selected", selectedCount).
-				FontSize(11).
+				FontSize(textCaption).
 				FontWeight(500).
 				TextColor(colSecondary).
 				FontFeatures("tnum").
@@ -32,57 +32,15 @@ func viewSelectionFooter(c *ui.Context, keyPrefix string, selectedCount, visible
 
 			ui.Row(c).Gap(2).AlignItems(ui.Center).Shrink(0).Children(func() {
 				allSelected := visibleCount > 0 && allVisibleSelected
-				selAllBtn := ui.ButtonBase(c.Key(keyPrefix + "-select-all")).
-					Padding(4, 7).
-					Radius(6).
-					Cursor(ui.CursorPointer).
-					Disabled(visibleCount == 0 || allSelected || busy).
-					Label("Select All").
-					Tooltip("Select all visible items (⌘A)")
-				selBg := ui.Transparent
-				selFg := colSecondary
-				if allSelected || visibleCount == 0 {
-					selFg = colDim
-				} else if selAllBtn.Pressed() {
-					selBg = colRowActive
-					selFg = colText
-				} else if selAllBtn.Hovered() {
-					selBg = colRowHover
-					selFg = colText
-				}
-				selAllBtn.Background(selAllBtn.AnimateColor("bg", selBg, buttonColorAnim(selAllBtn)))
-				selCol := selAllBtn.AnimateColor("fg", selFg, hoverColorAnim)
-				applyButtonPress(c, selAllBtn, pressSmall, visibleCount == 0 || allSelected || busy)
-				selAllBtn.Children(func() {
-					ui.Text(c, "Select All").FontSize(12).FontWeight(500).TextColor(selCol).SingleLine()
-				})
-				if selAllBtn.Clicked() && onSelectAll != nil {
+				if ghostButtonSized(c.Key(keyPrefix+"-select-all"), "Select All", colSecondary, controlSm, visibleCount == 0 || allSelected || busy).
+					Tooltip("Select all visible items (⌘A)").
+					Clicked() && onSelectAll != nil {
 					onSelectAll()
 				}
 
-				clearBtn := ui.ButtonBase(c.Key(keyPrefix + "-clear-sel")).
-					Padding(4, 7).
-					Radius(6).
-					Cursor(ui.CursorPointer).
-					Disabled(busy).
-					Label("Clear").
-					Tooltip("Exit selection (Esc)")
-				clrBg := ui.Transparent
-				clrFg := colMuted
-				if clearBtn.Pressed() {
-					clrBg = colRowActive
-					clrFg = colText
-				} else if clearBtn.Hovered() {
-					clrBg = colRowHover
-					clrFg = colText
-				}
-				clearBtn.Background(clearBtn.AnimateColor("bg", clrBg, buttonColorAnim(clearBtn)))
-				clrCol := clearBtn.AnimateColor("fg", clrFg, hoverColorAnim)
-				applyButtonPress(c, clearBtn, pressSmall, busy)
-				clearBtn.Children(func() {
-					ui.Text(c, "Clear").FontSize(12).FontWeight(500).TextColor(clrCol).SingleLine()
-				})
-				if clearBtn.Clicked() && onClear != nil {
+				if ghostButtonSized(c.Key(keyPrefix+"-clear-sel"), "Clear", colMuted, controlSm, busy).
+					Tooltip("Exit selection (Esc)").
+					Clicked() && onClear != nil {
 					onClear()
 				}
 			})
@@ -97,14 +55,14 @@ func viewBulkProgressCard(c *ui.Context, op *bulkOp) {
 		ui.Column(c).FillWidth().Padding(14, 16).Gap(8).Children(func() {
 			ui.Row(c).FillWidth().Gap(8).Justify(ui.SpaceBetween).AlignItems(ui.Center).Children(func() {
 				ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-					liveSpinner(c.Key("bulk-spin"), 13, 1.5, colSecondary)
-					ui.Text(c, op.statusLine()).FontSize(13).FontWeight(500).TextColor(colText).FontFeatures("tnum").SingleLine()
+					liveSpinner(c.Key("bulk-spin"), 13, 1.5, colProgress)
+					ui.Text(c, op.statusLine()).FontSize(textBody).FontWeight(500).TextColor(colText).FontFeatures("tnum").SingleLine()
 				})
-				ui.Textf(c, "%d / %d", op.completed, op.total).FontSize(11).FontWeight(400).TextColor(colMuted).FontFeatures("tnum").SingleLine()
+				ui.Textf(c, "%d / %d", op.completed, op.total).FontSize(textCaption).FontWeight(400).TextColor(colMuted).FontFeatures("tnum").SingleLine()
 			})
-			progressBar(c, 4, op.progressPct(), false, colAccent)
+			progressBar(c, 4, op.progressPct(), false, colProgress)
 			if op.current != "" {
-				ui.Text(c, op.current).FontSize(11).FontWeight(400).TextColor(colMuted).SingleLine()
+				ui.Text(c, op.current).FontSize(textCaption).FontWeight(400).TextColor(colMuted).SingleLine()
 			}
 		})
 	})
@@ -136,7 +94,7 @@ func (a *App) viewContainersBulkInspector(c *ui.Context) {
 	ui.Row(c).
 		FillWidth().
 		Height(48).
-		Padding(0, 16).
+		Padding(0, inspectorToolbarPadX).
 		Gap(12).
 		Justify(ui.SpaceBetween).
 		AlignItems(ui.Center).
@@ -146,14 +104,13 @@ func (a *App) viewContainersBulkInspector(c *ui.Context) {
 		Children(func() {
 			ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Gap(0).Children(func() {
 				ui.Textf(c, "%d containers selected", len(selected)).
-					FontSize(13).FontWeight(600).TextColor(colText).FontFeatures("tnum").SingleLine()
-				inlineTokenRow(c, 11, colMuted, breakdownParts...)
+					FontSize(textBody).FontWeight(600).TextColor(colText).FontFeatures("tnum").SingleLine()
+				inlineTokenRow(c, textCaption, colMuted, breakdownParts...)
 			})
 
 			ui.Row(c).Gap(6).AlignItems(ui.Center).Shrink(0).Children(func() {
-				if ghostButton(c.Key("bulk-c-clear"), "Clear selection", colMuted).
+				if ghostButtonSized(c.Key("bulk-c-clear"), "Clear selection", colMuted, controlMd, busy).
 					Tooltip("Exit multi-select (Esc)").
-					Disabled(busy).
 					Clicked() {
 					a.exitContainerMultiSelect()
 				}
@@ -164,183 +121,162 @@ func (a *App) viewContainersBulkInspector(c *ui.Context) {
 		a.viewErrorBanner(c)
 	}
 
-	ui.Scroll(c.Key("bulk-containers-scroll")).Grow(1).Padding(20, 24, 24, 24).Gap(16).Children(func() {
-		if a.bulk != nil && a.bulk.page == PageContainers {
-			viewBulkProgressCard(c, a.bulk)
-		}
+	ui.Scroll(c.Key("bulk-containers-scroll")).
+		Grow(1).
+		Padding(20, 24, 24, 24).
+		Gap(16).
+		Transition(inspectorEnterTransition(c)).
+		Children(func() {
+			if a.bulk != nil && a.bulk.page == PageContainers {
+				viewBulkProgressCard(c, a.bulk)
+			}
 
-		// Bulk Actions Card
-		groupSection(c, "Bulk actions", func() {
-			ui.Row(c).
-				FillWidth().
-				Padding(14, 16).
-				Gap(8).
-				Wrap().
-				AlignItems(ui.Center).
-				Children(func() {
-					startLbl := fmt.Sprintf("Start (%d)", stoppedCount)
-					if iconChipButton(c.Key("bulk-c-start"), iconPlay, startLbl).
-						Tooltip(fmt.Sprintf("Start %d stopped containers", stoppedCount)).
-						Disabled(stoppedCount == 0 || busy).
-						Clicked() {
-						a.bulkStartContainers(selected)
-					}
-
-					stopLbl := fmt.Sprintf("Stop (%d)", runningCount)
-					if iconChipButton(c.Key("bulk-c-stop"), iconSquare, stopLbl).
-						Tooltip(fmt.Sprintf("Stop %d running containers", runningCount)).
-						Disabled(runningCount == 0 || busy).
-						Clicked() {
-						a.bulkStopContainers(selected)
-					}
-
-					restartLbl := fmt.Sprintf("Restart (%d)", len(selected))
-					if iconChipButton(c.Key("bulk-c-restart"), iconRotateCW, restartLbl).
-						Tooltip(fmt.Sprintf("Restart %d selected containers", len(selected))).
-						Disabled(len(selected) == 0 || busy).
-						Clicked() {
-						a.bulkRestartContainers(selected)
-					}
-
-					ui.Spacer(c)
-
-					deleteLbl := fmt.Sprintf("Delete (%d)", len(selected))
-					if dangerChipButton(c.Key("bulk-c-delete"), iconTrash, deleteLbl).
-						Tooltip(fmt.Sprintf("Delete %d selected containers", len(selected))).
-						Disabled(len(selected) == 0 || busy).
-						Clicked() {
-						a.containerBulkDeleteConfirm = true
-					}
-				})
-
-			// Safe delete confirmation strip (protects running containers from accidental removal)
-			if a.containerBulkDeleteConfirm {
-				ui.Column(c.Key("bulk-c-del-confirm-strip")).
+			// Bulk Actions Card
+			groupSection(c, "Bulk Actions", func() {
+				ui.Row(c).
 					FillWidth().
-					Padding(12, 16).
-					Gap(10).
-					Background(ui.Hex("#20181A")).
-					BorderWidth(1, 0, 0, 0).
-					BorderColor(ui.Hex("#3F282E")).
-					Transition(confirmStripTransition(c)).
+					Padding(14, 16).
+					Gap(8).
+					Wrap().
+					AlignItems(ui.Center).
 					Children(func() {
-						var warn string
-						switch {
-						case runningCount > 0 && stoppedCount > 0:
-							warn = fmt.Sprintf("Selection includes %d running and %d stopped containers. Force-deleting will stop and permanently remove running containers.", runningCount, stoppedCount)
-						case runningCount > 0:
-							warn = fmt.Sprintf("Force-delete %d running containers? They will be stopped and permanently removed.", runningCount)
-						default:
-							warn = fmt.Sprintf("Permanently delete %d stopped containers? Container state and logs will be removed.", stoppedCount)
+						startLbl := fmt.Sprintf("Start (%d)", stoppedCount)
+						if neutralButton(c.Key("bulk-c-start"), iconPlay, startLbl, controlMd, stoppedCount == 0 || busy).
+							Tooltip(fmt.Sprintf("Start %d stopped containers", stoppedCount)).
+							Clicked() {
+							a.bulkStartContainers(selected)
 						}
-						ui.Text(c, warn).FontSize(12).TextColor(colSecondary)
 
-						ui.Row(c).Gap(8).Wrap().AlignItems(ui.Center).Children(func() {
-							if quietButton(c.Key("bulk-c-del-cancel"), "Cancel").Disabled(busy).Clicked() {
-								a.containerBulkDeleteConfirm = false
-							}
-							if runningCount > 0 && stoppedCount > 0 {
-								if quietButton(c.Key("bulk-c-del-stopped"), fmt.Sprintf("Delete %d Stopped Only", stoppedCount)).
-									Disabled(busy).
-									Clicked() {
-									a.bulkRemoveContainers(selected, false)
-								}
-							}
-							confirmLbl := fmt.Sprintf("Delete %d Containers", len(selected))
-							if runningCount > 0 {
-								confirmLbl = fmt.Sprintf("Force Delete All (%d)", len(selected))
-							}
-							if primaryCTA(c.Key("bulk-c-del-confirm"), confirmLbl).
-								Height(28).
-								Disabled(busy).
-								Clicked() {
-								a.bulkRemoveContainers(selected, true)
-							}
-						})
-					})
-			}
-		})
+						stopLbl := fmt.Sprintf("Stop (%d)", runningCount)
+						if neutralButton(c.Key("bulk-c-stop"), iconSquare, stopLbl, controlMd, runningCount == 0 || busy).
+							Tooltip(fmt.Sprintf("Stop %d running containers", runningCount)).
+							Clicked() {
+							a.bulkStopContainers(selected)
+						}
 
-		// Selected Containers List Card
-		groupSection(c, "Selected containers", func() {
-			for i, rec := range selected {
-				r := rec
-				running := r.IsRunning()
-				row := ui.Row(c.Key("bulk-c-item-" + r.ID)).
-					FillWidth().
-					MinHeight(46).
-					Padding(8, 16).
-					Gap(12).
-					Justify(ui.SpaceBetween).
-					AlignItems(ui.Center)
-				if i > 0 {
-					row.BorderWidth(1, 0, 0, 0).BorderColor(colHairline)
-				}
-				row.Children(func() {
-					ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Gap(1).Children(func() {
-						nameEl := ui.Text(c, r.Name).FontSize(13).FontWeight(500).TextColor(colText).SingleLine()
-						if nameEl.Truncated() {
-							nameEl.Tooltip(r.Name)
+						restartLbl := fmt.Sprintf("Restart (%d)", len(selected))
+						if neutralButton(c.Key("bulk-c-restart"), iconRotateCW, restartLbl, controlMd, len(selected) == 0 || busy).
+							Tooltip(fmt.Sprintf("Restart %d selected containers", len(selected))).
+							Clicked() {
+							a.bulkRestartContainers(selected)
 						}
-						img := r.Image
-						if img == "" {
-							img = "alpine"
+
+						ui.Spacer(c)
+
+						deleteLbl := fmt.Sprintf("Delete (%d)", len(selected))
+						if dangerChipButtonSized(c.Key("bulk-c-delete"), iconTrash, deleteLbl, controlMd, len(selected) == 0 || busy).
+							Tooltip(fmt.Sprintf("Delete %d selected containers", len(selected))).
+							Clicked() {
+							a.containerBulkDeleteConfirm = true
 						}
-						ui.Text(c, img).FontSize(11).FontWeight(400).TextColor(colMuted).SingleLine()
 					})
 
-					ui.Row(c).Gap(8).AlignItems(ui.Center).Shrink(0).Children(func() {
-						if running {
-							ui.Row(c).
-								Padding(2, 8).
-								Gap(5).
-								Radius(6).
-								Background(colChip).
-								Border(1, colChipLine).
-								AlignItems(ui.Center).
-								Children(func() {
-									livePulseDot(c.Key("bulk-dot-"+r.ID), colSecondary, 4.5, 9, false)
-									ui.Text(c, "Running").FontSize(11).FontWeight(500).TextColor(colText).SingleLine()
+				// Safe delete confirmation strip (protects running containers from accidental removal)
+				if a.containerBulkDeleteConfirm {
+					var warn string
+					switch {
+					case runningCount > 0 && stoppedCount > 0:
+						warn = fmt.Sprintf("Selection includes %d running and %d stopped containers. Force-deleting will stop and permanently remove running containers.", runningCount, stoppedCount)
+					case runningCount > 0:
+						warn = fmt.Sprintf("Force-delete %d running containers? They will be stopped and permanently removed.", runningCount)
+					default:
+						warn = fmt.Sprintf("Permanently delete %d stopped containers? Container state and logs will be removed.", stoppedCount)
+					}
+					confirmLbl := fmt.Sprintf("Delete %d Containers", len(selected))
+					if runningCount > 0 {
+						confirmLbl = fmt.Sprintf("Force Delete All (%d)", len(selected))
+					}
+					if runningCount > 0 && stoppedCount > 0 {
+						ui.Column(c.Key("bulk-c-del-confirm-strip")).
+							FillWidth().
+							Padding(12, 16).
+							Gap(10).
+							Background(colDangerSurface).
+							BorderWidth(1, 0, 0, 0).
+							BorderColor(colDangerLine).
+							Transition(confirmStripTransition(c)).
+							Children(func() {
+								ui.Text(c, warn).FontSize(textSmall).TextColor(colSecondary)
+								ui.Row(c).Gap(8).Wrap().AlignItems(ui.Center).Children(func() {
+									if neutralButton(c.Key("bulk-c-del-cancel"), nil, "Cancel", controlMd, busy).Clicked() {
+										a.containerBulkDeleteConfirm = false
+									}
+									if neutralButton(c.Key("bulk-c-del-stopped"), nil, fmt.Sprintf("Delete %d Stopped Only", stoppedCount), controlMd, busy).Clicked() {
+										a.bulkRemoveContainers(selected, false)
+									}
+									if dangerButton(c.Key("bulk-c-del-confirm"), confirmLbl, controlMd, busy).Clicked() {
+										a.bulkRemoveContainers(selected, true)
+									}
 								})
-						} else if r.ExitCode != 0 {
-							ui.Textf(c, "exit %d", r.ExitCode).
-								Font(monoFont).FontSize(11).FontWeight(400).TextColor(colDanger).FontFeatures("tnum").SingleLine()
-						} else {
-							ui.Text(c, "Stopped").FontSize(11).FontWeight(400).TextColor(colMuted).SingleLine()
-						}
+							})
+					} else {
+						confirmStrip(
+							c.Key("bulk-c-del-confirm-strip"),
+							warn,
+							"Cancel",
+							confirmLbl,
+							busy,
+							func() { a.containerBulkDeleteConfirm = false },
+							func() { a.bulkRemoveContainers(selected, true) },
+						)
+					}
+				}
+			})
 
-						rmBtn := ui.ButtonBase(c.Key("bulk-c-desel-" + r.ID)).
-							Size(22, 22).
-							Radius(6).
-							AlignItems(ui.Center).
-							Justify(ui.Center).
-							Cursor(ui.CursorPointer).
-							Disabled(busy).
-							Label("Remove " + r.Name + " from selection").
-							Tooltip("Remove from selection")
-						rmBg := ui.Transparent
-						rmFg := colDim
-						if rmBtn.Pressed() {
-							rmBg = colRowActive
-							rmFg = colText
-						} else if rmBtn.Hovered() {
-							rmBg = colRowHover
-							rmFg = colText
-						}
-						rmBtn.Background(rmBtn.AnimateColor("bg", rmBg, buttonColorAnim(rmBtn)))
-						ic := rmBtn.AnimateColor("ic", rmFg, hoverColorAnim)
-						applyButtonPress(c, rmBtn, pressSmall, busy)
-						rmBtn.Children(func() {
-							ui.Icon(c, iconClose).Size(12, 12).TextColor(ic)
+			// Selected Containers List Card
+			groupSection(c, "Selected Containers", func() {
+				for i, rec := range selected {
+					r := rec
+					running := r.IsRunning()
+					row := ui.Row(c.Key("bulk-c-item-" + r.ID)).
+						FillWidth().
+						MinHeight(46).
+						Padding(8, 16).
+						Gap(12).
+						Justify(ui.SpaceBetween).
+						AlignItems(ui.Center)
+					if i > 0 {
+						row.BorderWidth(1, 0, 0, 0).BorderColor(colHairline)
+					}
+					row.Children(func() {
+						ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Gap(1).Children(func() {
+							nameEl := ui.Text(c, r.Name).FontSize(textBody).FontWeight(500).TextColor(colText).SingleLine()
+							if nameEl.Truncated() {
+								nameEl.Tooltip(r.Name)
+							}
+							img := r.Image
+							if img == "" {
+								img = "alpine"
+							}
+							ui.Text(c, img).FontSize(textCaption).FontWeight(400).TextColor(colMuted).SingleLine()
 						})
-						if rmBtn.Clicked() {
-							a.deselectContainer(r.ID)
-						}
+
+						ui.Row(c).Gap(8).AlignItems(ui.Center).Shrink(0).Children(func() {
+							if running {
+								switch r.HealthStatus() {
+								case "unhealthy":
+									uiBadge(c.Key("bulk-health-"+r.ID), "unhealthy", badgeDanger)
+								case "starting":
+									uiBadge(c.Key("bulk-health-"+r.ID), "starting", badgeWarning)
+								default:
+									ui.Text(c, "Running").FontSize(textCaption).FontWeight(400).TextColor(colSecondary).SingleLine()
+								}
+							} else if r.ExitCode != 0 {
+								uiBadge(c.Key("bulk-exit-"+r.ID), fmt.Sprintf("exit %d", r.ExitCode), badgeDanger)
+							} else {
+								ui.Text(c, "Stopped").FontSize(textCaption).FontWeight(400).TextColor(colMuted).SingleLine()
+							}
+
+							if iconButtonSized(c.Key("bulk-c-desel-"+r.ID), iconClose, iconBtnSm, colDim, "Remove "+r.Name+" from selection", busy, 0).
+								Tooltip("Remove from selection").
+								Clicked() {
+								a.deselectContainer(r.ID)
+							}
+						})
 					})
-				})
-			}
+				}
+			})
 		})
-	})
 }
 
 // viewImagesBulkInspector renders the right-island Bulk Selection inspector when >= 2 local images are selected.
@@ -372,7 +308,7 @@ func (a *App) viewImagesBulkInspector(c *ui.Context) {
 	ui.Row(c).
 		FillWidth().
 		Height(48).
-		Padding(0, 16).
+		Padding(0, inspectorToolbarPadX).
 		Gap(12).
 		Justify(ui.SpaceBetween).
 		AlignItems(ui.Center).
@@ -382,14 +318,13 @@ func (a *App) viewImagesBulkInspector(c *ui.Context) {
 		Children(func() {
 			ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Gap(0).Children(func() {
 				ui.Textf(c, "%d images selected", len(selected)).
-					FontSize(13).FontWeight(600).TextColor(colText).FontFeatures("tnum").SingleLine()
-				inlineTokenRow(c, 11, colMuted, usageParts...)
+					FontSize(textBody).FontWeight(600).TextColor(colText).FontFeatures("tnum").SingleLine()
+				inlineTokenRow(c, textCaption, colMuted, usageParts...)
 			})
 
 			ui.Row(c).Gap(6).AlignItems(ui.Center).Shrink(0).Children(func() {
-				if ghostButton(c.Key("bulk-i-clear"), "Clear selection", colMuted).
+				if ghostButtonSized(c.Key("bulk-i-clear"), "Clear selection", colMuted, controlMd, busy).
 					Tooltip("Exit multi-select (Esc)").
-					Disabled(busy).
 					Clicked() {
 					a.exitImageMultiSelect()
 				}
@@ -400,180 +335,143 @@ func (a *App) viewImagesBulkInspector(c *ui.Context) {
 		a.viewErrorBanner(c)
 	}
 
-	ui.Scroll(c.Key("bulk-images-scroll")).Grow(1).Padding(20, 24, 24, 24).Gap(16).Children(func() {
-		if a.bulk != nil && a.bulk.page == PageImages {
-			viewBulkProgressCard(c, a.bulk)
-		}
+	ui.Scroll(c.Key("bulk-images-scroll")).
+		Grow(1).
+		Padding(20, 24, 24, 24).
+		Gap(16).
+		Transition(inspectorEnterTransition(c)).
+		Children(func() {
+			if a.bulk != nil && a.bulk.page == PageImages {
+				viewBulkProgressCard(c, a.bulk)
+			}
 
-		// Bulk Actions Card
-		groupSection(c, "Bulk actions", func() {
-			ui.Row(c).
-				FillWidth().
-				Padding(14, 16).
-				Gap(8).
-				Wrap().
-				Justify(ui.SpaceBetween).
-				AlignItems(ui.Center).
-				Children(func() {
-					ui.Row(c).Gap(8).Wrap().AlignItems(ui.Center).Children(func() {
-						delUnusedLbl := fmt.Sprintf("Delete Unused (%d)", unusedCount)
-						if inUseCount == 0 {
-							delUnusedLbl = fmt.Sprintf("Delete (%d)", unusedCount)
-						}
-						if dangerChipButton(c.Key("bulk-i-delete-unused"), iconTrash, delUnusedLbl).
-							Tooltip(fmt.Sprintf("Delete %d unused images", unusedCount)).
-							Disabled(unusedCount == 0 || busy).
-							Clicked() {
-							a.imageBulkDeleteConfirm = true
-							a.imageBulkDeleteForce = false
-						}
-
-						if inUseCount > 0 {
-							forceLbl := fmt.Sprintf("Force Delete All (%d)", len(selected))
-							if unusedCount == 0 {
-								forceLbl = fmt.Sprintf("Force Delete (%d)", len(selected))
+			// Bulk Actions Card
+			groupSection(c, "Bulk Actions", func() {
+				ui.Row(c).
+					FillWidth().
+					Padding(14, 16).
+					Gap(8).
+					Wrap().
+					Justify(ui.SpaceBetween).
+					AlignItems(ui.Center).
+					Children(func() {
+						ui.Row(c).Gap(8).Wrap().AlignItems(ui.Center).Children(func() {
+							delUnusedLbl := fmt.Sprintf("Delete Unused (%d)", unusedCount)
+							if inUseCount == 0 {
+								delUnusedLbl = fmt.Sprintf("Delete (%d)", unusedCount)
 							}
-							if quietButton(c.Key("bulk-i-force-delete"), forceLbl).
-								Tooltip(fmt.Sprintf("Force-delete all %d selected images including %d in use", len(selected), inUseCount)).
-								Disabled(busy).
+							if dangerChipButtonSized(c.Key("bulk-i-delete-unused"), iconTrash, delUnusedLbl, controlMd, unusedCount == 0 || busy).
+								Tooltip(fmt.Sprintf("Delete %d unused images", unusedCount)).
 								Clicked() {
 								a.imageBulkDeleteConfirm = true
-								a.imageBulkDeleteForce = true
-							}
-						}
-					})
-
-					if unusedBytes > 0 {
-						ui.Textf(c, "Reclaims ~%s", dokar.FormatBytes(unusedBytes)).
-							FontSize(11).FontWeight(400).TextColor(colMuted).FontFeatures("tnum").SingleLine()
-					}
-				})
-
-			// Confirmation strip (explicit warning when in-use images are included)
-			if a.imageBulkDeleteConfirm {
-				ui.Column(c.Key("bulk-i-del-confirm-strip")).
-					FillWidth().
-					Padding(12, 16).
-					Gap(10).
-					Background(ui.Hex("#20181A")).
-					BorderWidth(1, 0, 0, 0).
-					BorderColor(ui.Hex("#3F282E")).
-					Transition(confirmStripTransition(c)).
-					Children(func() {
-						var warn string
-						if a.imageBulkDeleteForce {
-							warn = fmt.Sprintf("Force-delete all %d selected images? %d of them are referenced by existing containers (cached OCI blobs and ext2 rootfs will be removed via dokar rmi -f).", len(selected), inUseCount)
-						} else if inUseCount > 0 {
-							warn = fmt.Sprintf("Delete %d unused images (~%s)? The %d in-use images will be skipped.", unusedCount, dokar.FormatBytes(unusedBytes), inUseCount)
-						} else {
-							warn = fmt.Sprintf("Permanently delete %d cached images (~%s)?", unusedCount, dokar.FormatBytes(unusedBytes))
-						}
-						ui.Text(c, warn).FontSize(12).TextColor(colSecondary)
-
-						ui.Row(c).Gap(8).Wrap().AlignItems(ui.Center).Children(func() {
-							if quietButton(c.Key("bulk-i-del-cancel"), "Cancel").Disabled(busy).Clicked() {
-								a.imageBulkDeleteConfirm = false
 								a.imageBulkDeleteForce = false
 							}
-							confirmLbl := fmt.Sprintf("Delete %d Images", unusedCount)
-							if a.imageBulkDeleteForce {
-								confirmLbl = fmt.Sprintf("Force Delete %d Images", len(selected))
-							} else if inUseCount > 0 {
-								confirmLbl = fmt.Sprintf("Delete %d Unused", unusedCount)
-							}
-							if primaryCTA(c.Key("bulk-i-del-confirm"), confirmLbl).
-								Height(28).
-								Disabled(busy).
-								Clicked() {
-								a.bulkRemoveImages(selected, a.imageBulkDeleteForce)
+
+							if inUseCount > 0 {
+								forceLbl := fmt.Sprintf("Force Delete All (%d)", len(selected))
+								if unusedCount == 0 {
+									forceLbl = fmt.Sprintf("Force Delete (%d)", len(selected))
+								}
+								if neutralButton(c.Key("bulk-i-force-delete"), nil, forceLbl, controlMd, busy).
+									Tooltip(fmt.Sprintf("Force-delete all %d selected images including %d in use", len(selected), inUseCount)).
+									Clicked() {
+									a.imageBulkDeleteConfirm = true
+									a.imageBulkDeleteForce = true
+								}
 							}
 						})
-					})
-			}
-		})
 
-		// Selected Images List Card
-		groupSection(c, "Selected images", func() {
-			for i, img := range selected {
-				rec := img
-				inUse := len(rec.UsedBy) > 0
-				row := ui.Row(c.Key("bulk-i-item-" + rec.CanonicalRef)).
-					FillWidth().
-					MinHeight(46).
-					Padding(8, 16).
-					Gap(12).
-					Justify(ui.SpaceBetween).
-					AlignItems(ui.Center)
-				if i > 0 {
-					row.BorderWidth(1, 0, 0, 0).BorderColor(colHairline)
+						if unusedBytes > 0 {
+							ui.Textf(c, "Reclaims ~%s", dokar.FormatBytes(unusedBytes)).
+								FontSize(textCaption).FontWeight(400).TextColor(colMuted).FontFeatures("tnum").SingleLine()
+						}
+					})
+
+				// Confirmation strip (explicit warning when in-use images are included)
+				if a.imageBulkDeleteConfirm {
+					var warn string
+					if a.imageBulkDeleteForce {
+						warn = fmt.Sprintf("Force-delete all %d selected images? %d of them are referenced by existing containers (cached OCI blobs and ext2 rootfs will be removed via dokar rmi -f).", len(selected), inUseCount)
+					} else if inUseCount > 0 {
+						warn = fmt.Sprintf("Delete %d unused images (~%s)? The %d in-use images will be skipped.", unusedCount, dokar.FormatBytes(unusedBytes), inUseCount)
+					} else {
+						warn = fmt.Sprintf("Permanently delete %d cached images (~%s)?", unusedCount, dokar.FormatBytes(unusedBytes))
+					}
+					confirmLbl := fmt.Sprintf("Delete %d Images", unusedCount)
+					if a.imageBulkDeleteForce {
+						confirmLbl = fmt.Sprintf("Force Delete %d Images", len(selected))
+					} else if inUseCount > 0 {
+						confirmLbl = fmt.Sprintf("Delete %d Unused", unusedCount)
+					}
+					confirmStrip(
+						c.Key("bulk-i-del-confirm-strip"),
+						warn,
+						"Cancel",
+						confirmLbl,
+						busy,
+						func() {
+							a.imageBulkDeleteConfirm = false
+							a.imageBulkDeleteForce = false
+						},
+						func() {
+							a.bulkRemoveImages(selected, a.imageBulkDeleteForce)
+						},
+					)
 				}
-				row.Children(func() {
-					ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Gap(1).Children(func() {
-						refEl := ui.Text(c, rec.DisplayRef).FontSize(13).FontWeight(500).TextColor(colText).SingleLine()
-						if refEl.Truncated() {
-							refEl.Tooltip(rec.DisplayRef)
-						}
-						if inUse {
-							names := make([]string, 0, len(rec.UsedBy))
-							for _, cont := range rec.UsedBy {
-								names = append(names, cont.Name)
+			})
+
+			// Selected Images List Card
+			groupSection(c, "Selected Images", func() {
+				for i, img := range selected {
+					rec := img
+					inUse := len(rec.UsedBy) > 0
+					row := ui.Row(c.Key("bulk-i-item-" + rec.CanonicalRef)).
+						FillWidth().
+						MinHeight(46).
+						Padding(8, 16).
+						Gap(12).
+						Justify(ui.SpaceBetween).
+						AlignItems(ui.Center)
+					if i > 0 {
+						row.BorderWidth(1, 0, 0, 0).BorderColor(colHairline)
+					}
+					row.Children(func() {
+						ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Gap(1).Children(func() {
+							refEl := ui.Text(c, rec.DisplayRef).FontSize(textBody).FontWeight(500).TextColor(colText).SingleLine()
+							if refEl.Truncated() {
+								refEl.Tooltip(rec.DisplayRef)
 							}
-							ui.Text(c, "Used by "+strings.Join(names, ", ")).FontSize(11).FontWeight(400).TextColor(colMuted).SingleLine()
-						} else {
-							ui.Text(c, "Unused").FontSize(11).FontWeight(400).TextColor(colDim).SingleLine()
-						}
-					})
-
-					ui.Row(c).Gap(8).AlignItems(ui.Center).Shrink(0).Children(func() {
-						ui.Text(c, dokar.FormatBytes(rec.TotalDiskBytes)).
-							FontSize(11).FontWeight(400).TextColor(colSecondary).FontFeatures("tnum").SingleLine()
-
-						if inUse {
-							ui.Row(c).
-								Padding(2, 8).
-								Radius(6).
-								Background(colChip).
-								Border(1, colChipLine).
-								AlignItems(ui.Center).
-								Children(func() {
-									ui.Text(c, "In use").FontSize(11).FontWeight(500).TextColor(colSecondary).SingleLine()
-								})
-						} else {
-							ui.Text(c, "Unused").FontSize(11).FontWeight(400).TextColor(colDim).SingleLine()
-						}
-
-						rmBtn := ui.ButtonBase(c.Key("bulk-i-desel-" + rec.CanonicalRef)).
-							Size(22, 22).
-							Radius(6).
-							AlignItems(ui.Center).
-							Justify(ui.Center).
-							Cursor(ui.CursorPointer).
-							Disabled(busy).
-							Label("Remove " + rec.DisplayRef + " from selection").
-							Tooltip("Remove from selection")
-						rmBg := ui.Transparent
-						rmFg := colDim
-						if rmBtn.Pressed() {
-							rmBg = colRowActive
-							rmFg = colText
-						} else if rmBtn.Hovered() {
-							rmBg = colRowHover
-							rmFg = colText
-						}
-						rmBtn.Background(rmBtn.AnimateColor("bg", rmBg, buttonColorAnim(rmBtn)))
-						ic := rmBtn.AnimateColor("ic", rmFg, hoverColorAnim)
-						applyButtonPress(c, rmBtn, pressSmall, busy)
-						rmBtn.Children(func() {
-							ui.Icon(c, iconClose).Size(12, 12).TextColor(ic)
+							if inUse {
+								names := make([]string, 0, len(rec.UsedBy))
+								for _, cont := range rec.UsedBy {
+									names = append(names, cont.Name)
+								}
+								ui.Text(c, "Used by "+strings.Join(names, ", ")).FontSize(textCaption).FontWeight(400).TextColor(colMuted).SingleLine()
+							} else {
+								ui.Text(c, "Unused").FontSize(textCaption).FontWeight(400).TextColor(colDim).SingleLine()
+							}
 						})
-						if rmBtn.Clicked() {
-							a.deselectImage(rec.CanonicalRef)
-						}
+
+						ui.Row(c).Gap(8).AlignItems(ui.Center).Shrink(0).Children(func() {
+							ui.Text(c, dokar.FormatBytes(rec.TotalDiskBytes)).
+								FontSize(textCaption).FontWeight(400).TextColor(colSecondary).FontFeatures("tnum").SingleLine()
+
+							if inUse {
+								uiBadge(c.Key("bulk-i-inuse-"+rec.CanonicalRef), "In Use", badgeNeutral)
+							} else {
+								ui.Text(c, "Unused").FontSize(textCaption).FontWeight(400).TextColor(colDim).SingleLine()
+							}
+
+							if iconButtonSized(c.Key("bulk-i-desel-"+rec.CanonicalRef), iconClose, iconBtnSm, colDim, "Remove "+rec.DisplayRef+" from selection", busy, 0).
+								Tooltip("Remove from selection").
+								Clicked() {
+								a.deselectImage(rec.CanonicalRef)
+							}
+						})
 					})
-				})
-			}
+				}
+			})
 		})
-	})
 }
 
 // viewVolumesBulkInspector renders the right-island Bulk Selection inspector when >= 2 volumes are selected.
@@ -607,7 +505,7 @@ func (a *App) viewVolumesBulkInspector(c *ui.Context) {
 	ui.Row(c).
 		FillWidth().
 		Height(48).
-		Padding(0, 16).
+		Padding(0, inspectorToolbarPadX).
 		Gap(12).
 		Justify(ui.SpaceBetween).
 		AlignItems(ui.Center).
@@ -617,12 +515,11 @@ func (a *App) viewVolumesBulkInspector(c *ui.Context) {
 		Children(func() {
 			ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Gap(0).Children(func() {
 				ui.Textf(c, "%d volumes selected", len(selected)).
-					FontSize(13).FontWeight(600).TextColor(colText).FontFeatures("tnum").SingleLine()
-				inlineTokenRow(c, 11, colMuted, summaryParts...)
+					FontSize(textBody).FontWeight(600).TextColor(colText).FontFeatures("tnum").SingleLine()
+				inlineTokenRow(c, textCaption, colMuted, summaryParts...)
 			})
-			if ghostButton(c.Key("bulk-v-clear"), "Clear selection", colMuted).
+			if ghostButtonSized(c.Key("bulk-v-clear"), "Clear selection", colMuted, controlMd, busy).
 				Tooltip("Exit multi-select (Esc)").
-				Disabled(busy).
 				Clicked() {
 				a.exitVolumeMultiSelect()
 			}
@@ -632,128 +529,111 @@ func (a *App) viewVolumesBulkInspector(c *ui.Context) {
 		a.viewErrorBanner(c)
 	}
 
-	ui.Scroll(c.Key("bulk-volumes-scroll")).Grow(1).Padding(20, 24, 24, 24).Gap(16).Children(func() {
-		if a.bulk != nil && a.bulk.page == PageVolumes {
-			viewBulkProgressCard(c, a.bulk)
-		}
+	ui.Scroll(c.Key("bulk-volumes-scroll")).
+		Grow(1).
+		Padding(20, 24, 24, 24).
+		Gap(16).
+		Transition(inspectorEnterTransition(c)).
+		Children(func() {
+			if a.bulk != nil && a.bulk.page == PageVolumes {
+				viewBulkProgressCard(c, a.bulk)
+			}
 
-		groupSection(c, "Bulk actions", func() {
-			ui.Row(c).FillWidth().Padding(14, 16).Gap(8).Wrap().AlignItems(ui.Center).Children(func() {
-				if unusedCount > 0 {
-					lbl := fmt.Sprintf("Delete Unused (%d)", unusedCount)
-					if inUseCount == 0 {
-						lbl = fmt.Sprintf("Delete (%d)", unusedCount)
+			groupSection(c, "Bulk Actions", func() {
+				ui.Row(c).FillWidth().Padding(14, 16).Gap(8).Wrap().AlignItems(ui.Center).Children(func() {
+					if unusedCount > 0 {
+						lbl := fmt.Sprintf("Delete Unused (%d)", unusedCount)
+						if inUseCount == 0 {
+							lbl = fmt.Sprintf("Delete (%d)", unusedCount)
+						}
+						if dangerChipButtonSized(c.Key("bulk-v-delete-unused"), iconTrash, lbl, controlMd, busy).
+							Clicked() {
+							a.volumeBulkDeleteConfirm = true
+							a.volumeBulkDeleteForce = false
+						}
 					}
-					if dangerChipButton(c.Key("bulk-v-delete-unused"), iconTrash, lbl).
-						Disabled(busy).
-						Clicked() {
-						a.volumeBulkDeleteConfirm = true
-						a.volumeBulkDeleteForce = false
+					if inUseCount > 0 {
+						if dangerChipButtonSized(c.Key("bulk-v-force-delete"), iconTrash, fmt.Sprintf("Force Delete All (%d)", len(selected)), controlMd, busy).
+							Clicked() {
+							a.volumeBulkDeleteConfirm = true
+							a.volumeBulkDeleteForce = true
+						}
 					}
-				}
-				if inUseCount > 0 {
-					if dangerChipButton(c.Key("bulk-v-force-delete"), iconTrash, fmt.Sprintf("Force Delete All (%d)", len(selected))).
-						Disabled(busy).
-						Clicked() {
-						a.volumeBulkDeleteConfirm = true
-						a.volumeBulkDeleteForce = true
+				})
+
+				if a.volumeBulkDeleteConfirm {
+					var warn string
+					if a.volumeBulkDeleteForce {
+						if runningMountCount > 0 {
+							warn = fmt.Sprintf("Force-delete %d volumes (%s), including %d mounted by running containers? Volume data will be permanently removed.", len(selected), dokar.FormatStorageBytes(totalBytes), runningMountCount)
+						} else {
+							warn = fmt.Sprintf("Force-delete %d volumes (%s), including %d referenced by containers? Volume data will be permanently removed.", len(selected), dokar.FormatStorageBytes(totalBytes), inUseCount)
+						}
+					} else {
+						warn = fmt.Sprintf("Permanently delete %d unused volumes (%s)? Volume data cannot be recovered.", unusedCount, dokar.FormatStorageBytes(unusedBytes))
 					}
+					confirmLbl := fmt.Sprintf("Delete %d Unused", unusedCount)
+					if a.volumeBulkDeleteForce {
+						confirmLbl = fmt.Sprintf("Force Delete All (%d)", len(selected))
+					}
+					confirmStrip(
+						c.Key("bulk-v-del-confirm-strip"),
+						warn,
+						"Cancel",
+						confirmLbl,
+						busy,
+						func() {
+							a.volumeBulkDeleteConfirm = false
+							a.volumeBulkDeleteForce = false
+						},
+						func() {
+							a.bulkRemoveVolumes(selected, a.volumeBulkDeleteForce)
+						},
+					)
 				}
 			})
 
-			if a.volumeBulkDeleteConfirm {
-				ui.Column(c.Key("bulk-v-del-confirm-strip")).
-					FillWidth().
-					Padding(12, 16).
-					Gap(10).
-					Background(ui.Hex("#20181A")).
-					BorderWidth(1, 0, 0, 0).
-					BorderColor(ui.Hex("#3F282E")).
-					Transition(confirmStripTransition(c)).
-					Children(func() {
-						var warn string
-						if a.volumeBulkDeleteForce {
-							if runningMountCount > 0 {
-								warn = fmt.Sprintf("Force-delete %d volumes (%s), including %d mounted by running containers? Volume data will be permanently removed.", len(selected), dokar.FormatStorageBytes(totalBytes), runningMountCount)
+			groupSection(c, "Selected Volumes", func() {
+				for i, vol := range selected {
+					v := vol
+					row := ui.Row(c.Key("bulk-v-item-" + v.Name)).
+						FillWidth().
+						MinHeight(46).
+						Padding(8, 16).
+						Gap(12).
+						Justify(ui.SpaceBetween).
+						AlignItems(ui.Center)
+					if i > 0 {
+						row.BorderWidth(1, 0, 0, 0).BorderColor(colHairline)
+					}
+					row.Children(func() {
+						ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Gap(1).Children(func() {
+							nameEl := ui.Text(c, v.Name).FontSize(textBody).FontWeight(500).TextColor(colText).SingleLine()
+							if nameEl.Truncated() {
+								nameEl.Tooltip(v.Name)
+							}
+							if v.InUse() {
+								unit := "containers"
+								if len(v.UsedBy) == 1 {
+									unit = "container"
+								}
+								inlineTokenRow(c, textCaption, colMuted, "In Use", fmt.Sprintf("%d %s", len(v.UsedBy), unit))
 							} else {
-								warn = fmt.Sprintf("Force-delete %d volumes (%s), including %d referenced by containers? Volume data will be permanently removed.", len(selected), dokar.FormatStorageBytes(totalBytes), inUseCount)
+								ui.Text(c, "Unused").FontSize(textCaption).TextColor(colMuted).SingleLine()
 							}
-						} else {
-							warn = fmt.Sprintf("Permanently delete %d unused volumes (%s)? Volume data cannot be recovered.", unusedCount, dokar.FormatStorageBytes(unusedBytes))
-						}
-						ui.Text(c, warn).FontSize(12).TextColor(colSecondary)
-
-						ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-							if quietButton(c.Key("bulk-v-del-cancel"), "Cancel").Disabled(busy).Clicked() {
-								a.volumeBulkDeleteConfirm = false
-								a.volumeBulkDeleteForce = false
-							}
-							confirmLbl := fmt.Sprintf("Delete %d Unused", unusedCount)
-							if a.volumeBulkDeleteForce {
-								confirmLbl = fmt.Sprintf("Force Delete All (%d)", len(selected))
-							}
-							if primaryCTA(c.Key("bulk-v-del-confirm"), confirmLbl).Height(28).Disabled(busy).Clicked() {
-								a.bulkRemoveVolumes(selected, a.volumeBulkDeleteForce)
+						})
+						ui.Row(c).Gap(8).AlignItems(ui.Center).Shrink(0).Children(func() {
+							ui.Text(c, dokar.FormatStorageBytes(v.DiskBytes)).FontSize(textCaption).TextColor(colMuted).FontFeatures("tnum").SingleLine()
+							if iconButtonSized(c.Key("bulk-v-desel-"+v.Name), iconClose, iconBtnSm, colDim, "Remove "+v.Name+" from selection", busy, 0).
+								Tooltip("Remove from selection").
+								Clicked() {
+								a.deselectVolume(v.Name)
 							}
 						})
 					})
-			}
-		})
-
-		groupSection(c, "Selected volumes", func() {
-			for i, vol := range selected {
-				v := vol
-				row := ui.Row(c.Key("bulk-v-item-" + v.Name)).
-					FillWidth().
-					MinHeight(46).
-					Padding(8, 16).
-					Gap(12).
-					Justify(ui.SpaceBetween).
-					AlignItems(ui.Center)
-				if i > 0 {
-					row.BorderWidth(1, 0, 0, 0).BorderColor(colHairline)
 				}
-				row.Children(func() {
-					ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Gap(1).Children(func() {
-						ui.Text(c, v.Name).FontSize(13).FontWeight(500).TextColor(colText).SingleLine()
-						if v.InUse() {
-							unit := "containers"
-							if len(v.UsedBy) == 1 {
-								unit = "container"
-							}
-							inlineTokenRow(c, 11, colMuted, "In Use", fmt.Sprintf("%d %s", len(v.UsedBy), unit))
-						} else {
-							ui.Text(c, "Unused").FontSize(11).TextColor(colMuted).SingleLine()
-						}
-					})
-					ui.Row(c).Gap(8).AlignItems(ui.Center).Shrink(0).Children(func() {
-						ui.Text(c, dokar.FormatStorageBytes(v.DiskBytes)).FontSize(11).TextColor(colMuted).FontFeatures("tnum").SingleLine()
-						rmBtn := ui.ButtonBase(c.Key("bulk-v-desel-" + v.Name)).
-							Size(22, 22).Radius(6).AlignItems(ui.Center).Justify(ui.Center).Cursor(ui.CursorPointer).
-							Disabled(busy).Label("Remove " + v.Name + " from selection")
-						rmBg := ui.Transparent
-						rmFg := colDim
-						if rmBtn.Pressed() {
-							rmBg = colRowActive
-							rmFg = colText
-						} else if rmBtn.Hovered() {
-							rmBg = colRowHover
-							rmFg = colText
-						}
-						rmBtn.Background(rmBtn.AnimateColor("bg", rmBg, buttonColorAnim(rmBtn)))
-						ic := rmBtn.AnimateColor("ic", rmFg, hoverColorAnim)
-						applyButtonPress(c, rmBtn, pressSmall, busy)
-						rmBtn.Children(func() {
-							ui.Icon(c, iconClose).Size(12, 12).TextColor(ic)
-						})
-						if rmBtn.Clicked() {
-							a.deselectVolume(v.Name)
-						}
-					})
-				})
-			}
+			})
 		})
-	})
 }
 
 // viewNetworksBulkInspector renders the right-island Bulk Selection inspector when >= 2 networks are selected.
@@ -786,7 +666,7 @@ func (a *App) viewNetworksBulkInspector(c *ui.Context) {
 	ui.Row(c).
 		FillWidth().
 		Height(48).
-		Padding(0, 16).
+		Padding(0, inspectorToolbarPadX).
 		Gap(12).
 		Justify(ui.SpaceBetween).
 		AlignItems(ui.Center).
@@ -796,12 +676,11 @@ func (a *App) viewNetworksBulkInspector(c *ui.Context) {
 		Children(func() {
 			ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Gap(0).Children(func() {
 				ui.Textf(c, "%d networks selected", len(selected)).
-					FontSize(13).FontWeight(600).TextColor(colText).FontFeatures("tnum").SingleLine()
-				inlineTokenRow(c, 11, colMuted, parts...)
+					FontSize(textBody).FontWeight(600).TextColor(colText).FontFeatures("tnum").SingleLine()
+				inlineTokenRow(c, textCaption, colMuted, parts...)
 			})
-			if ghostButton(c.Key("bulk-n-clear"), "Clear selection", colMuted).
+			if ghostButtonSized(c.Key("bulk-n-clear"), "Clear selection", colMuted, controlMd, busy).
 				Tooltip("Exit multi-select (Esc)").
-				Disabled(busy).
 				Clicked() {
 				a.exitNetworkMultiSelect()
 			}
@@ -811,110 +690,90 @@ func (a *App) viewNetworksBulkInspector(c *ui.Context) {
 		a.viewErrorBanner(c)
 	}
 
-	ui.Scroll(c.Key("bulk-networks-scroll")).Grow(1).Padding(20, 24, 24, 24).Gap(16).Children(func() {
-		if a.bulk != nil && a.bulk.page == PageNetworks {
-			viewBulkProgressCard(c, a.bulk)
-		}
+	ui.Scroll(c.Key("bulk-networks-scroll")).
+		Grow(1).
+		Padding(20, 24, 24, 24).
+		Gap(16).
+		Transition(inspectorEnterTransition(c)).
+		Children(func() {
+			if a.bulk != nil && a.bulk.page == PageNetworks {
+				viewBulkProgressCard(c, a.bulk)
+			}
 
-		groupSection(c, "Bulk actions", func() {
-			ui.Row(c).FillWidth().Padding(14, 16).Gap(10).Wrap().AlignItems(ui.Center).Children(func() {
-				lbl := fmt.Sprintf("Delete Removable (%d)", removableCount)
-				if builtinCount == 0 && inUseCount == 0 {
-					lbl = fmt.Sprintf("Delete (%d)", removableCount)
-				}
-				if dangerChipButton(c.Key("bulk-n-delete"), iconTrash, lbl).
-					Disabled(removableCount == 0 || busy).
-					Clicked() {
-					a.networkBulkDeleteConfirm = true
-				}
-				if removableCount == 0 {
-					ui.Text(c, "Built-in and in-use networks are protected.").FontSize(12).TextColor(colDim)
+			groupSection(c, "Bulk Actions", func() {
+				ui.Row(c).FillWidth().Padding(14, 16).Gap(10).Wrap().AlignItems(ui.Center).Children(func() {
+					lbl := fmt.Sprintf("Delete Removable (%d)", removableCount)
+					if builtinCount == 0 && inUseCount == 0 {
+						lbl = fmt.Sprintf("Delete (%d)", removableCount)
+					}
+					if dangerChipButtonSized(c.Key("bulk-n-delete"), iconTrash, lbl, controlMd, removableCount == 0 || busy).
+						Clicked() {
+						a.networkBulkDeleteConfirm = true
+					}
+					if removableCount == 0 {
+						ui.Text(c, "Built-in and in-use networks are protected.").FontSize(textSmall).TextColor(colDim)
+					}
+				})
+
+				if a.networkBulkDeleteConfirm && removableCount > 0 {
+					warn := fmt.Sprintf("Permanently delete %d user-defined network(s)?", removableCount)
+					if builtinCount > 0 || inUseCount > 0 {
+						warn += fmt.Sprintf(" %d protected network(s) will be skipped.", builtinCount+inUseCount)
+					}
+					confirmStrip(
+						c.Key("bulk-n-del-confirm-strip"),
+						warn,
+						"Cancel",
+						fmt.Sprintf("Delete %d Network(s)", removableCount),
+						busy,
+						func() { a.networkBulkDeleteConfirm = false },
+						func() { a.bulkRemoveNetworks(selected) },
+					)
 				}
 			})
 
-			if a.networkBulkDeleteConfirm && removableCount > 0 {
-				ui.Column(c.Key("bulk-n-del-confirm-strip")).
-					FillWidth().
-					Padding(12, 16).
-					Gap(10).
-					Background(ui.Hex("#20181A")).
-					BorderWidth(1, 0, 0, 0).
-					BorderColor(ui.Hex("#3F282E")).
-					Transition(confirmStripTransition(c)).
-					Children(func() {
-						warn := fmt.Sprintf("Permanently delete %d user-defined network(s)?", removableCount)
-						if builtinCount > 0 || inUseCount > 0 {
-							warn += fmt.Sprintf(" %d protected network(s) will be skipped.", builtinCount+inUseCount)
-						}
-						ui.Text(c, warn).FontSize(12).TextColor(colSecondary)
-						ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-							if quietButton(c.Key("bulk-n-del-cancel"), "Cancel").Disabled(busy).Clicked() {
-								a.networkBulkDeleteConfirm = false
+			groupSection(c, "Selected Networks", func() {
+				for i, netRec := range selected {
+					n := netRec
+					row := ui.Row(c.Key("bulk-n-item-" + n.Name)).
+						FillWidth().
+						MinHeight(46).
+						Padding(8, 16).
+						Gap(12).
+						Justify(ui.SpaceBetween).
+						AlignItems(ui.Center)
+					if i > 0 {
+						row.BorderWidth(1, 0, 0, 0).BorderColor(colHairline)
+					}
+					row.Children(func() {
+						ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Gap(1).Children(func() {
+							nameEl := ui.Text(c, n.Name).FontSize(textBody).FontWeight(500).TextColor(colText).SingleLine()
+							if nameEl.Truncated() {
+								nameEl.Tooltip(n.Name)
 							}
-							if primaryCTA(c.Key("bulk-n-del-confirm"), fmt.Sprintf("Delete %d Network(s)", removableCount)).
-								Height(28).Disabled(busy).Clicked() {
-								a.bulkRemoveNetworks(selected)
+							if n.Subnet != "" {
+								ui.Text(c, n.Subnet).Font(monoFont).FontSize(textCaption).TextColor(colMuted).FontFeatures("tnum").SingleLine()
+							}
+						})
+						ui.Row(c).Gap(8).AlignItems(ui.Center).Shrink(0).Children(func() {
+							if n.Driver != "" {
+								ui.Text(c, n.Driver).FontSize(textCaption).TextColor(colMuted).SingleLine()
+							}
+							if n.Builtin {
+								uiBadge(c.Key("bulk-n-builtin-"+n.Name), "Built-in", badgeNeutral)
+							} else if n.RunningCount > 0 {
+								ui.Textf(c, "%d running", n.RunningCount).FontSize(textCaption).TextColor(colMuted).FontFeatures("tnum").SingleLine()
+							}
+							if iconButtonSized(c.Key("bulk-n-desel-"+n.Name), iconClose, iconBtnSm, colDim, "Remove "+n.Name+" from selection", busy, 0).
+								Tooltip("Remove from selection").
+								Clicked() {
+								a.deselectNetwork(n.Name)
 							}
 						})
 					})
-			}
-		})
-
-		groupSection(c, "Selected networks", func() {
-			for i, netRec := range selected {
-				n := netRec
-				row := ui.Row(c.Key("bulk-n-item-" + n.Name)).
-					FillWidth().
-					MinHeight(46).
-					Padding(8, 16).
-					Gap(12).
-					Justify(ui.SpaceBetween).
-					AlignItems(ui.Center)
-				if i > 0 {
-					row.BorderWidth(1, 0, 0, 0).BorderColor(colHairline)
 				}
-				row.Children(func() {
-					ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Gap(1).Children(func() {
-						ui.Text(c, n.Name).FontSize(13).FontWeight(500).TextColor(colText).SingleLine()
-						if n.Subnet != "" {
-							ui.Text(c, n.Subnet).FontSize(11).TextColor(colMuted).FontFeatures("tnum").SingleLine()
-						}
-					})
-					ui.Row(c).Gap(8).AlignItems(ui.Center).Shrink(0).Children(func() {
-						if n.Driver != "" {
-							ui.Text(c, n.Driver).FontSize(11).TextColor(colMuted).SingleLine()
-						}
-						if n.Builtin {
-							ui.Text(c, "Built-in").FontSize(11).TextColor(colDim).SingleLine()
-						} else if n.RunningCount > 0 {
-							ui.Textf(c, "%d running", n.RunningCount).FontSize(11).TextColor(colMuted).FontFeatures("tnum").SingleLine()
-						}
-						rmBtn := ui.ButtonBase(c.Key("bulk-n-desel-" + n.Name)).
-							Size(22, 22).Radius(6).AlignItems(ui.Center).Justify(ui.Center).Cursor(ui.CursorPointer).
-							Disabled(busy).Label("Remove " + n.Name + " from selection")
-						rmBg := ui.Transparent
-						rmFg := colDim
-						if rmBtn.Pressed() {
-							rmBg = colRowActive
-							rmFg = colText
-						} else if rmBtn.Hovered() {
-							rmBg = colRowHover
-							rmFg = colText
-						}
-						rmBtn.Background(rmBtn.AnimateColor("bg", rmBg, buttonColorAnim(rmBtn)))
-						ic := rmBtn.AnimateColor("ic", rmFg, hoverColorAnim)
-						applyButtonPress(c, rmBtn, pressSmall, busy)
-						rmBtn.Children(func() {
-							ui.Icon(c, iconClose).Size(12, 12).TextColor(ic)
-						})
-						if rmBtn.Clicked() {
-							a.deselectNetwork(n.Name)
-						}
-					})
-				})
-			}
+			})
 		})
-	})
 }
 
 // viewSnapshotsBulkInspector renders the right-island Bulk Selection inspector when >= 2 snapshots are selected.
@@ -929,7 +788,7 @@ func (a *App) viewSnapshotsBulkInspector(c *ui.Context) {
 	ui.Row(c).
 		FillWidth().
 		Height(48).
-		Padding(0, 16).
+		Padding(0, inspectorToolbarPadX).
 		Gap(12).
 		Justify(ui.SpaceBetween).
 		AlignItems(ui.Center).
@@ -939,13 +798,12 @@ func (a *App) viewSnapshotsBulkInspector(c *ui.Context) {
 		Children(func() {
 			ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Gap(0).Children(func() {
 				ui.Textf(c, "%d snapshots selected", len(selected)).
-					FontSize(13).FontWeight(600).TextColor(colText).FontFeatures("tnum").SingleLine()
+					FontSize(textBody).FontWeight(600).TextColor(colText).FontFeatures("tnum").SingleLine()
 				ui.Textf(c, "%s total on disk", dokar.FormatStorageBytes(totalBytes)).
-					FontSize(11).FontWeight(400).TextColor(colMuted).FontFeatures("tnum").SingleLine()
+					FontSize(textCaption).FontWeight(400).TextColor(colMuted).FontFeatures("tnum").SingleLine()
 			})
-			if ghostButton(c.Key("bulk-s-clear"), "Clear selection", colMuted).
+			if ghostButtonSized(c.Key("bulk-s-clear"), "Clear selection", colMuted, controlMd, busy).
 				Tooltip("Exit multi-select (Esc)").
-				Disabled(busy).
 				Clicked() {
 				a.exitSnapshotMultiSelect()
 			}
@@ -955,91 +813,70 @@ func (a *App) viewSnapshotsBulkInspector(c *ui.Context) {
 		a.viewErrorBanner(c)
 	}
 
-	ui.Scroll(c.Key("bulk-snapshots-scroll")).Grow(1).Padding(20, 24, 24, 24).Gap(16).Children(func() {
-		if a.bulk != nil && a.bulk.page == PageSnapshots {
-			viewBulkProgressCard(c, a.bulk)
-		}
+	ui.Scroll(c.Key("bulk-snapshots-scroll")).
+		Grow(1).
+		Padding(20, 24, 24, 24).
+		Gap(16).
+		Transition(inspectorEnterTransition(c)).
+		Children(func() {
+			if a.bulk != nil && a.bulk.page == PageSnapshots {
+				viewBulkProgressCard(c, a.bulk)
+			}
 
-		groupSection(c, "Bulk actions", func() {
-			ui.Row(c).FillWidth().Padding(14, 16).Gap(8).Wrap().AlignItems(ui.Center).Children(func() {
-				if dangerChipButton(c.Key("bulk-s-delete"), iconTrash, fmt.Sprintf("Delete (%d)", len(selected))).
-					Disabled(len(selected) == 0 || busy).
-					Clicked() {
-					a.snapshotBulkDeleteConfirm = true
+			groupSection(c, "Bulk Actions", func() {
+				ui.Row(c).FillWidth().Padding(14, 16).Gap(8).Wrap().AlignItems(ui.Center).Children(func() {
+					if dangerChipButtonSized(c.Key("bulk-s-delete"), iconTrash, fmt.Sprintf("Delete (%d)", len(selected)), controlMd, len(selected) == 0 || busy).
+						Clicked() {
+						a.snapshotBulkDeleteConfirm = true
+					}
+				})
+
+				if a.snapshotBulkDeleteConfirm {
+					confirmStrip(
+						c.Key("bulk-s-del-confirm-strip"),
+						fmt.Sprintf("Permanently delete %d snapshots (%s)? Saved memory and rootfs bundles will be removed.", len(selected), dokar.FormatStorageBytes(totalBytes)),
+						"Cancel",
+						fmt.Sprintf("Delete %d Snapshots", len(selected)),
+						busy,
+						func() { a.snapshotBulkDeleteConfirm = false },
+						func() { a.bulkRemoveSnapshots(selected) },
+					)
 				}
 			})
 
-			if a.snapshotBulkDeleteConfirm {
-				ui.Column(c.Key("bulk-s-del-confirm-strip")).
-					FillWidth().
-					Padding(12, 16).
-					Gap(10).
-					Background(ui.Hex("#20181A")).
-					BorderWidth(1, 0, 0, 0).
-					BorderColor(ui.Hex("#3F282E")).
-					Transition(confirmStripTransition(c)).
-					Children(func() {
-						ui.Textf(c, "Permanently delete %d snapshots (%s)? Saved memory and rootfs bundles will be removed.", len(selected), dokar.FormatStorageBytes(totalBytes)).
-							FontSize(12).TextColor(colSecondary)
-						ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-							if quietButton(c.Key("bulk-s-del-cancel"), "Cancel").Disabled(busy).Clicked() {
-								a.snapshotBulkDeleteConfirm = false
+			groupSection(c, "Selected Snapshots", func() {
+				for i, snapRec := range selected {
+					s := snapRec
+					row := ui.Row(c.Key("bulk-s-item-" + s.Info.Name)).
+						FillWidth().
+						MinHeight(46).
+						Padding(8, 16).
+						Gap(12).
+						Justify(ui.SpaceBetween).
+						AlignItems(ui.Center)
+					if i > 0 {
+						row.BorderWidth(1, 0, 0, 0).BorderColor(colHairline)
+					}
+					row.Children(func() {
+						ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Gap(1).Children(func() {
+							nameEl := ui.Text(c, s.Info.Name).FontSize(textBody).FontWeight(500).TextColor(colText).SingleLine()
+							if nameEl.Truncated() {
+								nameEl.Tooltip(s.Info.Name)
 							}
-							if primaryCTA(c.Key("bulk-s-del-confirm"), fmt.Sprintf("Delete %d Snapshots", len(selected))).
-								Height(28).Disabled(busy).Clicked() {
-								a.bulkRemoveSnapshots(selected)
+							inlineTokenRow(c, textCaption, colMuted,
+								s.EffectiveSource(),
+								dokar.FormatMemLimitMiB(s.EffectiveMemMiB()))
+						})
+						ui.Row(c).Gap(8).AlignItems(ui.Center).Shrink(0).Children(func() {
+							ui.Text(c, dokar.FormatStorageBytes(s.DiskBytes)).FontSize(textCaption).TextColor(colMuted).FontFeatures("tnum").SingleLine()
+							if iconButtonSized(c.Key("bulk-s-desel-"+s.Info.Name), iconClose, iconBtnSm, colDim, "Remove "+s.Info.Name+" from selection", busy, 0).
+								Tooltip("Remove from selection").
+								Clicked() {
+								a.deselectSnapshot(s.Info.Name)
 							}
 						})
 					})
-			}
-		})
-
-		groupSection(c, "Selected snapshots", func() {
-			for i, snapRec := range selected {
-				s := snapRec
-				row := ui.Row(c.Key("bulk-s-item-" + s.Info.Name)).
-					FillWidth().
-					MinHeight(46).
-					Padding(8, 16).
-					Gap(12).
-					Justify(ui.SpaceBetween).
-					AlignItems(ui.Center)
-				if i > 0 {
-					row.BorderWidth(1, 0, 0, 0).BorderColor(colHairline)
 				}
-				row.Children(func() {
-					ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Gap(1).Children(func() {
-						ui.Text(c, s.Info.Name).FontSize(13).FontWeight(500).TextColor(colText).SingleLine()
-						inlineTokenRow(c, 11, colMuted,
-							s.EffectiveSource(),
-							dokar.FormatMemLimitMiB(s.EffectiveMemMiB()))
-					})
-					ui.Row(c).Gap(8).AlignItems(ui.Center).Shrink(0).Children(func() {
-						ui.Text(c, dokar.FormatStorageBytes(s.DiskBytes)).FontSize(11).TextColor(colMuted).FontFeatures("tnum").SingleLine()
-						rmBtn := ui.ButtonBase(c.Key("bulk-s-desel-" + s.Info.Name)).
-							Size(22, 22).Radius(6).AlignItems(ui.Center).Justify(ui.Center).Cursor(ui.CursorPointer).
-							Disabled(busy).Label("Remove " + s.Info.Name + " from selection")
-						rmBg := ui.Transparent
-						rmFg := colDim
-						if rmBtn.Pressed() {
-							rmBg = colRowActive
-							rmFg = colText
-						} else if rmBtn.Hovered() {
-							rmBg = colRowHover
-							rmFg = colText
-						}
-						rmBtn.Background(rmBtn.AnimateColor("bg", rmBg, buttonColorAnim(rmBtn)))
-						ic := rmBtn.AnimateColor("ic", rmFg, hoverColorAnim)
-						applyButtonPress(c, rmBtn, pressSmall, busy)
-						rmBtn.Children(func() {
-							ui.Icon(c, iconClose).Size(12, 12).TextColor(ic)
-						})
-						if rmBtn.Clicked() {
-							a.deselectSnapshot(s.Info.Name)
-						}
-					})
-				})
-			}
+			})
 		})
-	})
 }

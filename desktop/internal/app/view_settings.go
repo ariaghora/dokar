@@ -31,14 +31,14 @@ func (a *App) viewSettingsIsland(c *ui.Context) {
 		Clip().
 		Children(func() {
 			// 48px Toolbar
-			leftPad := float32(20)
+			leftPad := inspectorToolbarPadX
 			if a.sidebarCollapsed {
 				leftPad = 12
 			}
 			ui.Row(c).
 				FillWidth().
 				Height(48).
-				Padding(0, 16, 0, leftPad).
+				Padding(0, inspectorToolbarPadX, 0, leftPad).
 				Gap(8).
 				Justify(ui.SpaceBetween).
 				AlignItems(ui.Center).
@@ -49,50 +49,26 @@ func (a *App) viewSettingsIsland(c *ui.Context) {
 					ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
 						if a.sidebarCollapsed {
 							ui.Box(c).Width(64).Height(12)
-							if iconButton(c.Key("expand-sidebar-set"), iconPanelLeft, 16, colIconMuted, "Show Sidebar").Clicked() {
+							if iconButtonSized(c.Key("expand-sidebar-set"), iconPanelLeft, iconBtnMd, colMuted, "Show Sidebar", false, 0).Clicked() {
 								a.sidebarCollapsed = false
 							}
 						}
-						ui.Text(c, "Settings").FontSize(13).FontWeight(600).TextColor(colText).SingleLine()
+						ui.Text(c, "Settings").FontSize(textBody).FontWeight(600).TextColor(colText).SingleLine()
 					})
 
-					recheckBtn := ui.ButtonBase(c.Key("settings-recheck")).
-						Height(28).
-						Padding(0, 12).
-						Gap(6).
-						Radius(radiusSm).
-						AlignItems(ui.Center).
-						Justify(ui.Center).
-						Cursor(ui.CursorPointer).
-						Label("Re-check")
-					rBg := colChip
-					rBorder := colChipLine
-					if recheckBtn.Pressed() {
-						rBg = colPaneLine
-						rBorder = colFocusRing
-					} else if recheckBtn.Hovered() {
-						rBg = colChipHover
-						rBorder = colFocusRing
-					}
-					recheckBtn.Background(recheckBtn.AnimateColor("bg", rBg, buttonColorAnim(recheckBtn))).
-						Border(1, recheckBtn.AnimateColor("border", rBorder, hoverColorAnim))
-					applyButtonPress(c, recheckBtn, pressChip, false)
-					recheckBtn.Children(func() {
-						ic := ui.Icon(c.Key("recheck-ic"), iconRotateCW).Size(12, 12).TextColor(colSecondary)
-						if !c.Preferences().ReduceMotion {
-							if deg := ic.AnimateTo("spin", a.spinDegrees("settings-recheck"), refreshSpinAnim); deg != 0 {
-								ic.Rotate(deg)
-							}
-						}
-						ui.Text(c, "Re-check").FontSize(13).FontWeight(500).TextColor(colText).SingleLine()
-					})
-					if recheckBtn.Clicked() {
-						a.triggerSpin("settings-recheck")
+					if neutralButton(c.Key("settings-recheck"), iconRotateCW, "Re-check", controlMd, false).Clicked() {
 						a.envStatus = dokar.CheckEnvironment(a.env)
 						a.refreshStorageUsageAsync()
+						a.settingsError = ""
 						a.settingsNotice = "Checked CLI, guest assets, and storage usage."
 					}
 				})
+
+			if a.settingsError != "" {
+				viewIslandErrorBanner(c.Key("settings-error-banner"), a.settingsError, func() {
+					a.settingsError = ""
+				})
+			}
 
 			ui.Scroll(c.Key("settings-scroll")).
 				Grow(1).
@@ -109,7 +85,7 @@ func (a *App) viewSettingsIsland(c *ui.Context) {
 
 							ui.Row(c).FillWidth().MinHeight(52).Padding(10, 16).Gap(16).AlignItems(ui.Center).Children(func() {
 								ui.Column(c).Grow(1).Gap(2).Children(func() {
-									ui.Text(c, "Use dokar for the docker command").FontSize(13).FontWeight(500).TextColor(colText)
+									ui.Text(c, "Use dokar for the docker command").FontSize(textBody).FontWeight(500).TextColor(colText)
 									var desc string
 									switch shim.State {
 									case dokar.ShimInstalledByDokar:
@@ -119,7 +95,7 @@ func (a *App) viewSettingsIsland(c *ui.Context) {
 									default:
 										desc = fmt.Sprintf("Creates symlink %s → dokar", shim.ShimPath)
 									}
-									ui.Text(c, desc).Font(monoFont).FontSize(11).TextColor(colMuted)
+									ui.Text(c, desc).Font(monoFont).FontSize(textCaption).TextColor(colMuted)
 								})
 
 								if !conflict {
@@ -133,10 +109,13 @@ func (a *App) viewSettingsIsland(c *ui.Context) {
 										}
 										a.envStatus = dokar.CheckEnvironment(a.env)
 										if err != nil {
-											a.settingsNotice = err.Error()
+											a.settingsError = err.Error()
+											a.settingsNotice = ""
 										} else if val {
+											a.settingsError = ""
 											a.settingsNotice = "Installed docker CLI shim."
 										} else {
+											a.settingsError = ""
 											a.settingsNotice = "Removed docker CLI shim."
 										}
 									}
@@ -144,38 +123,43 @@ func (a *App) viewSettingsIsland(c *ui.Context) {
 							})
 
 							if conflict {
-								ui.Column(c.Key("shim-conflict-strip")).
-									FillWidth().
-									Padding(12, 16).
-									Gap(8).
-									Background(ui.Hex("#20181A")).
-									BorderWidth(1, 0, 0, 0).
-									BorderColor(ui.Hex("#3F282E")).
-									Transition(confirmStripTransition(c)).
-									Children(func() {
-										ui.Text(c, "Dokar will not overwrite an existing non-dokar docker binary automatically.").FontSize(12).TextColor(colSecondary)
-										if !a.settingsShimConflictConfirm {
-											if quietButton(c, "Replace existing docker binary…").Clicked() {
+								if !a.settingsShimConflictConfirm {
+									ui.Column(c.Key("shim-conflict-notice")).
+										FillWidth().
+										Padding(12, 16).
+										Gap(8).
+										Background(colNoticeSurface).
+										BorderWidth(1, 0, 0, 0).
+										BorderColor(colNoticeLine).
+										Transition(confirmStripTransition(c)).
+										Children(func() {
+											ui.Text(c, "Dokar will not overwrite an existing non-dokar docker binary automatically.").FontSize(textSmall).TextColor(colSecondary)
+											if neutralButton(c.Key("shim-conflict-replace"), nil, "Replace existing docker binary…", controlMd, false).Clicked() {
 												a.settingsShimConflictConfirm = true
 											}
-										} else {
-											ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-												if primaryCTA(c, "Confirm Replace").Height(28).Clicked() {
-													err := dokar.InstallDockerShim(a.envStatus.BinDir, dokar.BundledBinaryPath(), true)
-													a.envStatus = dokar.CheckEnvironment(a.env)
-													a.settingsShimConflictConfirm = false
-													if err != nil {
-														a.settingsNotice = err.Error()
-													} else {
-														a.settingsNotice = "Replaced docker with dokar shim."
-													}
-												}
-												if quietButton(c, "Cancel").Clicked() {
-													a.settingsShimConflictConfirm = false
-												}
-											})
-										}
-									})
+										})
+								} else {
+									confirmStrip(
+										c.Key("shim-conflict-confirm"),
+										"Dokar will overwrite the existing non-dokar docker binary at "+shim.ShimPath+".",
+										"Cancel",
+										"Confirm Replace",
+										false,
+										func() { a.settingsShimConflictConfirm = false },
+										func() {
+											err := dokar.InstallDockerShim(a.envStatus.BinDir, dokar.BundledBinaryPath(), true)
+											a.envStatus = dokar.CheckEnvironment(a.env)
+											a.settingsShimConflictConfirm = false
+											if err != nil {
+												a.settingsError = err.Error()
+												a.settingsNotice = ""
+											} else {
+												a.settingsError = ""
+												a.settingsNotice = "Replaced docker with dokar shim."
+											}
+										},
+									)
+								}
 							}
 						})
 
@@ -191,7 +175,7 @@ func (a *App) viewSettingsIsland(c *ui.Context) {
 
 							pathTxt := "In PATH (" + a.envStatus.BinDir + ")"
 							if !a.envStatus.BinDirInPath {
-								pathTxt = "Not in PATH — add " + a.envStatus.BinDir
+								pathTxt = "Not in PATH: add " + a.envStatus.BinDir
 							}
 							groupKVRow(c, "Shell PATH", pathTxt, true, true)
 
@@ -205,13 +189,15 @@ func (a *App) viewSettingsIsland(c *ui.Context) {
 										case dokar.CLILinkConflict:
 											cliLinkTxt = "Existing binary at " + a.envStatus.BinDir + "/dokar"
 										}
-										ui.Text(c, cliLinkTxt).Font(monoFont).FontSize(12).TextColor(colText).SingleLine()
+										ui.Text(c, cliLinkTxt).Font(monoFont).FontSize(textSmall).TextColor(colText).SingleLine()
 										if a.envStatus.CLILink == dokar.CLILinkNotInstalled {
-											if quietButton(c, "Link CLI").Clicked() {
+											if neutralButton(c.Key("cli-link-btn"), nil, "Link CLI", controlMd, false).Clicked() {
 												if err := dokar.LinkBundledCLI(a.envStatus.BinDir, a.envStatus.BundledBinary, false); err != nil {
-													a.settingsNotice = err.Error()
+													a.settingsError = err.Error()
+													a.settingsNotice = ""
 												} else {
 													a.envStatus = dokar.CheckEnvironment(a.env)
+													a.settingsError = ""
 													a.settingsNotice = "Linked " + a.envStatus.BinDir + "/dokar."
 												}
 											}
@@ -221,38 +207,43 @@ func (a *App) viewSettingsIsland(c *ui.Context) {
 							}
 
 							if a.envStatus.BundledBinary != "" && a.envStatus.CLILink == dokar.CLILinkConflict {
-								ui.Column(c.Key("cli-conflict-strip")).
-									FillWidth().
-									Padding(12, 16).
-									Gap(8).
-									Background(ui.Hex("#20181A")).
-									BorderWidth(1, 0, 0, 0).
-									BorderColor(ui.Hex("#3F282E")).
-									Transition(confirmStripTransition(c)).
-									Children(func() {
-										ui.Text(c, "Dokar will not overwrite an existing dokar binary automatically.").FontSize(12).TextColor(colSecondary)
-										if !a.settingsCLIConflictConfirm {
-											if quietButton(c, "Replace existing dokar CLI…").Clicked() {
+								if !a.settingsCLIConflictConfirm {
+									ui.Column(c.Key("cli-conflict-notice")).
+										FillWidth().
+										Padding(12, 16).
+										Gap(8).
+										Background(colNoticeSurface).
+										BorderWidth(1, 0, 0, 0).
+										BorderColor(colNoticeLine).
+										Transition(confirmStripTransition(c)).
+										Children(func() {
+											ui.Text(c, "Dokar will not overwrite an existing dokar binary automatically.").FontSize(textSmall).TextColor(colSecondary)
+											if neutralButton(c.Key("cli-conflict-replace"), nil, "Replace existing dokar CLI…", controlMd, false).Clicked() {
 												a.settingsCLIConflictConfirm = true
 											}
-										} else {
-											ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-												if primaryCTA(c, "Confirm Replace").Height(28).Clicked() {
-													err := dokar.LinkBundledCLI(a.envStatus.BinDir, a.envStatus.BundledBinary, true)
-													a.envStatus = dokar.CheckEnvironment(a.env)
-													a.settingsCLIConflictConfirm = false
-													if err != nil {
-														a.settingsNotice = err.Error()
-													} else {
-														a.settingsNotice = "Linked " + a.envStatus.BinDir + "/dokar to Dokar.app."
-													}
-												}
-												if quietButton(c, "Cancel").Clicked() {
-													a.settingsCLIConflictConfirm = false
-												}
-											})
-										}
-									})
+										})
+								} else {
+									confirmStrip(
+										c.Key("cli-conflict-confirm"),
+										"Dokar will overwrite the existing dokar binary at "+a.envStatus.BinDir+"/dokar.",
+										"Cancel",
+										"Confirm Replace",
+										false,
+										func() { a.settingsCLIConflictConfirm = false },
+										func() {
+											err := dokar.LinkBundledCLI(a.envStatus.BinDir, a.envStatus.BundledBinary, true)
+											a.envStatus = dokar.CheckEnvironment(a.env)
+											a.settingsCLIConflictConfirm = false
+											if err != nil {
+												a.settingsError = err.Error()
+												a.settingsNotice = ""
+											} else {
+												a.settingsError = ""
+												a.settingsNotice = "Linked " + a.envStatus.BinDir + "/dokar to Dokar.app."
+											}
+										},
+									)
+								}
 							}
 
 							assetState := func(ok bool) string {
@@ -273,11 +264,10 @@ func (a *App) viewSettingsIsland(c *ui.Context) {
 								ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
 									in := ui.TextInput(c.Key("pref-vcpu"), &a.settingsVCPUsText).
 										Width(76).
-										Height(30).
-										Font(monoFont).
-										FontSize(12).
+										Height(28).
+										FontSize(textSmall).
 										Label("Default vCPUs")
-									ui.Text(c, fmt.Sprintf("1–16 (auto: %d)", autoVCPUs)).FontSize(11.5).TextColor(colDim)
+									ui.Text(c, fmt.Sprintf("1-16 (auto: %d)", autoVCPUs)).FontSize(textCaption).TextColor(colDim).FontFeatures("tnum")
 									if in.Changed() || in.Submitted() {
 										if n, err := strconv.Atoi(strings.TrimSpace(a.settingsVCPUsText)); err == nil && n >= 1 && n <= 16 {
 											a.prefs.DefaultVCPUs = n
@@ -291,11 +281,10 @@ func (a *App) viewSettingsIsland(c *ui.Context) {
 								ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
 									in := ui.TextInput(c.Key("pref-mem"), &a.settingsMemText).
 										Width(88).
-										Height(30).
-										Font(monoFont).
-										FontSize(12).
+										Height(28).
+										FontSize(textSmall).
 										Label("Default Memory MiB")
-									ui.Text(c, fmt.Sprintf("MiB (min 32, auto: %d)", autoMemMiB)).FontSize(11.5).TextColor(colDim)
+									ui.Text(c, fmt.Sprintf("MiB (min 32, auto: %d)", autoMemMiB)).FontSize(textCaption).TextColor(colDim).FontFeatures("tnum")
 									if in.Changed() || in.Submitted() {
 										if n, err := strconv.Atoi(strings.TrimSpace(a.settingsMemText)); err == nil && n >= 32 {
 											a.prefs.DefaultMemoryMiB = n
@@ -319,7 +308,7 @@ func (a *App) viewSettingsIsland(c *ui.Context) {
 						a.viewSettingsStorageSection(c)
 
 						if a.settingsNotice != "" {
-							ui.Text(c, a.settingsNotice).FontSize(12).TextColor(colSecondary)
+							ui.Text(c, a.settingsNotice).FontSize(textSmall).TextColor(colSecondary)
 						}
 					})
 				})
@@ -336,12 +325,6 @@ type storageRowSpec struct {
 	actionKind  storageCleanupKind
 	actionText  string
 	actionLabel string
-}
-
-type storageBarSegment struct {
-	key   string
-	bytes int64
-	color ui.Color
 }
 
 func (a *App) viewSettingsStorageSection(c *ui.Context) {
@@ -435,159 +418,153 @@ func (a *App) viewSettingsStorageSection(c *ui.Context) {
 
 	storageWrap.Children(func() {
 		groupSection(c, "Storage", func() {
-		// Top row: $DOKAR_HOME location, total allocated usage, and Reveal in Finder
-		ui.Row(c).
-			FillWidth().
-			MinHeight(52).
-			Padding(10, 16).
-			Gap(12).
-			Justify(ui.SpaceBetween).
-			AlignItems(ui.Center).
-			Children(func() {
-				ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
-					ui.Text(c, "$DOKAR_HOME").FontSize(13).FontWeight(500).TextColor(colText).SingleLine()
-					pathTxt := ui.Text(c, a.dataDir).Font(monoFont).FontSize(11.5).TextColor(colMuted).Selectable().SingleLine()
-					if pathTxt.Truncated() {
-						pathTxt.Tooltip(a.dataDir)
-					}
-				})
-
-				ui.Row(c).Gap(12).AlignItems(ui.Center).Shrink(0).Children(func() {
-					switch {
-					case a.storageScanning && !a.storageScanned:
-						ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
-							liveSpinner(c.Key("storage-scan-spin"), 12, 1.4, colMuted)
-							ui.Text(c, "Calculating…").FontSize(12).TextColor(colMuted).SingleLine()
-						})
-					case a.storageScanning:
-						ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-							liveSpinner(c.Key("storage-scan-spin"), 12, 1.4, colMuted)
-							ui.Text(c, dokar.FormatStorageBytes(usage.TotalBytes)).
-								Font(monoFont).FontSize(12).TextColor(colSecondary).FontFeatures("tnum").SingleLine()
-							ui.Text(c, "Calculating…").FontSize(11.5).TextColor(colDim).SingleLine()
-						})
-					default:
-						ui.Text(c, dokar.FormatStorageBytes(usage.TotalBytes)).
-							Font(monoFont).FontSize(13).FontWeight(600).TextColor(colText).FontFeatures("tnum").SingleLine()
-					}
-					if quietButton(c.Key("storage-reveal"), "Reveal in Finder").Clicked() {
-						a.revealInFinder(a.dataDir)
-					}
-				})
-			})
-
-		// Subtle segmented storage usage bar
-		ui.Box(c).
-			FillWidth().
-			Padding(10, 16).
-			BorderWidth(1, 0, 0, 0).
-			BorderColor(colHairline).
-			Children(func() {
-				renderStorageSegmentedBar(c, usage)
-			})
-
-		// Category breakdown rows
-		for _, row := range rows {
-			r := row
-			ui.Row(c.Key("storage-row-"+r.key)).
+			// Top row: $DOKAR_HOME location, total allocated usage, and Reveal in Finder
+			ui.Row(c).
 				FillWidth().
 				MinHeight(52).
-				Padding(9, 16).
+				Padding(10, 16).
+				Gap(12).
+				Justify(ui.SpaceBetween).
+				AlignItems(ui.Center).
+				Children(func() {
+					ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
+						ui.Text(c, "$DOKAR_HOME").FontSize(textBody).FontWeight(500).TextColor(colText).SingleLine()
+						pathTxt := ui.Text(c, a.dataDir).Font(monoFont).FontSize(textCaption).TextColor(colMuted).Selectable().SingleLine()
+						if pathTxt.Truncated() {
+							pathTxt.Tooltip(a.dataDir)
+						}
+					})
+
+					ui.Row(c).Gap(12).AlignItems(ui.Center).Shrink(0).Children(func() {
+						switch {
+						case a.storageScanning && !a.storageScanned:
+							ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
+								liveSpinner(c.Key("storage-scan-spin"), 12, 1.4, colProgress)
+								ui.Text(c, "Calculating…").FontSize(textSmall).TextColor(colMuted).SingleLine()
+							})
+						case a.storageScanning:
+							ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+								liveSpinner(c.Key("storage-scan-spin"), 12, 1.4, colProgress)
+								ui.Text(c, dokar.FormatStorageBytes(usage.TotalBytes)).
+									FontSize(textSmall).TextColor(colSecondary).FontFeatures("tnum").SingleLine()
+								ui.Text(c, "Calculating…").FontSize(textCaption).TextColor(colDim).SingleLine()
+							})
+						default:
+							ui.Text(c, dokar.FormatStorageBytes(usage.TotalBytes)).
+								FontSize(textBody).FontWeight(600).TextColor(colText).FontFeatures("tnum").SingleLine()
+						}
+						if neutralButton(c.Key("storage-reveal"), nil, "Reveal in Finder", controlMd, false).Clicked() {
+							a.revealInFinder(a.dataDir)
+						}
+					})
+				})
+
+			// Subtle segmented storage usage bar
+			ui.Box(c).
+				FillWidth().
+				Padding(10, 16).
+				BorderWidth(1, 0, 0, 0).
+				BorderColor(colHairline).
+				Children(func() {
+					renderStorageSegmentedBar(c, usage)
+				})
+
+			// Category breakdown rows
+			for _, row := range rows {
+				r := row
+				ui.Row(c.Key("storage-row-"+r.key)).
+					FillWidth().
+					MinHeight(52).
+					Padding(9, 16).
+					Gap(12).
+					Justify(ui.SpaceBetween).
+					AlignItems(ui.Center).
+					BorderWidth(1, 0, 0, 0).
+					BorderColor(colHairline).
+					Children(func() {
+						ui.Row(c).Grow(1).MinWidth(0).Gap(10).AlignItems(ui.Center).Children(func() {
+							ui.Box(c).Size(8, 8).Radius(radiusBadge).Background(r.swatch).Shrink(0)
+							ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
+								ui.Row(c).Gap(8).AlignItems(ui.Baseline).Children(func() {
+									ui.Text(c, r.label).FontSize(textBody).FontWeight(500).TextColor(colText).SingleLine()
+									if r.countText != "" {
+										ui.Text(c, r.countText).FontSize(textCaption).TextColor(colDim).FontFeatures("tnum").SingleLine()
+									}
+								})
+								ui.Text(c, r.subtitle).FontSize(textCaption).TextColor(colMuted).SingleLine()
+							})
+						})
+
+						ui.Row(c).Gap(12).AlignItems(ui.Center).Shrink(0).Children(func() {
+							szCol := colText
+							if r.bytes == 0 {
+								szCol = colDim
+							}
+							ui.Text(c, dokar.FormatStorageBytes(r.bytes)).
+								FontSize(textSmall).TextColor(szCol).FontFeatures("tnum").SingleLine()
+
+							if r.actionKind != storageCleanupNone {
+								disabled := r.bytes == 0 || busy
+								if neutralButton(c.Key("storage-act-"+r.key), nil, r.actionText, controlSm, disabled).
+									Label(r.actionLabel).
+									Clicked() {
+									a.storageConfirm = r.actionKind
+								}
+							}
+						})
+					})
+
+				if r.actionKind != storageCleanupNone && a.storageConfirm == r.actionKind {
+					a.viewStorageConfirmStrip(c, r.actionKind, busy)
+				}
+			}
+
+			// Footer row: Prune Unused Data… (dokar system prune -f; preserves named volumes)
+			ui.Row(c).
+				FillWidth().
+				MinHeight(48).
+				Padding(10, 16).
 				Gap(12).
 				Justify(ui.SpaceBetween).
 				AlignItems(ui.Center).
 				BorderWidth(1, 0, 0, 0).
 				BorderColor(colHairline).
 				Children(func() {
-					ui.Row(c).Grow(1).MinWidth(0).Gap(10).AlignItems(ui.Center).Children(func() {
-						ui.Box(c).Size(7, 7).Radius(2).Background(r.swatch).Shrink(0)
-						ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
-							ui.Row(c).Gap(8).AlignItems(ui.Baseline).Children(func() {
-								ui.Text(c, r.label).FontSize(13).FontWeight(500).TextColor(colText).SingleLine()
-								if r.countText != "" {
-									ui.Text(c, r.countText).FontSize(11.5).TextColor(colDim).FontFeatures("tnum").SingleLine()
-								}
-							})
-							ui.Text(c, r.subtitle).FontSize(11.5).TextColor(colMuted).SingleLine()
+					if a.storageBusyAction != "" {
+						ui.Row(c).Grow(1).Gap(6).AlignItems(ui.Center).Children(func() {
+							liveSpinner(c.Key("storage-busy-spin"), 12, 1.4, colProgress)
+							ui.Text(c, a.storageBusyAction).FontSize(textSmall).TextColor(colSecondary).SingleLine()
 						})
-					})
-
-					ui.Row(c).Gap(12).AlignItems(ui.Center).Shrink(0).Children(func() {
-						szCol := colText
-						if r.bytes == 0 {
-							szCol = colDim
-						}
-						ui.Text(c, dokar.FormatStorageBytes(r.bytes)).
-							Font(monoFont).FontSize(12).TextColor(szCol).FontFeatures("tnum").SingleLine()
-
-						if r.actionKind != storageCleanupNone {
-							disabled := r.bytes == 0 || busy
-							if quietActionButton(c.Key("storage-act-"+r.key), r.actionText, r.actionLabel, disabled).Clicked() {
-								a.storageConfirm = r.actionKind
-							}
-						}
-					})
+					} else {
+						ui.Text(c, "Stopped containers, unused images, and build cache. Named volumes are preserved.").
+							FontSize(textCaption).TextColor(colMuted).Grow(1)
+					}
+					disabled := busy || (a.storageScanned && usage.TotalBytes == 0)
+					if neutralButton(c.Key("storage-prune-system"), nil, "Prune Unused Data…", controlMd, disabled).
+						Label("Prune Unused Data").
+						Clicked() {
+						a.storageConfirm = storageCleanupSystem
+					}
 				})
 
-			if r.actionKind != storageCleanupNone && a.storageConfirm == r.actionKind {
-				a.viewStorageConfirmStrip(c, r.actionKind, busy)
+			if a.storageConfirm == storageCleanupSystem {
+				a.viewStorageConfirmStrip(c, storageCleanupSystem, busy)
 			}
-		}
-
-		// Footer row: Prune Unused Data… (dokar system prune -f; preserves named volumes)
-		ui.Row(c).
-			FillWidth().
-			MinHeight(48).
-			Padding(10, 16).
-			Gap(12).
-			Justify(ui.SpaceBetween).
-			AlignItems(ui.Center).
-			BorderWidth(1, 0, 0, 0).
-			BorderColor(colHairline).
-			Children(func() {
-				if a.storageBusyAction != "" {
-					ui.Row(c).Grow(1).Gap(6).AlignItems(ui.Center).Children(func() {
-						liveSpinner(c.Key("storage-busy-spin"), 12, 1.4, colSecondary)
-						ui.Text(c, a.storageBusyAction).FontSize(12).TextColor(colSecondary).SingleLine()
-					})
-				} else {
-					ui.Text(c, "Stopped containers, unused images, and build cache. Named volumes are preserved.").
-						FontSize(11.5).TextColor(colMuted).Grow(1)
-				}
-				disabled := busy || (a.storageScanned && usage.TotalBytes == 0)
-				if quietActionButton(c.Key("storage-prune-system"), "Prune Unused Data…", "Prune Unused Data", disabled).Clicked() {
-					a.storageConfirm = storageCleanupSystem
-				}
-			})
-
-		if a.storageConfirm == storageCleanupSystem {
-			a.viewStorageConfirmStrip(c, storageCleanupSystem, busy)
-		}
 		})
 	})
 }
 
 func (a *App) viewStorageConfirmStrip(c *ui.Context, kind storageCleanupKind, busy bool) {
 	msg, confirmLabel := storageCleanupConfirmationCopy(kind)
-	ui.Column(c.Key("storage-confirm-strip-"+string(kind))).
-		FillWidth().
-		Padding(12, 16).
-		Gap(8).
-		Background(ui.Hex("#20181A")).
-		BorderWidth(1, 0, 0, 0).
-		BorderColor(ui.Hex("#3F282E")).
-		Transition(confirmStripTransition(c)).
-		Children(func() {
-			ui.Text(c, msg).FontSize(12).TextColor(colSecondary)
-			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-				if primaryCTA(c.Key("storage-confirm-"+string(kind)), confirmLabel).Height(28).Disabled(busy).Clicked() {
-					a.startStorageCleanup(kind)
-				}
-				if quietButton(c.Key("storage-cancel-"+string(kind)), "Cancel").Disabled(busy).Clicked() {
-					a.storageConfirm = storageCleanupNone
-				}
-			})
-		})
+	confirmStrip(
+		c.Key("storage-confirm-strip-"+string(kind)),
+		msg,
+		"Cancel",
+		confirmLabel,
+		busy,
+		func() { a.storageConfirm = storageCleanupNone },
+		func() { a.startStorageCleanup(kind) },
+	)
 }
 
 func storageCleanupConfirmationCopy(kind storageCleanupKind) (msg, confirmLabel string) {
@@ -608,54 +585,13 @@ func storageCleanupConfirmationCopy(kind storageCleanupKind) (msg, confirmLabel 
 }
 
 func renderStorageSegmentedBar(c *ui.Context, usage dokar.StorageUsage) {
-	raw := []storageBarSegment{
-		{key: "images", bytes: usage.Images.Bytes, color: colStorageImages},
-		{key: "build-cache", bytes: usage.BuildCache.Bytes, color: colStorageBuildCache},
-		{key: "volumes", bytes: usage.Volumes.Bytes, color: colStorageVolumes},
-		{key: "containers", bytes: usage.Containers.Bytes, color: colStorageContainers},
-		{key: "snapshots", bytes: usage.Snapshots.Bytes, color: colStorageSnapshots},
-		{key: "other", bytes: usage.Other.Bytes, color: colStorageOther},
-	}
-
-	var total int64
-	for _, seg := range raw {
-		if seg.bytes > 0 {
-			total += seg.bytes
-		}
-	}
-
-	targets := make([]float32, len(raw))
-	if total > 0 {
-		const minPct = 1.5
-		var sum float64
-		pcts := make([]float64, len(raw))
-		for i, seg := range raw {
-			if seg.bytes <= 0 {
-				continue
-			}
-			p := float64(seg.bytes) * 100.0 / float64(total)
-			if p < minPct {
-				p = minPct
-			}
-			pcts[i] = p
-			sum += p
-		}
-		scale := 100.0 / sum
-		for i, p := range pcts {
-			targets[i] = float32(p * scale)
-		}
-	}
-
-	ui.Row(c).FillWidth().Height(6).Radius(3).Clip().Background(colHairline).Gap(1).Children(func() {
-		for i, seg := range raw {
-			box := ui.Box(c.Key("storage-seg-"+seg.key)).FillHeight().Background(seg.color)
-			w := box.AnimateTo("pct", targets[i], progressBarAnim)
-			if w > 0.01 {
-				box.WidthPercent(w)
-			} else {
-				box.Width(0)
-			}
-		}
+	segmentedBar(c, 6, []barSegment{
+		{Key: "images", Value: usage.Images.Bytes, Color: colStorageImages},
+		{Key: "build-cache", Value: usage.BuildCache.Bytes, Color: colStorageBuildCache},
+		{Key: "volumes", Value: usage.Volumes.Bytes, Color: colStorageVolumes},
+		{Key: "containers", Value: usage.Containers.Bytes, Color: colStorageContainers},
+		{Key: "snapshots", Value: usage.Snapshots.Bytes, Color: colStorageSnapshots},
+		{Key: "other", Value: usage.Other.Bytes, Color: colStorageOther},
 	})
 }
 
@@ -667,42 +603,4 @@ func formatStorageCount(n int, singular, plural string) string {
 		return "1 " + singular
 	}
 	return fmt.Sprintf("%d %s", n, plural)
-}
-
-func quietActionButton(c *ui.Context, text, a11yLabel string, disabled bool) ui.Element {
-	b := ui.ButtonBase(c).
-		Height(26).
-		Padding(0, 10).
-		Radius(radiusSm).
-		AlignItems(ui.Center).
-		Justify(ui.Center).
-		Disabled(disabled).
-		Label(a11yLabel)
-	bg := colChip
-	border := colChipLine
-	tcTarget := colText
-	if disabled {
-		tcTarget = colDim
-	} else {
-		b.Cursor(ui.CursorPointer)
-		if b.Pressed() {
-			bg = colPaneLine
-			border = colFocusRing
-		} else if b.Hovered() {
-			bg = colChipHover
-			border = colFocusRing
-		}
-	}
-	if !disabled {
-		b.Background(b.AnimateColor("bg", bg, buttonColorAnim(b))).
-			Border(1, b.AnimateColor("border", border, hoverColorAnim))
-		applyButtonPress(c, b, pressChip, false)
-	} else {
-		b.Background(bg).Border(1, border)
-	}
-	tc := b.AnimateColor("fg", tcTarget, hoverColorAnim)
-	b.Children(func() {
-		ui.Text(c, text).FontSize(12).FontWeight(500).TextColor(tc).SingleLine()
-	})
-	return b
 }
