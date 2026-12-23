@@ -48,7 +48,7 @@ Usage:
   dokar images [-q|--quiet] [--no-trunc] [-f|--filter <k=v>] [--format <tpl>] [repository]
   dokar image <ls|rm|tag|push|inspect|prune> [options]
   dokar rmi [-f|--force] <image...>
-  dokar ps [-a|--all] [-q|--quiet] [--no-trunc] [-f|--filter <k=v>] [--format <tpl>]
+  dokar ps [-a|--all] [-n|--last <N>] [-q|--quiet] [--no-trunc] [-f|--filter <k=v>] [--format <tpl>]
   dokar start [-a|--attach] [-i|--interactive] <container...>
   dokar restart [-t|--time <seconds>] <container...>
   dokar exec [-i] [-t] [-d] [-e K[=V]] [--env-file <path>] [-w <dir>] [-u <u[:g]>] <container> [--] <cmd> [args...]

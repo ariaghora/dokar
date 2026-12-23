@@ -137,6 +137,7 @@ Image_Summary :: struct {
 	total_size:      u64,
 	pulled_at:       i64,
 	layer_count:     u32,
+	labels:          []Config_KV,
 }
 
 Remove_Result :: struct {
@@ -2623,6 +2624,20 @@ list_images :: proc(store: ^Store, allocator := context.allocator) -> []Image_Su
 			repository = e.repository,
 			tag        = e.tag,
 		}
+		img_labels: []Config_KV
+		if len(e.config_digest) > 0 {
+			if cpath, cok := store_blob_path(store, e.config_digest, allocator); cok {
+				if cdata, cerr := os.read_entire_file(cpath, allocator); cerr == nil {
+					if cfg, perr := parse_image_config(cdata, allocator); perr == .None {
+						img_labels = cfg.labels
+						cfg.labels = nil
+						image_config_destroy(&cfg, allocator)
+					}
+					delete(cdata, allocator)
+				}
+				delete(cpath, allocator)
+			}
+		}
 		out[i] = Image_Summary{
 			canonical_ref   = strings.clone(e.canonical_ref, allocator),
 			display_name    = image_ref_display_name(tmp_ref, allocator),
@@ -2634,6 +2649,7 @@ list_images :: proc(store: ^Store, allocator := context.allocator) -> []Image_Su
 			total_size      = e.total_size,
 			pulled_at       = e.pulled_at,
 			layer_count     = e.layer_count,
+			labels          = img_labels,
 		}
 	}
 	return out
@@ -2844,6 +2860,11 @@ image_summaries_destroy :: proc(summaries: []Image_Summary, allocator := context
 		delete(s.tag, allocator)
 		delete(s.manifest_digest, allocator)
 		delete(s.config_digest, allocator)
+		for kv in s.labels {
+			delete(kv.key, allocator)
+			delete(kv.value, allocator)
+		}
+		delete(s.labels, allocator)
 	}
 	delete(summaries, allocator)
 }

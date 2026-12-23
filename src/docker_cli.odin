@@ -10,6 +10,7 @@ import "core:strings"
 import "core:sync"
 import "core:sys/posix"
 import "core:time"
+import "core:slice"
 
 import "oci"
 
@@ -21,6 +22,8 @@ PS_CLI_Options :: struct {
 	all:       bool,
 	quiet:     bool,
 	no_trunc:  bool,
+	has_last:  bool,
+	last_n:    int,
 	format:    string,
 	filters:   [dynamic]Filter_KV,
 	show_help: bool,
@@ -455,6 +458,46 @@ parse_port_query :: proc(spec: string) -> (port: u16, proto: string, ok: bool) {
 		return 0, "", false
 	}
 	return p, pr, true
+}
+
+// Parses a Docker `ps --filter publish=` / `expose=` specification:
+// `<port>[/<proto>]` or `<start>-<end>[/<proto>]` (default proto: tcp, colons disallowed).
+parse_port_filter_spec :: proc(raw: string) -> (start_port: u16, end_port: u16, proto: string, ok: bool) {
+	if len(raw) == 0 || strings.index_byte(raw, ':') >= 0 {
+		return 0, 0, "", false
+	}
+	port_part := raw
+	proto_part := ""
+	if slash := strings.index_byte(raw, '/'); slash >= 0 {
+		if strings.index_byte(raw[slash + 1:], '/') >= 0 {
+			return 0, 0, "", false
+		}
+		port_part = raw[:slash]
+		proto_part = raw[slash + 1:]
+		if len(proto_part) == 0 {
+			return 0, 0, "", false
+		}
+	}
+	pr, prok := normalize_port_proto(proto_part)
+	if !prok {
+		return 0, 0, "", false
+	}
+	if dash := strings.index_byte(port_part, '-'); dash >= 0 {
+		if strings.index_byte(port_part[dash + 1:], '-') >= 0 {
+			return 0, 0, "", false
+		}
+		p1, ok1 := parse_port_u16(port_part[:dash], false)
+		p2, ok2 := parse_port_u16(port_part[dash + 1:], false)
+		if !ok1 || !ok2 || p1 > p2 {
+			return 0, 0, "", false
+		}
+		return p1, p2, pr, true
+	}
+	p, pok := parse_port_u16(port_part, false)
+	if !pok {
+		return 0, 0, "", false
+	}
+	return p, p, pr, true
 }
 
 // Parses a Container_Record.ports entry such as "0.0.0.0:8080->80/tcp",
@@ -1201,6 +1244,25 @@ parse_ps_args :: proc(args: []string, allocator := context.allocator) -> (opts: 
 		if strings.has_prefix(arg, "-") {
 			flag, inline_val, has_eq := split_flag_eq(arg)
 			switch flag {
+			case "-n", "--last":
+				val := inline_val
+				if !has_eq {
+					if i + 1 >= len(args) {
+						destroy_ps_cli_options(&opts)
+						opts.err_msg = "--last (-n) requires a non-negative integer"
+						return opts, false
+					}
+					i += 1
+					val = args[i]
+				}
+				n, nok := strconv.parse_int(val)
+				if !nok || n < 0 {
+					destroy_ps_cli_options(&opts)
+					opts.err_msg = "invalid --last (-n) value (expected integer >= 0)"
+					return opts, false
+				}
+				opts.has_last = true
+				opts.last_n = n
 			case "--format":
 				val := inline_val
 				if !has_eq {
@@ -1259,9 +1321,21 @@ parse_ps_args :: proc(args: []string, allocator := context.allocator) -> (opts: 
 						opts.err_msg = "invalid health filter (expected starting, healthy, unhealthy, or none)"
 						return opts, false
 					}
+				case "publish", "expose":
+					if _, _, _, pok := parse_port_filter_spec(kv.val); !pok {
+						destroy_ps_cli_options(&opts)
+						opts.err_msg = "invalid publish/expose filter (expected <port[-end]>[/tcp|/udp])"
+						return opts, false
+					}
+				case "before", "since":
+					if len(kv.val) == 0 {
+						destroy_ps_cli_options(&opts)
+						opts.err_msg = "ps filter value cannot be empty"
+						return opts, false
+					}
 				case:
 					destroy_ps_cli_options(&opts)
-					opts.err_msg = "unsupported ps filter key (supported: id, name, status, ancestor, exited, volume, network, label, health)"
+					opts.err_msg = "unsupported ps filter key (supported: id, name, status, ancestor, exited, volume, network, label, health, publish, expose, before, since)"
 					return opts, false
 				}
 				append(&opts.filters, kv)
@@ -1517,7 +1591,7 @@ container_effective_status :: proc(rec: Container_Record) -> string {
 }
 
 ps_should_include_all :: proc(opts: PS_CLI_Options) -> bool {
-	if opts.all {
+	if opts.all || opts.has_last {
 		return true
 	}
 	for f in opts.filters {
@@ -1529,6 +1603,26 @@ ps_should_include_all :: proc(opts: PS_CLI_Options) -> bool {
 		}
 	}
 	return false
+}
+
+@(private)
+ps_has_anchor_filter :: proc(opts: PS_CLI_Options) -> bool {
+	for f in opts.filters {
+		if f.key == "before" || f.key == "since" {
+			return true
+		}
+	}
+	return false
+}
+
+@(private)
+container_created_before :: proc(a, b: Container_Record) -> bool {
+	return a.id != b.id && (a.created_unix < b.created_unix || (a.created_unix == b.created_unix && a.id < b.id))
+}
+
+@(private)
+container_created_since :: proc(a, b: Container_Record) -> bool {
+	return a.id != b.id && (a.created_unix > b.created_unix || (a.created_unix == b.created_unix && a.id > b.id))
 }
 
 @(private)
@@ -1644,6 +1738,34 @@ container_matches_filter_kv :: proc(rec: Container_Record, kv: Filter_KV, alloca
 			return len(rec.health.status) == 0
 		}
 		return rec.health.status == kv.val
+	case "publish":
+		start_p, end_p, want_proto, pok := parse_port_filter_spec(kv.val)
+		if !pok {
+			return false
+		}
+		src := rec.ports if len(rec.ports) > 0 else rec.port_specs
+		for entry in src {
+			if m, mok := parse_container_port_entry(entry); mok && m.has_host_port {
+				if m.proto == want_proto && m.host_port >= start_p && m.host_port <= end_p {
+					return true
+				}
+			}
+		}
+		return false
+	case "expose":
+		start_p, end_p, want_proto, pok := parse_port_filter_spec(kv.val)
+		if !pok {
+			return false
+		}
+		src := rec.ports if len(rec.ports) > 0 else rec.port_specs
+		for entry in src {
+			if m, mok := parse_container_port_entry(entry); mok {
+				if m.proto == want_proto && m.guest_port >= start_p && m.guest_port <= end_p {
+					return true
+				}
+			}
+		}
+		return false
 	}
 	return false
 }
@@ -1652,7 +1774,7 @@ container_matches_filters :: proc(rec: Container_Record, filters: []Filter_KV, a
 	if len(filters) == 0 {
 		return true
 	}
-	keys := [8]string{"id", "name", "status", "ancestor", "exited", "volume", "network", "health"}
+	keys := [10]string{"id", "name", "status", "ancestor", "exited", "volume", "network", "health", "publish", "expose"}
 	for k in keys {
 		present := false
 		matched := false
@@ -1678,25 +1800,130 @@ container_matches_filters :: proc(rec: Container_Record, filters: []Filter_KV, a
 	return true
 }
 
+// Evaluates all `ps` filters (including before=/since= anchors and -n/--last limiting)
+// over a slice of candidate Container_Records. Returns shallow references into `recs`.
+filter_ps_records :: proc(
+	recs: []Container_Record,
+	opts: PS_CLI_Options,
+	enforce_live_filter: bool = false,
+	allocator := context.allocator,
+) -> (matched: []Container_Record, err_msg: string, ok: bool) {
+	before_anchors := make([dynamic]Container_Record, 0, 2, allocator)
+	defer delete(before_anchors)
+	since_anchors := make([dynamic]Container_Record, 0, 2, allocator)
+	defer delete(since_anchors)
+
+	for f in opts.filters {
+		if f.key == "before" {
+			idx, st := resolve_container_target(recs, f.val)
+			if st != .Found {
+				if st == .Ambiguous {
+					return nil, fmt.aprintf("multiple containers match prefix '%s'", f.val, allocator = allocator), false
+				}
+				return nil, fmt.aprintf("No such container: %s", f.val, allocator = allocator), false
+			}
+			append(&before_anchors, recs[idx])
+		} else if f.key == "since" {
+			idx, st := resolve_container_target(recs, f.val)
+			if st != .Found {
+				if st == .Ambiguous {
+					return nil, fmt.aprintf("multiple containers match prefix '%s'", f.val, allocator = allocator), false
+				}
+				return nil, fmt.aprintf("No such container: %s", f.val, allocator = allocator), false
+			}
+			append(&since_anchors, recs[idx])
+		}
+	}
+
+	kept := make([dynamic]Container_Record, 0, len(recs), allocator)
+	include_all := ps_should_include_all(opts)
+	for r in recs {
+		if enforce_live_filter && !include_all && container_effective_status(r) != "running" {
+			continue
+		}
+		if len(before_anchors) > 0 {
+			b_ok := false
+			for a in before_anchors {
+				if container_created_before(r, a) {
+					b_ok = true
+					break
+				}
+			}
+			if !b_ok do continue
+		}
+		if len(since_anchors) > 0 {
+			s_ok := false
+			for a in since_anchors {
+				if container_created_since(r, a) {
+					s_ok = true
+					break
+				}
+			}
+			if !s_ok do continue
+		}
+		if !container_matches_filters(r, opts.filters[:], allocator) {
+			continue
+		}
+		append(&kept, r)
+	}
+
+	if opts.has_last {
+		slice.sort_by(kept[:], proc(a, b: Container_Record) -> bool {
+			if a.created_unix != b.created_unix {
+				return a.created_unix > b.created_unix
+			}
+			return a.id > b.id
+		})
+		if len(kept) > opts.last_n {
+			resize(&kept, opts.last_n)
+		}
+	}
+	return kept[:], "", true
+}
+
+list_ps_containers_checked :: proc(
+	containers_dir: string,
+	opts: PS_CLI_Options,
+	allocator := context.allocator,
+) -> (recs: []Container_Record, err_msg: string, ok: bool) {
+	need_all := ps_should_include_all(opts) || ps_has_anchor_filter(opts)
+	raw := list_all_containers(containers_dir, allocator) if need_all else list_live_containers(containers_dir, allocator)
+	if len(opts.filters) == 0 && !opts.has_last {
+		return raw, "", true
+	}
+	kept, emsg, fok := filter_ps_records(raw, opts, need_all && !ps_should_include_all(opts), allocator)
+	if !fok {
+		destroy_container_records(raw, allocator)
+		return nil, emsg, false
+	}
+	// Destroy any unkept records from `raw` while preserving ownership of kept records.
+	for &r in raw {
+		is_kept := false
+		for kr in kept {
+			if kr.id == r.id {
+				is_kept = true
+				break
+			}
+		}
+		if !is_kept {
+			destroy_container_record(&r, allocator)
+		}
+	}
+	delete(raw, allocator)
+	return kept, "", true
+}
+
 list_ps_containers :: proc(
 	containers_dir: string,
 	opts: PS_CLI_Options,
 	allocator := context.allocator,
 ) -> []Container_Record {
-	raw := list_all_containers(containers_dir, allocator) if ps_should_include_all(opts) else list_live_containers(containers_dir, allocator)
-	if len(opts.filters) == 0 {
-		return raw
+	recs, emsg, ok := list_ps_containers_checked(containers_dir, opts, allocator)
+	if !ok {
+		delete(emsg, allocator)
+		return nil
 	}
-	kept := make([dynamic]Container_Record, 0, len(raw), allocator)
-	for &r in raw {
-		if container_matches_filters(r, opts.filters[:], allocator) {
-			append(&kept, r)
-		} else {
-			destroy_container_record(&r, allocator)
-		}
-	}
-	delete(raw, allocator)
-	return kept[:]
+	return recs
 }
 
 @(private)
@@ -1814,13 +2041,11 @@ format_ps_output_checked :: proc(
 	now_unix: i64,
 	allocator := context.allocator,
 ) -> (out: string, err_msg: string, ok: bool) {
-	filtered := make([dynamic]Container_Record, 0, len(recs), allocator)
-	defer delete(filtered)
-	for r in recs {
-		if container_matches_filters(r, opts.filters[:], allocator) {
-			append(&filtered, r)
-		}
+	filtered, ferr, fok := filter_ps_records(recs, opts, false, allocator)
+	if !fok {
+		return "", ferr, false
 	}
+	defer delete(filtered, allocator)
 
 	if len(opts.format) > 0 {
 		tmpl, perr, pok := template_parse(opts.format, allocator)
@@ -3090,11 +3315,11 @@ cmd_ps :: proc(args: []string) -> int {
 		} else {
 			fmt.eprintf("error: %s\n", opts.err_msg)
 		}
-		fmt.eprintln("Usage: dokar ps [-a|--all] [-q|--quiet] [--no-trunc] [-f|--filter <key=value>] [--format <template>]")
+		fmt.eprintln("Usage: dokar ps [-a|--all] [-n|--last <N>] [-q|--quiet] [--no-trunc] [-f|--filter <key=value>] [--format <template>]")
 		return 2
 	}
 	if opts.show_help {
-		fmt.println("Usage: dokar ps [-a|--all] [-q|--quiet] [--no-trunc] [-f|--filter <key=value>] [--format <template>]")
+		fmt.println("Usage: dokar ps [-a|--all] [-n|--last <N>] [-q|--quiet] [--no-trunc] [-f|--filter <key=value>] [--format <template>]")
 		fmt.println("List running containers (daemonless).")
 		return 0
 	}
@@ -3105,10 +3330,19 @@ cmd_ps :: proc(args: []string) -> int {
 	cdir := resolve_containers_dir(env, context.allocator)
 	defer delete(cdir)
 
-	recs := list_ps_containers(cdir, opts, context.allocator)
+	recs, lerr, lok := list_ps_containers_checked(cdir, opts, context.allocator)
+	if !lok {
+		defer delete(lerr)
+		fmt.eprintf("error: %s\n", lerr)
+		return 1
+	}
 	defer destroy_container_records(recs, context.allocator)
 
-	out, err_msg, fok := format_ps_output_checked(recs, opts, time.to_unix_seconds(time.now()), context.allocator)
+	render_opts := opts
+	render_opts.filters = nil
+	render_opts.has_last = false
+	render_opts.last_n = 0
+	out, err_msg, fok := format_ps_output_checked(recs, render_opts, time.to_unix_seconds(time.now()), context.allocator)
 	if !fok {
 		defer delete(err_msg)
 		fmt.eprintf("error: %s\n", err_msg)
@@ -3566,8 +3800,8 @@ cmd_port :: proc(args: []string) -> int {
 cmd_container :: proc(args: []string) -> int {
 	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" {
 		fmt.println("Usage: dokar container <ls|ps|start|restart|exec|cp|logs|port|wait|rm|stop|kill|stats|inspect|prune> [options]")
-		fmt.println("  dokar container ls [-a|--all] [-q|--quiet] [--no-trunc] [-f|--filter <k=v>] [--format <tpl>]")
-		fmt.println("  dokar container ps [-a|--all] [-q|--quiet] [--no-trunc] [-f|--filter <k=v>] [--format <tpl>]")
+		fmt.println("  dokar container ls [-a|--all] [-n|--last <N>] [-q|--quiet] [--no-trunc] [-f|--filter <k=v>] [--format <tpl>]")
+		fmt.println("  dokar container ps [-a|--all] [-n|--last <N>] [-q|--quiet] [--no-trunc] [-f|--filter <k=v>] [--format <tpl>]")
 		fmt.println("  dokar container start [-a|--attach] [-i|--interactive] <container...>")
 		fmt.println("  dokar container restart [-t|--time <seconds>] <container...>")
 		fmt.println("  dokar container exec [options] <container> <command> [args...]")

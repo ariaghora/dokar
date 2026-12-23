@@ -448,9 +448,15 @@ parse_images_args :: proc(args: []string, allocator := context.allocator) -> (op
 						opts.err_msg = "invalid dangling filter (expected true or false)"
 						return opts, false
 					}
+				case "label":
+					if len(kv.val) == 0 || kv.val[0] == '=' {
+						destroy_images_cli_options(&opts)
+						opts.err_msg = "invalid label filter (expected key or key=value)"
+						return opts, false
+					}
 				case:
 					destroy_images_cli_options(&opts)
-					opts.err_msg = "unsupported images filter key (supported: reference, dangling, before, since)"
+					opts.err_msg = "unsupported images filter key (supported: reference, dangling, before, since, label)"
 					return opts, false
 				}
 				append(&opts.filters, kv)
@@ -664,6 +670,26 @@ resolve_image_anchor :: proc(summaries: []oci.Image_Summary, query: string) -> (
 	return {}, false
 }
 
+@(private)
+image_summary_matches_label :: proc(s: oci.Image_Summary, spec: string) -> bool {
+	if eq := strings.index_byte(spec, '='); eq >= 0 {
+		lkey := spec[:eq]
+		lval := spec[eq + 1:]
+		for l in s.labels {
+			if l.key == lkey && l.value == lval {
+				return true
+			}
+		}
+		return false
+	}
+	for l in s.labels {
+		if l.key == spec {
+			return true
+		}
+	}
+	return false
+}
+
 filter_image_summaries :: proc(
 	summaries: []oci.Image_Summary,
 	opts: Images_CLI_Options,
@@ -751,6 +777,15 @@ filter_image_summaries :: proc(
 			}
 			if !s_ok do continue
 		}
+		// Per Docker CLI semantics, multiple `label` filters are ANDed together.
+		label_ok := true
+		for f in opts.filters {
+			if f.key == "label" && !image_summary_matches_label(s, f.val) {
+				label_ok = false
+				break
+			}
+		}
+		if !label_ok do continue
 		append(&out, s)
 	}
 	return out[:], "", true
