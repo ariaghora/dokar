@@ -442,7 +442,7 @@ dns_select_upstream_ip :: proc(s: ^Stack, payload: []u8) -> [4]u8 {
 			s.upstream_dns_last_refresh_ns = now_ns
 		}
 	}
-	if s.upstream_dns_explicit || s.dns_route_count <= 0 || len(payload) < DNS_HDR_LEN + 1 {
+	if s.dns_route_count <= 0 || len(payload) < DNS_HDR_LEN + 1 {
 		return s.upstream_dns_ip
 	}
 	name_buf: [256]u8
