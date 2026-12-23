@@ -61,7 +61,7 @@ Global options:
   -h, --help                     Show this help message
 
 Commands:
-  up [-d] [--build] [--force-recreate] [--no-deps] [--remove-orphans] [services...]
+  up [-d] [--wait] [--wait-timeout N] [--build] [--force-recreate] [--no-deps] [--remove-orphans] [services...]
   down [-v|--volumes] [--remove-orphans] [-t|--timeout N]
   ps [-q|--quiet] [-a|--all] [services...]
   logs [-f|--follow] [--tail N|all] [-n N] [--no-color] [services...]
@@ -71,8 +71,47 @@ Commands:
   restart [-t|--timeout N] [services...]
   rm [-f|--force] [-s|--stop] [-v|--volumes] [services...]
   build [--no-cache] [--parallel|--no-parallel] [--progress <auto|plain|quiet>] [--build-arg K=V] [services...]
-  config [--services] [--volumes]
+  config [--services] [--volumes] [--profiles]
   ls [-q|--quiet]`)
+}
+
+compose_up_usage_text :: proc() -> string {
+	return `Usage: dokar compose up [-d|--detach] [--wait] [--wait-timeout <seconds>] [--build] [--force-recreate] [--no-deps] [--remove-orphans] [-t|--timeout <seconds>] [services...]
+
+Create and start containers for services defined in Compose files.
+
+Options:
+  -d, --detach                   Detached mode: Run containers in the background
+  --wait                         Wait for services to be running|healthy (implies detached mode)
+  --wait-timeout <seconds>       Maximum duration in seconds to wait for services to be running|healthy
+  --build                        Build images before starting containers
+  --force-recreate               Recreate containers even if their configuration hasn't changed
+  --no-recreate                  If containers already exist, don't recreate them
+  --no-deps                      Don't start linked services
+  --remove-orphans               Remove containers for services not defined in the Compose file
+  --no-color                     Produce monochrome output
+  -t, --timeout <seconds>        Use this timeout in seconds for container shutdown (default: 10)
+  -h, --help                     Show this help message`
+}
+
+print_compose_up_usage :: proc() {
+	fmt.println(compose_up_usage_text())
+}
+
+compose_config_usage_text :: proc() -> string {
+	return `Usage: dokar compose config [--services] [--volumes] [--profiles]
+
+Validate and print the resolved Compose configuration.
+
+Options:
+  --services                     Print the service names, one per line
+  --volumes                      Print the volume names, one per line
+  --profiles                     Print the profile names, one per line
+  -h, --help                     Show this help message`
+}
+
+print_compose_config_usage :: proc() {
+	fmt.println(compose_config_usage_text())
 }
 
 parse_compose_global_args :: proc(
@@ -200,16 +239,19 @@ parse_compose_global_args :: proc(
 // =============================================================================
 
 Compose_Up_Options :: struct {
-	detach:          bool,
-	build:           bool,
-	force_recreate:  bool,
-	no_deps:         bool,
-	remove_orphans:  bool,
-	no_color:        bool,
-	timeout_seconds: int,
-	services:        [dynamic]string,
-	show_help:       bool,
-	err_msg:         string,
+	detach:               bool,
+	wait:                 bool,
+	wait_timeout_seconds: int,
+	has_wait_timeout:     bool,
+	build:                bool,
+	force_recreate:       bool,
+	no_deps:              bool,
+	remove_orphans:       bool,
+	no_color:             bool,
+	timeout_seconds:      int,
+	services:             [dynamic]string,
+	show_help:            bool,
+	err_msg:              string,
 }
 
 Compose_Down_Options :: struct {
@@ -278,6 +320,7 @@ Compose_Build_Options :: struct {
 Compose_Config_Options :: struct {
 	services_only: bool,
 	volumes_only:  bool,
+	profiles_only: bool,
 	show_help:     bool,
 	err_msg:       string,
 }
@@ -308,8 +351,32 @@ parse_compose_up_args :: proc(args: []string, allocator := context.allocator) ->
 				opts.remove_orphans = true
 			case "--no-color":
 				opts.no_color = true
-			case "--no-recreate", "--wait":
-				// Accepted Compose flags.
+			case "--no-recreate":
+				// Accepted Compose flag.
+			case "--wait":
+				opts.wait = true
+				opts.detach = true
+			case "--wait-timeout":
+				val := inline_val
+				if !has_eq {
+					if i + 1 >= len(args) {
+						delete(opts.services)
+						opts.services = nil
+						opts.err_msg = "--wait-timeout requires non-negative seconds"
+						return opts, false
+					}
+					i += 1
+					val = args[i]
+				}
+				secs, sok := strconv.parse_int(val)
+				if !sok || secs < 0 {
+					delete(opts.services)
+					opts.services = nil
+					opts.err_msg = "invalid --wait-timeout value"
+					return opts, false
+				}
+				opts.wait_timeout_seconds = secs
+				opts.has_wait_timeout = true
 			case "-t", "--timeout":
 				val := inline_val
 				if !has_eq {
@@ -746,6 +813,8 @@ parse_compose_config_args :: proc(args: []string) -> (opts: Compose_Config_Optio
 			opts.services_only = true
 		case "--volumes":
 			opts.volumes_only = true
+		case "--profiles":
+			opts.profiles_only = true
 		case:
 			opts.err_msg = arg
 			return opts, false
@@ -871,11 +940,20 @@ compose_image_exists_locally :: proc(env: Env_Paths, image_ref: string) -> bool 
 
 @(private = "file")
 collect_active_profiles :: proc(cli_profiles: []string, allocator := context.allocator) -> [dynamic]string {
+	return collect_active_profiles_with_lookup(cli_profiles, os.lookup_env, allocator)
+}
+
+collect_active_profiles_with_lookup :: proc(
+	cli_profiles: []string,
+	env_lookup: proc(key: string, allocator := context.allocator) -> (string, bool),
+	allocator := context.allocator,
+) -> [dynamic]string {
 	out := make([dynamic]string, 0, len(cli_profiles) + 2, allocator)
 	for p in cli_profiles {
 		append(&out, strings.clone(p, allocator))
 	}
-	if env_p, ok := os.lookup_env("COMPOSE_PROFILES", allocator); ok {
+	if env_lookup != nil {
+		if env_p, ok := env_lookup("COMPOSE_PROFILES", allocator); ok {
 		defer delete(env_p, allocator)
 		rem := env_p
 		for {
@@ -886,6 +964,7 @@ collect_active_profiles :: proc(cli_profiles: []string, allocator := context.all
 			}
 			if comma < 0 do break
 			rem = rem[comma + 1:]
+		}
 		}
 	}
 	return out
@@ -2121,7 +2200,13 @@ Compose_Dep_Wait_Status :: enum {
 	No_Healthcheck,
 	Not_Found,
 	Failed_Exit,
+	Timeout,
 	Interrupted,
+}
+
+Compose_Wait_Target :: struct {
+	service:        string,
+	container_name: string,
 }
 
 Compose_Dep_Wait_Result :: struct {
@@ -2310,18 +2395,169 @@ compose_wait_for_service_completed_in_dir :: proc(
 	}
 }
 
+// Waits until all target services satisfy Docker Compose `--wait` readiness:
+// - Healthchecked services (Compose or image HEALTHCHECK, not disabled): must reach `healthy`;
+//   fails on `unhealthy`, unexpected exit, or dead PID.
+// - Services without a healthcheck: ready when `running` (with live PID) or exited cleanly (`exit_code == 0`);
+//   fails on non-zero exit or unexpected termination.
+// Honors optional `timeout` (`<= 0` means wait indefinitely) and `stop_flag` for SIGINT/SIGTERM cancellation.
+compose_wait_for_services_ready_in_dir :: proc(
+	containers_dir: string,
+	targets: []Compose_Wait_Target,
+	timeout: time.Duration = 0,
+	alive_fn: PID_Alive_Fn = nil,
+	stop_flag: ^bool = nil,
+	poll_interval := 100 * time.Millisecond,
+	print_progress := true,
+	allocator := context.allocator,
+) -> Compose_Dep_Wait_Result {
+	if len(targets) == 0 {
+		return Compose_Dep_Wait_Result{status = .Ready}
+	}
+
+	eff_alive: PID_Alive_Fn = alive_fn if alive_fn != nil else is_pid_alive
+	start_tick := time.tick_now()
+	printed_waiting := make([]bool, len(targets), allocator)
+	defer delete(printed_waiting, allocator)
+	printed_ready := make([]bool, len(targets), allocator)
+	defer delete(printed_ready, allocator)
+	pending_names := make([dynamic]string, 0, len(targets), allocator)
+	defer delete(pending_names)
+
+	for {
+		if stop_flag != nil && sync.atomic_load(stop_flag) {
+			return Compose_Dep_Wait_Result{
+				status  = .Interrupted,
+				err_msg = fmt.aprintf("interrupted while waiting for services to become ready", allocator = allocator),
+			}
+		}
+
+		clear(&pending_names)
+
+		recs := list_all_containers_with(containers_dir, eff_alive, allocator)
+		defer destroy_container_records(recs, allocator)
+
+		for t, i in targets {
+			idx, st := resolve_container_target(recs, t.container_name)
+			if st != .Found {
+				return Compose_Dep_Wait_Result{
+					status  = .Not_Found,
+					err_msg = fmt.aprintf("service '%s' (container '%s') not found while waiting to become ready", t.service, t.container_name, allocator = allocator),
+				}
+			}
+
+			rec := recs[idx]
+			has_hc := healthcheck_is_active(rec.healthcheck) || len(rec.health.status) > 0
+
+			if has_hc {
+				if rec.status == "exited" {
+					return Compose_Dep_Wait_Result{
+						status    = .Exited,
+						exit_code = rec.exit_code,
+						err_msg   = fmt.aprintf("service '%s' (container '%s') exited unexpectedly (exit code %d) while waiting to become healthy", t.service, t.container_name, rec.exit_code, allocator = allocator),
+					}
+				}
+				if !eff_alive(rec.pid) {
+					return Compose_Dep_Wait_Result{
+						status  = .Exited,
+						err_msg = fmt.aprintf("service '%s' (container '%s') died unexpectedly while waiting to become healthy", t.service, t.container_name, allocator = allocator),
+					}
+				}
+				if rec.health.status == "unhealthy" {
+					return Compose_Dep_Wait_Result{
+						status  = .Unhealthy,
+						err_msg = fmt.aprintf("service '%s' (container '%s') became unhealthy", t.service, t.container_name, allocator = allocator),
+					}
+				}
+				if rec.health.status == "healthy" {
+					if print_progress && printed_waiting[i] && !printed_ready[i] {
+						fmt.printf("Container %s  Healthy\n", t.container_name)
+						printed_ready[i] = true
+					}
+					continue
+				}
+				if print_progress && !printed_waiting[i] {
+					fmt.printf("Container %s  Waiting\n", t.container_name)
+					printed_waiting[i] = true
+				}
+				append(&pending_names, t.service)
+			} else {
+				if rec.status == "exited" {
+					if rec.exit_code == 0 {
+						if print_progress && printed_waiting[i] && !printed_ready[i] {
+							fmt.printf("Container %s  Exited (0)\n", t.container_name)
+							printed_ready[i] = true
+						}
+						continue
+					}
+					return Compose_Dep_Wait_Result{
+						status    = .Failed_Exit,
+						exit_code = rec.exit_code,
+						err_msg   = fmt.aprintf("service '%s' (container '%s') exited with code %d", t.service, t.container_name, rec.exit_code, allocator = allocator),
+					}
+				}
+				if rec.status == "running" {
+					if !eff_alive(rec.pid) {
+						return Compose_Dep_Wait_Result{
+							status  = .Exited,
+							err_msg = fmt.aprintf("service '%s' (container '%s') terminated unexpectedly while waiting to become ready", t.service, t.container_name, allocator = allocator),
+						}
+					}
+					if print_progress && printed_waiting[i] && !printed_ready[i] {
+						fmt.printf("Container %s  Running\n", t.container_name)
+						printed_ready[i] = true
+					}
+					continue
+				}
+				if print_progress && !printed_waiting[i] {
+					fmt.printf("Container %s  Waiting\n", t.container_name)
+					printed_waiting[i] = true
+				}
+				append(&pending_names, t.service)
+			}
+		}
+
+		if len(pending_names) == 0 {
+			return Compose_Dep_Wait_Result{status = .Ready}
+		}
+
+		sleep_dur := poll_interval
+		if timeout > 0 {
+			elapsed := time.tick_since(start_tick)
+			if elapsed >= timeout {
+				joined := strings.join(pending_names[:], ", ", allocator)
+				defer delete(joined, allocator)
+				return Compose_Dep_Wait_Result{
+					status  = .Timeout,
+					err_msg = fmt.aprintf("timed out waiting for service(s) to become ready: %s", joined, allocator = allocator),
+				}
+			}
+			remaining := timeout - elapsed
+			if remaining < sleep_dur {
+				sleep_dur = remaining
+			}
+		}
+
+		if !compose_wait_sleep(sleep_dur, stop_flag) {
+			return Compose_Dep_Wait_Result{
+				status  = .Interrupted,
+				err_msg = fmt.aprintf("interrupted while waiting for services to become ready", allocator = allocator),
+			}
+		}
+	}
+}
+
 @(private = "file")
 cmd_compose_up :: proc(gopts: Compose_Global_Options, cwd: string) -> int {
 	opts, ok := parse_compose_up_args(gopts.sub_args, context.allocator)
 	defer delete(opts.services)
 	if !ok {
 		fmt.eprintf("error: invalid compose up option '%s'\n", opts.err_msg)
-		fmt.eprintln("Usage: dokar compose up [-d|--detach] [--build] [--force-recreate] [--no-deps] [--remove-orphans] [services...]")
+		print_compose_up_usage()
 		return 2
 	}
 	if opts.show_help {
-		fmt.println("Usage: dokar compose up [-d|--detach] [--build] [--force-recreate] [--no-deps] [--remove-orphans] [services...]")
-		fmt.println("Create and start containers for services defined in Compose files.")
+		print_compose_up_usage()
 		return 0
 	}
 
@@ -2747,6 +2983,40 @@ cmd_compose_up :: proc(gopts: Compose_Global_Options, cwd: string) -> int {
 		failed_list := strings.join(failed_services[:], ", ", context.allocator)
 		defer delete(failed_list)
 		fmt.eprintf("error: %d service(s) failed to start: %s\n", len(failed_services), failed_list)
+	}
+
+	if opts.wait {
+		if len(failed_services) > 0 {
+			return 1
+		}
+		if len(started_services) > 0 {
+			wait_targets := make([]Compose_Wait_Target, len(started_services))
+			defer delete(wait_targets)
+			for ss, i in started_services {
+				wait_targets[i] = Compose_Wait_Target{
+					service        = ss.service,
+					container_name = ss.container_name,
+				}
+			}
+			sync.atomic_store(&g_compose_signal_stop, false)
+			posix.signal(.SIGINT, on_compose_signal)
+			posix.signal(.SIGTERM, on_compose_signal)
+			defer {
+				posix.signal(.SIGINT, cast(proc "c" (posix.Signal))posix.SIG_DFL)
+				posix.signal(.SIGTERM, cast(proc "c" (posix.Signal))posix.SIG_DFL)
+			}
+			wait_timeout := time.Duration(opts.wait_timeout_seconds) * time.Second if opts.wait_timeout_seconds > 0 else 0
+			wres := compose_wait_for_services_ready_in_dir(cdir, wait_targets, wait_timeout, is_pid_alive, &g_compose_signal_stop, 100 * time.Millisecond, true, context.allocator)
+			defer destroy_compose_dep_wait_result(&wres, context.allocator)
+			if wres.status != .Ready {
+				fmt.eprintf("error: %s\n", wres.err_msg)
+				if wres.status == .Interrupted {
+					return 130
+				}
+				return 1
+			}
+		}
+		return 0
 	}
 
 	if opts.detach {
@@ -3607,12 +3877,11 @@ cmd_compose_config :: proc(gopts: Compose_Global_Options, cwd: string) -> int {
 	opts, ok := parse_compose_config_args(gopts.sub_args)
 	if !ok {
 		fmt.eprintf("error: invalid compose config option '%s'\n", opts.err_msg)
-		fmt.eprintln("Usage: dokar compose config [--services] [--volumes]")
+		print_compose_config_usage()
 		return 2
 	}
 	if opts.show_help {
-		fmt.println("Usage: dokar compose config [--services] [--volumes]")
-		fmt.println("Validate and print the resolved Compose configuration.")
+		print_compose_config_usage()
 		return 0
 	}
 
@@ -3624,9 +3893,23 @@ cmd_compose_config :: proc(gopts: Compose_Global_Options, cwd: string) -> int {
 		return 1
 	}
 
+	if opts.profiles_only {
+		profiles := compose_collect_defined_profiles(&proj, context.allocator)
+		defer destroy_compose_string_list(&profiles, context.allocator)
+		for p in profiles {
+			fmt.println(p)
+		}
+		return 0
+	}
+
+	active_profiles := collect_active_profiles(gopts.profiles[:], context.allocator)
+	defer destroy_compose_string_list(&active_profiles, context.allocator)
+
 	if opts.services_only {
-		for s in proj.services {
-			fmt.println(s.name)
+		svcs := compose_list_services_for_profiles(&proj, active_profiles[:], context.allocator)
+		defer destroy_compose_string_list(&svcs, context.allocator)
+		for name in svcs {
+			fmt.println(name)
 		}
 		return 0
 	}
@@ -3637,7 +3920,7 @@ cmd_compose_config :: proc(gopts: Compose_Global_Options, cwd: string) -> int {
 		return 0
 	}
 
-	rendered := render_compose_config_yaml(&proj, context.allocator)
+	rendered := render_compose_config_yaml_for_profiles(&proj, active_profiles[:], context.allocator)
 	defer delete(rendered)
 	fmt.print(rendered)
 	return 0

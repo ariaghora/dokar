@@ -3,6 +3,7 @@ package dokar
 import "core:fmt"
 import "core:os"
 import "core:path/filepath"
+import "core:slice"
 import "core:strconv"
 import "core:strings"
 
@@ -1623,6 +1624,43 @@ compose_service_matches_profiles :: proc(svc: Compose_Service, active_profiles: 
 	return false
 }
 
+// Collects unique defined profile names across all services in the project, sorted alphabetically.
+compose_collect_defined_profiles :: proc(proj: ^Compose_Project, allocator := context.allocator) -> [dynamic]string {
+	out := make([dynamic]string, 0, 4, allocator)
+	for svc in proj.services {
+		for p in svc.profiles {
+			if len(p) == 0 do continue
+			exists := false
+			for cur in out {
+				if cur == p {
+					exists = true
+					break
+				}
+			}
+			if !exists {
+				append(&out, strings.clone(p, allocator))
+			}
+		}
+	}
+	slice.sort(out[:])
+	return out
+}
+
+// Returns service names matching the active profile list in declaration order.
+compose_list_services_for_profiles :: proc(
+	proj: ^Compose_Project,
+	active_profiles: []string,
+	allocator := context.allocator,
+) -> [dynamic]string {
+	out := make([dynamic]string, 0, len(proj.services), allocator)
+	for svc in proj.services {
+		if compose_service_matches_profiles(svc, active_profiles) {
+			append(&out, strings.clone(svc.name, allocator))
+		}
+	}
+	return out
+}
+
 // Resolves target service indices in topological startup order (dependencies before dependents).
 // Detects undefined dependency targets and dependency cycles cleanly.
 compose_resolve_service_order :: proc(
@@ -2134,13 +2172,35 @@ write_yaml_quoted :: proc(sb: ^strings.Builder, s: string) {
 }
 
 render_compose_config_yaml :: proc(proj: ^Compose_Project, allocator := context.allocator) -> string {
+	return render_compose_config_yaml_for_profiles(proj, nil, allocator)
+}
+
+render_compose_config_yaml_for_profiles :: proc(
+	proj: ^Compose_Project,
+	active_profiles: []string,
+	allocator := context.allocator,
+) -> string {
 	sb := strings.builder_make(allocator)
 	strings.write_string(&sb, "name: ")
 	write_yaml_quoted(&sb, proj.name)
 	strings.write_byte(&sb, '\n')
 
-	strings.write_string(&sb, "services:\n")
+	matched_count := 0
+	for svc in proj.services {
+		if compose_service_matches_profiles(svc, active_profiles) {
+			matched_count += 1
+		}
+	}
+
+	if matched_count == 0 {
+		strings.write_string(&sb, "services: {}\n")
+	} else {
+		strings.write_string(&sb, "services:\n")
+	}
 	for &svc in proj.services {
+		if !compose_service_matches_profiles(svc, active_profiles) {
+			continue
+		}
 		fmt.sbprintf(&sb, "  %s:\n", svc.name)
 		if len(svc.image) > 0 {
 			strings.write_string(&sb, "    image: ")
@@ -2330,6 +2390,14 @@ render_compose_config_yaml :: proc(proj: ^Compose_Project, allocator := context.
 			for kv in svc.labels {
 				fmt.sbprintf(&sb, "      %s: ", kv.key)
 				write_yaml_quoted(&sb, kv.value)
+				strings.write_byte(&sb, '\n')
+			}
+		}
+		if len(svc.profiles) > 0 {
+			strings.write_string(&sb, "    profiles:\n")
+			for p in svc.profiles {
+				strings.write_string(&sb, "      - ")
+				write_yaml_quoted(&sb, p)
 				strings.write_byte(&sb, '\n')
 			}
 		}

@@ -4,7 +4,9 @@ import "core:fmt"
 import "core:os"
 import "core:strings"
 import "core:sync"
+import "core:sys/posix"
 import "core:testing"
+import "core:thread"
 import "core:time"
 
 // =============================================================================
@@ -1147,4 +1149,310 @@ services:
 	testing.expect(t, strings.contains(out, "[api] part1-api-part2-api\n"), "api line intact")
 	testing.expect(t, strings.contains(out, "[metrics] part1-metrics-part2-metrics\n"), "metrics line intact")
 	testing.expect(t, strings.contains(out, "[api] FAILED building"), "api failure reported")
+}
+
+@(test)
+test_compose_config_profiles_filtering_and_listing :: proc(t: ^testing.T) {
+	// 1. CLI option parsing & help text for compose config (--profiles)
+	cfg_p, ok_p := parse_compose_config_args([]string{"--profiles"})
+	testing.expect(t, ok_p && cfg_p.profiles_only && !cfg_p.services_only && !cfg_p.volumes_only, "parse --profiles")
+	cfg_s, ok_s := parse_compose_config_args([]string{"--services"})
+	testing.expect(t, ok_s && cfg_s.services_only, "parse --services")
+	cfg_h, ok_h := parse_compose_config_args([]string{"--help"})
+	testing.expect(t, ok_h && cfg_h.show_help, "parse --help")
+	_, ok_bad := parse_compose_config_args([]string{"--bogus"})
+	testing.expect(t, !ok_bad, "reject unknown config flag")
+	testing.expect(t, strings.contains(compose_config_usage_text(), "--profiles"), "config usage documents --profiles")
+
+	// 2. Compose project with unprofiled and profiled services
+	yaml_src := `
+services:
+  postgres:
+    image: postgres:16
+  backend:
+    image: alpine:3.21
+    depends_on:
+      - postgres
+  backend-test:
+    image: alpine:3.21
+    profiles:
+      - test
+  debug-tools:
+    image: alpine:3.21
+    profiles:
+      - debug
+      - tools
+  ci-runner:
+    image: alpine:3.21
+    profiles:
+      - test
+      - ci
+`
+	dotenv := make(map[string]string, 2, context.allocator)
+	defer destroy_string_map(&dotenv, context.allocator)
+	proj, perr, pok := parse_compose_documents(
+		[]string{yaml_src},
+		[]string{"/work"},
+		[]string{"/work/compose.yml"},
+		"profproj",
+		"/work",
+		dotenv,
+		nil,
+		context.allocator,
+	)
+	defer destroy_compose_project(&proj, context.allocator)
+	defer delete(perr)
+	testing.expectf(t, pok, "parse_compose_documents failed: %s", perr)
+
+	// --profiles lists all unique defined profiles sorted alphabetically
+	defined_profiles := compose_collect_defined_profiles(&proj, context.allocator)
+	defer destroy_compose_string_list(&defined_profiles, context.allocator)
+	testing.expect_value(t, len(defined_profiles), 4)
+	testing.expect_value(t, defined_profiles[0], "ci")
+	testing.expect_value(t, defined_profiles[1], "debug")
+	testing.expect_value(t, defined_profiles[2], "test")
+	testing.expect_value(t, defined_profiles[3], "tools")
+
+	// No --profile: only unprofiled services included
+	svcs_none := compose_list_services_for_profiles(&proj, nil, context.allocator)
+	defer destroy_compose_string_list(&svcs_none, context.allocator)
+	testing.expect_value(t, len(svcs_none), 2)
+	testing.expect_value(t, svcs_none[0], "postgres")
+	testing.expect_value(t, svcs_none[1], "backend")
+
+	yaml_none := render_compose_config_yaml_for_profiles(&proj, nil, context.allocator)
+	defer delete(yaml_none)
+	testing.expect(t, strings.contains(yaml_none, "  postgres:\n"), "default config includes postgres")
+	testing.expect(t, strings.contains(yaml_none, "  backend:\n"), "default config includes backend")
+	testing.expect(t, !strings.contains(yaml_none, "  backend-test:\n"), "default config excludes backend-test")
+	testing.expect(t, !strings.contains(yaml_none, "  debug-tools:\n"), "default config excludes debug-tools")
+	testing.expect(t, !strings.contains(yaml_none, "  ci-runner:\n"), "default config excludes ci-runner")
+	parsed_none, rerr_none, rok_none := yaml_parse(yaml_none, context.allocator)
+	defer yaml_node_destroy(&parsed_none, context.allocator)
+	defer delete(rerr_none)
+	testing.expectf(t, rok_none, "yaml_none re-parse failed: %s", rerr_none)
+
+	// --profile test: includes unprofiled + test services
+	svcs_test := compose_list_services_for_profiles(&proj, []string{"test"}, context.allocator)
+	defer destroy_compose_string_list(&svcs_test, context.allocator)
+	testing.expect_value(t, len(svcs_test), 4)
+	testing.expect_value(t, svcs_test[2], "backend-test")
+	testing.expect_value(t, svcs_test[3], "ci-runner")
+
+	yaml_test := render_compose_config_yaml_for_profiles(&proj, []string{"test"}, context.allocator)
+	defer delete(yaml_test)
+	testing.expect(t, strings.contains(yaml_test, "  backend-test:\n"), "--profile test includes backend-test")
+	testing.expect(t, strings.contains(yaml_test, "  ci-runner:\n"), "--profile test includes ci-runner")
+	testing.expect(t, !strings.contains(yaml_test, "  debug-tools:\n"), "--profile test excludes debug-tools")
+	parsed_test, rerr_test, rok_test := yaml_parse(yaml_test, context.allocator)
+	defer yaml_node_destroy(&parsed_test, context.allocator)
+	defer delete(rerr_test)
+	testing.expectf(t, rok_test, "yaml_test re-parse failed: %s", rerr_test)
+
+	// --profile nonexistent: excludes all profiled services
+	svcs_nonex := compose_list_services_for_profiles(&proj, []string{"nonexistent"}, context.allocator)
+	defer destroy_compose_string_list(&svcs_nonex, context.allocator)
+	testing.expect_value(t, len(svcs_nonex), 2)
+	yaml_nonex := render_compose_config_yaml_for_profiles(&proj, []string{"nonexistent"}, context.allocator)
+	defer delete(yaml_nonex)
+	testing.expect(t, !strings.contains(yaml_nonex, "  backend-test:\n"), "--profile nonexistent excludes backend-test")
+
+	// COMPOSE_PROFILES env var + wildcard '*'
+	env_profiles_lookup :: proc(key: string, allocator := context.allocator) -> (string, bool) {
+		if key == "COMPOSE_PROFILES" {
+			return strings.clone("test, debug", allocator), true
+		}
+		return "", false
+	}
+	active_from_env := collect_active_profiles_with_lookup(nil, env_profiles_lookup, context.allocator)
+	defer destroy_compose_string_list(&active_from_env, context.allocator)
+	svcs_env := compose_list_services_for_profiles(&proj, active_from_env[:], context.allocator)
+	defer destroy_compose_string_list(&svcs_env, context.allocator)
+	testing.expect_value(t, len(svcs_env), 5)
+
+	svcs_wild := compose_list_services_for_profiles(&proj, []string{"*"}, context.allocator)
+	defer destroy_compose_string_list(&svcs_wild, context.allocator)
+	testing.expect_value(t, len(svcs_wild), 5)
+
+	// 3. All-profiled project with 0 matching services still renders valid YAML (`services: {}`)
+	only_profiled_yaml := `
+services:
+  only-test:
+    image: alpine:3.21
+    profiles: [test]
+`
+	proj_only, err_only, ok_only := parse_compose_documents(
+		[]string{only_profiled_yaml},
+		[]string{"/work"},
+		[]string{"/work/compose.yml"},
+		"onlyprof",
+		"/work",
+		dotenv,
+		nil,
+		context.allocator,
+	)
+	defer destroy_compose_project(&proj_only, context.allocator)
+	defer delete(err_only)
+	testing.expectf(t, ok_only, "parse only_profiled_yaml failed: %s", err_only)
+
+	svcs_zero := compose_list_services_for_profiles(&proj_only, nil, context.allocator)
+	defer destroy_compose_string_list(&svcs_zero, context.allocator)
+	testing.expect_value(t, len(svcs_zero), 0)
+
+	yaml_zero := render_compose_config_yaml_for_profiles(&proj_only, nil, context.allocator)
+	defer delete(yaml_zero)
+	testing.expect(t, strings.contains(yaml_zero, "services: {}\n"), "0 matching services renders valid empty mapping")
+	testing.expect(t, !strings.contains(yaml_zero, "only-test"), "0 matching services omits profiled service")
+	parsed_zero, rerr_zero, rok_zero := yaml_parse(yaml_zero, context.allocator)
+	defer yaml_node_destroy(&parsed_zero, context.allocator)
+	defer delete(rerr_zero)
+	testing.expectf(t, rok_zero, "yaml_zero re-parse failed: %s", rerr_zero)
+}
+
+@(private = "file")
+Compose_Up_Wait_Updater_Ctx :: struct {
+	containers_dir: string,
+	container_id:   string,
+	next_status:    string,
+	delay_ms:       int,
+}
+
+@(private = "file")
+compose_up_wait_updater_proc :: proc(th: ^thread.Thread) {
+	ctx := (^Compose_Up_Wait_Updater_Ctx)(th.data)
+	time.sleep(time.Duration(ctx.delay_ms) * time.Millisecond)
+	_ = update_container_health(ctx.containers_dir, ctx.container_id, Health_State{status = ctx.next_status})
+}
+
+@(private = "file")
+compose_up_wait_always_alive :: proc(pid: i32) -> bool {
+	return pid > 0
+}
+
+@(test)
+test_compose_up_wait_options_help_and_readiness_states :: proc(t: ^testing.T) {
+	// 1. Option parsing: --wait implies detach; --wait-timeout space & '=' forms + validation
+	up_w, ok_w := parse_compose_up_args([]string{"--wait", "web"}, context.allocator)
+	defer delete(up_w.services)
+	testing.expect(t, ok_w && up_w.wait && up_w.detach && !up_w.has_wait_timeout, "--wait sets wait=true and implies detach=true")
+	testing.expect_value(t, len(up_w.services), 1)
+
+	up_wt1, ok_wt1 := parse_compose_up_args([]string{"--wait", "--wait-timeout", "30"}, context.allocator)
+	defer delete(up_wt1.services)
+	testing.expect(t, ok_wt1 && up_wt1.wait && up_wt1.detach && up_wt1.has_wait_timeout && up_wt1.wait_timeout_seconds == 30, "--wait-timeout 30 parsed")
+
+	up_wt2, ok_wt2 := parse_compose_up_args([]string{"--wait", "--wait-timeout=45"}, context.allocator)
+	defer delete(up_wt2.services)
+	testing.expect(t, ok_wt2 && up_wt2.wait && up_wt2.has_wait_timeout && up_wt2.wait_timeout_seconds == 45, "--wait-timeout=45 parsed")
+
+	up_wt0, ok_wt0 := parse_compose_up_args([]string{"--wait", "--wait-timeout=0"}, context.allocator)
+	defer delete(up_wt0.services)
+	testing.expect(t, ok_wt0 && up_wt0.has_wait_timeout && up_wt0.wait_timeout_seconds == 0, "--wait-timeout=0 accepted")
+
+	_, ok_neg := parse_compose_up_args([]string{"--wait", "--wait-timeout", "-1"}, context.allocator)
+	testing.expect(t, !ok_neg, "negative --wait-timeout rejected")
+	_, ok_nan := parse_compose_up_args([]string{"--wait", "--wait-timeout=abc"}, context.allocator)
+	testing.expect(t, !ok_nan, "non-integer --wait-timeout rejected")
+	_, ok_miss := parse_compose_up_args([]string{"--wait", "--wait-timeout"}, context.allocator)
+	testing.expect(t, !ok_miss, "missing --wait-timeout value rejected")
+
+	// 2. Help text documents --wait and --wait-timeout
+	usage := compose_up_usage_text()
+	testing.expect(t, strings.contains(usage, "--wait"), "compose up usage lists --wait")
+	testing.expect(t, strings.contains(usage, "--wait-timeout"), "compose up usage lists --wait-timeout")
+
+	// 3. Readiness state checks in isolated container state dir
+	tmp_dir := fmt.aprintf("/tmp/dokar-compose-wait-test-%d", os.get_pid(), allocator = context.allocator)
+	defer delete(tmp_dir)
+	_ = os.remove_all(tmp_dir)
+	defer _ = os.remove_all(tmp_dir)
+	cdir := join_dir_file(tmp_dir, "containers", context.allocator)
+	defer delete(cdir)
+	testing.expect(t, os.make_directory_all(cdir) == nil, "mkdir cdir")
+
+	hc_cmd := [?]string{"CMD-SHELL", "true"}
+	rec_db := Container_Record{
+		id = "wdb000000001", name = "wproj-db-1", pid = i32(posix.getpid()),
+		image = "postgres:16", command = "postgres", created_unix = time.to_unix_seconds(time.now()),
+		mem_mib = 128, vcpus = 1, status = "running",
+		healthcheck = Healthcheck_Config{test = hc_cmd[:]},
+		health      = Health_State{status = "starting"},
+	}
+	rec_web := Container_Record{
+		id = "wweb00000001", name = "wproj-web-1", pid = i32(posix.getpid()),
+		image = "alpine:3.21", command = "sleep 60", created_unix = time.to_unix_seconds(time.now()),
+		mem_mib = 128, vcpus = 1, status = "running",
+	}
+	rec_disabled_hc := Container_Record{
+		id = "wdis00000001", name = "wproj-disabled-1", pid = i32(posix.getpid()),
+		image = "alpine:3.21", command = "sleep 60", created_unix = time.to_unix_seconds(time.now()),
+		mem_mib = 128, vcpus = 1, status = "running",
+		healthcheck = Healthcheck_Config{disabled = true},
+	}
+	rec_oneshot_ok := Container_Record{
+		id = "wone00000001", name = "wproj-migrate-1", pid = 0,
+		image = "alpine:3.21", command = "true", created_unix = time.to_unix_seconds(time.now()),
+		mem_mib = 128, vcpus = 1, status = "exited", exit_code = 0,
+	}
+	for rec in ([]Container_Record{rec_db, rec_web, rec_disabled_hc, rec_oneshot_ok}) {
+		p, sok := save_container_record(cdir, rec)
+		delete(p)
+		testing.expect(t, sok, "save container record")
+	}
+
+	targets_ok := []Compose_Wait_Target{
+		{service = "db", container_name = "wproj-db-1"},
+		{service = "web", container_name = "wproj-web-1"},
+		{service = "disabled", container_name = "wproj-disabled-1"},
+		{service = "migrate", container_name = "wproj-migrate-1"},
+	}
+
+	// 3a. Timeout when healthchecked service stays starting
+	w_to := compose_wait_for_services_ready_in_dir(cdir, targets_ok, 45 * time.Millisecond, compose_up_wait_always_alive, nil, 10 * time.Millisecond, false)
+	defer destroy_compose_dep_wait_result(&w_to)
+	testing.expect_value(t, w_to.status, Compose_Dep_Wait_Status.Timeout)
+	testing.expect(t, strings.contains(w_to.err_msg, "db"), "timeout error names pending service")
+
+	// 3b. Transition starting -> healthy makes whole stack Ready
+	uctx := Compose_Up_Wait_Updater_Ctx{containers_dir = cdir, container_id = "wdb000000001", next_status = "healthy", delay_ms = 35}
+	uth := thread.create(compose_up_wait_updater_proc)
+	uth.data = &uctx
+	thread.start(uth)
+	w_ready := compose_wait_for_services_ready_in_dir(cdir, targets_ok, 2 * time.Second, compose_up_wait_always_alive, nil, 10 * time.Millisecond, false)
+	thread.join(uth)
+	thread.destroy(uth)
+	defer destroy_compose_dep_wait_result(&w_ready)
+	testing.expect_value(t, w_ready.status, Compose_Dep_Wait_Status.Ready)
+
+	// 3c. Unhealthy service fails immediately with .Unhealthy
+	_ = update_container_health(cdir, "wdb000000001", Health_State{status = "unhealthy"})
+	w_unh := compose_wait_for_services_ready_in_dir(cdir, targets_ok, 2 * time.Second, compose_up_wait_always_alive, nil, 10 * time.Millisecond, false)
+	defer destroy_compose_dep_wait_result(&w_unh)
+	testing.expect_value(t, w_unh.status, Compose_Dep_Wait_Status.Unhealthy)
+
+	// 3d. Healthchecked service exiting unexpectedly fails with .Exited
+	_ = mark_container_exited(cdir, "wdb000000001", 0, time.to_unix_seconds(time.now()))
+	w_hc_exit := compose_wait_for_services_ready_in_dir(cdir, []Compose_Wait_Target{{service = "db", container_name = "wproj-db-1"}}, 2 * time.Second, compose_up_wait_always_alive, nil, 10 * time.Millisecond, false)
+	defer destroy_compose_dep_wait_result(&w_hc_exit)
+	testing.expect_value(t, w_hc_exit.status, Compose_Dep_Wait_Status.Exited)
+
+	// 3e. Non-healthchecked service exiting with non-zero code fails with .Failed_Exit
+	rec_fail := Container_Record{
+		id = "wfail0000001", name = "wproj-fail-1", pid = 0,
+		image = "alpine:3.21", command = "false", created_unix = time.to_unix_seconds(time.now()),
+		mem_mib = 128, vcpus = 1, status = "exited", exit_code = 2,
+	}
+	pf, sok_f := save_container_record(cdir, rec_fail)
+	delete(pf)
+	testing.expect(t, sok_f, "save failed oneshot record")
+	w_fail := compose_wait_for_services_ready_in_dir(cdir, []Compose_Wait_Target{{service = "fail", container_name = "wproj-fail-1"}}, 2 * time.Second, compose_up_wait_always_alive, nil, 10 * time.Millisecond, false)
+	defer destroy_compose_dep_wait_result(&w_fail)
+	testing.expect_value(t, w_fail.status, Compose_Dep_Wait_Status.Failed_Exit)
+	testing.expect_value(t, w_fail.exit_code, 2)
+
+	// 3f. Interruptible via stop_flag
+	stop_now := true
+	w_int := compose_wait_for_services_ready_in_dir(cdir, []Compose_Wait_Target{{service = "web", container_name = "wproj-web-1"}}, 2 * time.Second, compose_up_wait_always_alive, &stop_now, 10 * time.Millisecond, false)
+	defer destroy_compose_dep_wait_result(&w_int)
+	testing.expect_value(t, w_int.status, Compose_Dep_Wait_Status.Interrupted)
 }
