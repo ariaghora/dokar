@@ -2543,7 +2543,7 @@ services:
 			ctx.active -= 1
 			sync.mutex_unlock(&ctx.mu)
 
-			if job.canonical_key == "docker.io/library/alpine:3.21" {
+			if strings.has_suffix(job.canonical_key, "/library/alpine:3.21") {
 				return 1, strings.clone("registry unavailable", allocator)
 			}
 			return 0, ""
