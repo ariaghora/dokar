@@ -257,6 +257,7 @@ func (a *App) handleContainerRowClick(id string, mods ui.Modifiers) {
 	if id == "" {
 		return
 	}
+	a.confirmDeleteContainerID = ""
 	a.containerBulkDeleteConfirm = false
 
 	// Shift-click: contiguous range from anchor to clicked item in visible/filtered order.
@@ -381,6 +382,7 @@ func (a *App) stepContainerSelection(delta int, extend bool) {
 	if len(visible) == 0 {
 		return
 	}
+	a.confirmDeleteContainerID = ""
 	a.containerBulkDeleteConfirm = false
 
 	curIdx := -1
@@ -457,6 +459,7 @@ func (a *App) selectAllVisibleContainers() {
 	if len(visible) == 0 {
 		return
 	}
+	a.confirmDeleteContainerID = ""
 	a.containerBulkDeleteConfirm = false
 	if len(visible) == 1 {
 		a.selectContainer(visible[0].ID)
@@ -476,6 +479,7 @@ func (a *App) selectAllVisibleContainers() {
 }
 
 func (a *App) exitContainerMultiSelect() {
+	a.confirmDeleteContainerID = ""
 	a.containerBulkDeleteConfirm = false
 	target := a.selectedContainerID
 	if target != "" {
@@ -624,6 +628,7 @@ func (a *App) handleImageRowClick(ref string, mods ui.Modifiers) {
 		return
 	}
 	a.selectedPullID = ""
+	a.confirmDeleteImageID = ""
 	a.imageBulkDeleteConfirm = false
 	a.imageBulkDeleteForce = false
 
@@ -751,6 +756,7 @@ func (a *App) stepImageSelection(delta int, extend bool) {
 	}
 	wasPull := a.selectedPullID != ""
 	a.selectedPullID = ""
+	a.confirmDeleteImageID = ""
 	a.imageBulkDeleteConfirm = false
 	a.imageBulkDeleteForce = false
 
@@ -833,6 +839,7 @@ func (a *App) selectAllVisibleImages() {
 		return
 	}
 	a.selectedPullID = ""
+	a.confirmDeleteImageID = ""
 	a.imageBulkDeleteConfirm = false
 	a.imageBulkDeleteForce = false
 	if len(visible) == 1 {
@@ -853,6 +860,7 @@ func (a *App) selectAllVisibleImages() {
 }
 
 func (a *App) exitImageMultiSelect() {
+	a.confirmDeleteImageID = ""
 	a.imageBulkDeleteConfirm = false
 	a.imageBulkDeleteForce = false
 	target := a.selectedImageRef

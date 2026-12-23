@@ -162,11 +162,13 @@ func (a *App) ViewMain(c *ui.Context) {
 			if a.filterOpen && textFocused {
 				a.filterOpen = false
 				a.filterQuery = ""
-			} else if a.page == PageContainers && a.containerBulkDeleteConfirm {
+			} else if a.page == PageContainers && (a.confirmDeleteContainerID != "" || a.containerBulkDeleteConfirm) {
+				a.confirmDeleteContainerID = ""
 				a.containerBulkDeleteConfirm = false
 			} else if a.page == PageContainers && a.isContainerMultiSelect() {
 				a.exitContainerMultiSelect()
-			} else if a.page == PageImages && a.imageBulkDeleteConfirm {
+			} else if a.page == PageImages && (a.confirmDeleteImageID != "" || a.imageBulkDeleteConfirm) {
+				a.confirmDeleteImageID = ""
 				a.imageBulkDeleteConfirm = false
 				a.imageBulkDeleteForce = false
 			} else if a.page == PageImages && a.isImageMultiSelect() {
@@ -295,7 +297,7 @@ func (a *App) viewSidebarIsland(c *ui.Context) {
 				Children(func() {
 					// Reserve space for native macOS traffic lights (positioned at X=24, Y=26).
 					ui.Box(c).Width(60).Height(12)
-					if iconButton(c.Key("sidebar-toggle"), iconPanelLeft, 16, colIconMuted, "Toggle Sidebar").Clicked() {
+					if iconButtonSized(c.Key("sidebar-toggle"), iconPanelLeft, iconBtnMd, colMuted, "Toggle Sidebar", false, 0).Clicked() {
 						a.sidebarCollapsed = true
 					}
 				})
@@ -353,11 +355,11 @@ func (a *App) viewSidebarPaletteTrigger(c *ui.Context) {
 
 	bg := colGroup
 	border := colGroupLine
-	icCol := colIconMuted
+	icCol := colMuted
 	txtCol := colMuted
 	if btn.Pressed() {
 		bg = colRowActive
-		border = colFocusRing
+		border = colChipHoverLine
 		icCol = colText
 		txtCol = colText
 	} else if btn.Hovered() {
@@ -375,8 +377,8 @@ func (a *App) viewSidebarPaletteTrigger(c *ui.Context) {
 
 	btn.Children(func() {
 		ui.Icon(c, iconSearch).Size(14, 14).TextColor(ic)
-		ui.Text(c, "Search…").Grow(1).FontSize(12).FontWeight(400).TextColor(txt).SingleLine()
-		ui.Text(c, "⌘K").FontSize(10.5).FontWeight(500).TextColor(colDim).SingleLine().Shrink(0)
+		ui.Text(c, "Search…").Grow(1).FontSize(textSmall).FontWeight(400).TextColor(txt).SingleLine()
+		uiKeycap(c, "⌘K")
 	})
 
 	if btn.Clicked() {
@@ -400,7 +402,7 @@ func (a *App) viewNavItem(c *ui.Context, r *rowGlideSet, navKey int, label strin
 	}
 
 	ic := icon
-	icTarget := colIconMuted
+	icTarget := colMuted
 	txtTarget := colSecondary
 	fw := 400
 	if active {
@@ -417,14 +419,14 @@ func (a *App) viewNavItem(c *ui.Context, r *rowGlideSet, navKey int, label strin
 
 	row.Children(func() {
 		ui.Icon(c, ic).Size(16, 16).TextColor(icCol)
-		ui.Text(c, label).Grow(1).FontSize(13).FontWeight(fw).TextColor(txtCol).SingleLine()
+		ui.Text(c, label).Grow(1).FontSize(textBody).FontWeight(fw).TextColor(txtCol).SingleLine()
 		if countBadge != "" {
 			bcTarget := colMuted
 			if active {
 				bcTarget = colSecondary
 			}
 			bc := row.AnimateColor("nav-badge", bcTarget, hoverColorAnim)
-			ui.Text(c, countBadge).FontSize(11).FontWeight(400).TextColor(bc).FontFeatures("tnum").SingleLine()
+			ui.Text(c, countBadge).FontSize(textCaption).FontWeight(400).TextColor(bc).FontFeatures("tnum").SingleLine()
 		}
 	})
 	if r.clicked(row) && onClick != nil {
@@ -446,10 +448,10 @@ func (a *App) viewListFilterBar(c *ui.Context, placeholder string) {
 				Bind(&a.filterHandle).
 				Grow(1).
 				Height(30).
-				FontSize(12).
+				FontSize(textSmall).
 				Placeholder(placeholder).
 				Label(placeholder)
-			if iconButton(c.Key("close-filter"), iconClose, 14, colMuted, "Close filter").Clicked() {
+			if iconButtonSized(c.Key("close-filter"), iconClose, iconBtnSm, colMuted, "Close filter", false, 0).Clicked() {
 				a.filterOpen = false
 				a.filterQuery = ""
 			}
@@ -457,19 +459,32 @@ func (a *App) viewListFilterBar(c *ui.Context, placeholder string) {
 }
 
 func (a *App) viewErrorBanner(c *ui.Context) {
-	ui.Row(c.Key("error-banner")).
+	viewIslandErrorBanner(c.Key("error-banner"), a.errorBanner, func() {
+		a.errorBanner = ""
+	})
+}
+
+// viewIslandErrorBanner renders the universal error slot at the top of any island body
+// (empty states, inspectors, pull view, and Settings) using unified danger tokens.
+func viewIslandErrorBanner(c *ui.Context, msg string, onDismiss func()) {
+	if msg == "" {
+		return
+	}
+	ui.Row(c).
 		FillWidth().
 		Padding(8, 16).
 		Gap(10).
 		AlignItems(ui.Center).
-		Background(ui.Hex("#25171A")).
+		Background(colDangerSurface).
 		BorderWidth(0, 0, 1, 0).
-		BorderColor(ui.Hex("#47262E")).
+		BorderColor(colDangerLine).
 		Transition(confirmStripTransition(c)).
 		Children(func() {
-			ui.Text(c, a.errorBanner).Grow(1).FontSize(12).TextColor(colDanger).Selectable()
-			if ghostButton(c, "Dismiss", colMuted).Height(22).Clicked() {
-				a.errorBanner = ""
+			ui.Text(c, msg).Grow(1).FontSize(textSmall).TextColor(colDanger).Selectable()
+			if onDismiss != nil {
+				if ghostButtonSized(c.Key("dismiss"), "Dismiss", colMuted, controlSm, false).Clicked() {
+					onDismiss()
+				}
 			}
 		})
 }

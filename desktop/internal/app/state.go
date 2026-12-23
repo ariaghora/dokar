@@ -80,9 +80,11 @@ type App struct {
 	selectedContainerIDs       map[string]bool
 	containerAnchorID          string
 	collapsedStacks            map[string]bool
+	confirmDeleteContainerID   string
 	containerBulkDeleteConfirm bool
 	selectedImageRefs          map[string]bool
 	imageAnchorRef             string
+	confirmDeleteImageID       string
 	imageBulkDeleteConfirm     bool
 	imageBulkDeleteForce       bool
 	selectedVolumeNames        map[string]bool
@@ -206,6 +208,7 @@ type App struct {
 	settingsShimConflictConfirm bool
 	settingsCLIConflictConfirm  bool
 	settingsNotice              string
+	settingsError               string
 	settingsVCPUsText           string
 	settingsMemText             string
 
@@ -398,6 +401,11 @@ func (a *App) applySnapshot(snap snapshot) {
 			a.closeTerminal()
 		}
 	}
+	if a.confirmDeleteContainerID != "" {
+		if _, ok := validContainers[a.confirmDeleteContainerID]; !ok || a.confirmDeleteContainerID != a.selectedContainerID {
+			a.confirmDeleteContainerID = ""
+		}
+	}
 	if a.selectedContainerID == "" && len(a.selectedContainerIDs) > 0 {
 		for _, c := range a.orderedContainers() {
 			if a.selectedContainerIDs[c.ID] {
@@ -444,6 +452,11 @@ func (a *App) applySnapshot(snap snapshot) {
 	if a.selectedImageRef != "" {
 		if _, ok := validImages[a.selectedImageRef]; !ok {
 			a.selectedImageRef = ""
+		}
+	}
+	if a.confirmDeleteImageID != "" {
+		if _, ok := validImages[a.confirmDeleteImageID]; !ok || a.confirmDeleteImageID != a.selectedImageRef {
+			a.confirmDeleteImageID = ""
 		}
 	}
 	if a.selectedImageRef == "" && len(a.selectedImageRefs) > 0 {
@@ -758,6 +771,8 @@ func (a *App) switchPage(page int) {
 	a.page = page
 	a.filterQuery = ""
 	a.filterOpen = false
+	a.confirmDeleteContainerID = ""
+	a.confirmDeleteImageID = ""
 	a.volumeDeleteConfirm = false
 	a.volumePruneConfirm = false
 	a.networkDeleteConfirm = false
@@ -795,6 +810,7 @@ func (a *App) jumpToContainer(id string) {
 	a.filterQuery = ""
 	a.filterOpen = false
 	a.selectedContainerIDs = nil
+	a.confirmDeleteContainerID = ""
 	a.containerBulkDeleteConfirm = false
 	for _, rec := range a.containers {
 		if rec.ID == id {
@@ -853,6 +869,7 @@ func (a *App) hasActivePulls() bool {
 func (a *App) selectContainer(id string) {
 	if a.selectedContainerID != id {
 		a.selectedContainerID = id
+		a.confirmDeleteContainerID = ""
 		a.containerTab = TabInfo
 		a.logFilter = ""
 		a.logFollow = true
@@ -862,6 +879,14 @@ func (a *App) selectContainer(id string) {
 	}
 	if rec := a.selectedContainer(); rec != nil {
 		a.ensureTailerFor(rec)
+	}
+}
+
+// selectImage selects a single local image by canonical ref and clears any pending delete confirm.
+func (a *App) selectImage(ref string) {
+	if a.selectedImageRef != ref {
+		a.selectedImageRef = ref
+		a.confirmDeleteImageID = ""
 	}
 }
 
@@ -1123,6 +1148,7 @@ func (a *App) startContainer(rec dokar.ContainerRecord) {
 func (a *App) removeContainer(rec dokar.ContainerRecord) {
 	a.busyAction = "Removing…"
 	a.errorBanner = ""
+	a.confirmDeleteContainerID = ""
 	if a.termContainerID == rec.ID {
 		a.closeTerminal()
 	}
@@ -1366,6 +1392,7 @@ func (a *App) dismissPull(id string) {
 func (a *App) removeImage(canonicalRef string) {
 	a.busyAction = "Deleting image…"
 	a.errorBanner = ""
+	a.confirmDeleteImageID = ""
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
@@ -1803,6 +1830,7 @@ func (a *App) showMainWindow() {
 func (a *App) showSettingsWindow() {
 	a.envStatus = dokar.CheckEnvironment(a.env)
 	a.settingsNotice = ""
+	a.settingsError = ""
 	a.settingsShimConflictConfirm = false
 	a.settingsCLIConflictConfirm = false
 	a.storageConfirm = storageCleanupNone
@@ -1861,6 +1889,7 @@ func (a *App) startStorageCleanup(kind storageCleanupKind) {
 
 	a.storageConfirm = storageCleanupNone
 	a.settingsNotice = ""
+	a.settingsError = ""
 	a.storageBusyAction = storageCleanupBusyLabel(kind)
 	a.invalidateAll()
 
@@ -1898,7 +1927,7 @@ func (a *App) startStorageCleanup(kind storageCleanupKind) {
 		a.storageScanning = false
 		a.applySnapshot(snap)
 		if err != nil {
-			a.settingsNotice = fmt.Sprintf("%s failed: %s", storageCleanupTitle(kind), err.Error())
+			a.settingsError = fmt.Sprintf("%s failed: %s", storageCleanupTitle(kind), err.Error())
 		} else {
 			a.settingsNotice = formatStorageCleanupNotice(kind, beforeBytes, usage.TotalBytes, out)
 		}
@@ -1966,12 +1995,12 @@ func parseReclaimedFromCLIOutput(out string) string {
 func formatStorageCleanupNotice(kind storageCleanupKind, beforeBytes, afterBytes int64, cliOut string) string {
 	title := storageCleanupTitle(kind)
 	if freed := beforeBytes - afterBytes; freed > 0 {
-		return fmt.Sprintf("%s — freed %s.", title, dokar.FormatStorageBytes(freed))
+		return fmt.Sprintf("%s: freed %s.", title, dokar.FormatStorageBytes(freed))
 	}
 	if reclaimed := parseReclaimedFromCLIOutput(cliOut); reclaimed != "" {
-		return fmt.Sprintf("%s — reclaimed %s.", title, reclaimed)
+		return fmt.Sprintf("%s: reclaimed %s.", title, reclaimed)
 	}
-	return fmt.Sprintf("%s — no unused space to reclaim.", title)
+	return fmt.Sprintf("%s: no unused space to reclaim.", title)
 }
 
 func (a *App) openExternalURL(u string) {

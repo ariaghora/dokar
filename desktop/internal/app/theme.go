@@ -13,6 +13,7 @@ import (
 
 // Exact monochrome warm-obsidian visual tokens from design/dokar-desktop.design.json.
 var (
+	// Surfaces & borders
 	colWindow        = ui.Hex("#121215") // color.window
 	colPane          = ui.Hex("#1D1D21") // color.pane (Sidebar, Inspector, Modals, Popover)
 	colPaneAlt       = ui.Hex("#19191D") // color.paneAlt (Middle list island)
@@ -20,55 +21,153 @@ var (
 	colTrack         = ui.Hex("#141417") // color.track (Pill tab track)
 	colGroup         = ui.Hex("#16161A") // color.group (Grouped info cards)
 	colGroupLine     = ui.Hex("#25252B") // color.groupLine
-	colHairline      = ui.Hex("#26262C") // color.hairline
 	colPaneLine      = ui.Hex("#2A2A30") // color.paneLine (Island outer border)
 	colRowActive     = ui.Hex("#2A2A31") // color.rowActive (Monochrome active highlight)
 	colRowHover      = ui.Hex("#26262C") // color.rowHover
+	colHairline      = colRowHover       // Alias of #26262C (1px internal row/section hairline)
 	colChip          = ui.Hex("#27272D") // color.chip
 	colChipHover     = ui.Hex("#303038")
 	colChipLine      = ui.Hex("#34343C") // color.chipLine
-	colFocusRing     = ui.Hex("#484854") // color.focusRing
-	colText          = ui.Hex("#F2F2F5") // color.text (also active white pill bg)
-	colOnWhite       = ui.Hex("#16161A") // color.onWhite (text on active white pill)
-	colSecondary     = ui.Hex("#B4B4C0") // color.secondary
-	colMuted         = ui.Hex("#9494A2") // color.muted
-	colIconMuted     = ui.Hex("#8A8A96") // inactive icon stroke in design
-	colDim           = ui.Hex("#868694") // color.dim
-	colAccent        = ui.Hex("#CE1B50") // color.accentBtn (strictly primary CTA buttons)
+	colChipHoverLine = ui.Hex("#484854") // Neutral hover/press border on chips & inputs
+	colInputHover    = ui.Hex("#1A1A1F") // Subtle sunken input hover fill
+	colFocusRing     = ui.Hex("#7A7A8C") // Distinct keyboard focus ring (brighter than chip hover borders)
+	colScrim         = ui.RGBA(0, 0, 0, 0.58)
+
+	// Typography
+	colText      = ui.Hex("#F2F2F5") // color.text (also active white pill bg)
+	colOnWhite   = ui.Hex("#16161A") // color.onWhite (text on active white pill)
+	colOnAccent  = ui.Hex("#FFFFFF") // Crisp white text on filled CTAs
+	colSecondary = ui.Hex("#B4B4C0") // color.secondary
+	colMuted     = ui.Hex("#9494A2") // color.muted (labels & inactive monochrome icons)
+	colIconMuted = colMuted          // Deprecated alias folded into colMuted (removed in Wave 3)
+	colDim       = ui.Hex("#7E7E8C") // color.dim (disabled & lowest-emphasis text)
+
+	// Brand accent & active progress
+	colAccent        = ui.Hex("#CE1B50") // color.accentBtn (primary Run/Pull CTA)
 	colAccentHover   = ui.Hex("#DF2B60")
 	colAccentPressed = ui.Hex("#B01543")
-	colDanger        = ui.Hex("#D96B6B") // Quiet error / non-zero exit text
-	colBarBlobs      = ui.Hex("#5B5B6B")
-	colBarRootfs     = ui.Hex("#8E8E9E")
+	colProgress      = colAccent // Progress bars & active spinners (frames 05/07)
+
+	// Semantic danger (triggers, banners, unhealthy states, and filled confirm CTAs)
+	colDanger            = ui.Hex("#D96B6B") // Quiet error / destructive label text
+	colDangerSurface     = ui.Hex("#20181A") // Unified danger banner, confirm strip & unhealthy surface
+	colDangerLine        = ui.Hex("#3F282E") // Unified danger banner, confirm strip & unhealthy border
+	colDangerHoverBg     = ui.Hex("#2C1B20")
+	colDangerHoverLine   = ui.Hex("#54313A")
+	colDangerHoverFg     = ui.Hex("#E37A7A")
+	colDangerPressedBg   = ui.Hex("#361E24")
+	colDangerPressedLine = ui.Hex("#5A343E")
+	colDangerPressedFg   = ui.Hex("#E68080")
+	colDangerFill        = ui.Hex("#B33A46") // Muted-rose destructive confirm CTA (distinct from raspberry colAccent)
+	colDangerFillHover   = ui.Hex("#C44552")
+	colDangerFillPressed = ui.Hex("#992F3A")
+
+	// Non-destructive notice surface (e.g. Settings shim/CLI conflict)
+	colNoticeSurface = ui.Hex("#201D17")
+	colNoticeLine    = ui.Hex("#3B3325")
+
+	// Storage, layer & telemetry visualization
+	colBarBlobs          = ui.Hex("#5B5B6B")
 	colStorageImages     = ui.Hex("#8E8E9E") // Warm silver-slate (OCI images & rootfs)
+	colBarRootfs         = colStorageImages  // Alias of colStorageImages (image rootfs segment)
 	colStorageBuildCache = ui.Hex("#9A7D62") // Muted warm bronze (build cache)
 	colStorageVolumes    = ui.Hex("#5F838A") // Muted slate-teal (named volumes)
 	colStorageContainers = ui.Hex("#746B96") // Muted slate-indigo (container layers & state)
 	colStorageSnapshots  = ui.Hex("#7B8A72") // Muted sage-stone (VM snapshots)
 	colStorageOther      = ui.Hex("#525260") // Quiet charcoal-slate (other data)
-	colLayerCached   = ui.Hex("#484854") // Cached layer bar & indeterminate pulse
-	colLayerDone     = ui.Hex("#6E6E7C") // Completed layer bar
-	colLayerVerify   = ui.Hex("#9494A2") // Verifying layer bar
-	colMetricCPU     = ui.Hex("#9EA3B4") // Cool silver-slate (Live CPU % bar & sparkline)
-	colMetricMem     = ui.Hex("#6B939B") // Muted slate-teal (Live Physical RAM bar & sparkline)
+	colLayerCached       = colChipHoverLine  // Alias of #484854 (cached layer bar & indeterminate pulse)
+	colLayerDone         = ui.Hex("#6E6E7C") // Completed layer bar
+	colLayerVerify       = colMuted          // Alias of colMuted (verifying layer bar)
+	colMetricCPU         = ui.Hex("#9EA3B4") // Cool silver-slate (Live CPU % bar & sparkline)
+	colMetricMem         = ui.Hex("#6B939B") // Muted slate-teal (Live Physical RAM bar & sparkline)
+
+	// Health status (exception-only in lists; unhealthy unified on colDangerSurface/colDangerLine)
 	colHealthHealthy        = ui.Hex("#6FBF8F") // Muted sage-emerald (healthy)
 	colHealthHealthyBg      = ui.Hex("#18241E")
 	colHealthHealthyBorder  = ui.Hex("#284033")
 	colHealthStarting       = ui.Hex("#D4A857") // Muted warm amber (health starting)
 	colHealthStartingBg     = ui.Hex("#241F16")
 	colHealthStartingBorder = ui.Hex("#3E3422")
-	colHealthUnhealthyBg    = ui.Hex("#24171A")
-	colHealthUnhealthyLine  = ui.Hex("#42262C")
+	colHealthUnhealthyBg    = colDangerSurface
+	colHealthUnhealthyLine  = colDangerLine
 )
+
+// shadowSpec captures a reusable drop-shadow configuration for floating modal surfaces.
+type shadowSpec struct {
+	x, y, blur, spread float32
+	color              ui.Color
+}
+
+var shadowSheet = shadowSpec{x: 0, y: 20, blur: 56, spread: 0, color: colScrim}
+
+func (s shadowSpec) apply(e ui.Element) ui.Element {
+	return e.Shadow(s.x, s.y, s.blur, s.spread, s.color)
+}
+
+// Six-step corner radius scale.
+const (
+	radiusBadge   float32 = 4  // badges, tags, keycaps, controls <= 20px
+	radiusCompact float32 = 6  // controls 22-26px, mini icon buttons, chips, inline links, inner wells
+	radiusSm      float32 = 8  // controls 28-32px, rows, inputs
+	radiusMd      float32 = 12 // cards, preview wells
+	radiusPane    float32 = 16 // islands, sheets, palette, popover
+	radiusPill    float32 = 20 // Deprecated compatibility alias; prefer radiusFull(h)
+)
+
+// radiusFull returns an exact pill/capsule radius (h/2) for tracks, segments, count pills, bars, and dots.
+func radiusFull(h float32) float32 {
+	return h / 2
+}
+
+// Native macOS system sans (default) and system monospace font source of truth.
+const monoFont = "monospace"
+
+// Six-size type scale & monospace line height.
+const (
+	textMicro      float32 = 10.5 // badges, keycaps, micro indicators
+	textCaption    float32 = 11   // secondary metadata, captions, section hints
+	textSmall      float32 = 12   // compact controls, monospace values, inline notices
+	textBody       float32 = 13   // default UI body, list labels, medium/large controls
+	textSheetTitle float32 = 15   // modal sheet titles
+	textMetric     float32 = 18   // hero telemetry / storage summary figures
+	monoLineHeight float32 = 1.45 // log & code block line height
+)
+
+// Shared shell & sheet geometry constants.
+const (
+	inspectorToolbarPadX float32 = 24  // aligns inspector titles with 24px body cards
+	sheetLabelWidth      float32 = 96  // standard left label column in modal sheet forms
+	sheetSmallWidth      float32 = 480 // compact modal sheet width (Pull, Volume, Network, Snapshot)
+)
+
+// controlSize standardizes interactive button height, horizontal padding, corner radius, and type size.
+type controlSize int
 
 const (
-	radiusPane float32 = 16 // radius.pane
-	radiusMd   float32 = 12 // radius.md
-	radiusSm   float32 = 8  // radius.sm
-	radiusPill float32 = 20 // radius.pill
+	controlLg controlSize = iota // 32h, 16px pad, 13px/500 (600 on CTA), radiusSm
+	controlMd                    // 28h, 12px pad, 13px/500, radiusSm
+	controlSm                    // 24h, 8px pad, 12px/500, radiusCompact
 )
 
-const monoFont = "monospace"
+type controlMetrics struct {
+	height   float32
+	padX     float32
+	radius   float32
+	fontSize float32
+	iconSize float32
+	press    pressStyle
+}
+
+func (s controlSize) metrics() controlMetrics {
+	switch s {
+	case controlLg:
+		return controlMetrics{height: 32, padX: 16, radius: radiusSm, fontSize: textBody, iconSize: 13, press: pressChip}
+	case controlSm:
+		return controlMetrics{height: 24, padX: 8, radius: radiusCompact, fontSize: textSmall, iconSize: 12, press: pressSmall}
+	default:
+		return controlMetrics{height: 28, padX: 12, radius: radiusSm, fontSize: textBody, iconSize: 12, press: pressChip}
+	}
+}
 
 // dokarTheme returns the warm-obsidian dark theme for MyGo native UI widgets.
 func dokarTheme() *ui.Theme {
@@ -84,171 +183,442 @@ func dokarTheme() *ui.Theme {
 	t.Accent = colAccent
 	t.AccentHover = colAccentHover
 	t.AccentPressed = colAccentPressed
-	t.AccentText = ui.Hex("#FFFFFF")
+	t.AccentText = colOnAccent
 	t.InactiveAccent = colRowActive
 	t.Danger = colDanger
 	t.Selection = ui.RGBA(206, 27, 80, 0.35)
 	t.Focus = colFocusRing
-	t.FocusRingWidth = 1
-	t.FocusRingOffset = 0
+	t.FocusRingWidth = 2
+	t.FocusRingOffset = 2
 	t.Inverse = colChip
 	t.InverseText = colText
 	t.Scrollbar = ui.RGBA(242, 242, 245, 0.18)
 	t.ScrollbarWidth = 6
 	t.Radius = radiusSm
 	t.Spacing = 4
-	t.FontSize = 13
+	t.FontSize = textBody
 	return t
 }
 
-// quietButton renders a subtle dark neutral button without competing accent chrome.
+// quietButton delegates to neutralButton(controlMd) (compatibility wrapper until Wave 3).
 func quietButton(c *ui.Context, label string) ui.Element {
-	b := ui.ButtonBase(c).
-		Height(28).
-		Padding(0, 12).
-		Radius(radiusSm).
-		AlignItems(ui.Center).
-		Justify(ui.Center).
-		Cursor(ui.CursorPointer).
-		Label(label)
-	bg := colChip
-	border := colChipLine
-	if b.Pressed() {
-		bg = colPaneLine
-		border = colFocusRing
-	} else if b.Hovered() {
-		bg = colChipHover
-		border = colFocusRing
-	}
-	anim := buttonColorAnim(b)
-	b.Background(b.AnimateColor("bg", bg, anim)).
-		Border(1, b.AnimateColor("border", border, anim))
-	applyButtonPress(c, b, pressChip, false)
-	b.Children(func() {
-		ui.Text(c, label).FontSize(13).FontWeight(500).TextColor(colText).SingleLine()
-	})
-	return b
+	return neutralButton(c, nil, label, controlMd, false)
 }
 
-// iconChipButton renders a neutral chip button with leading monochrome icon (e.g. Run, Start).
+// iconChipButton delegates to neutralButton(controlMd) with leading icon (compatibility wrapper until Wave 3).
 func iconChipButton(c *ui.Context, svg *ui.SVG, label string) ui.Element {
-	b := ui.ButtonBase(c).
-		Height(28).
-		Padding(0, 12).
-		Gap(6).
-		Radius(radiusSm).
-		AlignItems(ui.Center).
-		Justify(ui.Center).
-		Cursor(ui.CursorPointer).
-		Label(label)
-	bg := colChip
-	border := colChipLine
-	if b.Pressed() {
-		bg = colPaneLine
-		border = colFocusRing
-	} else if b.Hovered() {
-		bg = colChipHover
-		border = colFocusRing
-	}
-	anim := buttonColorAnim(b)
-	b.Background(b.AnimateColor("bg", bg, anim)).
-		Border(1, b.AnimateColor("border", border, anim))
-	applyButtonPress(c, b, pressChip, false)
-	b.Children(func() {
-		ui.Icon(c, svg).Size(12, 12).TextColor(colText)
-		ui.Text(c, label).FontSize(13).FontWeight(500).TextColor(colText).SingleLine()
-	})
-	return b
+	return neutralButton(c, svg, label, controlMd, false)
 }
 
-// dangerChipButton renders a quiet dark destructive chip button with subtle rose accent on hover.
+// dangerChipButton delegates to dangerChipButtonSized(controlMd) (compatibility wrapper until Wave 3).
 func dangerChipButton(c *ui.Context, svg *ui.SVG, label string) ui.Element {
+	return dangerChipButtonSized(c, svg, label, controlMd, false)
+}
+
+// ghostButton delegates to ghostButtonSized(controlMd) (compatibility wrapper until Wave 3).
+func ghostButton(c *ui.Context, label string, textColor ui.Color) ui.Element {
+	return ghostButtonSized(c, label, textColor, controlMd, false)
+}
+
+// primaryCTA delegates to primaryButton(controlLg) (compatibility wrapper until Wave 3).
+func primaryCTA(c *ui.Context, label string) ui.Element {
+	return primaryButton(c, label, controlLg, false)
+}
+
+// primaryButton renders the raspberry primary call-to-action button (Run, Pull, Create).
+// Owns its disabled styling and suppresses hover/press scale when disabled.
+func primaryButton(c *ui.Context, label string, size controlSize, disabled bool) ui.Element {
+	m := size.metrics()
 	b := ui.ButtonBase(c).
-		Height(28).
-		Padding(0, 12).
-		Gap(6).
-		Radius(radiusSm).
+		Height(m.height).
+		Padding(0, m.padX).
+		Radius(m.radius).
 		AlignItems(ui.Center).
 		Justify(ui.Center).
-		Cursor(ui.CursorPointer).
+		Disabled(disabled).
 		Label(label)
-	bg := ui.Hex("#20181A")
-	border := ui.Hex("#3F282E")
-	fg := colDanger
-	if b.Pressed() {
-		bg = ui.Hex("#361E24")
-		border = ui.Hex("#5A343E")
-		fg = ui.Hex("#E68080")
-	} else if b.Hovered() {
-		bg = ui.Hex("#2C1B20")
-		border = ui.Hex("#54313A")
-		fg = ui.Hex("#E37A7A")
+	bg := colAccent
+	border := ui.Transparent
+	fg := colOnAccent
+	if disabled {
+		bg = colGroup
+		border = colGroupLine
+		fg = colDim
+	} else {
+		b.Cursor(ui.CursorPointer)
+		if b.Pressed() {
+			bg = colAccentPressed
+		} else if b.Hovered() {
+			bg = colAccentHover
+		}
 	}
 	anim := buttonColorAnim(b)
 	b.Background(b.AnimateColor("bg", bg, anim)).
 		Border(1, b.AnimateColor("border", border, anim))
 	fgCol := b.AnimateColor("fg", fg, hoverColorAnim)
-	applyButtonPress(c, b, pressChip, false)
+	applyButtonPress(c, b, m.press, disabled)
 	b.Children(func() {
-		if svg != nil {
-			ui.Icon(c, svg).Size(12, 12).TextColor(fgCol)
-		}
-		ui.Text(c, label).FontSize(13).FontWeight(500).TextColor(fgCol).SingleLine()
+		ui.Text(c, label).FontSize(m.fontSize).FontWeight(600).TextColor(fgCol).SingleLine()
 	})
 	return b
 }
 
-// ghostButton renders a minimal frameless action button that reveals a subtle fill on hover.
-func ghostButton(c *ui.Context, label string, textColor ui.Color) ui.Element {
+// dangerButton renders a filled muted-rose destructive confirmation CTA, visually distinct
+// from raspberry primaryButton Run/Pull CTAs.
+func dangerButton(c *ui.Context, label string, size controlSize, disabled bool) ui.Element {
+	m := size.metrics()
 	b := ui.ButtonBase(c).
-		Height(28).
-		Padding(0, 10).
-		Radius(radiusSm).
+		Height(m.height).
+		Padding(0, m.padX).
+		Radius(m.radius).
 		AlignItems(ui.Center).
 		Justify(ui.Center).
-		Cursor(ui.CursorPointer).
+		Disabled(disabled).
+		Label(label)
+	bg := colDangerFill
+	border := ui.Transparent
+	fg := colOnAccent
+	if disabled {
+		bg = colGroup
+		border = colGroupLine
+		fg = colDim
+	} else {
+		b.Cursor(ui.CursorPointer)
+		if b.Pressed() {
+			bg = colDangerFillPressed
+		} else if b.Hovered() {
+			bg = colDangerFillHover
+		}
+	}
+	anim := buttonColorAnim(b)
+	b.Background(b.AnimateColor("bg", bg, anim)).
+		Border(1, b.AnimateColor("border", border, anim))
+	fgCol := b.AnimateColor("fg", fg, hoverColorAnim)
+	applyButtonPress(c, b, m.press, disabled)
+	b.Children(func() {
+		ui.Text(c, label).FontSize(m.fontSize).FontWeight(600).TextColor(fgCol).SingleLine()
+	})
+	return b
+}
+
+// neutralButton renders a unified dark neutral chip button with an optional leading icon.
+func neutralButton(c *ui.Context, svg *ui.SVG, label string, size controlSize, disabled bool) ui.Element {
+	m := size.metrics()
+	b := ui.ButtonBase(c).
+		Height(m.height).
+		Padding(0, m.padX).
+		Radius(m.radius).
+		AlignItems(ui.Center).
+		Justify(ui.Center).
+		Disabled(disabled).
+		Label(label)
+	if svg != nil {
+		b.Gap(6)
+	}
+	bg := colChip
+	border := colChipLine
+	fg := colText
+	if disabled {
+		bg = colGroup
+		border = colGroupLine
+		fg = colDim
+	} else {
+		b.Cursor(ui.CursorPointer)
+		if b.Pressed() {
+			bg = colPaneLine
+			border = colChipHoverLine
+		} else if b.Hovered() {
+			bg = colChipHover
+			border = colChipHoverLine
+		}
+	}
+	anim := buttonColorAnim(b)
+	b.Background(b.AnimateColor("bg", bg, anim)).
+		Border(1, b.AnimateColor("border", border, anim))
+	fgCol := b.AnimateColor("fg", fg, hoverColorAnim)
+	applyButtonPress(c, b, m.press, disabled)
+	b.Children(func() {
+		if svg != nil {
+			ui.Icon(c, svg).Size(m.iconSize, m.iconSize).TextColor(fgCol)
+		}
+		ui.Text(c, label).FontSize(m.fontSize).FontWeight(500).TextColor(fgCol).SingleLine()
+	})
+	return b
+}
+
+// dangerChipButtonSized renders a quiet dark destructive trigger button using colDanger* tokens.
+func dangerChipButtonSized(c *ui.Context, svg *ui.SVG, label string, size controlSize, disabled bool) ui.Element {
+	m := size.metrics()
+	b := ui.ButtonBase(c).
+		Height(m.height).
+		Padding(0, m.padX).
+		Radius(m.radius).
+		AlignItems(ui.Center).
+		Justify(ui.Center).
+		Disabled(disabled).
+		Label(label)
+	if svg != nil {
+		b.Gap(6)
+	}
+	bg := colDangerSurface
+	border := colDangerLine
+	fg := colDanger
+	if disabled {
+		bg = colGroup
+		border = colGroupLine
+		fg = colDim
+	} else {
+		b.Cursor(ui.CursorPointer)
+		if b.Pressed() {
+			bg = colDangerPressedBg
+			border = colDangerPressedLine
+			fg = colDangerPressedFg
+		} else if b.Hovered() {
+			bg = colDangerHoverBg
+			border = colDangerHoverLine
+			fg = colDangerHoverFg
+		}
+	}
+	anim := buttonColorAnim(b)
+	b.Background(b.AnimateColor("bg", bg, anim)).
+		Border(1, b.AnimateColor("border", border, anim))
+	fgCol := b.AnimateColor("fg", fg, hoverColorAnim)
+	applyButtonPress(c, b, m.press, disabled)
+	b.Children(func() {
+		if svg != nil {
+			ui.Icon(c, svg).Size(m.iconSize, m.iconSize).TextColor(fgCol)
+		}
+		ui.Text(c, label).FontSize(m.fontSize).FontWeight(500).TextColor(fgCol).SingleLine()
+	})
+	return b
+}
+
+// ghostButtonSized renders a minimal frameless action button that reveals a subtle fill on hover.
+func ghostButtonSized(c *ui.Context, label string, textColor ui.Color, size controlSize, disabled bool) ui.Element {
+	m := size.metrics()
+	b := ui.ButtonBase(c).
+		Height(m.height).
+		Padding(0, m.padX).
+		Radius(m.radius).
+		AlignItems(ui.Center).
+		Justify(ui.Center).
+		Disabled(disabled).
 		Label(label)
 	bg := ui.Transparent
 	tc := textColor
-	if b.Pressed() {
-		bg = colRowActive
-		tc = colText
-	} else if b.Hovered() {
-		bg = colRowHover
-		tc = colText
+	if disabled {
+		tc = colDim
+	} else {
+		b.Cursor(ui.CursorPointer)
+		if b.Pressed() {
+			bg = colRowActive
+			tc = colText
+		} else if b.Hovered() {
+			bg = colRowHover
+			tc = colText
+		}
 	}
 	anim := buttonColorAnim(b)
 	b.Background(b.AnimateColor("bg", bg, anim))
 	fgCol := b.AnimateColor("fg", tc, hoverColorAnim)
-	applyButtonPress(c, b, pressChip, false)
+	applyButtonPress(c, b, m.press, disabled)
 	b.Children(func() {
-		ui.Text(c, label).FontSize(12.5).FontWeight(500).TextColor(fgCol).SingleLine()
+		ui.Text(c, label).FontSize(m.fontSize).FontWeight(500).TextColor(fgCol).SingleLine()
 	})
 	return b
 }
 
-// primaryCTA renders the raspberry primary call-to-action button (Run, Pull, Confirm Replace).
-func primaryCTA(c *ui.Context, label string) ui.Element {
-	b := ui.ButtonBase(c).
-		Height(32).
-		Padding(0, 16).
-		Radius(radiusSm).
+// pickChip renders a unified 24px/r6 quick-pick chip for Pull, Run, and Snapshot sheets.
+func pickChip(c *ui.Context, label string, mono bool, active bool, onClick func()) ui.Element {
+	chip := ui.ButtonBase(c).
+		Height(24).
+		Padding(0, 8).
+		Radius(radiusCompact).
 		AlignItems(ui.Center).
 		Justify(ui.Center).
 		Cursor(ui.CursorPointer).
 		Label(label)
-	bg := colAccent
-	if b.Pressed() {
-		bg = colAccentPressed
-	} else if b.Hovered() {
-		bg = colAccentHover
+	cBg := colChip
+	cBorder := colChipLine
+	cFg := colSecondary
+	fw := 400
+	if active {
+		cBg = colRowActive
+		cBorder = colChipHoverLine
+		cFg = colText
+		fw = 500
+	} else if chip.Pressed() {
+		cBg = colPaneLine
+		cBorder = colChipHoverLine
+		cFg = colText
+	} else if chip.Hovered() {
+		cBg = colChipHover
+		cBorder = colChipHoverLine
+		cFg = colText
 	}
-	b.Background(b.AnimateColor("bg", bg, buttonColorAnim(b)))
-	applyButtonPress(c, b, pressChip, false)
-	b.Children(func() {
-		ui.Text(c, label).FontSize(13).FontWeight(600).TextColor(ui.Hex("#FFFFFF")).SingleLine()
+	chip.Background(chip.AnimateColor("bg", cBg, buttonColorAnim(chip))).
+		Border(1, chip.AnimateColor("border", cBorder, hoverColorAnim))
+	tc := chip.AnimateColor("fg", cFg, hoverColorAnim)
+	applyButtonPress(c, chip, pressSmall, false)
+	chip.Children(func() {
+		t := ui.Text(c, label).FontSize(textCaption).FontWeight(fw).TextColor(tc).SingleLine()
+		if mono {
+			t.Font(monoFont)
+		}
 	})
-	return b
+	if chip.Clicked() && onClick != nil {
+		onClick()
+	}
+	return chip
+}
+
+// badgeTone controls the semantic surface and foreground of uiBadge.
+type badgeTone int
+
+const (
+	badgeNeutral badgeTone = iota
+	badgeHealthy
+	badgeWarning
+	badgeDanger
+)
+
+// uiBadge renders a compact status/metadata badge (radiusBadge = 4, textMicro = 10.5/500).
+func uiBadge(c *ui.Context, label string, tone badgeTone) {
+	if label == "" {
+		return
+	}
+	fg, bg, border := colSecondary, colChip, colChipLine
+	switch tone {
+	case badgeHealthy:
+		fg, bg, border = colHealthHealthy, colHealthHealthyBg, colHealthHealthyBorder
+	case badgeWarning:
+		fg, bg, border = colHealthStarting, colHealthStartingBg, colHealthStartingBorder
+	case badgeDanger:
+		fg, bg, border = colDanger, colDangerSurface, colDangerLine
+	}
+	ui.Row(c).
+		Height(18).
+		Padding(0, 6).
+		Radius(radiusBadge).
+		Shrink(0).
+		AlignItems(ui.Center).
+		Justify(ui.Center).
+		Background(bg).
+		Border(1, border).
+		Children(func() {
+			ui.Text(c, label).FontSize(textMicro).FontWeight(500).TextColor(fg).SingleLine()
+		})
+}
+
+// uiKeycap renders a compact keyboard shortcut keycap (radiusBadge = 4, textMicro = 10.5/500).
+func uiKeycap(c *ui.Context, label string) {
+	ui.Row(c).
+		Height(20).
+		Padding(0, 6).
+		Radius(radiusBadge).
+		Shrink(0).
+		AlignItems(ui.Center).
+		Justify(ui.Center).
+		Background(colChip).
+		Border(1, colChipLine).
+		Children(func() {
+			ui.Text(c, label).FontSize(textMicro).FontWeight(500).TextColor(colSecondary).SingleLine()
+		})
+}
+
+// confirmStrip renders the standardized inline destructive confirmation strip:
+// colDangerSurface/colDangerLine, confirmStripTransition, Cancel ALWAYS first on left
+// (neutralButton), and Confirm second on right (filled muted-rose dangerButton).
+func confirmStrip(c *ui.Context, msg, cancelLabel, confirmLabel string, busy bool, onCancel, onConfirm func()) {
+	if cancelLabel == "" {
+		cancelLabel = "Cancel"
+	}
+	ui.Column(c).
+		FillWidth().
+		Padding(12, 16).
+		Gap(10).
+		Background(colDangerSurface).
+		BorderWidth(1, 0, 0, 0).
+		BorderColor(colDangerLine).
+		Transition(confirmStripTransition(c)).
+		Children(func() {
+			ui.Text(c, msg).FontSize(textSmall).TextColor(colSecondary)
+			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+				if neutralButton(c.Key("cancel"), nil, cancelLabel, controlMd, busy).Clicked() && onCancel != nil {
+					onCancel()
+				}
+				if dangerButton(c.Key("confirm"), confirmLabel, controlMd, busy).Clicked() && onConfirm != nil {
+					onConfirm()
+				}
+			})
+		})
+}
+
+// sheetFieldRow renders a standard 40px modal sheet form row with sheetLabelWidth left label.
+func sheetFieldRow(c *ui.Context, label string, topDivider bool, field func()) {
+	row := ui.Row(c).
+		FillWidth().
+		MinHeight(40).
+		Padding(6, 16).
+		Gap(12).
+		AlignItems(ui.Center)
+	if topDivider {
+		row.BorderWidth(1, 0, 0, 0).BorderColor(colHairline)
+	}
+	row.Children(func() {
+		ui.Text(c, label).Width(sheetLabelWidth).Shrink(0).FontSize(textBody).FontWeight(400).TextColor(colMuted).SingleLine()
+		field()
+	})
+}
+
+// sheetTextInput renders a standardized 28px modal sheet text input with colInputHover,
+// radiusSm, textBody, and consistent border/focus styling.
+func sheetTextInput(c *ui.Context, key string, val *string, placeholder string, mono, autoFocus bool) ui.Element {
+	in := ui.TextInputBase(c.Key(key), val).
+		Grow(1).
+		Height(28).
+		Padding(4, 8).
+		Radius(radiusSm).
+		FontSize(textBody).
+		TextColor(colText).
+		Placeholder(placeholder).
+		Label(key)
+	if mono {
+		in.Font(monoFont).FontSize(textSmall)
+	}
+	if autoFocus {
+		in.AutoFocus()
+	}
+	inBg := ui.Transparent
+	inBorder := ui.Transparent
+	if in.Focused() {
+		inBg = colWindow
+		inBorder = colFocusRing
+	} else if in.Hovered() {
+		inBg = colInputHover
+		inBorder = colGroupLine
+	}
+	in.Background(in.AnimateColor("bg", inBg, hoverColorAnim)).
+		Border(1, in.AnimateColor("border", inBorder, hoverColorAnim))
+	return in
+}
+
+// sheetErrorBanner renders a rounded inline error notice inside modal sheets,
+// replacing bare red text with unified colDangerSurface/colDangerLine chrome.
+func sheetErrorBanner(c *ui.Context, msg string) {
+	if msg == "" {
+		return
+	}
+	ui.Row(c.Key("sheet-error")).
+		FillWidth().
+		Padding(8, 12).
+		Radius(radiusSm).
+		Background(colDangerSurface).
+		Border(1, colDangerLine).
+		Transition(confirmStripTransition(c)).
+		Children(func() {
+			ui.Text(c, msg).Grow(1).FontSize(textSmall).TextColor(colDanger).Selectable()
+		})
 }
 
 // pillTabTrack renders the exact centered pill tab track from design/dokar-desktop.design.json:
@@ -264,7 +634,7 @@ func pillTabTrack(c *ui.Context, trackBg ui.Color, selected *int, labels ...stri
 	seg.Track.
 		Height(32).
 		Padding(4).
-		Radius(radiusPill).
+		Radius(radiusFull(32)).
 		Background(trackBg).
 		Gap(4).
 		AlignItems(ui.Center).
@@ -275,7 +645,7 @@ func pillTabTrack(c *ui.Context, trackBg ui.Color, selected *int, labels ...stri
 				item := seg.Segment(i).
 					Height(24).
 					Padding(0, 12).
-					Radius(16).
+					Radius(radiusFull(24)).
 					AlignItems(ui.Center).
 					Justify(ui.Center).
 					Cursor(ui.CursorPointer).
@@ -308,7 +678,7 @@ func pillTabTrack(c *ui.Context, trackBg ui.Color, selected *int, labels ...stri
 				}
 				tc := item.AnimateColor("tc", tcTarget, hoverColorAnim)
 				item.Children(func() {
-					ui.Text(c, lbl).FontSize(13).FontWeight(fw).TextColor(tc).SingleLine()
+					ui.Text(c, lbl).FontSize(textBody).FontWeight(fw).TextColor(tc).SingleLine()
 				})
 				if item.Clicked() && *selected != i {
 					*selected = i
@@ -332,7 +702,7 @@ func pillTabTrack(c *ui.Context, trackBg ui.Color, selected *int, labels ...stri
 					w := pill.AnimateTo("w", aim.at.W, pillSpring)
 					h := pill.AnimateTo("h", aim.at.H, pillSpring)
 					pill.Left(x).Top(y).Width(w).Height(h).
-						Radius(16).
+						Radius(radiusFull(24)).
 						ZIndex(-1).
 						Background(colText)
 				}
@@ -356,7 +726,7 @@ func groupCard(c *ui.Context, body func()) {
 func groupSection(c *ui.Context, title string, body func()) {
 	ui.Column(c).FillWidth().Gap(8).Children(func() {
 		if title != "" {
-			ui.Text(c, title).FontSize(13).FontWeight(500).TextColor(colSecondary)
+			ui.Text(c, title).FontSize(textBody).FontWeight(500).TextColor(colSecondary)
 		}
 		groupCard(c, body)
 	})
@@ -376,10 +746,10 @@ func groupKVRow(c *ui.Context, label, value string, mono, topDivider bool) {
 		row.BorderWidth(1, 0, 0, 0).BorderColor(colHairline)
 	}
 	row.Children(func() {
-		ui.Text(c, label).FontSize(13).FontWeight(400).TextColor(colMuted).SingleLine().Shrink(0)
-		t := ui.Text(c, value).FontSize(13).FontWeight(400).TextColor(colText).SingleLine().Selectable()
+		ui.Text(c, label).FontSize(textBody).FontWeight(400).TextColor(colMuted).SingleLine().Shrink(0)
+		t := ui.Text(c, value).FontSize(textBody).FontWeight(400).TextColor(colText).SingleLine().Selectable()
 		if mono {
-			t.Font(monoFont).FontSize(12)
+			t.Font(monoFont).FontSize(textSmall)
 		}
 		if t.Truncated() {
 			t.Tooltip(value)
@@ -400,7 +770,7 @@ func groupCustomRow(c *ui.Context, label string, topDivider bool, right func()) 
 		row.BorderWidth(1, 0, 0, 0).BorderColor(colHairline)
 	}
 	row.Children(func() {
-		ui.Text(c, label).FontSize(13).FontWeight(400).TextColor(colMuted).SingleLine().Shrink(0)
+		ui.Text(c, label).FontSize(textBody).FontWeight(400).TextColor(colMuted).SingleLine().Shrink(0)
 		right()
 	})
 }
@@ -421,56 +791,38 @@ func healthStatusPalette(status string) (fg, bg, border ui.Color, title string) 
 }
 
 // healthStatusPill renders a quiet healthcheck status badge.
-// compact=true renders a subtle row badge ("healthy"/"starting"/"unhealthy");
-// compact=false renders an inspector pill with a leading status dot ("Healthy"/"Starting"/"Unhealthy").
-func healthStatusPill(c *ui.Context, status string, compact bool) {
-	fg, bg, border, title := healthStatusPalette(status)
-	if title == "" {
-		return
+// Delegates to uiBadge; kept as a compatibility wrapper for row exception badges.
+func healthStatusPill(c *ui.Context, status string, _ bool) {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "healthy":
+		uiBadge(c, "healthy", badgeHealthy)
+	case "starting":
+		uiBadge(c, "starting", badgeWarning)
+	case "unhealthy":
+		uiBadge(c, "unhealthy", badgeDanger)
 	}
-	if compact {
-		ui.Row(c).
-			Height(17).
-			Padding(0, 5).
-			Radius(4).
-			Shrink(0).
-			AlignItems(ui.Center).
-			Background(bg).
-			Border(1, border).
-			Children(func() {
-				ui.Text(c, strings.ToLower(title)).FontSize(10).FontWeight(500).TextColor(fg).SingleLine()
-			})
-		return
-	}
-	ui.Row(c).
-		Height(22).
-		Padding(0, 8).
-		Gap(5).
-		Radius(radiusPill).
-		Shrink(0).
-		AlignItems(ui.Center).
-		Background(bg).
-		Border(1, border).
-		Children(func() {
-			ui.Box(c).Size(5, 5).Radius(3).Background(fg).Shrink(0)
-			ui.Text(c, title).FontSize(11.5).FontWeight(500).TextColor(fg).SingleLine()
-		})
 }
 
-// progressBar renders a rounded graphical progress bar (#25252B track, radius 4)
+// progressBar renders a pill-rounded graphical progress bar (#25252B track)
 // matching frames 05 and 07 in design/dokar-desktop.design.json.
 // When indeterminate is true, renders a continuous smooth 30fps gliding segment
-// (gated on ReduceMotion). Determinate widths interpolate smoothly via progressBarAnim.
+// (gated on ReduceMotion). Determinate widths interpolate smoothly via progressBarAnim
+// and jump immediately with zero pending frames when ReduceMotion is enabled.
 func progressBar(c *ui.Context, height float32, pct float64, indeterminate bool, fillColor ui.Color) {
 	if indeterminate {
-		indeterminateGlideBar(c, height, colLayerCached)
+		cFill := fillColor
+		if cFill == (ui.Color{}) {
+			cFill = colLayerCached
+		}
+		indeterminateGlideBar(c, height, cFill)
 		return
 	}
 
+	rad := radiusFull(height)
 	track := ui.Row(c).
 		FillWidth().
 		Height(height).
-		Radius(4).
+		Radius(rad).
 		Clip().
 		Background(colGroupLine)
 
@@ -481,8 +833,12 @@ func progressBar(c *ui.Context, height float32, pct float64, indeterminate bool,
 		pct = 100
 	}
 	track.Children(func() {
-		fill := ui.Box(c.Key("bar-fill")).FillHeight().Radius(4)
-		w := fill.AnimateTo("pct", float32(pct), progressBarAnim)
+		fill := ui.Box(c.Key("bar-fill")).FillHeight().Radius(rad)
+		target := float32(pct)
+		if c.Preferences().ReduceMotion {
+			fill.Jump("pct", target)
+		}
+		w := fill.AnimateTo("pct", target, progressBarAnim)
 		col := fill.AnimateColor("col", fillColor, hoverColorAnim)
 		if w > 0.01 {
 			fill.WidthPercent(w).Background(col)
@@ -491,9 +847,68 @@ func progressBar(c *ui.Context, height float32, pct float64, indeterminate bool,
 		}
 	})
 }
-// hairline draws a crisp 1px horizontal divider.
-func hairline(c *ui.Context) {
-	ui.Box(c).FillWidth().Height(1).Background(colHairline).Shrink(0)
+
+// utilizationBar renders a quiet determinate utilization bar (e.g. Live CPU/RAM)
+// honoring ReduceMotion with instant jumps.
+func utilizationBar(c *ui.Context, height float32, pct float64, fillColor ui.Color) {
+	progressBar(c, height, pct, false, fillColor)
+}
+
+// barSegment describes one proportional slice in segmentedBar.
+type barSegment struct {
+	Key   string
+	Value int64
+	Color ui.Color
+}
+
+// segmentedBar renders a pill-rounded multi-segment proportional bar (storage/disk breakdowns),
+// enforcing a minimum visible slice for non-zero values and honoring ReduceMotion with instant jumps.
+func segmentedBar(c *ui.Context, height float32, segments []barSegment) {
+	var total int64
+	for _, seg := range segments {
+		if seg.Value > 0 {
+			total += seg.Value
+		}
+	}
+
+	targets := make([]float32, len(segments))
+	if total > 0 {
+		const minPct = 1.5
+		var sum float64
+		pcts := make([]float64, len(segments))
+		for i, seg := range segments {
+			if seg.Value <= 0 {
+				continue
+			}
+			p := float64(seg.Value) * 100.0 / float64(total)
+			if p < minPct {
+				p = minPct
+			}
+			pcts[i] = p
+			sum += p
+		}
+		scale := 100.0 / sum
+		for i, p := range pcts {
+			targets[i] = float32(p * scale)
+		}
+	}
+
+	rad := radiusFull(height)
+	ui.Row(c).FillWidth().Height(height).Radius(rad).Clip().Background(colHairline).Gap(1).Children(func() {
+		reduce := c.Preferences().ReduceMotion
+		for i, seg := range segments {
+			box := ui.Box(c.Key("seg-"+seg.Key)).FillHeight().Background(seg.Color)
+			if reduce {
+				box.Jump("pct", targets[i])
+			}
+			w := box.AnimateTo("pct", targets[i], progressBarAnim)
+			if w > 0.01 {
+				box.WidthPercent(w)
+			} else {
+				box.Width(0)
+			}
+		}
+	})
 }
 
 // inlineDivider draws a crisp 1px × 10px vertical hairline for separating sibling tokens

@@ -13,6 +13,10 @@ import (
 // near-critically damped, disciplined, and smooth — never stiff/instant,
 // never bouncy/rubbery.
 const (
+	durFast  time.Duration = 120 * time.Millisecond
+	durBase  time.Duration = 150 * time.Millisecond
+	durSheet time.Duration = 170 * time.Millisecond
+
 	motionFrameRate   float32       = 30
 	glideMoveEpsilon  float32       = 0.5 // sub-0.5 DIP moves ignored to prevent micro-jitter
 	pressHoldDuration time.Duration = 55 * time.Millisecond
@@ -28,15 +32,13 @@ var (
 	pillSpring = ui.Animation{Spring: ui.SpringOptions{Duration: 210 * time.Millisecond, Bounce: 0.07}}
 	// pressInAnim / pressOutAnim drive crisp tactile button press response without bouncy overshoot.
 	pressInAnim  = ui.Animation{Spring: ui.SpringOptions{Duration: 55 * time.Millisecond, Bounce: 0}}
-	pressOutAnim = ui.Animation{Spring: ui.SpringOptions{Duration: 170 * time.Millisecond, Bounce: 0.07}}
+	pressOutAnim = ui.Animation{Spring: ui.SpringOptions{Duration: durSheet, Bounce: 0.07}}
 	// sheetSpring drives modal sheet entrance (~230 ms, near-critically damped).
 	sheetSpring = ui.Animation{Spring: ui.SpringOptions{Duration: 230 * time.Millisecond, Bounce: 0.06}}
-	// sheetDimAnim drives modal backdrop fade (non-spatial so it remains smooth under ReduceMotion).
-	sheetDimAnim = ui.Animation{Duration: 170 * time.Millisecond, Ease: ui.EaseOut, NonMotion: true}
 	// hoverColorAnim drives smooth background, border, and foreground/icon color transitions.
-	hoverColorAnim = ui.Animation{Duration: 130 * time.Millisecond, Ease: ui.EaseOut}
+	hoverColorAnim = ui.Animation{Duration: durFast, Ease: ui.EaseOut}
 	// hoverFadeAnim fades gliding hover/selection backdrops cleanly on container enter/leave.
-	hoverFadeAnim = ui.Animation{Duration: 115 * time.Millisecond, Ease: ui.EaseOut, NonMotion: true}
+	hoverFadeAnim = ui.Animation{Duration: durFast, Ease: ui.EaseOut, NonMotion: true}
 	// pressFillAnim deepens pressed fills in 1 frame so clicks read sharper than pointer passes.
 	pressFillAnim = ui.Animation{Duration: time.Millisecond}
 	// progressBarAnim smoothly interpolates determinate progress and storage bar widths.
@@ -48,16 +50,15 @@ var (
 type pressStyle int
 
 const (
-	pressTintOnly pressStyle = iota
-	pressChip
+	pressChip pressStyle = iota
 	pressSmall
 )
 
 // applyButtonPress adds a subtle, restrained tactile press response to interactive buttons.
-// Small icon/compact controls dip to 0.985; medium chips/CTAs dip to 0.99; wide buttons use tint only.
+// Small icon/compact controls dip to 0.985; medium/large chips and CTAs dip to 0.99.
 // Honors Preferences.ReduceMotion by skipping spatial scale motion completely.
 func applyButtonPress(c *ui.Context, e ui.Element, style pressStyle, disabled bool) {
-	if disabled || style == pressTintOnly || c.Preferences().ReduceMotion {
+	if disabled || c.Preferences().ReduceMotion {
 		return
 	}
 	dip := pressScaleChip
@@ -91,8 +92,8 @@ func buttonColorAnim(e ui.Element) ui.Animation {
 
 func sheetBackdropTransition(c *ui.Context) ui.ElementTransition {
 	return ui.ElementTransition{
-		Duration:     170 * time.Millisecond,
-		ExitDuration: 130 * time.Millisecond,
+		Duration:     durSheet,
+		ExitDuration: durFast,
 		Ease:         ui.EaseOut,
 		Enter:        &ui.Motion{Opacity: 0},
 		Exit:         &ui.Motion{Opacity: 0},
@@ -102,8 +103,8 @@ func sheetBackdropTransition(c *ui.Context) ui.ElementTransition {
 func sheetPanelTransition(c *ui.Context) ui.ElementTransition {
 	if c.Preferences().ReduceMotion {
 		return ui.ElementTransition{
-			Duration:     140 * time.Millisecond,
-			ExitDuration: 110 * time.Millisecond,
+			Duration:     durBase,
+			ExitDuration: durFast,
 			Ease:         ui.EaseOut,
 			Enter:        &ui.Motion{Opacity: 0},
 			Exit:         &ui.Motion{Opacity: 0},
@@ -112,7 +113,7 @@ func sheetPanelTransition(c *ui.Context) ui.ElementTransition {
 	sp := sheetSpring
 	return ui.ElementTransition{
 		Animation:    &sp,
-		ExitDuration: 130 * time.Millisecond,
+		ExitDuration: durFast,
 		ExitEase:     ui.EaseOut,
 		Enter:        &ui.Motion{Scale: 0.98, Y: 4, Opacity: 0},
 		Exit:         &ui.Motion{Scale: 0.985, Y: 3, Opacity: 0},
@@ -122,16 +123,16 @@ func sheetPanelTransition(c *ui.Context) ui.ElementTransition {
 func selectionFooterTransition(c *ui.Context) ui.ElementTransition {
 	if c.Preferences().ReduceMotion {
 		return ui.ElementTransition{
-			Duration:     120 * time.Millisecond,
-			ExitDuration: 100 * time.Millisecond,
+			Duration:     durFast,
+			ExitDuration: durFast,
 			Ease:         ui.EaseOut,
 			Enter:        &ui.Motion{Opacity: 0},
 			Exit:         &ui.Motion{Opacity: 0},
 		}
 	}
 	return ui.ElementTransition{
-		Duration:     160 * time.Millisecond,
-		ExitDuration: 120 * time.Millisecond,
+		Duration:     durBase,
+		ExitDuration: durFast,
 		Ease:         ui.EaseOut,
 		Enter:        &ui.Motion{Y: 6, Opacity: 0},
 		Exit:         &ui.Motion{Y: 6, Opacity: 0},
@@ -141,16 +142,16 @@ func selectionFooterTransition(c *ui.Context) ui.ElementTransition {
 func filterBarTransition(c *ui.Context) ui.ElementTransition {
 	if c.Preferences().ReduceMotion {
 		return ui.ElementTransition{
-			Duration:     120 * time.Millisecond,
-			ExitDuration: 100 * time.Millisecond,
+			Duration:     durFast,
+			ExitDuration: durFast,
 			Ease:         ui.EaseOut,
 			Enter:        &ui.Motion{Opacity: 0},
 			Exit:         &ui.Motion{Opacity: 0},
 		}
 	}
 	return ui.ElementTransition{
-		Duration:     150 * time.Millisecond,
-		ExitDuration: 110 * time.Millisecond,
+		Duration:     durBase,
+		ExitDuration: durFast,
 		Ease:         ui.EaseOut,
 		Enter:        &ui.Motion{Y: -4, Opacity: 0},
 		Exit:         &ui.Motion{Y: -4, Opacity: 0},
@@ -160,46 +161,54 @@ func filterBarTransition(c *ui.Context) ui.ElementTransition {
 func inspectorEnterTransition(c *ui.Context) ui.ElementTransition {
 	if c.Preferences().ReduceMotion {
 		return ui.ElementTransition{
-			Duration: 120 * time.Millisecond,
-			Ease:     ui.EaseOut,
-			Enter:    &ui.Motion{Opacity: 0},
-		}
-	}
-	return ui.ElementTransition{
-		Duration: 150 * time.Millisecond,
-		Ease:     ui.EaseOut,
-		Enter:    &ui.Motion{Y: 3, Opacity: 0},
-	}
-}
-
-func confirmStripTransition(c *ui.Context) ui.ElementTransition {
-	if c.Preferences().ReduceMotion {
-		return ui.ElementTransition{
-			Duration: 120 * time.Millisecond,
-			Ease:     ui.EaseOut,
-			Enter:    &ui.Motion{Opacity: 0},
-		}
-	}
-	return ui.ElementTransition{
-		Duration: 150 * time.Millisecond,
-		Ease:     ui.EaseOut,
-		Enter:    &ui.Motion{Y: -3, Opacity: 0},
-	}
-}
-
-func attachedPopoverTransition(c *ui.Context) ui.ElementTransition {
-	if c.Preferences().ReduceMotion {
-		return ui.ElementTransition{
-			Duration:     120 * time.Millisecond,
-			ExitDuration: 90 * time.Millisecond,
+			Duration:     durFast,
+			ExitDuration: durFast,
 			Ease:         ui.EaseOut,
 			Enter:        &ui.Motion{Opacity: 0},
 			Exit:         &ui.Motion{Opacity: 0},
 		}
 	}
 	return ui.ElementTransition{
-		Duration:     140 * time.Millisecond,
-		ExitDuration: 100 * time.Millisecond,
+		Duration:     durBase,
+		ExitDuration: durFast,
+		Ease:         ui.EaseOut,
+		Enter:        &ui.Motion{Y: 3, Opacity: 0},
+		Exit:         &ui.Motion{Y: -2, Opacity: 0},
+	}
+}
+
+func confirmStripTransition(c *ui.Context) ui.ElementTransition {
+	if c.Preferences().ReduceMotion {
+		return ui.ElementTransition{
+			Duration:     durFast,
+			ExitDuration: durFast,
+			Ease:         ui.EaseOut,
+			Enter:        &ui.Motion{Opacity: 0},
+			Exit:         &ui.Motion{Opacity: 0},
+		}
+	}
+	return ui.ElementTransition{
+		Duration:     durBase,
+		ExitDuration: durFast,
+		Ease:         ui.EaseOut,
+		Enter:        &ui.Motion{Y: -3, Opacity: 0},
+		Exit:         &ui.Motion{Y: -3, Opacity: 0},
+	}
+}
+
+func attachedPopoverTransition(c *ui.Context) ui.ElementTransition {
+	if c.Preferences().ReduceMotion {
+		return ui.ElementTransition{
+			Duration:     durFast,
+			ExitDuration: durFast,
+			Ease:         ui.EaseOut,
+			Enter:        &ui.Motion{Opacity: 0},
+			Exit:         &ui.Motion{Opacity: 0},
+		}
+	}
+	return ui.ElementTransition{
+		Duration:     durBase,
+		ExitDuration: durFast,
 		Ease:         ui.EaseOut,
 		Enter:        &ui.Motion{Scale: 0.98, Y: -3, Opacity: 0, Flip: true},
 		Exit:         &ui.Motion{Scale: 0.985, Y: -2, Opacity: 0, Flip: true},
@@ -210,7 +219,7 @@ func attachedPopoverTransition(c *ui.Context) ui.ElementTransition {
 // transitions to any DialogBase modal sheet.
 func applyModalSheetMotion(c *ui.Context, backdrop, panel ui.Element) {
 	backdrop.
-		Background(ui.RGBA(0, 0, 0, 0.58)).
+		Background(colScrim).
 		Transition(sheetBackdropTransition(c))
 	panel.Transition(sheetPanelTransition(c))
 }
@@ -639,10 +648,11 @@ func liveSpinner(c *ui.Context, size, strokeWidth float32, color ui.Color) ui.El
 // inside a rounded track using p.Now() + p.AnimationFrameRate(30), replacing discrete
 // animTick stepping. Under ReduceMotion, renders a calm static bar at the leading edge.
 func indeterminateGlideBar(c *ui.Context, height float32, fillColor ui.Color) {
+	rad := radiusFull(height)
 	track := ui.Box(c).
 		FillWidth().
 		Height(height).
-		Radius(4).
+		Radius(rad).
 		Clip().
 		Background(colGroupLine)
 	track.Draw(func(p *ui.Painter, r ui.Rect) {
@@ -663,8 +673,7 @@ func indeterminateGlideBar(c *ui.Context, height float32, fillColor ui.Color) {
 			p.AnimationFrameRate(motionFrameRate)
 		}
 		segRect := ui.Rect{X: r.X + lead, Y: r.Y, W: segW, H: r.H}
-		rad := min(float32(4), r.H/2)
-		p.Fill(segRect, fillColor, rad)
+		p.Fill(segRect, fillColor, radiusFull(r.H))
 	})
 }
 
