@@ -708,3 +708,163 @@ test_host_aware_default_run_resources :: proc(t: ^testing.T) {
 	testing.expect_value(t, boot_small.vcpu_count, u32(1))
 	testing.expect_value(t, boot_small.mem_mib, u64(128))
 }
+
+@(test)
+test_parse_run_args_port_ranges_publish_all_and_dns :: proc(t: ^testing.T) {
+	// 1. Port ranges: explicit, IP+UDP, ephemeral, and shifted ranges.
+	o_rng, ok_rng := parse_run_args_with_env([]string{
+		"-p", "8000-8002:8000-8002",
+		"-p", "127.0.0.1:9000-9001:8100-8101/udp",
+		"--publish", "7000-7001",
+		"-p", ":6000-6001/udp",
+		"alpine", "true",
+	}, mock_lookup_env)
+	defer destroy_run_cli_options(&o_rng)
+	testing.expect(t, ok_rng, "valid port ranges must parse")
+	testing.expect_value(t, len(o_rng.port_forwards), 9)
+	if len(o_rng.port_forwards) == 9 {
+		// 8000-8002:8000-8002/tcp
+		for k in 0 ..< 3 {
+			testing.expect_value(t, o_rng.port_forwards[k].host_port, u16(8000 + k))
+			testing.expect_value(t, o_rng.port_forwards[k].guest_port, u16(8000 + k))
+			testing.expect_value(t, o_rng.port_forwards[k].proto, vmm.Port_Proto.TCP)
+		}
+		// 127.0.0.1:9000-9001:8100-8101/udp
+		testing.expect_value(t, vmm.port_forward_bind_ip(o_rng.port_forwards[3]), [4]u8{127, 0, 0, 1})
+		testing.expect_value(t, o_rng.port_forwards[3].host_port, u16(9000))
+		testing.expect_value(t, o_rng.port_forwards[3].guest_port, u16(8100))
+		testing.expect_value(t, o_rng.port_forwards[3].proto, vmm.Port_Proto.UDP)
+		testing.expect_value(t, o_rng.port_forwards[4].host_port, u16(9001))
+		testing.expect_value(t, o_rng.port_forwards[4].guest_port, u16(8101))
+		testing.expect_value(t, o_rng.port_forwards[4].proto, vmm.Port_Proto.UDP)
+		// Ephemeral 7000-7001/tcp
+		testing.expect_value(t, o_rng.port_forwards[5].host_port, u16(0))
+		testing.expect_value(t, o_rng.port_forwards[5].guest_port, u16(7000))
+		testing.expect_value(t, o_rng.port_forwards[6].host_port, u16(0))
+		testing.expect_value(t, o_rng.port_forwards[6].guest_port, u16(7001))
+		// Ephemeral :6000-6001/udp
+		testing.expect_value(t, o_rng.port_forwards[7].host_port, u16(0))
+		testing.expect_value(t, o_rng.port_forwards[7].guest_port, u16(6000))
+		testing.expect_value(t, o_rng.port_forwards[7].proto, vmm.Port_Proto.UDP)
+		testing.expect_value(t, o_rng.port_forwards[8].host_port, u16(0))
+		testing.expect_value(t, o_rng.port_forwards[8].guest_port, u16(6001))
+		testing.expect_value(t, o_rng.port_forwards[8].proto, vmm.Port_Proto.UDP)
+	}
+
+	// Invalid port ranges & MAX_PORT_FORWARDS overflow must fail cleanly.
+	bad_ranges := [?][]string{
+		{"-p", "8005-8000:8005-8000", "alpine", "true"},
+		{"-p", "8005-8000", "alpine", "true"},
+		{"-p", "8000-8005:8000-8003", "alpine", "true"},
+		{"-p", "8000:8000-8002", "alpine", "true"},
+		{"-p", "8000-8002:8000", "alpine", "true"},
+		{"-p", "0-2:8000-8002", "alpine", "true"},
+		{"-p", "8000-8040:8000-8040", "alpine", "true"}, // 41 > MAX_PORT_FORWARDS (32)
+		{"-p", "8000-8019:8000-8019", "-p", "9000-9019:9000-9019", "alpine", "true"}, // 40 > 32
+	}
+	for bad in bad_ranges {
+		bo, bok := parse_run_args_with_env(bad, mock_lookup_env)
+		defer destroy_run_cli_options(&bo)
+		testing.expect(t, !bok, "invalid/oversized port range must fail")
+	}
+
+	// 2. -P / --publish-all flag forms + combined short flags + OCI ExposedPorts merging.
+	o_pa1, ok_pa1 := parse_run_args_with_env([]string{"-P", "nginx", "true"}, mock_lookup_env)
+	defer destroy_run_cli_options(&o_pa1)
+	testing.expect(t, ok_pa1 && o_pa1.publish_all, "-P sets publish_all")
+
+	o_pa2, ok_pa2 := parse_run_args_with_env([]string{"--publish-all=true", "nginx", "true"}, mock_lookup_env)
+	defer destroy_run_cli_options(&o_pa2)
+	testing.expect(t, ok_pa2 && o_pa2.publish_all, "--publish-all=true sets publish_all")
+
+	o_pa3, ok_pa3 := parse_run_args_with_env([]string{"-dP", "nginx", "true"}, mock_lookup_env)
+	defer destroy_run_cli_options(&o_pa3)
+	testing.expect(t, ok_pa3 && o_pa3.detach && o_pa3.publish_all, "-dP sets detach + publish_all")
+
+	o_pa_bad, ok_pa_bad := parse_run_args_with_env([]string{"-P", "--network=none", "nginx", "true"}, mock_lookup_env)
+	defer destroy_run_cli_options(&o_pa_bad)
+	testing.expect(t, !ok_pa_bad, "-P with --network=none must fail")
+
+	// Merge ExposedPorts with an explicit -p override (explicit 8080:80 kept, 443/tcp & 53/udp added as ephemeral).
+	pfs := make([dynamic]vmm.Port_Forward, 0, 8, context.allocator)
+	defer delete(pfs)
+	_, ok_exp := parse_port_forward_spec("8080:80/tcp", &pfs)
+	testing.expect(t, ok_exp, "seed explicit -p 8080:80/tcp")
+	_, ok_merge := merge_exposed_ports_for_publish_all(&pfs, []string{"80/tcp", "443/tcp", "53/udp", "8080"})
+	testing.expect(t, ok_merge, "merge ExposedPorts succeeds")
+	testing.expect_value(t, len(pfs), 4)
+	if len(pfs) == 4 {
+		testing.expect_value(t, pfs[0].host_port, u16(8080))
+		testing.expect_value(t, pfs[0].guest_port, u16(80))
+		testing.expect_value(t, pfs[1].host_port, u16(0))
+		testing.expect_value(t, pfs[1].guest_port, u16(443))
+		testing.expect_value(t, pfs[1].proto, vmm.Port_Proto.TCP)
+		testing.expect_value(t, pfs[2].host_port, u16(0))
+		testing.expect_value(t, pfs[2].guest_port, u16(53))
+		testing.expect_value(t, pfs[2].proto, vmm.Port_Proto.UDP)
+		testing.expect_value(t, pfs[3].host_port, u16(0))
+		testing.expect_value(t, pfs[3].guest_port, u16(8080))
+		testing.expect_value(t, pfs[3].proto, vmm.Port_Proto.TCP)
+	}
+
+	// 3. --dns repeatable IPv4 parsing, validation, MAX_UPSTREAM_DNS cap, and net.Stack_Config wiring.
+	o_dns, ok_dns := parse_run_args_with_env([]string{
+		"--dns", "1.1.1.1",
+		"--dns=8.8.8.8",
+		"--dns", "9.9.9.9",
+		"alpine", "true",
+	}, mock_lookup_env)
+	defer destroy_run_cli_options(&o_dns)
+	testing.expect(t, ok_dns, "repeatable --dns must parse")
+	testing.expect_value(t, len(o_dns.dns_servers), 3)
+	if len(o_dns.dns_servers) == 3 {
+		testing.expect_value(t, o_dns.dns_servers[0], [4]u8{1, 1, 1, 1})
+		testing.expect_value(t, o_dns.dns_servers[1], [4]u8{8, 8, 8, 8})
+		testing.expect_value(t, o_dns.dns_servers[2], [4]u8{9, 9, 9, 9})
+	}
+
+	ep := Network_Endpoint{
+		network_name = "user",
+		gateway_ip   = {10, 0, 2, 2},
+		guest_ip     = {10, 0, 2, 15},
+		dns_ip       = {10, 0, 2, 3},
+		netmask      = {255, 255, 255, 0},
+	}
+	ncfg := build_vmm_net_config(ep, "abc123456789", "test-dns", nil, 1, o_dns.dns_servers[:])
+	testing.expect_value(t, ncfg.upstream_dns_server_count, 3)
+	testing.expect_value(t, ncfg.upstream_dns_ip, [4]u8{1, 1, 1, 1})
+	testing.expect_value(t, ncfg.upstream_dns_servers[1], [4]u8{8, 8, 8, 8})
+	testing.expect_value(t, ncfg.upstream_dns_servers[2], [4]u8{9, 9, 9, 9})
+
+	// Container_Record JSON persistence roundtrip for dns_servers + inspect HostConfig.Dns.
+	rec := Container_Record{
+		id           = "deadbeef1234",
+		name         = "dns-roundtrip",
+		status       = "running",
+		network_mode = "user",
+		dns_servers  = []string{"1.1.1.1", "8.8.8.8"},
+	}
+	js := marshal_container_record_json(rec, context.allocator)
+	defer delete(js)
+	testing.expect(t, strings.contains(js, `"dns_servers": ["1.1.1.1", "8.8.8.8"]`), "state JSON persists dns_servers")
+
+	sb := strings.builder_make(context.allocator)
+	defer strings.builder_destroy(&sb)
+	append_container_inspect_json(&sb, rec, context.allocator)
+	testing.expect(t, strings.contains(strings.to_string(sb), `"Dns": ["1.1.1.1", "8.8.8.8"]`), "inspect JSON exposes HostConfig.Dns")
+
+	// Invalid --dns inputs and > MAX_UPSTREAM_DNS (9 servers) must fail cleanly.
+	bad_dns_cases := [?][]string{
+		{"--dns"},
+		{"--dns", "0.0.0.0", "alpine", "true"},
+		{"--dns", "localhost", "alpine", "true"},
+		{"--dns", "::1", "alpine", "true"},
+		{"--dns", "999.1.1.1", "alpine", "true"},
+		{"--dns", "1.1.1.1", "--dns", "1.0.0.1", "--dns", "8.8.8.8", "--dns", "8.8.4.4", "--dns", "9.9.9.9", "--dns", "4.2.2.1", "--dns", "4.2.2.2", "--dns", "4.2.2.3", "--dns", "4.2.2.4", "alpine", "true"},
+	}
+	for bad in bad_dns_cases {
+		bo, bok := parse_run_args_with_env(bad, mock_lookup_env)
+		defer destroy_run_cli_options(&bo)
+		testing.expect(t, !bok, "invalid or excessive --dns must fail")
+	}
+}

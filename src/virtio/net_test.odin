@@ -397,3 +397,70 @@ test_virtio_net_batched_tx_coalesces_single_irq :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(irq_log.levels), 1)
 	testing.expect_value(t, irq_log.levels[0], true)
 }
+
+@(test)
+test_virtio_net_offload_features_and_gso_rx_header :: proc(t: ^testing.T) {
+	ram := make([]u8, 128 * 1024)
+	defer delete(ram)
+	GPA_BASE :: u64(0x4000_0000)
+	gmem := Guest_Mem{ptr = raw_data(ram), gpa_base = GPA_BASE, size = u64(len(ram))}
+
+	s := new(net.Stack)
+	defer free(s)
+	net.stack_init(s)
+	defer net.stack_destroy(s)
+
+	d: Net_Device
+	net_init(&d, s)
+
+	feats := d.transport.device_features
+	testing.expect(t, (feats & VIRTIO_NET_F_CSUM) != 0, "CSUM advertised")
+	testing.expect(t, (feats & VIRTIO_NET_F_GUEST_CSUM) != 0, "GUEST_CSUM advertised")
+	testing.expect(t, (feats & VIRTIO_NET_F_GUEST_TSO4) != 0, "GUEST_TSO4 advertised")
+	testing.expect(t, (feats & VIRTIO_NET_F_HOST_TSO4) != 0, "HOST_TSO4 advertised")
+
+	RX_DESC  :: 0x1000
+	RX_AVAIL :: 0x2000
+	RX_USED  :: 0x3000
+	TX_DESC  :: 0x4000
+	TX_AVAIL :: 0x5000
+	TX_USED  :: 0x6000
+	QSIZE    :: u16(16)
+
+	setup_net_transport(
+		t, &d, GPA_BASE,
+		RX_DESC, RX_AVAIL, RX_USED,
+		TX_DESC, TX_AVAIL, TX_USED,
+		QSIZE,
+		VIRTIO_F_VERSION_1 | VIRTIO_NET_F_CSUM | VIRTIO_NET_F_GUEST_CSUM | VIRTIO_NET_F_GUEST_TSO4 | VIRTIO_NET_F_HOST_TSO4 | VIRTIO_NET_F_MAC | VIRTIO_NET_F_STATUS | VIRTIO_NET_F_MTU,
+	)
+	net_sync_offload_features(&d)
+	testing.expect(t, s.rx_csum_offload && s.rx_gso_enabled, "negotiated GUEST_CSUM+GUEST_TSO4 enables stack RX offloads")
+
+	// Verify net_write_rx_chain populates virtio_net_hdr_v1 GSO_TCPV4 fields across multi-descriptor chain.
+	put_desc(ram, RX_DESC, 0, GPA_BASE + 0x8000, 128, VRING_DESC_F_WRITE | VRING_DESC_F_NEXT, 1)
+	put_desc(ram, RX_DESC, 1, GPA_BASE + 0x9000, 4096, VRING_DESC_F_WRITE, 0)
+	put_avail(ram, RX_AVAIL, QSIZE, 0, 0, 1)
+
+	fake_gso: [3000]u8
+	for i in 0 ..< len(fake_gso) {
+		fake_gso[i] = u8(i & 0xFF)
+	}
+	q := &d.transport.queues[NET_QUEUE_RX]
+	has_item, valid := queue_pop(q, gmem, false)
+	testing.expect(t, has_item && valid, "pop multi-desc RX chain")
+	written, wok := net_write_rx_chain(q, gmem, fake_gso[:], net.RX_FRAME_FLAG_GSO_TCPV4, net.TCP_MSS)
+	testing.expect(t, wok && written == u32(VIRTIO_NET_HDR_SIZE + len(fake_gso)), "GSO scatter write succeeds")
+	testing.expect_value(t, ram[0x8000 + 0], VIRTIO_NET_HDR_F_NEEDS_CSUM)
+	testing.expect_value(t, ram[0x8000 + 1], VIRTIO_NET_HDR_GSO_TCPV4)
+	got_hdr_len, _ := endian.get_u16(ram[0x8000 + 2 : 0x8000 + 4], .Little)
+	got_gso_size, _ := endian.get_u16(ram[0x8000 + 4 : 0x8000 + 6], .Little)
+	got_csum_start, _ := endian.get_u16(ram[0x8000 + 6 : 0x8000 + 8], .Little)
+	got_csum_off, _ := endian.get_u16(ram[0x8000 + 8 : 0x8000 + 10], .Little)
+	got_num_bufs, _ := endian.get_u16(ram[0x8000 + 10 : 0x8000 + 12], .Little)
+	testing.expect_value(t, got_hdr_len, u16(net.TCP_GSO_HDR_LEN))
+	testing.expect_value(t, got_gso_size, net.TCP_MSS)
+	testing.expect_value(t, got_csum_start, u16(34))
+	testing.expect_value(t, got_csum_off, u16(16))
+	testing.expect_value(t, got_num_bufs, u16(1))
+}

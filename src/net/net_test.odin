@@ -1797,3 +1797,232 @@ test_stack_next_poll_timeout_ms_adaptive_idle_backoff :: proc(t: ^testing.T) {
 	rx_ring_commit(&s.rx_ring, u16(min(64, len(slot_buf))))
 	testing.expect_value(t, stack_next_poll_timeout_ms(s), i32(10))
 }
+
+@(test)
+test_tcp_window_scale_gso_rx_and_tx_batch_coalescing :: proc(t: ^testing.T) {
+	testing.expect_value(t, TCP_TX_BUF_SIZE, 131072)
+	testing.expect_value(t, TCP_RCV_WSCALE, u8(4))
+
+	// Start a local loopback TCP server that reads 4 KiB and writes back 20 KiB.
+	lfd := posix.socket(.INET, .STREAM, .TCP)
+	testing.expect(t, lfd >= 0, "listen socket")
+	defer posix.close(lfd)
+	one: c.int = 1
+	_ = posix.setsockopt(lfd, posix.SOL_SOCKET, .REUSEADDR, &one, size_of(one))
+	lsa := make_sockaddr_in({127, 0, 0, 1}, 0)
+	testing.expect(t, posix.bind(lfd, (^posix.sockaddr)(&lsa), size_of(lsa)) == .OK, "bind loopback")
+	testing.expect(t, posix.listen(lfd, 4) == .OK, "listen loopback")
+	bound: posix.sockaddr_in
+	blen := posix.socklen_t(size_of(bound))
+	testing.expect(t, posix.getsockname(lfd, (^posix.sockaddr)(&bound), &blen) == .OK, "getsockname")
+	srv_port := u16(bound.sin_port)
+
+	s := new(Stack)
+	defer free(s)
+	stack_init(s, Stack_Config{upstream_dns_ip = {127, 0, 0, 1}, upstream_dns_port = 53})
+	defer stack_destroy(s)
+	s.rx_csum_offload = true
+	s.rx_gso_enabled = true
+
+	// 1. Guest SYN with RFC 7323 WSCALE=7 (enabling bidirectional window scaling).
+	tx: [2048]u8
+	guest_port := u16(45001)
+	guest_seq := u32(0x1000)
+	n := build_tcp_frame(tx[:], DEFAULT_GATEWAY_MAC, DEFAULT_GUEST_MAC, DEFAULT_GUEST_IP, DEFAULT_GATEWAY_IP, guest_port, srv_port, guest_seq, 0, TCP_SYN, 65535, TCP_MSS, nil, 1, send_wscale = true)
+	stack_push_tx_frame(s, tx[:n])
+
+	// Accept on host loopback server.
+	cfd := posix.accept(lfd, nil, nil)
+	testing.expect(t, cfd >= 0, "accept host loopback connection")
+	defer if cfd >= 0 do posix.close(cfd)
+	set_nonblocking(cfd)
+
+	// Poll until SYN-ACK arrives (handles both immediate loopback connect and EINPROGRESS).
+	synack_seq: u32 = 0
+	got_synack := false
+	for _ in 0 ..< 10 {
+		if stack_rx_pending(s) == 0 {
+			_ = stack_poll(s, 5)
+		}
+		if frm, flags, _, ok := stack_peek_rx_frame_meta(s); ok {
+			_, epay, _ := parse_eth(frm)
+			ip, ipay, _ := parse_ipv4(epay)
+			th, _, tok := parse_tcp(ip.src_ip, ip.dst_ip, ipay, skip_csum = (flags & RX_FRAME_FLAG_CSUM_VALID) != 0)
+			stack_consume_rx_frame(s)
+			if tok && (th.flags & (TCP_SYN | TCP_ACK)) == (TCP_SYN | TCP_ACK) {
+				testing.expect(t, th.has_wscale, "SYN-ACK advertises RFC 7323 WSCALE")
+				testing.expect_value(t, th.wscale, TCP_RCV_WSCALE)
+				testing.expect_value(t, th.window, u16(65535)) // RFC 7323: SYN-ACK window is unscaled
+				synack_seq = th.seq
+				got_synack = true
+				break
+			}
+		}
+	}
+	testing.expect(t, got_synack, "must receive SYN-ACK")
+	if !got_synack do return
+
+	// Complete 3-way handshake with large scaled guest receive window (4096 << 4 = 65536).
+	guest_seq += 1
+	n = build_tcp_frame(tx[:], DEFAULT_GATEWAY_MAC, DEFAULT_GUEST_MAC, DEFAULT_GUEST_IP, DEFAULT_GATEWAY_IP, guest_port, srv_port, guest_seq, synack_seq + 1, TCP_ACK, 4096, 0, nil, 2)
+	stack_push_tx_frame(s, tx[:n])
+	testing.expect_value(t, s.active_tcp_flows, 1)
+
+	// 2. TX batching: push 4 x 1024 B guest segments inside a single TX batch -> coalesced into 1 ACK!
+	chunk: [1024]u8
+	for idx in 0 ..< len(chunk) {
+		chunk[idx] = u8(idx & 0xFF)
+	}
+	stack_begin_tx_batch(s)
+	for k in 0 ..< 4 {
+		n = build_tcp_frame(tx[:], DEFAULT_GATEWAY_MAC, DEFAULT_GUEST_MAC, DEFAULT_GUEST_IP, DEFAULT_GATEWAY_IP, guest_port, srv_port, guest_seq, synack_seq + 1, TCP_PSH | TCP_ACK, 4096, 0, chunk[:], u16(10 + k), skip_csum = true)
+		stack_push_tx_frame_ex(s, tx[:n], true)
+		guest_seq += u32(len(chunk))
+	}
+	testing.expect_value(t, stack_rx_pending(s), 0) // Deferred until batch end
+	stack_end_tx_batch(s)
+	testing.expect_value(t, stack_rx_pending(s), 1) // Single coalesced ACK for all 4 segments!
+
+	if frm, flags, _, ok := stack_peek_rx_frame_meta(s); ok {
+		_, epay, _ := parse_eth(frm)
+		ip, ipay, _ := parse_ipv4(epay)
+		th, _, tok := parse_tcp(ip.src_ip, ip.dst_ip, ipay, skip_csum = (flags & RX_FRAME_FLAG_CSUM_VALID) != 0)
+		testing.expect(t, tok && (th.flags & TCP_ACK) != 0, "coalesced ACK valid")
+		testing.expect_value(t, th.ack, guest_seq)
+		// Scaled advertised window: 131072 >> 4 = 8192
+		testing.expect_value(t, th.window, u16(TCP_TX_BUF_SIZE >> TCP_RCV_WSCALE))
+		stack_consume_rx_frame(s)
+	}
+
+	// Verify host server received all 4096 bytes intact.
+	got_srv: [4096]u8
+	got_total := 0
+	for _ in 0 ..< 20 {
+		rn := posix.recv(cfd, &got_srv[got_total], c.size_t(len(got_srv) - got_total), {})
+		if rn > 0 {
+			got_total += int(rn)
+			if got_total == len(got_srv) do break
+		}
+		time.sleep(1 * time.Millisecond)
+	}
+	testing.expect_value(t, got_total, 4096)
+
+	// 3. Host -> Guest GSO super-frame: send 20 KiB from host server -> single GSO_TCPV4 RX frame!
+	big_send: [20480]u8
+	for idx in 0 ..< len(big_send) {
+		big_send[idx] = u8((idx * 7) & 0xFF)
+	}
+	sent := posix.send(cfd, &big_send[0], len(big_send), {})
+	testing.expect_value(t, int(sent), len(big_send))
+
+	gso_seen := false
+	rx_payload_bytes := 0
+	for _ in 0 ..< 10 {
+		_ = stack_poll(s, 5)
+		for {
+			frm, rflags, gsz, ok := stack_peek_rx_frame_meta(s)
+			if !ok do break
+			_, epay, eok := parse_eth(frm)
+			ip, ipay, iok := parse_ipv4(epay)
+			th, pay, tok := parse_tcp(ip.src_ip, ip.dst_ip, ipay, skip_csum = true)
+			testing.expect(t, eok && iok && tok, "GSO RX frame IPv4+TCP headers must parse cleanly")
+			if (rflags & RX_FRAME_FLAG_GSO_TCPV4) != 0 {
+				gso_seen = true
+				testing.expect_value(t, gsz, TCP_MSS)
+				testing.expect(t, len(pay) > int(TCP_MSS), "GSO super-frame payload exceeds single MSS")
+				testing.expect_value(t, th.checksum, pseudo_header_partial_sum(ip.src_ip, ip.dst_ip, IP_PROTO_TCP, 0))
+			}
+			rx_payload_bytes += len(pay)
+			stack_consume_rx_frame(s)
+		}
+		if rx_payload_bytes >= len(big_send) do break
+	}
+	testing.expect(t, gso_seen, "rx_gso_enabled must coalesce bulk host->guest TCP into GSO_TCPV4 super-frame")
+	testing.expect_value(t, rx_payload_bytes, len(big_send))
+}
+
+@(test)
+test_dns_lazy_ttl_refresh_and_explicit_override :: proc(t: ^testing.T) {
+	Mock_DNS_Env :: struct {
+		now_ns:         i64,
+		discover_calls: int,
+		cfg:            DNS_Upstream_Config,
+	}
+	mock_clock :: proc(ctx: rawptr) -> i64 {
+		return (^Mock_DNS_Env)(ctx).now_ns
+	}
+	mock_discover :: proc(ctx: rawptr) -> DNS_Upstream_Config {
+		m := (^Mock_DNS_Env)(ctx)
+		m.discover_calls += 1
+		return m.cfg
+	}
+
+	env := Mock_DNS_Env{
+		now_ns = 10 * 1_000_000_000,
+	}
+	dns_append_unique_ip(&env.cfg.servers, &env.cfg.server_count, {192, 0, 2, 1})
+	dns_append_unique_route(&env.cfg, transmute([]u8)string("corp.local"), {10, 99, 0, 53})
+
+	s := new(Stack)
+	defer free(s)
+	stack_init(s, Stack_Config{dns_refresh_ttl_ns = 30 * 1_000_000_000})
+	defer stack_destroy(s)
+	s.dns_clock_fn = mock_clock
+	s.dns_discover_fn = mock_discover
+	s.dns_hook_ctx = &env
+
+	// 1. Lazy: stack_init performs zero host discovery calls.
+	testing.expect_value(t, env.discover_calls, 0)
+
+	q_pub: [128]u8
+	q_pub_len := test_build_dns_query(q_pub[:], 0x1111, "example.com", DNS_TYPE_A)
+	q_corp: [128]u8
+	q_corp_len := test_build_dns_query(q_corp[:], 0x1112, "git.corp.local", DNS_TYPE_A)
+
+	// 2. First query triggers discovery #1.
+	testing.expect_value(t, dns_select_upstream_ip(s, q_pub[:q_pub_len]), [4]u8{192, 0, 2, 1})
+	testing.expect_value(t, env.discover_calls, 1)
+	testing.expect_value(t, dns_select_upstream_ip(s, q_corp[:q_corp_len]), [4]u8{10, 99, 0, 53})
+	testing.expect_value(t, env.discover_calls, 1)
+
+	// 3. Before TTL (t = 25s, delta = 15s < 30s): cache is reused with zero discovery calls.
+	env.now_ns = 25 * 1_000_000_000
+	env.cfg = {}
+	dns_append_unique_ip(&env.cfg.servers, &env.cfg.server_count, {198, 51, 100, 2})
+	testing.expect_value(t, dns_select_upstream_ip(s, q_pub[:q_pub_len]), [4]u8{192, 0, 2, 1})
+	testing.expect_value(t, env.discover_calls, 1)
+
+	// 4. At/past TTL (t = 40s, delta = 30s >= 30s): lazily refreshes and picks up new Wi-Fi/VPN DNS!
+	env.now_ns = 40 * 1_000_000_000
+	testing.expect_value(t, dns_select_upstream_ip(s, q_pub[:q_pub_len]), [4]u8{198, 51, 100, 2})
+	testing.expect_value(t, env.discover_calls, 2)
+	// Old split-DNS route was cleared by the new host DNS config.
+	testing.expect_value(t, dns_select_upstream_ip(s, q_corp[:q_corp_len]), [4]u8{198, 51, 100, 2})
+
+	// 5. Explicit --dns overrides bypass host discovery completely even past TTL.
+	exp_cfg := Stack_Config{
+		upstream_dns_servers = {
+			0 = {9, 9, 9, 9},
+			1 = {1, 1, 1, 1},
+		},
+		upstream_dns_server_count = 2,
+		dns_refresh_ttl_ns        = 5 * 1_000_000_000,
+	}
+	s2 := new(Stack)
+	defer free(s2)
+	stack_init(s2, exp_cfg)
+	defer stack_destroy(s2)
+	env2 := Mock_DNS_Env{now_ns = 100 * 1_000_000_000}
+	dns_append_unique_ip(&env2.cfg.servers, &env2.cfg.server_count, {192, 0, 2, 99})
+	s2.dns_clock_fn = mock_clock
+	s2.dns_discover_fn = mock_discover
+	s2.dns_hook_ctx = &env2
+
+	testing.expect_value(t, s2.upstream_dns_count, 2)
+	testing.expect_value(t, s2.upstream_dns_ips[0], [4]u8{9, 9, 9, 9})
+	testing.expect_value(t, s2.upstream_dns_ips[1], [4]u8{1, 1, 1, 1})
+	testing.expect_value(t, dns_select_upstream_ip(s2, q_pub[:q_pub_len]), [4]u8{9, 9, 9, 9})
+	env2.now_ns = 500 * 1_000_000_000
+	testing.expect_value(t, dns_select_upstream_ip(s2, q_pub[:q_pub_len]), [4]u8{9, 9, 9, 9})
+	testing.expect_value(t, env2.discover_calls, 0)
+}
