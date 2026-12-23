@@ -872,7 +872,7 @@ test_parse_run_args_port_ranges_publish_all_and_dns :: proc(t: ^testing.T) {
 
 @(test)
 test_cli_prog_name_resolution_and_shim_detection :: proc(t: ^testing.T) {
-	defer set_cli_prog_name(DEFAULT_CLI_PROG_NAME)
+	defer set_cli_prog_name_thread_override("")
 
 	// Plain names, paths, trailing slashes, empty, and custom aliases.
 	Case :: struct {
@@ -901,8 +901,12 @@ test_cli_prog_name_resolution_and_shim_detection :: proc(t: ^testing.T) {
 		testing.expectf(t, got == tc.prog, "resolve_cli_prog_name(%q): expected %q, got %q", tc.argv0, tc.prog, got)
 		testing.expectf(t, is_cli_shim_name(got) == tc.is_shim, "is_cli_shim_name(%q): expected %v", got, tc.is_shim)
 
-		set_cli_prog_name(tc.argv0)
-		testing.expect_value(t, cli_prog_name(), tc.prog)
+		set_cli_prog_name_thread_override(tc.argv0)
+		if len(tc.argv0) == 0 {
+			testing.expect_value(t, cli_prog_name(), DEFAULT_CLI_PROG_NAME)
+		} else {
+			testing.expect_value(t, cli_prog_name(), tc.prog)
+		}
 	}
 
 	testing.expect(t, !is_cli_shim_name(""), "empty prog name is not a shim")
@@ -910,7 +914,7 @@ test_cli_prog_name_resolution_and_shim_detection :: proc(t: ^testing.T) {
 
 @(test)
 test_top_level_usage_hybrid_formatting_and_conditional_shim_notice :: proc(t: ^testing.T) {
-	defer set_cli_prog_name(DEFAULT_CLI_PROG_NAME)
+	defer set_cli_prog_name_thread_override("")
 
 	// 1. Invoked as "dokar": zero shim notice, dokar commands & examples, Dokar header.
 	dokar_help := format_top_level_usage("dokar", true, context.allocator)
@@ -955,7 +959,7 @@ test_top_level_usage_hybrid_formatting_and_conditional_shim_notice :: proc(t: ^t
 
 @(test)
 test_subcommand_help_errors_hints_and_clean_normal_output :: proc(t: ^testing.T) {
-	defer set_cli_prog_name(DEFAULT_CLI_PROG_NAME)
+	defer set_cli_prog_name_thread_override("")
 
 	// Representative subcommand help renderers across both "dokar" and "docker".
 	Sub_Check :: struct {
@@ -1017,7 +1021,7 @@ test_subcommand_help_errors_hints_and_clean_normal_output :: proc(t: ^testing.T)
 	testing.expect_value(t, exec_err_line, "Usage: docker exec [options] <container> <cmd>")
 
 	// Dynamic argv[0] in cp argument error and OCI actionable hints.
-	set_cli_prog_name("/Users/alice/.local/bin/docker")
+	set_cli_prog_name_thread_override("/Users/alice/.local/bin/docker")
 	cp_opts, cp_ok := parse_cp_args([]string{"only-one-arg"}, context.allocator)
 	defer destroy_cp_cli_options(&cp_opts, context.allocator)
 	testing.expect(t, !cp_ok, "cp with 1 arg fails")
@@ -1039,13 +1043,15 @@ test_subcommand_help_errors_hints_and_clean_normal_output :: proc(t: ^testing.T)
 	ver_out := format_version_output(context.allocator)
 	defer delete(ver_out)
 	testing.expect(t, strings.has_prefix(ver_out, "dokar version "), "version output keeps dokar identity")
+	testing.expect(t, strings.contains(ver_out, "Apple Hypervisor.framework (daemonless)"), "version keeps daemonless backend identity")
 	testing.expect(t, !strings.contains(ver_out, "convenience CLI shim"), "version output emits zero shim notice")
 	testing.expect(t, !strings.contains(ver_out, "Note:"), "version output has no Note line")
 
 	info_out := format_info_output(Env_Paths{dokar_home = "/tmp/dokar-test-nonexistent-info"}, context.allocator)
 	defer delete(info_out)
 	testing.expect(t, strings.contains(info_out, "Client / Runtime:    dokar "), "info output keeps dokar identity")
-	testing.expect(t, strings.contains(info_out, "Apple Hypervisor.framework (daemonless)"), "info keeps backend identity")
+	testing.expect(t, strings.contains(info_out, "Daemonless:         true (0 MB idle)"), "info keeps daemonless status")
+	testing.expect(t, strings.contains(info_out, "Backend:            Apple Hypervisor.framework"), "info keeps backend identity")
 	testing.expect(t, !strings.contains(info_out, "convenience CLI shim"), "info output emits zero shim notice")
 
 	cver_out := format_compose_version_output(Compose_Version_Options{}, context.allocator)

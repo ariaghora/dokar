@@ -8,6 +8,9 @@ DEFAULT_CLI_PROG_NAME :: "dokar"
 @(private = "file")
 g_cli_prog_name: string = DEFAULT_CLI_PROG_NAME
 
+@(private = "file", thread_local)
+tl_cli_prog_name_override: string
+
 // Extracts the executable basename from argv[0], stripping directory prefixes
 // and trailing slashes, and falling back to "dokar" when empty or slash-only.
 // Returns a slice of argv0 or the default literal (zero heap allocations).
@@ -33,15 +36,28 @@ is_cli_shim_name :: proc(prog: string) -> bool {
 
 // Returns the active CLI program name resolved from argv[0] at startup.
 cli_prog_name :: proc() -> string {
+	if len(tl_cli_prog_name_override) > 0 {
+		return tl_cli_prog_name_override
+	}
 	if len(g_cli_prog_name) == 0 {
 		return DEFAULT_CLI_PROG_NAME
 	}
 	return g_cli_prog_name
 }
 
-// Sets the active CLI program name from argv[0] or a basename (used in main() and tests).
+// Sets the process-wide CLI program name from argv[0] at startup in main().
 set_cli_prog_name :: proc(prog: string) {
 	g_cli_prog_name = resolve_cli_prog_name(prog)
+}
+
+// Sets a thread-local CLI program name override (pass "" to clear) so parallel
+// unit tests can exercise shim behavior without racing on process-global state.
+set_cli_prog_name_thread_override :: proc(prog: string) {
+	if len(prog) == 0 {
+		tl_cli_prog_name_override = ""
+		return
+	}
+	tl_cli_prog_name_override = resolve_cli_prog_name(prog)
 }
 
 // Writes tmpl into b, substituting every "{PROG}" placeholder with prog without

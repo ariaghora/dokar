@@ -2595,14 +2595,14 @@ services:
 
 @(test)
 test_compose_config_argv0_shim_help_error_and_clean_normal_output :: proc(t: ^testing.T) {
-	defer set_cli_prog_name(DEFAULT_CLI_PROG_NAME)
+	defer set_cli_prog_name_thread_override("")
 
 	no_env_lookup :: proc(key: string, allocator := context.allocator) -> (string, bool) {
 		return "", false
 	}
 
 	// 1. Under "docker" shim: invalid flag writes Usage: docker compose config to stderr WITHOUT shim notice.
-	set_cli_prog_name("/Users/alice/.local/bin/docker")
+	set_cli_prog_name_thread_override("/Users/alice/.local/bin/docker")
 	{
 		gopts, gok := parse_compose_global_args([]string{"config", "--bogus"}, context.allocator)
 		defer destroy_compose_global_options(&gopts)
