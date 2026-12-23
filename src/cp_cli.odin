@@ -44,10 +44,9 @@ destroy_cp_cli_options :: proc(opts: ^Cp_CLI_Options, allocator := context.alloc
 	opts^ = {}
 }
 
-print_cp_usage :: proc() {
-	fmt.println(`Usage:
-  dokar cp [OPTIONS] CONTAINER:SRC_PATH DEST_PATH|-
-  dokar cp [OPTIONS] SRC_PATH|- CONTAINER:DEST_PATH
+CP_USAGE_TEMPLATE :: `Usage:
+  {PROG} cp [OPTIONS] CONTAINER:SRC_PATH DEST_PATH|-
+  {PROG} cp [OPTIONS] SRC_PATH|- CONTAINER:DEST_PATH
 
 Copy files/folders between a container and the local filesystem.
 Use '-' as the source to read a tar archive from stdin and extract it to a directory
@@ -58,7 +57,20 @@ Options:
   -a, --archive       Archive mode (copy all uid/gid information)
   -L, --follow-link   Always follow symbol link in SRC_PATH
   -q, --quiet         Suppress progress output during copy
-  -h, --help          Show this help message`)
+  -h, --help          Show this help message`
+
+format_cp_usage :: proc(
+	prog := "",
+	include_shim_notice := true,
+	allocator := context.allocator,
+) -> string {
+	return format_templated_usage(CP_USAGE_TEMPLATE, prog, include_shim_notice, allocator)
+}
+
+print_cp_usage :: proc() {
+	out := format_cp_usage(cli_prog_name(), true, context.allocator)
+	defer delete(out)
+	fmt.print(out)
 }
 
 @(private)
@@ -151,7 +163,8 @@ parse_cp_args :: proc(args: []string, allocator := context.allocator) -> (opts: 
 	}
 
 	if len(pos) != 2 {
-		opts.err_msg = `"dokar cp" requires exactly 2 arguments`
+		opts.err_msg = fmt.aprintf(`"%s cp" requires exactly 2 arguments`, cli_prog_name(), allocator = allocator)
+		opts.err_msg_owned = true
 		opts.err_exit_code = 1
 		return opts, false
 	}
@@ -2619,7 +2632,7 @@ cmd_cp :: proc(args: []string) -> int {
 	defer destroy_cp_cli_options(&opts, context.allocator)
 	if !ok {
 		fmt.eprintf("error: %s\n", opts.err_msg)
-		fmt.eprintln("See 'dokar cp --help'.")
+		fmt.eprintf("See '%s cp --help'.\n", cli_prog_name())
 		return opts.err_exit_code if opts.err_exit_code != 0 else 1
 	}
 	if opts.show_help {

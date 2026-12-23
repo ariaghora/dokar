@@ -679,9 +679,9 @@ format_detached_start_failure :: proc(
 	detail := extract_startup_error_from_log(log_path, start_offset, context.allocator)
 	defer delete(detail)
 	if len(detail) > 0 {
-		return fmt.aprintf("container '%s' failed to start: %s (see 'dokar logs %s')", id, detail, id, allocator = allocator)
+		return fmt.aprintf("container '%s' failed to start: %s (see '%s logs %s')", id, detail, cli_prog_name(), id, allocator = allocator)
 	}
-	return fmt.aprintf("container '%s' failed to start (see 'dokar logs %s')", id, id, allocator = allocator)
+	return fmt.aprintf("container '%s' failed to start (see '%s logs %s')", id, cli_prog_name(), id, allocator = allocator)
 }
 
 cmd_start_detached :: proc(args: []string) -> int {
@@ -725,12 +725,11 @@ cmd_start :: proc(args: []string) -> int {
 		} else {
 			fmt.eprintf("error: %s\n", opts.err_msg)
 		}
-		fmt.eprintln("Usage: dokar start [-a|--attach] [-i|--interactive] <container...>")
+		print_subcommand_usage_err("start [-a|--attach] [-i|--interactive] <container...>")
 		return 2
 	}
 	if opts.show_help {
-		fmt.println("Usage: dokar start [-a|--attach] [-i|--interactive] <container...>")
-		fmt.println("Start one or more stopped containers (detached by default; use -a/-i to attach stdio).")
+		print_subcommand_help("start [-a|--attach] [-i|--interactive] <container...>", "Start one or more stopped containers (detached by default; use -a/-i to attach stdio).")
 		return 0
 	}
 
@@ -800,12 +799,11 @@ cmd_restart :: proc(args: []string) -> int {
 		} else {
 			fmt.eprintf("error: %s\n", opts.err_msg)
 		}
-		fmt.eprintln("Usage: dokar restart [-t|--time <seconds>] <container...>")
+		print_subcommand_usage_err("restart [-t|--time <seconds>] <container...>")
 		return 2
 	}
 	if opts.show_help {
-		fmt.println("Usage: dokar restart [-t|--time <seconds>] <container...>")
-		fmt.println("Restart one or more containers (stops cleanly if running, then starts preserving rootfs & config).")
+		print_subcommand_help("restart [-t|--time <seconds>] <container...>", "Restart one or more containers (stops cleanly if running, then starts preserving rootfs & config).")
 		return 0
 	}
 

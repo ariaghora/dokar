@@ -34,64 +34,61 @@ DEFAULT_RUN_MEM_MIN_MIB   :: u64(2048)
 DEFAULT_RUN_MEM_MAX_MIB   :: u64(4096)
 DEFAULT_ROOTFS_MIB  :: u32(64)
 
-print_usage :: proc() {
-	fmt.println(`dokar — minimal Apple Silicon microVM runtime in Odin
-
-Usage:
-  dokar run [options] [image] [--] [command args...]
-  dokar build [options] <context_path>
-  dokar builder prune [-a|--all] [-f|--force]
-  dokar tag <source_image> <target_image>
-  dokar pull [-q|--quiet] [--platform linux/arm64] <image>
-  dokar push [-q|--quiet] [--progress auto|plain|json|quiet] <image>
-  dokar login [-u|--username <user>] [-p|--password <pass> | --password-stdin] [SERVER]
-  dokar logout [SERVER]
-  dokar images [-q|--quiet] [--no-trunc] [-f|--filter <k=v>] [--format <tpl>] [repository]
-  dokar image <ls|rm|tag|push|inspect|prune> [options]
-  dokar rmi [-f|--force] <image...>
-  dokar ps [-a|--all] [-n|--last <N>] [-q|--quiet] [--no-trunc] [-f|--filter <k=v>] [--format <tpl>]
-  dokar start [-a|--attach] [-i|--interactive] <container...>
-  dokar restart [-t|--time <seconds>] <container...>
-  dokar exec [-i] [-t] [-d] [-e K[=V]] [--env-file <path>] [-w <dir>] [-u <u[:g]>] <container> [--] <cmd> [args...]
-  dokar cp [-a|--archive] [-L|--follow-link] [-q|--quiet] <CONTAINER:SRC|SRC|-> <DEST|-|CONTAINER:DEST>
-  dokar logs [-f|--follow] [-t|--timestamps] [--since <time|dur>] [--until <time|dur>] [--tail <N|all>] [-n <N>] <container>
-  dokar port <container> [private_port[/proto]]
-  dokar wait <container...>
-  dokar rm [-f|--force] <container...>
-  dokar stop [-t|--time <seconds>] <container...>
-  dokar kill [-s|--signal <sig>] <container...>
-  dokar stats [-a|--all] [--no-stream] [--no-trunc] [--format <tpl>] [container...]
-  dokar inspect [--type <container|image|volume|network>] [-f|--format <tpl>] <target...>
-  dokar container <ls|ps|start|restart|exec|cp|logs|port|wait|rm|stop|kill|stats|inspect|prune> [options]
-  dokar volume <create|ls|inspect|rm|prune> [options]
-  dokar network <create|ls|inspect|rm|prune> [options]
-  dokar compose [options] <up|down|run|ps|logs|exec|stop|start|restart|rm|build|pull|config|ls|version> [args...]
-  dokar snapshot <create|ls|rm> [options]
-  dokar system <df|info|prune> [options]
-  dokar version [-f|--format <tpl>] | -v | --version
-  dokar info
-  dokar boot [options]
-  dokar mkrootfs --tar <rootfs.tar.gz> --out <image.img> [--size <MiB>]
-  dokar pack-initrd --init <path> [--modules-dir <dir>] --out <path>
-  dokar --help
+TOP_LEVEL_USAGE_BODY_TEMPLATE :: `Usage:
+  {PROG} run [options] [image] [--] [command args...]
+  {PROG} build [options] <context_path>
+  {PROG} builder prune [-a|--all] [-f|--force]
+  {PROG} tag <source_image> <target_image>
+  {PROG} pull [-q|--quiet] [--platform linux/arm64] <image>
+  {PROG} push [-q|--quiet] [--progress auto|plain|json|quiet] <image>
+  {PROG} login [-u|--username <user>] [-p|--password <pass> | --password-stdin] [SERVER]
+  {PROG} logout [SERVER]
+  {PROG} images [-q|--quiet] [--no-trunc] [-f|--filter <k=v>] [--format <tpl>] [repository]
+  {PROG} image <ls|rm|tag|push|inspect|prune> [options]
+  {PROG} rmi [-f|--force] <image...>
+  {PROG} ps [-a|--all] [-n|--last <N>] [-q|--quiet] [--no-trunc] [-f|--filter <k=v>] [--format <tpl>]
+  {PROG} start [-a|--attach] [-i|--interactive] <container...>
+  {PROG} restart [-t|--time <seconds>] <container...>
+  {PROG} exec [-i] [-t] [-d] [-e K[=V]] [--env-file <path>] [-w <dir>] [-u <u[:g]>] <container> [--] <cmd> [args...]
+  {PROG} cp [-a|--archive] [-L|--follow-link] [-q|--quiet] <CONTAINER:SRC|SRC|-> <DEST|-|CONTAINER:DEST>
+  {PROG} logs [-f|--follow] [-t|--timestamps] [--since <time|dur>] [--until <time|dur>] [--tail <N|all>] [-n <N>] <container>
+  {PROG} port <container> [private_port[/proto]]
+  {PROG} wait <container...>
+  {PROG} rm [-f|--force] <container...>
+  {PROG} stop [-t|--time <seconds>] <container...>
+  {PROG} kill [-s|--signal <sig>] <container...>
+  {PROG} stats [-a|--all] [--no-stream] [--no-trunc] [--format <tpl>] [container...]
+  {PROG} inspect [--type <container|image|volume|network>] [-f|--format <tpl>] <target...>
+  {PROG} container <ls|ps|start|restart|exec|cp|logs|port|wait|rm|stop|kill|stats|inspect|prune> [options]
+  {PROG} volume <create|ls|inspect|rm|prune> [options]
+  {PROG} network <create|ls|inspect|rm|prune> [options]
+  {PROG} compose [options] <up|down|run|ps|logs|exec|stop|start|restart|rm|build|pull|config|ls|version> [args...]
+  {PROG} snapshot <create|ls|rm> [options]
+  {PROG} system <df|info|prune> [options]
+  {PROG} version [-f|--format <tpl>] | -v | --version
+  {PROG} info
+  {PROG} boot [options]
+  {PROG} mkrootfs --tar <rootfs.tar.gz> --out <image.img> [--size <MiB>]
+  {PROG} pack-initrd --init <path> [--modules-dir <dir>] --out <path>
+  {PROG} --help
 
 Examples:
-  dokar run --rm alpine echo hi
-  dokar run --rm -it alpine
-  dokar run --rm alpine:3.21 cat /etc/os-release
-  dokar snapshot create alpine warm-alpine && dokar run --rm --from-snapshot warm-alpine echo hi
-  dokar build -t myapp:latest .
-  dokar tag myapp:latest myapp:v1
-  dokar pull busybox:1.37 && dokar run --rm busybox:1.37 uname -a
-  dokar run --rm --name web -p 8080:80 alpine httpd -f -p 80
-  dokar run --rm --cpus 4 alpine nproc
-  dokar run -d --name bg-web --cpus 2 -p 8080:80 alpine sh -c 'echo ready; sleep 5'
-  dokar ps && dokar logs -f bg-web && dokar wait bg-web && dokar rm bg-web
-  dokar run --rm -v "$PWD":/workspace -w /workspace alpine ls -la
-  dokar run --rm --mount type=bind,src=/tmp,dst=/mnt/tmp,readonly --env-file .env alpine env
-  dokar run -e FOO=bar -w /tmp --hostname mybox alpine sh -c 'echo "$FOO:$(pwd):$(hostname)"'
-  dokar run --rm --network=none alpine ip link
-  dokar run -- /bin/sh
+  {PROG} run --rm alpine echo hi
+  {PROG} run --rm -it alpine
+  {PROG} run --rm alpine:3.21 cat /etc/os-release
+  {PROG} snapshot create alpine warm-alpine && {PROG} run --rm --from-snapshot warm-alpine echo hi
+  {PROG} build -t myapp:latest .
+  {PROG} tag myapp:latest myapp:v1
+  {PROG} pull busybox:1.37 && {PROG} run --rm busybox:1.37 uname -a
+  {PROG} run --rm --name web -p 8080:80 alpine httpd -f -p 80
+  {PROG} run --rm --cpus 4 alpine nproc
+  {PROG} run -d --name bg-web --cpus 2 -p 8080:80 alpine sh -c 'echo ready; sleep 5'
+  {PROG} ps && {PROG} logs -f bg-web && {PROG} wait bg-web && {PROG} rm bg-web
+  {PROG} run --rm -v "$PWD":/workspace -w /workspace alpine ls -la
+  {PROG} run --rm --mount type=bind,src=/tmp,dst=/mnt/tmp,readonly --env-file .env alpine env
+  {PROG} run -e FOO=bar -w /tmp --hostname mybox alpine sh -c 'echo "$FOO:$(pwd):$(hostname)"'
+  {PROG} run --rm --network=none alpine ip link
+  {PROG} run -- /bin/sh
 
 Run options:
   -d, --detach        Run container in background (daemonless) and print container ID
@@ -153,7 +150,36 @@ Boot options:
 
 Environment:
   DOKAR_HOME          Directory for runtime state, OCI images, and optional guest assets
-                      (default: $XDG_DATA_HOME/dokar or ~/.local/share/dokar)`)
+                      (default: $XDG_DATA_HOME/dokar or ~/.local/share/dokar)`
+
+format_top_level_usage :: proc(
+	prog := "",
+	include_shim_notice := true,
+	allocator := context.allocator,
+) -> string {
+	eff := prog if len(prog) > 0 else cli_prog_name()
+	b: strings.Builder
+	strings.builder_init(&b, allocator)
+	strings.write_string(&b, "dokar - minimal Apple Silicon microVM runtime in Odin\n")
+	if include_shim_notice {
+		write_cli_shim_notice(&b, eff, false)
+	}
+	strings.write_byte(&b, '\n')
+	write_with_prog(&b, TOP_LEVEL_USAGE_BODY_TEMPLATE, eff)
+	strings.write_byte(&b, '\n')
+	return strings.to_string(b)
+}
+
+print_usage :: proc() {
+	out := format_top_level_usage(cli_prog_name(), true, context.allocator)
+	defer delete(out)
+	fmt.print(out)
+}
+
+print_usage_err :: proc() {
+	out := format_top_level_usage(cli_prog_name(), false, context.allocator)
+	defer delete(out)
+	fmt.eprint(out)
 }
 
 duration_ms :: proc(d: time.Duration) -> f64 {
@@ -429,7 +455,7 @@ cmd_pack_initrd :: proc(args: []string) -> int {
 			i += 1
 			out_path = args[i]
 		case "-h", "--help":
-			fmt.println("Usage: dokar pack-initrd --init <binary> [--modules-dir <dir>] --out <initramfs.cpio>")
+			print_subcommand_help("pack-initrd --init <binary> [--modules-dir <dir>] --out <initramfs.cpio>", "")
 			return 0
 		case:
 			fmt.eprintf("error: unknown pack-initrd flag '%s'\n", arg)
@@ -536,7 +562,7 @@ cmd_mkrootfs :: proc(args: []string) -> int {
 			}
 			size_mib = u32(v)
 		case "-h", "--help":
-			fmt.println("Usage: dokar mkrootfs --tar <rootfs.tar.gz> --out <image.img> [--size <MiB>]")
+			print_subcommand_help("mkrootfs --tar <rootfs.tar.gz> --out <image.img> [--size <MiB>]", "")
 			return 0
 		case:
 			fmt.eprintf("error: unknown mkrootfs flag '%s'\n", arg)
@@ -2310,7 +2336,7 @@ cmd_run_internal :: proc(args: []string, detached_ctx: Detached_Run_Ctx) -> int 
 		} else {
 			fmt.eprintf("error: %s\n", opts.err_msg)
 		}
-		fmt.eprintln("Run 'dokar --help' for usage.")
+		fmt.eprintf("Run '%s --help' for usage.\n", cli_prog_name())
 		return opts.err_exit_code if opts.err_exit_code != 0 else 2
 	}
 	if opts.show_help {
@@ -2436,10 +2462,10 @@ cmd_run_internal :: proc(args: []string, detached_ctx: Detached_Run_Ctx) -> int 
 	if len(resolved_rootfs) == 0 || !os.is_file(resolved_rootfs) {
 		if !opts.has_explicit_rootfs {
 			fmt.eprintln("error: no image or --rootfs specified (and no local alpine.img found)")
-			fmt.eprintln("  hint: specify an OCI image such as 'dokar run --rm alpine /bin/sh', or pass '--rootfs <path>'")
+			fmt.eprintf("  hint: specify an OCI image such as '%s run --rm alpine /bin/sh', or pass '--rootfs <path>'\n", cli_prog_name())
 		} else {
 			fmt.eprintf("error: rootfs image not found at '%s'\n", resolved_rootfs)
-			fmt.eprintln("  hint: check the '--rootfs <path>' argument or build one with 'dokar mkrootfs --tar <rootfs.tar.gz> --out <img.ext2>'")
+			fmt.eprintf("  hint: check the '--rootfs <path>' argument or build one with '%s mkrootfs --tar <rootfs.tar.gz> --out <img.ext2>'\n", cli_prog_name())
 		}
 		return 1
 	}
@@ -2910,7 +2936,7 @@ cmd_boot :: proc(args: []string, exe_path: string) -> int {
 		} else {
 			fmt.eprintf("error: %s\n", opts.err_msg)
 		}
-		fmt.eprintln("Run 'dokar --help' for usage.")
+		fmt.eprintf("Run '%s --help' for usage.\n", cli_prog_name())
 		return 2
 	}
 	if opts.show_help {
@@ -3034,6 +3060,9 @@ cmd_boot :: proc(args: []string, exe_path: string) -> int {
 
 main :: proc() {
 	args := os.args
+	if len(args) > 0 {
+		set_cli_prog_name(args[0])
+	}
 	if len(args) < 2 {
 		print_usage()
 		os.exit(0)
@@ -3123,7 +3152,7 @@ main :: proc() {
 		code = 0
 	case:
 		fmt.eprintf("error: unknown command '%s'\n\n", subcmd)
-		print_usage()
+		print_usage_err()
 		code = 2
 	}
 	os.exit(code)

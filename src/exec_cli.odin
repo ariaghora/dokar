@@ -615,12 +615,11 @@ cmd_exec :: proc(args: []string) -> int {
 	defer destroy_exec_cli_options(&opts, context.allocator)
 	if !ok {
 		fmt.eprintf("error: %s\n", opts.err_msg)
-		fmt.eprintln("Usage: dokar exec [-i] [-t] [-d] [-e K[=V]] [--env-file <path>] [-w <dir>] [-u <user|uid[:group|gid]>] <container> [--] <command> [args...]")
+		print_subcommand_usage_err("exec [-i] [-t] [-d] [-e K[=V]] [--env-file <path>] [-w <dir>] [-u <user|uid[:group|gid]>] <container> [--] <command> [args...]")
 		return opts.err_exit_code if opts.err_exit_code != 0 else 125
 	}
 	if opts.show_help {
-		fmt.println("Usage: dokar exec [-i|--interactive] [-t|--tty] [-d|--detach] [-e K[=V]] [--env-file <path>] [-w <dir>] [-u <user|uid[:group|gid]>] <container> [--] <command> [args...]")
-		fmt.println("Execute a command in a running container.")
+		print_subcommand_help("exec [-i|--interactive] [-t|--tty] [-d|--detach] [-e K[=V]] [--env-file <path>] [-w <dir>] [-u <user|uid[:group|gid]>] <container> [--] <command> [args...]", "Execute a command in a running container.")
 		return 0
 	}
 

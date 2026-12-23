@@ -3317,12 +3317,11 @@ cmd_ps :: proc(args: []string) -> int {
 		} else {
 			fmt.eprintf("error: %s\n", opts.err_msg)
 		}
-		fmt.eprintln("Usage: dokar ps [-a|--all] [-n|--last <N>] [-q|--quiet] [--no-trunc] [-f|--filter <key=value>] [--format <template>]")
+		print_subcommand_usage_err("ps [-a|--all] [-n|--last <N>] [-q|--quiet] [--no-trunc] [-f|--filter <key=value>] [--format <template>]")
 		return 2
 	}
 	if opts.show_help {
-		fmt.println("Usage: dokar ps [-a|--all] [-n|--last <N>] [-q|--quiet] [--no-trunc] [-f|--filter <key=value>] [--format <template>]")
-		fmt.println("List running containers (daemonless).")
+		print_subcommand_help("ps [-a|--all] [-n|--last <N>] [-q|--quiet] [--no-trunc] [-f|--filter <key=value>] [--format <template>]", "List running containers (daemonless).")
 		return 0
 	}
 
@@ -3364,12 +3363,11 @@ cmd_stop :: proc(args: []string) -> int {
 		} else {
 			fmt.eprintf("error: %s\n", opts.err_msg)
 		}
-		fmt.eprintln("Usage: dokar stop [-t|--time <seconds>] <container...>")
+		print_subcommand_usage_err("stop [-t|--time <seconds>] <container...>")
 		return 2
 	}
 	if opts.show_help {
-		fmt.println("Usage: dokar stop [-t|--time <seconds>] <container...>")
-		fmt.println("Stop one or more running containers (SIGTERM, then SIGKILL after timeout).")
+		print_subcommand_help("stop [-t|--time <seconds>] <container...>", "Stop one or more running containers (SIGTERM, then SIGKILL after timeout).")
 		return 0
 	}
 
@@ -3401,12 +3399,11 @@ cmd_kill :: proc(args: []string) -> int {
 		} else {
 			fmt.eprintf("error: %s\n", opts.err_msg)
 		}
-		fmt.eprintln("Usage: dokar kill [-s|--signal <sig>] <container...>")
+		print_subcommand_usage_err("kill [-s|--signal <sig>] <container...>")
 		return 2
 	}
 	if opts.show_help {
-		fmt.println("Usage: dokar kill [-s|--signal <sig>] <container...>")
-		fmt.println("Send a signal (default SIGKILL) to one or more running containers.")
+		print_subcommand_help("kill [-s|--signal <sig>] <container...>", "Send a signal (default SIGKILL) to one or more running containers.")
 		return 0
 	}
 
@@ -3438,12 +3435,11 @@ cmd_inspect :: proc(args: []string, default_mode := Inspect_Mode.Auto) -> int {
 		} else {
 			fmt.eprintf("error: %s\n", opts.err_msg)
 		}
-		fmt.eprintln("Usage: dokar inspect [--type <container|image|volume|network>] [-f|--format <template>] <target...>")
+		print_subcommand_usage_err("inspect [--type <container|image|volume|network>] [-f|--format <template>] <target...>")
 		return 2
 	}
 	if opts.show_help {
-		fmt.println("Usage: dokar inspect [--type <container|image|volume|network>] [-f|--format <template>] <target...>")
-		fmt.println("Return low-level JSON information on containers, cached OCI images, volumes, or networks.")
+		print_subcommand_help("inspect [--type <container|image|volume|network>] [-f|--format <template>] <target...>", "Return low-level JSON information on containers, cached OCI images, volumes, or networks.")
 		return 0
 	}
 
@@ -3480,12 +3476,11 @@ cmd_logs :: proc(args: []string) -> int {
 		} else {
 			fmt.eprintf("error: %s\n", opts.err_msg)
 		}
-		fmt.eprintln("Usage: dokar logs [-f|--follow] [-t|--timestamps] [--since <time|dur>] [--until <time|dur>] [--tail <N|all>] [-n <N>] <container>")
+		print_subcommand_usage_err("logs [-f|--follow] [-t|--timestamps] [--since <time|dur>] [--until <time|dur>] [--tail <N|all>] [-n <N>] <container>")
 		return 2
 	}
 	if opts.show_help {
-		fmt.println("Usage: dokar logs [-f|--follow] [-t|--timestamps] [--since <time|dur>] [--until <time|dur>] [--tail <N|all>] [-n <N>] <container>")
-		fmt.println("Fetch or stream logs of a detached container.")
+		print_subcommand_help("logs [-f|--follow] [-t|--timestamps] [--since <time|dur>] [--until <time|dur>] [--tail <N|all>] [-n <N>] <container>", "Fetch or stream logs of a detached container.")
 		return 0
 	}
 
@@ -3701,12 +3696,11 @@ cmd_wait :: proc(args: []string) -> int {
 		} else {
 			fmt.eprintf("error: %s\n", opts.err_msg)
 		}
-		fmt.eprintln("Usage: dokar wait <container...>")
+		print_subcommand_usage_err("wait <container...>")
 		return 2
 	}
 	if opts.show_help {
-		fmt.println("Usage: dokar wait <container...>")
-		fmt.println("Block until one or more containers stop, then print their exit codes.")
+		print_subcommand_help("wait <container...>", "Block until one or more containers stop, then print their exit codes.")
 		return 0
 	}
 
@@ -3738,12 +3732,11 @@ cmd_rm :: proc(args: []string) -> int {
 		} else {
 			fmt.eprintf("error: %s\n", opts.err_msg)
 		}
-		fmt.eprintln("Usage: dokar rm [-f|--force] <container...>")
+		print_subcommand_usage_err("rm [-f|--force] <container...>")
 		return 2
 	}
 	if opts.show_help {
-		fmt.println("Usage: dokar rm [-f|--force] <container...>")
-		fmt.println("Remove one or more stopped containers (use -f to force-remove running containers).")
+		print_subcommand_help("rm [-f|--force] <container...>", "Remove one or more stopped containers (use -f to force-remove running containers).")
 		return 0
 	}
 
@@ -3774,12 +3767,11 @@ cmd_port :: proc(args: []string) -> int {
 		} else {
 			fmt.eprintf("error: %s\n", opts.err_msg)
 		}
-		fmt.eprintln("Usage: dokar port <container> [private_port[/proto]]")
+		print_subcommand_usage_err("port <container> [private_port[/proto]]")
 		return 2
 	}
 	if opts.show_help {
-		fmt.println("Usage: dokar port <container> [private_port[/proto]]")
-		fmt.println("List port mappings or a specific mapping for a running container.")
+		print_subcommand_help("port <container> [private_port[/proto]]", "List port mappings or a specific mapping for a running container.")
 		return 0
 	}
 
@@ -3799,24 +3791,36 @@ cmd_port :: proc(args: []string) -> int {
 	return 0
 }
 
+CONTAINER_USAGE_TEMPLATE :: `Usage: {PROG} container <ls|ps|start|restart|exec|cp|logs|port|wait|rm|stop|kill|stats|inspect|prune> [options]
+  {PROG} container ls [-a|--all] [-n|--last <N>] [-q|--quiet] [--no-trunc] [-f|--filter <k=v>] [--format <tpl>]
+  {PROG} container ps [-a|--all] [-n|--last <N>] [-q|--quiet] [--no-trunc] [-f|--filter <k=v>] [--format <tpl>]
+  {PROG} container start [-a|--attach] [-i|--interactive] <container...>
+  {PROG} container restart [-t|--time <seconds>] <container...>
+  {PROG} container exec [options] <container> <command> [args...]
+  {PROG} container cp [-a|--archive] [-L|--follow-link] [-q|--quiet] <CONTAINER:SRC|SRC|-> <DEST|-|CONTAINER:DEST>
+  {PROG} container logs [-f|--follow] [-t|--timestamps] [--since <time|dur>] [--until <time|dur>] [--tail <N|all>] <container>
+  {PROG} container port <container> [private_port[/proto]]
+  {PROG} container wait <container...>
+  {PROG} container rm [-f|--force] <container...>
+  {PROG} container stop [-t|--time <seconds>] <container...>
+  {PROG} container kill [-s|--signal <sig>] <container...>
+  {PROG} container stats [-a|--all] [--no-stream] [--no-trunc] [--format <tpl>] [container...]
+  {PROG} container inspect [-f|--format <tpl>] <container...>
+  {PROG} container prune [-f|--force]`
+
+format_container_usage :: proc(
+	prog := "",
+	include_shim_notice := true,
+	allocator := context.allocator,
+) -> string {
+	return format_templated_usage(CONTAINER_USAGE_TEMPLATE, prog, include_shim_notice, allocator)
+}
+
 cmd_container :: proc(args: []string) -> int {
 	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" {
-		fmt.println("Usage: dokar container <ls|ps|start|restart|exec|cp|logs|port|wait|rm|stop|kill|stats|inspect|prune> [options]")
-		fmt.println("  dokar container ls [-a|--all] [-n|--last <N>] [-q|--quiet] [--no-trunc] [-f|--filter <k=v>] [--format <tpl>]")
-		fmt.println("  dokar container ps [-a|--all] [-n|--last <N>] [-q|--quiet] [--no-trunc] [-f|--filter <k=v>] [--format <tpl>]")
-		fmt.println("  dokar container start [-a|--attach] [-i|--interactive] <container...>")
-		fmt.println("  dokar container restart [-t|--time <seconds>] <container...>")
-		fmt.println("  dokar container exec [options] <container> <command> [args...]")
-		fmt.println("  dokar container cp [-a|--archive] [-L|--follow-link] [-q|--quiet] <CONTAINER:SRC|SRC|-> <DEST|-|CONTAINER:DEST>")
-		fmt.println("  dokar container logs [-f|--follow] [-t|--timestamps] [--since <time|dur>] [--until <time|dur>] [--tail <N|all>] <container>")
-		fmt.println("  dokar container port <container> [private_port[/proto]]")
-		fmt.println("  dokar container wait <container...>")
-		fmt.println("  dokar container rm [-f|--force] <container...>")
-		fmt.println("  dokar container stop [-t|--time <seconds>] <container...>")
-		fmt.println("  dokar container kill [-s|--signal <sig>] <container...>")
-		fmt.println("  dokar container stats [-a|--all] [--no-stream] [--no-trunc] [--format <tpl>] [container...]")
-		fmt.println("  dokar container inspect [-f|--format <tpl>] <container...>")
-		fmt.println("  dokar container prune [-f|--force]")
+		out := format_container_usage(cli_prog_name(), true, context.allocator)
+		defer delete(out)
+		fmt.print(out)
 		return 0
 	}
 	switch args[0] {
@@ -3862,12 +3866,11 @@ cmd_version :: proc(args: []string) -> int {
 		} else {
 			fmt.eprintf("error: %s\n", opts.err_msg)
 		}
-		fmt.eprintln("Usage: dokar version [-f|--format TEMPLATE]")
+		print_subcommand_usage_err("version [-f|--format TEMPLATE]")
 		return 2
 	}
 	if opts.show_help {
-		fmt.println("Usage: dokar version [-f|--format TEMPLATE]")
-		fmt.println("Show the dokar client and runtime version information.")
+		print_subcommand_help("version [-f|--format TEMPLATE]", "Show the dokar client and runtime version information.")
 		return 0
 	}
 	out, emsg, fok := format_version_output_checked(opts.format, context.allocator)
@@ -3889,12 +3892,11 @@ cmd_info :: proc(args: []string) -> int {
 		} else {
 			fmt.eprintf("error: %s\n", opts.err_msg)
 		}
-		fmt.eprintln("Usage: dokar info [-f|--format TEMPLATE]")
+		print_subcommand_usage_err("info [-f|--format TEMPLATE]")
 		return 2
 	}
 	if opts.show_help {
-		fmt.println("Usage: dokar info [-f|--format TEMPLATE]")
-		fmt.println("Display system-wide information.")
+		print_subcommand_help("info [-f|--format TEMPLATE]", "Display system-wide information.")
 		return 0
 	}
 	env := read_env_paths(context.allocator)

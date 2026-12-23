@@ -1723,8 +1723,8 @@ allocate_container_identity :: proc(
 			if r.name == requested_name {
 				if r.status == "exited" {
 					return "", "", .Duplicate_Name, fmt.aprintf(
-						"conflict: container name '%s' is already in use by exited container %s (remove it with 'dokar rm %s')",
-						requested_name, r.id, requested_name,
+						"conflict: container name '%s' is already in use by exited container %s (remove it with '%s rm %s')",
+						requested_name, r.id, cli_prog_name(), requested_name,
 						allocator = allocator,
 					)
 				}
