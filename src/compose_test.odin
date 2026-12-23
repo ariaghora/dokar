@@ -1,6 +1,8 @@
 package dokar
 
+import "core:encoding/json"
 import "core:fmt"
+import "core:mem"
 import "core:os"
 import "core:strings"
 import "core:sync"
@@ -2000,11 +2002,15 @@ test_compose_config_invalid_flag_exit_and_stderr :: proc(t: ^testing.T) {
 		expected_opt: string,
 	}
 	cases := []Invalid_Case{
-		{args = []string{"config", "--format", "json"}, expected_opt = "--format"},
-		{args = []string{"config", "--format=json"}, expected_opt = "--format=json"},
-		{args = []string{"config", "--services", "--format", "json"}, expected_opt = "--format"},
-		{args = []string{"config", "--format", "json", "--help"}, expected_opt = "--format"},
-		{args = []string{"-p", "demo", "--profile", "test", "config", "--format", "json"}, expected_opt = "--format"},
+		{args = []string{"config", "--bogus"}, expected_opt = "--bogus"},
+		{args = []string{"config", "--bogus=1"}, expected_opt = "--bogus=1"},
+		{args = []string{"config", "--services", "--bogus"}, expected_opt = "--bogus"},
+		{args = []string{"config", "--bogus", "--help"}, expected_opt = "--bogus"},
+		{args = []string{"config", "--format", "xml"}, expected_opt = "--format must be 'yaml' or 'json'"},
+		{args = []string{"config", "--format=toml"}, expected_opt = "--format must be 'yaml' or 'json'"},
+		{args = []string{"config", "--format"}, expected_opt = "--format requires 'yaml' or 'json'"},
+		{args = []string{"config", "--services=true"}, expected_opt = "--services=true"},
+		{args = []string{"-p", "demo", "--profile", "test", "config", "--format", "xml"}, expected_opt = "--format must be 'yaml' or 'json'"},
 	}
 	for tc in cases {
 		gopts, gok := parse_compose_global_args(tc.args, context.allocator)
@@ -2090,5 +2096,494 @@ test_compose_build_and_exec_invalid_first_flag_no_double_free :: proc(t: ^testin
 		}
 		testing.expect(t, !ok, "invalid compose exec args must return ok=false")
 		testing.expect(t, opts.envs == nil && opts.env_files == nil, "failed exec parse must nil freed arrays to prevent double-free")
+	}
+}
+
+@(test)
+test_compose_sibling_arg_parsers_unknown_first_flag_teardown :: proc(t: ^testing.T) {
+	// Exercise unknown first flags and valid-then-unknown flags across all sibling compose arg parsers
+	// to guarantee zero double-frees and zero leaks under Odin's tracking allocator.
+	unknown_cases := [?][]string{
+		{"--bogus"},
+		{"-z"},
+		{"--unknown=1"},
+	}
+
+	for args in unknown_cases {
+		g, gok := parse_compose_global_args(args, context.allocator)
+		defer destroy_compose_global_options(&g)
+		testing.expect(t, !gok, "global unknown first flag rejected")
+
+		u, uok := parse_compose_up_args(args, context.allocator)
+		defer delete(u.services)
+		testing.expect(t, !uok && u.services == nil, "up unknown first flag rejected cleanly")
+
+		d, dok := parse_compose_down_args(args)
+		testing.expect(t, !dok && len(d.err_msg) > 0, "down unknown first flag rejected cleanly")
+
+		p, pok := parse_compose_ps_args(args, context.allocator)
+		defer delete(p.services)
+		testing.expect(t, !pok && p.services == nil, "ps unknown first flag rejected cleanly")
+
+		l, lok := parse_compose_logs_args(args, context.allocator)
+		defer delete(l.services)
+		testing.expect(t, !lok && l.services == nil, "logs unknown first flag rejected cleanly")
+
+		lc, lcok := parse_compose_lifecycle_args(args, true, true, context.allocator)
+		defer delete(lc.services)
+		testing.expect(t, !lcok && lc.services == nil, "lifecycle unknown first flag rejected cleanly")
+
+		r, rok := parse_compose_run_args(args, context.allocator)
+		defer destroy_compose_run_options(&r)
+		testing.expect(t, !rok && r.envs == nil && r.volumes == nil && r.ports == nil && r.labels == nil, "run unknown first flag rejected cleanly")
+
+		pl, plok := parse_compose_pull_args(args, context.allocator)
+		defer destroy_compose_pull_options(&pl)
+		testing.expect(t, !plok && pl.services == nil, "pull unknown first flag rejected cleanly")
+
+		cfg, cfgok := parse_compose_config_args(args)
+		testing.expect(t, !cfgok && len(cfg.err_msg) > 0, "config unknown first flag rejected cleanly")
+
+		ver, verok := parse_compose_version_args(args)
+		testing.expect(t, !verok && len(ver.err_msg) > 0, "version unknown first flag rejected cleanly")
+	}
+
+	// Valid flag followed by unknown flag (also exercises populated slices before failure)
+	{
+		u, uok := parse_compose_up_args([]string{"-d", "web", "--bogus"}, context.allocator)
+		defer delete(u.services)
+		testing.expect(t, !uok && u.services == nil, "up valid-then-unknown tears down cleanly")
+
+		r, rok := parse_compose_run_args([]string{"-e", "A=1", "-v", "/a:/b", "-p", "80:80", "-l", "k=v", "--bogus", "web"}, context.allocator)
+		defer destroy_compose_run_options(&r)
+		testing.expect(t, !rok && r.envs == nil && r.volumes == nil && r.ports == nil && r.labels == nil, "run valid-then-unknown tears down cleanly")
+
+		pl, plok := parse_compose_pull_args([]string{"-q", "web", "--bogus"}, context.allocator)
+		defer destroy_compose_pull_options(&pl)
+		testing.expect(t, !plok && pl.services == nil, "pull valid-then-unknown tears down cleanly")
+
+		b, bok := parse_compose_build_args([]string{"--no-cache", "--build-arg", "A=1", "web", "--bogus"}, context.allocator)
+		defer {
+			delete(b.build_args)
+			delete(b.services)
+		}
+		testing.expect(t, !bok && b.build_args == nil && b.services == nil, "build valid-then-unknown tears down cleanly")
+
+		ex, eok := parse_compose_exec_args([]string{"-e", "A=1", "--env-file", ".env", "--bogus", "web", "sh"}, context.allocator)
+		defer {
+			delete(ex.envs)
+			delete(ex.env_files)
+		}
+		testing.expect(t, !eok && ex.envs == nil && ex.env_files == nil, "exec valid-then-unknown tears down cleanly")
+	}
+}
+
+@(test)
+test_compose_config_format_json_and_yaml_with_profiles :: proc(t: ^testing.T) {
+	tmp_dir := fmt.aprintf("/tmp/dokar-compose-config-json-test-%d", os.get_pid(), allocator = context.allocator)
+	defer {
+		_ = os.remove_all(tmp_dir)
+		delete(tmp_dir)
+	}
+	_ = os.remove_all(tmp_dir)
+	testing.expect(t, os.make_directory_all(tmp_dir) == nil, "mkdir tmp_dir")
+
+	yaml_src := `name: jsondemo
+services:
+  web:
+    image: nginx:1.27-alpine
+    build:
+      context: ./web
+      dockerfile: Dockerfile.prod
+      target: runtime
+      args:
+        APP_ENV: prod
+        EMPTY_ARG:
+    entrypoint: ["/bin/sh", "-c"]
+    command: ["nginx -g 'daemon off;'"]
+    working_dir: /srv/app
+    user: "1000:1000"
+    hostname: web-host
+    restart: unless-stopped
+    environment:
+      PORT: "8080"
+      PASSTHROUGH:
+    ports:
+      - "127.0.0.1:8080:80/tcp"
+    volumes:
+      - data_vol:/var/lib/data
+      - ./html:/usr/share/nginx/html:ro
+    tmpfs:
+      - /tmp
+    extra_hosts:
+      - "api.internal:10.0.0.2"
+    depends_on:
+      db:
+        condition: service_healthy
+    labels:
+      com.example.role: "frontend"
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost/"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+    networks:
+      appnet:
+        aliases:
+          - web.local
+  db:
+    image: postgres:16-alpine
+    volumes:
+      - data_vol:/var/lib/postgresql/data
+    networks:
+      - appnet
+  debug:
+    image: alpine:3.21
+    profiles:
+      - debug
+    command: ["sleep", "3600"]
+networks:
+  appnet: {}
+volumes:
+  data_vol: {}
+`
+	compose_path := join_dir_file(tmp_dir, "compose.yaml", context.allocator)
+	defer delete(compose_path)
+	testing.expect(t, os.write_entire_file(compose_path, transmute([]u8)yaml_src) == nil, "write compose.yaml")
+
+	no_env :: proc(key: string, allocator := context.allocator) -> (string, bool) {
+		return "", false
+	}
+
+	// 1. Default profile (no debug): --format json emits valid JSON with web+db and excludes debug.
+	{
+		gopts, gok := parse_compose_global_args([]string{"config", "--format", "json"}, context.allocator)
+		defer destroy_compose_global_options(&gopts)
+		testing.expect(t, gok, "parse global args for config --format json")
+
+		out_b := strings.builder_make(context.allocator)
+		err_b := strings.builder_make(context.allocator)
+		defer strings.builder_destroy(&out_b)
+		defer strings.builder_destroy(&err_b)
+
+		code := run_compose_config_with_lookup(gopts, tmp_dir, no_env, &out_b, &err_b, context.allocator)
+		testing.expect_value(t, code, 0)
+		testing.expect_value(t, strings.to_string(err_b), "")
+
+		raw_json := strings.to_string(out_b)
+		val, jerr := json.parse(transmute([]u8)raw_json, allocator = context.allocator)
+		testing.expectf(t, jerr == .None, "config --format json must emit valid JSON, err=%v, output:\n%s", jerr, raw_json)
+		defer json.destroy_value(val, context.allocator)
+
+		root, is_obj := val.(json.Object)
+		testing.expect(t, is_obj, "JSON root must be an object")
+		testing.expect_value(t, root["name"].(json.String), "jsondemo")
+
+		services := root["services"].(json.Object)
+		_, has_web := services["web"]
+		_, has_db := services["db"]
+		_, has_debug := services["debug"]
+		testing.expect(t, has_web, "web service present in JSON")
+		testing.expect(t, has_db, "db service present in JSON")
+		testing.expect(t, !has_debug, "profiled debug service excluded when profile inactive")
+
+		web := services["web"].(json.Object)
+		testing.expect_value(t, web["image"].(json.String), "nginx:1.27-alpine")
+		testing.expect_value(t, web["working_dir"].(json.String), "/srv/app")
+		testing.expect_value(t, web["user"].(json.String), "1000:1000")
+		testing.expect_value(t, web["hostname"].(json.String), "web-host")
+		testing.expect_value(t, web["restart"].(json.String), "unless-stopped")
+
+		build_obj := web["build"].(json.Object)
+		testing.expect_value(t, build_obj["dockerfile"].(json.String), "Dockerfile.prod")
+		testing.expect_value(t, build_obj["target"].(json.String), "runtime")
+		bargs := build_obj["args"].(json.Object)
+		testing.expect_value(t, bargs["APP_ENV"].(json.String), "prod")
+		_, empty_arg_null := bargs["EMPTY_ARG"].(json.Null)
+		testing.expect(t, empty_arg_null, "unset build arg rendered as null")
+
+		ep := web["entrypoint"].(json.Array)
+		testing.expect_value(t, len(ep), 2)
+		cmd := web["command"].(json.Array)
+		testing.expect_value(t, len(cmd), 1)
+
+		env_obj := web["environment"].(json.Object)
+		testing.expect_value(t, env_obj["PORT"].(json.String), "8080")
+		_, pass_null := env_obj["PASSTHROUGH"].(json.Null)
+		testing.expect(t, pass_null, "unset environment var rendered as null")
+
+		ports := web["ports"].(json.Array)
+		testing.expect_value(t, len(ports), 1)
+		p0 := ports[0].(json.Object)
+		testing.expect_value(t, p0["host_ip"].(json.String), "127.0.0.1")
+		testing.expect_value(t, p0["published"].(json.String), "8080")
+		testing.expect_value(t, p0["target"].(json.Integer), 80)
+		testing.expect_value(t, p0["protocol"].(json.String), "tcp")
+
+		vols := web["volumes"].(json.Array)
+		testing.expect_value(t, len(vols), 2)
+		testing.expect_value(t, vols[0].(json.Object)["type"].(json.String), "volume")
+		testing.expect_value(t, vols[1].(json.Object)["type"].(json.String), "bind")
+		testing.expect_value(t, vols[1].(json.Object)["read_only"].(json.Boolean), true)
+
+		testing.expect_value(t, len(web["tmpfs"].(json.Array)), 1)
+		testing.expect_value(t, len(web["extra_hosts"].(json.Array)), 1)
+
+		deps := web["depends_on"].(json.Object)
+		db_dep := deps["db"].(json.Object)
+		testing.expect_value(t, db_dep["condition"].(json.String), "service_healthy")
+
+		labels := web["labels"].(json.Object)
+		testing.expect_value(t, labels["com.example.role"].(json.String), "frontend")
+
+		hc := web["healthcheck"].(json.Object)
+		testing.expect_value(t, hc["interval"].(json.String), "10s")
+		testing.expect_value(t, hc["timeout"].(json.String), "3s")
+		testing.expect_value(t, hc["retries"].(json.Integer), 3)
+		testing.expect_value(t, hc["start_period"].(json.String), "5s")
+
+		top_nets := root["networks"].(json.Object)
+		_, has_appnet := top_nets["appnet"]
+		testing.expect(t, has_appnet, "top-level networks contains appnet")
+		top_vols := root["volumes"].(json.Object)
+		_, has_datavol := top_vols["data_vol"]
+		testing.expect(t, has_datavol, "top-level volumes contains data_vol")
+	}
+
+	// 2. With --profile debug and --format=json: debug service is included with profiles array.
+	{
+		gopts, gok := parse_compose_global_args([]string{"--profile", "debug", "config", "--format=json"}, context.allocator)
+		defer destroy_compose_global_options(&gopts)
+		testing.expect(t, gok, "parse global args for --profile debug config --format=json")
+
+		out_b := strings.builder_make(context.allocator)
+		err_b := strings.builder_make(context.allocator)
+		defer strings.builder_destroy(&out_b)
+		defer strings.builder_destroy(&err_b)
+
+		code := run_compose_config_with_lookup(gopts, tmp_dir, no_env, &out_b, &err_b, context.allocator)
+		testing.expect_value(t, code, 0)
+		testing.expect_value(t, strings.to_string(err_b), "")
+
+		val, jerr := json.parse(transmute([]u8)strings.to_string(out_b), allocator = context.allocator)
+		testing.expectf(t, jerr == .None, "profiled JSON parse err=%v", jerr)
+		defer json.destroy_value(val, context.allocator)
+
+		services := val.(json.Object)["services"].(json.Object)
+		dbg, has_debug := services["debug"]
+		testing.expect(t, has_debug, "debug service included when --profile debug active")
+		dbg_profiles := dbg.(json.Object)["profiles"].(json.Array)
+		testing.expect_value(t, len(dbg_profiles), 1)
+		testing.expect_value(t, dbg_profiles[0].(json.String), "debug")
+	}
+
+	// 3. Explicit --format yaml outputs YAML.
+	{
+		gopts, gok := parse_compose_global_args([]string{"config", "--format", "yaml"}, context.allocator)
+		defer destroy_compose_global_options(&gopts)
+		testing.expect(t, gok, "parse global args for config --format yaml")
+
+		out_b := strings.builder_make(context.allocator)
+		err_b := strings.builder_make(context.allocator)
+		defer strings.builder_destroy(&out_b)
+		defer strings.builder_destroy(&err_b)
+
+		code := run_compose_config_with_lookup(gopts, tmp_dir, no_env, &out_b, &err_b, context.allocator)
+		testing.expect_value(t, code, 0)
+		testing.expect_value(t, strings.to_string(err_b), "")
+		testing.expect(t, strings.has_prefix(strings.to_string(out_b), "name: jsondemo\n"), "explicit --format yaml emits YAML")
+	}
+}
+
+@(test)
+test_compose_pull_args_planning_dedup_profiles_and_parallel :: proc(t: ^testing.T) {
+	// 1. CLI option parsing
+	{
+		p1, ok1 := parse_compose_pull_args([]string{}, context.allocator)
+		defer destroy_compose_pull_options(&p1)
+		testing.expect(t, ok1 && p1.policy == "always" && !p1.quiet && !p1.ignore_pull_failures && !p1.include_deps, "default pull options")
+
+		p2, ok2 := parse_compose_pull_args([]string{"-q", "--ignore-pull-failures", "--include-deps", "--policy", "missing", "web", "db"}, context.allocator)
+		defer destroy_compose_pull_options(&p2)
+		testing.expect(t, ok2 && p2.quiet && p2.ignore_pull_failures && p2.include_deps && p2.policy == "missing", "all pull flags parsed")
+		testing.expect_value(t, len(p2.services), 2)
+		testing.expect_value(t, p2.services[0], "web")
+		testing.expect_value(t, p2.services[1], "db")
+
+		p3, ok3 := parse_compose_pull_args([]string{"--policy=always", "--quiet=true"}, context.allocator)
+		defer destroy_compose_pull_options(&p3)
+		testing.expect(t, ok3 && p3.policy == "always" && p3.quiet, "inline= pull flags parsed")
+
+		ph, okh := parse_compose_pull_args([]string{"-h"}, context.allocator)
+		defer destroy_compose_pull_options(&ph)
+		testing.expect(t, okh && ph.show_help && ph.services == nil, "help flag returns show_help with nil services")
+
+		for bad in ([?][]string{{"--policy", "never"}, {"--policy"}, {"--policy=bad"}, {"--quiet=nope"}, {"--bogus"}}) {
+			pb, okb := parse_compose_pull_args(bad, context.allocator)
+			defer destroy_compose_pull_options(&pb)
+			testing.expect(t, !okb && pb.services == nil, "invalid pull args rejected with nil services")
+		}
+	}
+
+	// 2. Target-image resolution, build-only skipping, canonical deduplication, profiles, --include-deps, and --policy missing
+	tmp_dir := fmt.aprintf("/tmp/dokar-compose-pull-plan-test-%d", os.get_pid(), allocator = context.allocator)
+	defer {
+		_ = os.remove_all(tmp_dir)
+		delete(tmp_dir)
+	}
+	_ = os.remove_all(tmp_dir)
+	testing.expect(t, os.make_directory_all(tmp_dir) == nil, "mkdir tmp_dir")
+
+	compose_yaml := `name: pulldemo
+services:
+  web:
+    image: alpine:3.21
+    depends_on:
+      - cache
+  worker:
+    image: docker.io/library/alpine:3.21
+  builder:
+    build: ./app
+  localonly:
+    image: custom/local:dev
+    pull_policy: never
+  cache:
+    image: redis:7-alpine
+    profiles:
+      - extras
+  metrics:
+    image: prom/prometheus:v2.50.0
+    profiles:
+      - extras
+`
+	compose_path := join_dir_file(tmp_dir, "compose.yaml", context.allocator)
+	defer delete(compose_path)
+	testing.expect(t, os.write_entire_file(compose_path, transmute([]u8)compose_yaml) == nil, "write compose.yaml")
+	dotenv_path := join_dir_file(tmp_dir, ".env", context.allocator)
+	defer delete(dotenv_path)
+	testing.expect(t, os.write_entire_file(dotenv_path, transmute([]u8)string("COMPOSE_PROFILES=extras\n")) == nil, "write .env")
+
+	no_env :: proc(key: string, allocator := context.allocator) -> (string, bool) {
+		return "", false
+	}
+
+	proj, perr, pok := load_compose_project(nil, nil, "", "", tmp_dir, no_env, context.allocator)
+	defer destroy_compose_project(&proj, context.allocator)
+	defer delete(perr)
+	testing.expectf(t, pok, "load_compose_project failed: %s", perr)
+
+	// 2a. No active profiles, no --include-deps: only web+worker match -> 1 deduplicated job (alpine:3.21); builder & localonly skipped.
+	{
+		order, oerr, ook := compose_resolve_service_order(&proj, nil, nil, true, context.allocator)
+		defer delete(order)
+		defer delete(oerr)
+		testing.expectf(t, ook, "resolve order: %s", oerr)
+
+		jobs := plan_compose_pull_jobs(&proj, order, "always", nil, nil, context.allocator)
+		defer destroy_compose_pull_jobs(&jobs, context.allocator)
+		testing.expect_value(t, len(jobs), 1)
+		testing.expect_value(t, jobs[0].image_ref, "alpine:3.21")
+		testing.expect_value(t, jobs[0].service_name, "web")
+		testing.expect_value(t, len(jobs[0].dup_service_idxs), 1)
+		testing.expect_value(t, proj.services[jobs[0].dup_service_idxs[0]].name, "worker")
+	}
+
+	// 2b. Active profiles from .env COMPOSE_PROFILES=extras: alpine:3.21 (dedup web+worker), redis:7-alpine, prom/prometheus:v2.50.0.
+	{
+		profiles := collect_active_profiles_with_lookup(nil, no_env, proj.dotenv_compose_profiles, context.allocator)
+		defer destroy_compose_string_list(&profiles, context.allocator)
+		order, oerr, ook := compose_resolve_service_order(&proj, nil, profiles[:], true, context.allocator)
+		defer delete(order)
+		defer delete(oerr)
+		testing.expectf(t, ook, "resolve profiled order: %s", oerr)
+
+		jobs := plan_compose_pull_jobs(&proj, order, "always", nil, nil, context.allocator)
+		defer destroy_compose_pull_jobs(&jobs, context.allocator)
+		testing.expect_value(t, len(jobs), 3)
+
+		// 2c. --policy missing skips images already present locally
+		exists_alpine :: proc(_: rawptr, img: string) -> bool {
+			return img == "alpine:3.21" || img == "docker.io/library/alpine:3.21"
+		}
+		missing_jobs := plan_compose_pull_jobs(&proj, order, "missing", exists_alpine, nil, context.allocator)
+		defer destroy_compose_pull_jobs(&missing_jobs, context.allocator)
+		testing.expect_value(t, len(missing_jobs), 2)
+		testing.expect_value(t, missing_jobs[0].image_ref, "redis:7-alpine")
+		testing.expect_value(t, missing_jobs[1].image_ref, "prom/prometheus:v2.50.0")
+
+		// 3. Parallel pull execution with fault isolation
+		Mock_Pull_Ctx :: struct {
+			mu:         sync.Mutex,
+			active:     int,
+			max_active: int,
+			called:     int,
+		}
+		mock_exec :: proc(
+			ud: rawptr,
+			job_idx: int,
+			job: ^Compose_Pull_Job,
+			stop_flag: ^bool,
+			allocator: mem.Allocator,
+		) -> (int, string) {
+			_ = job_idx
+			_ = stop_flag
+			ctx := (^Mock_Pull_Ctx)(ud)
+			sync.mutex_lock(&ctx.mu)
+			ctx.active += 1
+			ctx.called += 1
+			if ctx.active > ctx.max_active {
+				ctx.max_active = ctx.active
+			}
+			sync.mutex_unlock(&ctx.mu)
+
+			time.sleep(15 * time.Millisecond)
+
+			sync.mutex_lock(&ctx.mu)
+			ctx.active -= 1
+			sync.mutex_unlock(&ctx.mu)
+
+			if job.image_ref == "alpine:3.21" {
+				return 1, strings.clone("registry unavailable", allocator)
+			}
+			return 0, ""
+		}
+		mock_ctx := Mock_Pull_Ctx{}
+		pres := compose_run_parallel_pulls(&proj, jobs[:], mock_exec, &mock_ctx, true, true, nil, no_env, context.allocator)
+		defer destroy_compose_parallel_pull_result(&pres, context.allocator)
+
+		testing.expect_value(t, mock_ctx.called, 3)
+		testing.expect(t, pres.effective_workers >= 2, "distinct pull jobs run with bounded worker pool >= 2")
+		testing.expect(t, pres.any_failed, "failed pull recorded")
+		testing.expect_value(t, len(pres.failed_images), 1)
+		testing.expect_value(t, pres.failed_images[0], "alpine:3.21")
+		// Both web and duplicate worker should be attributed to the failed deduplicated image
+		testing.expect_value(t, len(pres.failed_services), 2)
+		// Independent jobs must still succeed (fault isolation)
+		testing.expect_value(t, pres.exit_codes[0], 1)
+		testing.expect_value(t, pres.exit_codes[1], 0)
+		testing.expect_value(t, pres.exit_codes[2], 0)
+	}
+
+	// 2d. Explicit service "web" with --include-deps=false vs --include-deps=true
+	{
+		order_nodeps, e1, ok1 := compose_resolve_service_order(&proj, []string{"web"}, nil, true, context.allocator)
+		defer delete(order_nodeps)
+		defer delete(e1)
+		testing.expect(t, ok1, "web without deps")
+		jobs_nodeps := plan_compose_pull_jobs(&proj, order_nodeps, "always", nil, nil, context.allocator)
+		defer destroy_compose_pull_jobs(&jobs_nodeps, context.allocator)
+		testing.expect_value(t, len(jobs_nodeps), 1)
+		testing.expect_value(t, jobs_nodeps[0].image_ref, "alpine:3.21")
+
+		order_deps, e2, ok2 := compose_resolve_service_order(&proj, []string{"web"}, nil, false, context.allocator)
+		defer delete(order_deps)
+		defer delete(e2)
+		testing.expect(t, ok2, "web with --include-deps")
+		jobs_deps := plan_compose_pull_jobs(&proj, order_deps, "always", nil, nil, context.allocator)
+		defer destroy_compose_pull_jobs(&jobs_deps, context.allocator)
+		testing.expect_value(t, len(jobs_deps), 2)
+		testing.expect_value(t, jobs_deps[0].image_ref, "redis:7-alpine")
+		testing.expect_value(t, jobs_deps[1].image_ref, "alpine:3.21")
 	}
 }
