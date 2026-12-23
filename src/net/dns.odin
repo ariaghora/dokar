@@ -37,8 +37,11 @@ DNS_CLASS_IN       :: u16(1)
 DNS_CLASS_ANY      :: u16(255)
 DNS_LOCAL_TTL      :: u32(60)
 DNS_DISCOVERY_TTL_NS :: i64(30 * 1_000_000_000) // Lazy monotonic TTL for scutil --dns refresh
+DNS_FAILOVER_TIMEOUT_NS :: i64(1_000 * 1_000_000) // Per-server failover timeout (1.0 s)
+DNS_MAX_QUERY_LEN       :: 512
 
 MAX_UPSTREAM_DNS   :: 8
+MAX_DNS_CANDIDATES :: MAX_UPSTREAM_DNS + 1
 MAX_DNS_ROUTES     :: 16
 MAX_DNS_DOMAIN_LEN :: 128
 MAX_EXTRA_HOSTS    :: 32
@@ -64,6 +67,27 @@ DNS_Upstream_Config :: struct {
 	server_count: int,
 	routes:       [MAX_DNS_ROUTES]DNS_Domain_Route,
 	route_count:  int,
+}
+
+// Per-UDP-flow upstream DNS failover state (stored in a flat #soa table on Stack;
+// query_buf pages remain unmapped on macOS until a forwarded DNS query uses that slot).
+DNS_Failover :: struct {
+	pending:         bool,
+	connected:       bool,
+	candidate_count: u8,
+	candidate_idx:   u8,
+	query_len:       u16,
+	connected_port:  u16,
+	connected_ip:    [4]u8,
+	attempt_sent_ns: i64,
+	candidates:      [MAX_DNS_CANDIDATES][4]u8,
+	candidate_ports: [MAX_DNS_CANDIDATES]u16,
+	query_buf:       [DNS_MAX_QUERY_LEN]u8,
+}
+
+@(private)
+dns_now_ns :: #force_inline proc(s: ^Stack) -> i64 {
+	return s.dns_clock_fn(s.dns_hook_ctx) if s.dns_clock_fn != nil else monotonic_ns()
 }
 
 @(private)
@@ -413,27 +437,56 @@ handle_local_dns :: proc(s: ^Stack, ip_hdr: IPv4_Header, udp_hdr: UDP_Header, pa
 	return true
 }
 
-// Selects the upstream IPv4 resolver for a forwarded DNS query, honoring any
-// split-DNS domain routes discovered from macOS scutil --dns (longest suffix match).
-// Explicit --dns overrides bypass host discovery completely. Host discovery is
-// performed lazily and refreshed after dns_refresh_ttl_ns (default 30s) using a
-// monotonic clock (zero background threads, zero idle CPU, zero heap allocations).
 @(private)
-dns_select_upstream_ip :: proc(s: ^Stack, payload: []u8) -> [4]u8 {
+dns_append_unique_target :: proc(
+	ips: ^[MAX_DNS_CANDIDATES][4]u8,
+	ports: ^[MAX_DNS_CANDIDATES]u16,
+	count: ^int,
+	ip: [4]u8,
+	port: u16,
+) {
+	if ip == {0, 0, 0, 0} || count^ >= MAX_DNS_CANDIDATES {
+		return
+	}
+	for i in 0 ..< count^ {
+		if ips[i] == ip && ports[i] == port {
+			return
+		}
+	}
+	ips[count^] = ip
+	ports[count^] = port
+	count^ += 1
+}
+
+// Builds the deduplicated ordered upstream IPv4 candidate list for a forwarded DNS query:
+// 1) Longest-suffix split-DNS route server (if any), followed by
+// 2) Configured explicit --dns servers or lazily discovered host resolvers.
+// Explicit --dns overrides bypass host discovery completely. Host discovery is performed
+// lazily and refreshed after dns_refresh_ttl_ns (default 30s) using a monotonic clock
+// (zero background threads, zero idle CPU, zero heap allocations).
+@(private)
+dns_select_upstream_candidates :: proc(
+	s: ^Stack,
+	payload: []u8,
+	out_ips: ^[MAX_DNS_CANDIDATES][4]u8,
+	out_ports: ^[MAX_DNS_CANDIDATES]u16,
+) -> int {
 	if !s.upstream_dns_explicit {
-		now_ns := s.dns_clock_fn(s.dns_hook_ctx) if s.dns_clock_fn != nil else monotonic_ns()
+		now_ns := dns_now_ns(s)
 		ttl_ns := s.dns_refresh_ttl_ns if s.dns_refresh_ttl_ns > 0 else DNS_DISCOVERY_TTL_NS
 		if !s.upstream_dns_resolved || (now_ns - s.upstream_dns_last_refresh_ns >= ttl_ns) {
 			dns_cfg := s.dns_discover_fn(s.dns_hook_ctx) if s.dns_discover_fn != nil else detect_upstream_dns_config()
 			if dns_cfg.server_count > 0 {
 				s.upstream_dns_ip = dns_cfg.servers[0]
 				s.upstream_dns_ips = dns_cfg.servers
+				s.upstream_dns_ports = {}
 				s.upstream_dns_count = dns_cfg.server_count
 				s.dns_routes = dns_cfg.routes
 				s.dns_route_count = dns_cfg.route_count
 			} else if !s.upstream_dns_resolved {
 				s.upstream_dns_ip = {1, 1, 1, 1}
 				s.upstream_dns_ips = {}
+				s.upstream_dns_ports = {}
 				s.upstream_dns_ips[0] = {1, 1, 1, 1}
 				s.upstream_dns_count = 1
 				s.dns_route_count = 0
@@ -442,52 +495,83 @@ dns_select_upstream_ip :: proc(s: ^Stack, payload: []u8) -> [4]u8 {
 			s.upstream_dns_last_refresh_ns = now_ns
 		}
 	}
-	if s.dns_route_count <= 0 || len(payload) < DNS_HDR_LEN + 1 {
-		return s.upstream_dns_ip
-	}
-	name_buf: [256]u8
-	name_len, _, ok := dns_parse_qname(payload, name_buf[:])
-	if !ok || name_len == 0 {
-		return s.upstream_dns_ip
-	}
-	qname := name_buf[:name_len]
 
-	best_len := 0
-	best_ip := s.upstream_dns_ip
-	for i in 0 ..< s.dns_route_count {
-		rlen := int(s.dns_routes[i].domain_len)
-		if rlen == 0 || rlen > name_len || rlen < best_len {
-			continue
-		}
-		dom := s.dns_routes[i].domain[:rlen]
-		if rlen == name_len {
-			match := true
-			for k in 0 ..< rlen {
-				if qname[k] != dom[k] {
-					match = false
-					break
+	count := 0
+	def_port := s.upstream_dns_port if s.upstream_dns_port != 0 else 53
+
+	if s.dns_route_count > 0 && len(payload) >= DNS_HDR_LEN + 1 {
+		name_buf: [256]u8
+		name_len, _, ok := dns_parse_qname(payload, name_buf[:])
+		if ok && name_len > 0 {
+			qname := name_buf[:name_len]
+			best_len := 0
+			best_ip: [4]u8
+			for i in 0 ..< s.dns_route_count {
+				rlen := int(s.dns_routes[i].domain_len)
+				if rlen == 0 || rlen > name_len || rlen < best_len {
+					continue
+				}
+				dom := s.dns_routes[i].domain[:rlen]
+				if rlen == name_len {
+					match := true
+					for k in 0 ..< rlen {
+						if qname[k] != dom[k] {
+							match = false
+							break
+						}
+					}
+					if match {
+						best_len = rlen
+						best_ip = s.dns_routes[i].dns_ip
+					}
+				} else if qname[name_len - rlen - 1] == '.' {
+					offset := name_len - rlen
+					match := true
+					for k in 0 ..< rlen {
+						if qname[offset + k] != dom[k] {
+							match = false
+							break
+						}
+					}
+					if match {
+						best_len = rlen
+						best_ip = s.dns_routes[i].dns_ip
+					}
 				}
 			}
-			if match {
-				best_len = rlen
-				best_ip = s.dns_routes[i].dns_ip
-			}
-		} else if qname[name_len - rlen - 1] == '.' {
-			offset := name_len - rlen
-			match := true
-			for k in 0 ..< rlen {
-				if qname[offset + k] != dom[k] {
-					match = false
-					break
-				}
-			}
-			if match {
-				best_len = rlen
-				best_ip = s.dns_routes[i].dns_ip
+			if best_len > 0 {
+				dns_append_unique_target(out_ips, out_ports, &count, best_ip, def_port)
 			}
 		}
 	}
-	return best_ip
+
+	if s.upstream_dns_ip != {} {
+		p0 := def_port
+		if s.upstream_dns_count > 0 && s.upstream_dns_ips[0] == s.upstream_dns_ip && s.upstream_dns_ports[0] != 0 {
+			p0 = s.upstream_dns_ports[0]
+		}
+		dns_append_unique_target(out_ips, out_ports, &count, s.upstream_dns_ip, p0)
+	}
+	for i in 0 ..< s.upstream_dns_count {
+		pi := s.upstream_dns_ports[i] if s.upstream_dns_ports[i] != 0 else def_port
+		dns_append_unique_target(out_ips, out_ports, &count, s.upstream_dns_ips[i], pi)
+	}
+	if count == 0 {
+		dns_append_unique_target(out_ips, out_ports, &count, {1, 1, 1, 1}, def_port)
+	}
+	return count
+}
+
+// Selects the primary upstream IPv4 resolver for a forwarded DNS query.
+@(private)
+dns_select_upstream_ip :: proc(s: ^Stack, payload: []u8) -> [4]u8 {
+	ips: [MAX_DNS_CANDIDATES][4]u8
+	ports: [MAX_DNS_CANDIDATES]u16
+	n := dns_select_upstream_candidates(s, payload, &ips, &ports)
+	if n > 0 {
+		return ips[0]
+	}
+	return s.upstream_dns_ip
 }
 
 @(private)

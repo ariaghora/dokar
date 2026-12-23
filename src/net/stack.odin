@@ -61,9 +61,11 @@ Stack_Config :: struct {
 	guest_mac:                 [6]u8,
 	upstream_dns_ip:           [4]u8,
 	upstream_dns_servers:      [MAX_UPSTREAM_DNS][4]u8,
+	upstream_dns_ports:        [MAX_UPSTREAM_DNS]u16,
 	upstream_dns_server_count: int,
 	upstream_dns_port:         u16,
 	dns_refresh_ttl_ns:        i64,
+	dns_failover_timeout_ns:   i64,
 	switch_cfg:                Switch_Config,
 }
 
@@ -98,11 +100,14 @@ Stack :: struct {
 	guest_mac:         [6]u8,
 	upstream_dns_ip:              [4]u8,
 	upstream_dns_ips:             [MAX_UPSTREAM_DNS][4]u8,
+	upstream_dns_ports:           [MAX_UPSTREAM_DNS]u16,
 	upstream_dns_count:           int,
 	upstream_dns_resolved:        bool,
 	upstream_dns_explicit:        bool,
 	upstream_dns_last_refresh_ns: i64,
 	dns_refresh_ttl_ns:           i64,
+	dns_failover_timeout_ns:      i64,
+	dns_pending_count:            int,
 	dns_clock_fn:                 DNS_Clock_Fn,
 	dns_discover_fn:              DNS_Discover_Fn,
 	dns_hook_ctx:                 rawptr,
@@ -122,6 +127,7 @@ Stack :: struct {
 	// Pre-allocated flat SoA NAT tables & packet ring pool
 	rx_ring:       RX_Ring,
 	udp_flows:     #soa[MAX_UDP_FLOWS]UDP_Flow,
+	dns_failover:  #soa[MAX_UDP_FLOWS]DNS_Failover,
 	udp_pf_peers:  #soa[MAX_UDP_PF_PEERS]UDP_PF_Peer,
 	icmp_flows:    #soa[MAX_ICMP_FLOWS]ICMP_Flow,
 	tcp_flows:     #soa[MAX_TCP_FLOWS]TCP_Flow,
@@ -289,6 +295,7 @@ stack_init :: proc(s: ^Stack, cfg: Stack_Config = {}) {
 	s.gateway_mac = cfg.gateway_mac if cfg.gateway_mac != {} else DEFAULT_GATEWAY_MAC
 	s.guest_mac = cfg.guest_mac if cfg.guest_mac != {} else DEFAULT_GUEST_MAC
 	s.upstream_dns_ips = {}
+	s.upstream_dns_ports = {}
 	s.upstream_dns_count = 0
 	s.dns_route_count = 0
 	s.extra_host_count = 0
@@ -296,6 +303,8 @@ stack_init :: proc(s: ^Stack, cfg: Stack_Config = {}) {
 	s.upstream_dns_explicit = false
 	s.upstream_dns_last_refresh_ns = 0
 	s.dns_refresh_ttl_ns = cfg.dns_refresh_ttl_ns if cfg.dns_refresh_ttl_ns > 0 else DNS_DISCOVERY_TTL_NS
+	s.dns_failover_timeout_ns = cfg.dns_failover_timeout_ns if cfg.dns_failover_timeout_ns > 0 else DNS_FAILOVER_TIMEOUT_NS
+	s.dns_pending_count = 0
 	s.dns_clock_fn = nil
 	s.dns_discover_fn = nil
 	s.dns_hook_ctx = nil
@@ -303,7 +312,23 @@ stack_init :: proc(s: ^Stack, cfg: Stack_Config = {}) {
 	if cfg.upstream_dns_server_count > 0 {
 		limit := min(cfg.upstream_dns_server_count, MAX_UPSTREAM_DNS)
 		for idx in 0 ..< limit {
-			dns_append_unique_ip(&s.upstream_dns_ips, &s.upstream_dns_count, cfg.upstream_dns_servers[idx])
+			ip := cfg.upstream_dns_servers[idx]
+			port := cfg.upstream_dns_ports[idx]
+			if ip == {0, 0, 0, 0} || s.upstream_dns_count >= MAX_UPSTREAM_DNS {
+				continue
+			}
+			dup := false
+			for k in 0 ..< s.upstream_dns_count {
+				if s.upstream_dns_ips[k] == ip && s.upstream_dns_ports[k] == port {
+					dup = true
+					break
+				}
+			}
+			if !dup {
+				s.upstream_dns_ips[s.upstream_dns_count] = ip
+				s.upstream_dns_ports[s.upstream_dns_count] = port
+				s.upstream_dns_count += 1
+			}
 		}
 		if s.upstream_dns_count > 0 {
 			s.upstream_dns_ip = s.upstream_dns_ips[0]
@@ -334,7 +359,16 @@ stack_init :: proc(s: ^Stack, cfg: Stack_Config = {}) {
 	for i in 0 ..< MAX_UDP_FLOWS {
 		s.udp_flows.active[i] = false
 		s.udp_flows.is_dns[i] = false
+		s.udp_flows.dns_txid[i] = 0
 		s.udp_flows.fd[i] = -1
+		s.dns_failover.pending[i] = false
+		s.dns_failover.connected[i] = false
+		s.dns_failover.candidate_count[i] = 0
+		s.dns_failover.candidate_idx[i] = 0
+		s.dns_failover.query_len[i] = 0
+		s.dns_failover.connected_port[i] = 0
+		s.dns_failover.connected_ip[i] = {}
+		s.dns_failover.attempt_sent_ns[i] = 0
 	}
 	for i in 0 ..< MAX_UDP_PF_PEERS {
 		s.udp_pf_peers.active[i] = false
@@ -645,6 +679,7 @@ stack_collect_poll_fds :: proc(s: ^Stack, out: []posix.pollfd) -> int {
 
 // Computes the optimal idle poll timeout (in ms) for an external network pump thread:
 //   - 10 ms when rx_ring still holds undelivered frames waiting on guest RX buffers,
+//   - Remaining ms until the next multi-server DNS failover deadline when pending,
 //   - 250 ms when the peer switch is enabled (matching SWITCH_REFRESH_NS),
 //   - 1000 ms when NAT flows are active (idle timeouts are 30s-300s),
 //   - -1 (event-driven indefinite sleep) when completely idle with no active flows or peer switch.
@@ -653,16 +688,30 @@ stack_next_poll_timeout_ms :: proc(s: ^Stack) -> i32 {
 	if rx_ring_count(&s.rx_ring) > 0 {
 		return 10
 	}
+	best_ms: i32 = -1
 	if s.peer_switch.enabled {
-		return 250
+		best_ms = 250
 	}
-	for i in 0 ..< MAX_TCP_FLOWS {
-		if s.tcp_flows.state[i] != .Closed {
-			return 1000
+	if s.dns_pending_count > 0 {
+		if dns_ms := dns_next_failover_timeout_ms(s); dns_ms >= 0 {
+			if best_ms < 0 || dns_ms < best_ms {
+				best_ms = dns_ms
+			}
 		}
 	}
 	for i in 0 ..< MAX_UDP_FLOWS {
 		if s.udp_flows.active[i] {
+			if best_ms < 0 || best_ms > 1000 {
+				best_ms = 1000
+			}
+			break
+		}
+	}
+	if best_ms >= 0 {
+		return best_ms
+	}
+	for i in 0 ..< MAX_TCP_FLOWS {
+		if s.tcp_flows.state[i] != .Closed {
 			return 1000
 		}
 	}
@@ -682,10 +731,21 @@ stack_next_poll_timeout_ms :: proc(s: ^Stack) -> i32 {
 // Polls all active host sockets (UDP, ICMP, TCP, port-forward listeners) with a
 // single poll() syscall and emits ready inbound frames into rx_ring. Zero heap allocs.
 stack_poll :: proc(s: ^Stack, timeout_ms: i32) -> int {
+	if s.dns_pending_count > 0 {
+		dns_poll_failover_timeouts(s, dns_now_ns(s))
+	}
 	nfds := stack_fill_poll_fds(s, s.poll_fds[:], true)
+	eff_timeout_ms := timeout_ms
+	if eff_timeout_ms != 0 && s.dns_pending_count > 0 {
+		if dns_ms := dns_next_failover_timeout_ms(s); dns_ms >= 0 {
+			if eff_timeout_ms < 0 || dns_ms < eff_timeout_ms {
+				eff_timeout_ms = dns_ms
+			}
+		}
+	}
 	ready: c.int = 0
 	if nfds > 0 {
-		ready = posix.poll(&s.poll_fds[0], posix.nfds_t(nfds), c.int(timeout_ms))
+		ready = posix.poll(&s.poll_fds[0], posix.nfds_t(nfds), c.int(eff_timeout_ms))
 	}
 	now_ns := monotonic_ns()
 	emitted := 0
@@ -728,6 +788,9 @@ stack_poll :: proc(s: ^Stack, timeout_ms: i32) -> int {
 		}
 	}
 
+	if s.dns_pending_count > 0 {
+		dns_poll_failover_timeouts(s, dns_now_ns(s))
+	}
 	udp_expire_idle(s, now_ns)
 	udp_pf_expire_idle(s, now_ns)
 	icmp_expire_idle(s, now_ns)
