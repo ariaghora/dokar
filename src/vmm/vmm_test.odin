@@ -1074,3 +1074,91 @@ test_log_timestamp_writer_and_serial_tracker_companion_ts :: proc(t: ^testing.T)
 		"2026-01-02T03:04:06.000000007Z partial end\n"
 	testing.expect_value(t, string(data), expected)
 }
+
+@(test)
+test_ctrl_uart1_time_req_reply_and_parsing :: proc(t: ^testing.T) {
+	// 1. Format + parse round-trip including post-2038 64-bit timestamps and boundary nsec values.
+	{
+		buf: [64]u8
+		r1 := format_ctrl_time_reply(buf[:], 4_102_444_800, 987_654_321)
+		testing.expect_value(t, string(r1), "DOKAR_TIME:4102444800:987654321\n")
+		s1, ns1, ok1 := parse_ctrl_time_reply(string(r1))
+		testing.expect(t, ok1, "parse valid DOKAR_TIME line")
+		testing.expect_value(t, s1, i64(4_102_444_800))
+		testing.expect_value(t, ns1, i64(987_654_321))
+
+		r2 := format_ctrl_time_reply(buf[:], 1_766_462_989, 0)
+		testing.expect_value(t, string(r2), "DOKAR_TIME:1766462989:0\n")
+		s2, ns2, ok2 := parse_ctrl_time_reply("DOKAR_TIME:1766462989:0\r\n")
+		testing.expect(t, ok2 && s2 == 1_766_462_989 && ns2 == 0, "parse nsec=0 with CRLF")
+
+		// Reject malformed / out-of-range lines.
+		_, _, bad1 := parse_ctrl_time_reply("WRONG:1766462989:123")
+		_, _, bad2 := parse_ctrl_time_reply("DOKAR_TIME:1766462989")
+		_, _, bad3 := parse_ctrl_time_reply("DOKAR_TIME:0:123")
+		_, _, bad4 := parse_ctrl_time_reply("DOKAR_TIME:1766462989:1000000000")
+		_, _, bad5 := parse_ctrl_time_reply("DOKAR_TIME:abc:123")
+		testing.expect(t, !bad1 && !bad2 && !bad3 && !bad4 && !bad5, "invalid DOKAR_TIME replies rejected")
+
+		testing.expect_value(t, len(format_ctrl_time_reply(buf[:], 0, 10)), 0)
+		testing.expect_value(t, len(format_ctrl_time_reply(buf[:], 100, 1_000_000_000)), 0)
+	}
+
+	// 2. Inline UART1 MMIO TX -> RX FIFO reply + IRQ assertion without disrupting DOKAR_READY / DOKAR_EXIT.
+	{
+		fixed_clock :: proc() -> (sec: i64, nsec: i64) {
+			return 1_766_462_989, 543_210_987
+		}
+		irq_raised := false
+		on_irq :: proc(ctx: rawptr, level: bool) {
+			if level {
+				(^bool)(ctx)^ = true
+			}
+		}
+
+		guest_ready := false
+		uart1: device.PL011
+		ct := Ctrl_Tracker{
+			guest_ready = &guest_ready,
+			uart        = &uart1,
+			clock_fn    = fixed_clock,
+		}
+		device.pl011_init(&uart1, ctrl_on_tx, &ct, on_irq, &irq_raised)
+		// Enable RXIM/RTIM like Linux amba-pl011 driver on open(/dev/ttyAMA1).
+		device.pl011_write(&uart1, device.PL011_IMSC, u64(device.PL011_INT_RX | device.PL011_INT_RT))
+		irq_raised = false
+
+		req := "\nDOKAR_TIME_REQ\n"
+		for i in 0 ..< len(req) {
+			device.pl011_write(&uart1, device.PL011_DR, u64(req[i]))
+		}
+		testing.expect(t, irq_raised, "UART1 RX IRQ asserted inline on DOKAR_TIME_REQ")
+		testing.expect(t, uart1.rx_count > 0, "UART1 RX FIFO contains DOKAR_TIME reply")
+
+		rx_buf: [64]u8
+		rx_len := 0
+		for (device.pl011_read(&uart1, device.PL011_FR) & u64(device.PL011_FR_RXFE)) == 0 && rx_len < len(rx_buf) {
+			rx_buf[rx_len] = u8(device.pl011_read(&uart1, device.PL011_DR) & 0xFF)
+			rx_len += 1
+		}
+		testing.expect_value(t, string(rx_buf[:rx_len]), "DOKAR_TIME:1766462989:543210987\n")
+
+		// Subsequent DOKAR_READY and DOKAR_EXIT lines still parse cleanly.
+		ready_and_exit := "DOKAR_READY\nDOKAR_EXIT:42\n"
+		for i in 0 ..< len(ready_and_exit) {
+			device.pl011_write(&uart1, device.PL011_DR, u64(ready_and_exit[i]))
+		}
+		testing.expect(t, guest_ready, "DOKAR_READY still handled after DOKAR_TIME_REQ")
+		testing.expect(t, ct.has_exit_code && ct.exit_code == 42, "DOKAR_EXIT still handled after DOKAR_TIME_REQ")
+
+		// FIFO guard: if RX FIFO lacks room for full reply, do not write partial bytes.
+		fill := make([]u8, device.PL011_RX_FIFO_CAP - 8)
+		defer delete(fill)
+		_ = device.pl011_push_rx_slice(&uart1, fill)
+		before := uart1.rx_count
+		for i in 0 ..< len(req) {
+			device.pl011_write(&uart1, device.PL011_DR, u64(req[i]))
+		}
+		testing.expect_value(t, uart1.rx_count, before)
+	}
+}

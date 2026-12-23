@@ -421,3 +421,115 @@ test_stats_resolve_and_collect_integration :: proc(t: ^testing.T) {
 		testing.expect(t, strings.contains(err, "no such container"), "clear error message")
 	}
 }
+
+@(test)
+test_stats_pids_live_fallback_and_json_format :: proc(t: ^testing.T) {
+	tmp_root := fmt.aprintf("/tmp/dokar-test-stats-pids-%d", posix.getpid())
+	defer {
+		_ = os.remove_all(tmp_root)
+		delete(tmp_root)
+	}
+	cdir := fmt.aprintf("%s/run/containers", tmp_root)
+	sdir := fmt.aprintf("%s/run/stats", tmp_root)
+	edir := fmt.aprintf("%s/run/exec", tmp_root)
+	defer {
+		delete(cdir)
+		delete(sdir)
+		delete(edir)
+	}
+
+	sock_live := fmt.aprintf("%s/live.sock", edir)
+	defer delete(sock_live)
+
+	live_rec := Container_Record{
+		id             = "1111aaaa2222bbbb",
+		name           = "app",
+		pid            = 8101,
+		image          = "alpine:latest",
+		command        = "sleep 60",
+		created_unix   = 1_766_000_000,
+		mem_mib        = 512,
+		vcpus          = 1,
+		status         = "running",
+		exec_sock_path = sock_live,
+	}
+	legacy_rec := Container_Record{
+		id           = "3333cccc4444dddd",
+		name         = "legacy",
+		pid          = 8102,
+		image        = "alpine:latest",
+		command      = "sleep 60",
+		created_unix = 1_766_000_001,
+		mem_mib      = 512,
+		vcpus        = 1,
+		status       = "running",
+	}
+	stopped_rec := Container_Record{
+		id            = "5555eeee6666ffff",
+		name          = "stopped",
+		pid           = 0,
+		image         = "alpine:latest",
+		command       = "echo bye",
+		created_unix  = 1_766_000_002,
+		finished_unix = 1_766_000_010,
+		mem_mib       = 512,
+		vcpus         = 1,
+		status        = "exited",
+	}
+	p1, ok1 := save_container_record(cdir, live_rec); testing.expect(t, ok1, "save live"); delete(p1)
+	p2, ok2 := save_container_record(cdir, legacy_rec); testing.expect(t, ok2, "save legacy"); delete(p2)
+	p3, ok3 := save_container_record(cdir, stopped_rec); testing.expect(t, ok3, "save stopped"); delete(p3)
+
+	mock_alive :: proc(pid: i32) -> bool { return pid == 8101 || pid == 8102 }
+	mock_rusage :: proc(pid: i32) -> Proc_Rusage_Sample {
+		return Proc_Rusage_Sample{cpu_ns = 1000, phys_footprint = 16 * 1024 * 1024, ok = pid > 0}
+	}
+	mock_pids :: proc(sock_path: string) -> (u64, bool) {
+		if strings.has_suffix(sock_path, "/live.sock") {
+			return 5, true
+		}
+		return 0, false
+	}
+
+	opts_all := Stats_CLI_Options{all = true}
+	targets, err, ok := resolve_stats_targets_with(cdir, opts_all, mock_alive)
+	defer {
+		destroy_stats_targets(targets)
+		delete(err)
+	}
+	testing.expect(t, ok && len(targets) == 3, "resolve all 3 containers")
+
+	rows := collect_stats_rows(targets, sdir, false, nil, time.tick_now(), mock_rusage, context.allocator, edir, mock_pids)
+	defer delete(rows)
+	testing.expect_value(t, len(rows), 3)
+	for r in rows {
+		if r.name == "app" {
+			testing.expect(t, r.has_pids && r.pids == 5, "live container populates PIDS=5")
+		} else {
+			testing.expect(t, !r.has_pids, "unavailable/stopped container falls back to has_pids=false")
+		}
+	}
+
+	// Verify default table, JSON, and Go template rendering of live PIDS + '--' fallback.
+	tbl, terr, tok := format_stats_output_checked(rows, Stats_CLI_Options{})
+	defer { delete(tbl); delete(terr) }
+	testing.expect(t, tok, "table render succeeds")
+	testing.expect(t, strings.contains(tbl, "PIDS"), "table header includes PIDS")
+
+	js, jerr, jok := format_stats_output_checked(rows, Stats_CLI_Options{format = "json"})
+	defer { delete(js); delete(jerr) }
+	testing.expect(t, jok, "json render succeeds")
+	testing.expect(t, strings.contains(js, `"PIDs":"5"`), "json includes live PIDs=5")
+	testing.expect(t, strings.contains(js, `"PIDs":"--"`), "json includes -- fallback")
+
+	tpl, perr, pok := format_stats_output_checked(rows, Stats_CLI_Options{format = "{{.Name}}:{{.PIDs}}"})
+	defer { delete(tpl); delete(perr) }
+	testing.expect(t, pok, "template render succeeds")
+	testing.expect(t, strings.contains(tpl, "app:5"), "template renders live PIDs=5")
+	testing.expect(t, strings.contains(tpl, "legacy:--"), "template renders fallback --")
+	testing.expect(t, strings.contains(tpl, "stopped:--"), "template renders stopped --")
+
+	// Real client helper fails cleanly on missing socket.
+	_, real_ok := sample_container_pids("/tmp/dokar_missing_stats_pids.sock")
+	testing.expect(t, !real_ok, "sample_container_pids falls back cleanly when socket missing")
+}

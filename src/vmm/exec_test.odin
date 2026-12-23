@@ -8,6 +8,7 @@ import "core:strings"
 import "core:sync"
 import "core:sys/posix"
 import "core:testing"
+import "core:thread"
 import "core:time"
 
 import "../device"
@@ -799,4 +800,214 @@ test_exec_proto_set_time_roundtrip_and_validation :: proc(t: ^testing.T) {
 	exec_encode_set_time_frame_fixed(&bad_nsec, 1_700_000_000, 1_000_000_000, 0)
 	_, _, ok_nsec := exec_decode_set_time(bad_nsec[EXEC_HEADER_SIZE:])
 	testing.expect(t, !ok_nsec, "nsec>=1e9 rejected")
+}
+
+@(test)
+test_exec_proto_pids_roundtrip_and_bridge_isolation :: proc(t: ^testing.T) {
+	// 1. Pids_Req + Pids_Resp wire round-trip through both parsers (byte-by-byte).
+	{
+		wire := make([dynamic]u8)
+		defer delete(wire)
+		testing.expect(t, exec_encode_pids_req(&wire, 11), "encode Pids_Req")
+		testing.expect(t, exec_encode_pids_resp(&wire, 42, 11), "encode Pids_Resp")
+
+		dp: Exec_Frame_Parser
+		exec_parser_init(&dp)
+		defer exec_parser_destroy(&dp)
+		fp := new(Exec_Fixed_Parser)
+		defer free(fp)
+
+		dyn_req, dyn_resp, fix_req, fix_resp: bool
+		for i in 0 ..< len(wire) {
+			c1, f1, st1 := exec_parser_feed(&dp, wire[i : i + 1])
+			testing.expect(t, c1 == 1 && st1 != .Protocol_Error, "Exec_Frame_Parser accepts Pids_*")
+			if st1 == .Frame_Ready {
+				if f1.msg_type == .Pids_Req {
+					testing.expect_value(t, f1.session_id, u32(11))
+					testing.expect_value(t, len(f1.payload), 0)
+					dyn_req = true
+				} else if f1.msg_type == .Pids_Resp {
+					testing.expect_value(t, f1.session_id, u32(11))
+					cnt, ok := exec_decode_pids_resp(f1.payload)
+					testing.expect(t, ok && cnt == 42, "decode Pids_Resp from Exec_Frame_Parser")
+					dyn_resp = true
+				}
+			}
+
+			c2, f2, st2 := exec_fixed_parser_feed(fp, wire[i : i + 1])
+			testing.expect(t, c2 == 1 && st2 != .Protocol_Error, "Exec_Fixed_Parser accepts Pids_*")
+			if st2 == .Frame_Ready {
+				if f2.msg_type == .Pids_Req {
+					fix_req = true
+				} else if f2.msg_type == .Pids_Resp {
+					cnt, ok := exec_decode_pids_resp(f2.payload)
+					testing.expect(t, ok && cnt == 42, "decode Pids_Resp from Exec_Fixed_Parser")
+					fix_resp = true
+				}
+			}
+		}
+		testing.expect(t, dyn_req && dyn_resp && fix_req && fix_resp, "both parsers round-tripped Pids_Req & Pids_Resp")
+
+		short_pl := [4]u8{1, 2, 3, 4}
+		_, bad_ok := exec_decode_pids_resp(short_pl[:])
+		testing.expect(t, !bad_ok, "short Pids_Resp payload rejected")
+	}
+
+	// 2. End-to-end Exec_Bridge round-trip alongside an active concurrent exec session,
+	//    plus clean timeout fallback (older initramfs) and missing socket handling.
+	{
+		_, missing_ok := exec_ipc_query_pids("/tmp/dokar_no_such_pids_sock.sock", 50)
+		testing.expect(t, !missing_ok, "missing socket returns false immediately")
+
+		sock_path := fmt.aprintf("/tmp/dokar_pids_bridge_test_%d_%d.sock", os.get_pid(), time.tick_now()._nsec)
+		defer {
+			_ = os.remove(sock_path)
+			delete(sock_path)
+		}
+
+		uart2: device.PL011
+		uart_mu: sync.Mutex
+		wake_req := false
+		guest_ready := true
+		bridge: Exec_Bridge
+		device.pl011_init(&uart2, exec_uart_on_tx, &bridge)
+
+		ok_start := exec_bridge_start(&bridge, sock_path, &uart2, &uart_mu, 0, &wake_req, &guest_ready, false)
+		testing.expect(t, ok_start, "exec_bridge_start succeeds")
+		if !ok_start {
+			return
+		}
+		defer exec_bridge_stop(&bridge)
+
+		// Open concurrent exec session 1 so we verify zero interference.
+		cfd := posix.socket(.UNIX, .STREAM)
+		testing.expect(t, cfd >= 0, "create exec client socket")
+		defer if cfd >= 0 do posix.close(cfd)
+		addr: posix.sockaddr_un
+		addr.sun_family = .UNIX
+		when ODIN_OS == .Darwin || ODIN_OS == .FreeBSD || ODIN_OS == .NetBSD || ODIN_OS == .OpenBSD {
+			addr.sun_len = c.uchar(size_of(posix.sockaddr_un))
+		}
+		for i in 0 ..< len(sock_path) do addr.sun_path[i] = c.char(sock_path[i])
+		testing.expect(t, posix.connect(cfd, (^posix.sockaddr)(&addr), posix.socklen_t(size_of(addr))) == .OK, "connect exec client")
+
+		start_pl := make([dynamic]u8)
+		defer delete(start_pl)
+		_ = exec_encode_start_payload(&start_pl, Exec_Start_Request{argv = {"/bin/sh"}})
+		wire_start := make([dynamic]u8)
+		defer delete(wire_start)
+		_ = exec_encode_frame(&wire_start, .Start, start_pl[:])
+		_ = posix.write(cfd, raw_data(wire_start[:]), c.size_t(len(wire_start)))
+
+		// Simulated guest loop on UART2: answers Pids_Req with 7 while keeping exec session alive.
+		Guest_Sim :: struct {
+			uart2:       ^device.PL011,
+			uart_mu:     ^sync.Mutex,
+			stop:        bool,
+			reply_pids:  bool,
+			exec_sid:    u32,
+		}
+		sim := Guest_Sim{uart2 = &uart2, uart_mu = &uart_mu, reply_pids = true}
+		sim_proc :: proc(th: ^thread.Thread) {
+			s := (^Guest_Sim)(th.data)
+			gp := new(Exec_Fixed_Parser)
+			defer free(gp)
+			resp_wire := make([dynamic]u8, 0, 64)
+			defer delete(resp_wire)
+			for !sync.atomic_load(&s.stop) {
+				buf: [256]u8
+				n := 0
+				sync.mutex_lock(s.uart_mu)
+				for n < len(buf) && (device.pl011_read(s.uart2, device.PL011_FR) & u64(device.PL011_FR_RXFE)) == 0 {
+					buf[n] = u8(device.pl011_read(s.uart2, device.PL011_DR) & 0xFF)
+					n += 1
+				}
+				sync.mutex_unlock(s.uart_mu)
+				if n == 0 {
+					time.sleep(1 * time.Millisecond)
+					continue
+				}
+				for pos := 0; pos < n; {
+					cons, f, st := exec_fixed_parser_feed(gp, buf[pos:n])
+					if cons <= 0 do break
+					pos += cons
+					if st == .Frame_Ready {
+						if f.msg_type == .Start {
+							sync.atomic_store(&s.exec_sid, f.session_id)
+						} else if f.msg_type == .Pids_Req && sync.atomic_load(&s.reply_pids) {
+							clear(&resp_wire)
+							_ = exec_encode_pids_resp(&resp_wire, 7, f.session_id)
+							sync.mutex_lock(s.uart_mu)
+							for b in resp_wire {
+								device.pl011_write(s.uart2, device.PL011_DR, u64(b))
+							}
+							sync.mutex_unlock(s.uart_mu)
+						}
+					}
+				}
+			}
+		}
+		sim_th := thread.create(sim_proc)
+		sim_th.data = &sim
+		thread.start(sim_th)
+		defer {
+			sync.atomic_store(&sim.stop, true)
+			thread.join(sim_th)
+			thread.destroy(sim_th)
+		}
+
+		// Wait for exec session Start to reach simulated guest.
+		for i := 0; i < 100 && sync.atomic_load(&sim.exec_sid) == 0; i += 1 {
+			time.sleep(5 * time.Millisecond)
+		}
+		exec_sid := sync.atomic_load(&sim.exec_sid)
+		testing.expect(t, exec_sid != 0, "exec session started concurrently")
+
+		// Query PIDS while exec session is open.
+		got_pids, got_ok := exec_ipc_query_pids(sock_path, 1500)
+		testing.expect(t, got_ok, "exec_ipc_query_pids succeeds alongside concurrent exec session")
+		testing.expect_value(t, got_pids, u64(7))
+
+		// Verify concurrent exec session still receives Stdout + Exit cleanly afterward.
+		wire_out := make([dynamic]u8)
+		defer delete(wire_out)
+		_ = exec_encode_frame(&wire_out, .Stdout, transmute([]u8)string("still-alive"), 0, exec_sid)
+		_ = exec_encode_exit(&wire_out, 0, exec_sid)
+		sync.mutex_lock(&uart_mu)
+		for b in wire_out {
+			device.pl011_write(&uart2, device.PL011_DR, u64(b))
+		}
+		sync.mutex_unlock(&uart_mu)
+
+		cparser: Exec_Frame_Parser
+		exec_parser_init(&cparser)
+		defer exec_parser_destroy(&cparser)
+		got_exec_out := false
+		got_exec_exit := false
+		rbuf: [128]u8
+		for !got_exec_exit {
+			pfd := posix.pollfd{fd = cfd, events = {.IN}}
+			if posix.poll(&pfd, 1, 1000) <= 0 do break
+			nr := posix.read(cfd, &rbuf[0], len(rbuf))
+			if nr <= 0 do break
+			for pos := 0; pos < int(nr); {
+				cons, f, st := exec_parser_feed(&cparser, rbuf[pos:int(nr)])
+				if cons <= 0 || st == .Protocol_Error do break
+				pos += cons
+				if st == .Frame_Ready {
+					if f.msg_type == .Stdout && string(f.payload) == "still-alive" do got_exec_out = true
+					if f.msg_type == .Exit do got_exec_exit = true
+				}
+			}
+		}
+		testing.expect(t, got_exec_out && got_exec_exit, "concurrent exec session unaffected by Pids_Req/Pids_Resp")
+
+		// Simulate older initramfs that ignores Pids_Req -> bounded timeout returns (0, false).
+		sync.atomic_store(&sim.reply_pids, false)
+		t_to := time.tick_now()
+		_, to_ok := exec_ipc_query_pids(sock_path, 40)
+		elapsed_ms := time.duration_milliseconds(time.tick_since(t_to))
+		testing.expect(t, !to_ok, "unanswered Pids_Req times out cleanly")
+		testing.expect(t, elapsed_ms >= 30 && elapsed_ms < 500, "timeout stays tightly bounded")
+	}
 }
