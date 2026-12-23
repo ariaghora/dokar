@@ -10,7 +10,7 @@ import (
 	"github.com/dokar/desktop/internal/dokar"
 )
 
-// viewRunSheet renders the 04 — Run Container modal sheet matching design/dokar-desktop.design.json.
+// viewRunSheet renders the 04 - Run Container modal sheet matching design/dokar-desktop.design.json.
 func (a *App) viewRunSheet(c *ui.Context) {
 	ui.DialogBase(c, &a.runSheetOpen, func(backdrop, panel ui.Element) {
 		applyModalSheetMotion(c, backdrop, panel)
@@ -22,8 +22,8 @@ func (a *App) viewRunSheet(c *ui.Context) {
 			Radius(radiusPane).
 			Background(colPane).
 			Border(1, colPaneLine).
-			Clip().
-			Shadow(0, 20, 56, 0, ui.RGBA(0, 0, 0, 0.58))
+			Clip()
+		shadowSheet.apply(panel)
 
 		fromSnap := strings.TrimSpace(a.runFromSnapshot) != ""
 
@@ -41,8 +41,8 @@ func (a *App) viewRunSheet(c *ui.Context) {
 				if fromSnap {
 					title = "Launch from Snapshot"
 				}
-				ui.Text(c, title).FontSize(15).FontWeight(600).TextColor(colText)
-				if iconButton(c.Key("sheet-close"), iconClose, 16, colMuted, "Close").Clicked() {
+				ui.Text(c, title).FontSize(textSheetTitle).FontWeight(600).TextColor(colText)
+				if iconButtonSized(c.Key("sheet-close"), iconClose, iconBtnMd, colMuted, "Close", false, 0).Clicked() {
 					if a.runSubmitting {
 						a.cancelRunSheet()
 					}
@@ -60,9 +60,9 @@ func (a *App) viewRunSheet(c *ui.Context) {
 				if fromSnap {
 					sheetFieldRow(c, "Snapshot", false, func() {
 						ui.Row(c).Grow(1).Gap(8).Justify(ui.SpaceBetween).AlignItems(ui.Center).Children(func() {
-							ui.Text(c, a.runFromSnapshot).Font(monoFont).FontSize(12.5).FontWeight(500).TextColor(colText).SingleLine()
+							ui.Text(c, a.runFromSnapshot).Font(monoFont).FontSize(textSmall).FontWeight(500).TextColor(colText).SingleLine()
 							if a.runFromSnapshotMeta != nil {
-								inlineTokenRow(c, 11, colMuted,
+								inlineTokenRow(c, textCaption, colMuted,
 									a.runFromSnapshotMeta.EffectiveSource(),
 									dokar.FormatMemLimitMiB(a.runFromSnapshotMeta.EffectiveMemMiB()),
 									fmt.Sprintf("%d vCPU", a.runFromSnapshotMeta.EffectiveVCPUs()))
@@ -79,7 +79,7 @@ func (a *App) viewRunSheet(c *ui.Context) {
 								a.submitRunSheet()
 							}
 							if imgUncached {
-								ui.Text(c, "Not cached").FontSize(11).FontWeight(400).TextColor(colDim).SingleLine().Shrink(0)
+								ui.Text(c, "Not cached").FontSize(textCaption).FontWeight(400).TextColor(colDim).SingleLine().Shrink(0)
 							}
 						})
 					})
@@ -89,7 +89,7 @@ func (a *App) viewRunSheet(c *ui.Context) {
 					if len(suggestions) > 0 {
 						ui.Row(c).
 							FillWidth().
-							Padding(0, 16, 10, 124).
+							Padding(0, 16, 10, 16+sheetLabelWidth+12).
 							Gap(6).
 							Wrap().
 							Children(func() {
@@ -97,38 +97,9 @@ func (a *App) viewRunSheet(c *ui.Context) {
 								for _, ref := range suggestions[:maxShow] {
 									r := ref
 									active := strings.TrimSpace(a.runImage) == r
-									chip := ui.ButtonBase(c.Key("pick-" + r)).
-										Height(22).
-										Padding(0, 8).
-										Radius(6).
-										Cursor(ui.CursorPointer).
-										Label("Use " + r)
-									cBg := colPane
-									cBorder := colChipLine
-									cFg := colMuted
-									if active {
-										cBg = colRowActive
-										cBorder = colFocusRing
-										cFg = colText
-									} else if chip.Pressed() {
-										cBg = colRowActive
-										cBorder = colFocusRing
-										cFg = colText
-									} else if chip.Hovered() {
-										cBg = colRowHover
-										cBorder = colFocusRing
-										cFg = colText
-									}
-									chip.Background(chip.AnimateColor("bg", cBg, buttonColorAnim(chip))).
-										Border(1, chip.AnimateColor("border", cBorder, hoverColorAnim))
-									tc := chip.AnimateColor("fg", cFg, hoverColorAnim)
-									applyButtonPress(c, chip, pressSmall, false)
-									chip.Children(func() {
-										ui.Text(c, r).Font(monoFont).FontSize(11).TextColor(tc).SingleLine()
-									})
-									if chip.Clicked() {
+									pickChip(c.Key("pick-"+r), r, true, active, func() {
 										a.runImage = r
-									}
+									}).Label("Use " + r)
 								}
 							})
 					}
@@ -154,7 +125,7 @@ func (a *App) viewRunSheet(c *ui.Context) {
 						Gap(12).
 						AlignItems(ui.Center).
 						Children(func() {
-							ui.Text(c, "Rootfs").Width(96).Shrink(0).FontSize(13).TextColor(colMuted).SingleLine()
+							ui.Text(c, "Rootfs").Width(sheetLabelWidth).Shrink(0).FontSize(textBody).TextColor(colMuted).SingleLine()
 							pillTabTrack(c.Key("run-rootfs"), colPane, &a.runRootfsMode, "Ephemeral", "Read-only", "Persistent")
 						})
 				})
@@ -186,7 +157,7 @@ func (a *App) viewRunSheet(c *ui.Context) {
 							sheetFieldRow(c, "Memory", true, func() {
 								ui.Row(c).Grow(1).Gap(8).AlignItems(ui.Center).Children(func() {
 									sheetTextInput(c, "run-mem", &a.runMemMiB, fmt.Sprintf("%d", a.prefs.DefaultMemoryMiB), true, false)
-									ui.Text(c, "MiB").FontSize(12).TextColor(colMuted).Shrink(0)
+									ui.Text(c, "MiB").FontSize(textSmall).TextColor(colMuted).Shrink(0)
 								})
 							})
 						}
@@ -198,14 +169,27 @@ func (a *App) viewRunSheet(c *ui.Context) {
 							BorderWidth(1, 0, 0, 0).
 							BorderColor(colHairline).
 							Children(func() {
-								ui.Text(c, "Env").Width(96).Shrink(0).Padding(6, 0, 0, 0).FontSize(13).TextColor(colMuted).SingleLine()
-								ui.TextArea(c.Key("run-env"), &a.runEnv).
+								ui.Text(c, "Env").Width(sheetLabelWidth).Shrink(0).Padding(6, 0, 0, 0).FontSize(textBody).TextColor(colMuted).SingleLine()
+								ta := ui.TextArea(c.Key("run-env"), &a.runEnv).
 									Grow(1).
 									Height(60).
+									Radius(radiusSm).
 									Font(monoFont).
-									FontSize(12).
+									FontSize(textSmall).
+									LineHeight(monoLineHeight).
 									Placeholder("KEY=VALUE (one per line)").
 									Label("Environment Variables")
+								taBg := colWindow
+								taBorder := colGroupLine
+								if ta.Focused() {
+									taBg = colWindow
+									taBorder = colFocusRing
+								} else if ta.Hovered() {
+									taBg = colInputHover
+									taBorder = colChipLine
+								}
+								ta.Background(ta.AnimateColor("bg", taBg, hoverColorAnim)).
+									Border(1, ta.AnimateColor("border", taBorder, hoverColorAnim))
 							})
 					})
 				})
@@ -222,7 +206,7 @@ func (a *App) viewRunSheet(c *ui.Context) {
 				Background(colTerminal).
 				Border(1, colGroupLine).
 				Children(func() {
-					ui.Text(c, preview).Grow(1).Font(monoFont).FontSize(11).LineHeight(1.48).TextColor(colMuted).Selectable()
+					ui.Text(c, preview).Grow(1).Font(monoFont).FontSize(textCaption).LineHeight(monoLineHeight).TextColor(colMuted).Selectable()
 					ic := iconCopy
 					icCol := colMuted
 					tip := "Copy command"
@@ -231,14 +215,12 @@ func (a *App) viewRunSheet(c *ui.Context) {
 						icCol = colText
 						tip = "Copied"
 					}
-					if iconButton(c.Key("copy-preview"), ic, 14, icCol, tip).Clicked() {
+					if iconButtonSized(c.Key("copy-preview"), ic, iconBtnMd, icCol, tip, false, 0).Clicked() {
 						a.copyWithFeedback("sheet-preview", preview)
 					}
 				})
 
-			if a.runError != "" {
-				ui.Text(c, a.runError).FontSize(12).TextColor(colDanger)
-			}
+			sheetErrorBanner(c, a.runError)
 		})
 
 		// Footer: 76px Live Pull Progress Footer (frame 07) while pulling an uncached image,
@@ -259,24 +241,24 @@ func (a *App) viewRunSheet(c *ui.Context) {
 						ui.Row(c).FillWidth().Gap(8).Justify(ui.SpaceBetween).AlignItems(ui.Baseline).Children(func() {
 							phaseTitle, phaseDetail := formatRunPullPhaseLabel(p)
 							ui.Row(c).Grow(1).Shrink(1).MinWidth(0).Gap(6).AlignItems(ui.Center).Children(func() {
-								liveSpinner(c.Key("run-pull-spin"), 12, 1.4, colAccent)
-								ui.Text(c, phaseTitle).Shrink(1).MinWidth(0).FontSize(13).FontWeight(400).TextColor(colText).SingleLine()
+								liveSpinner(c.Key("run-pull-spin"), 12, 1.4, colProgress)
+								ui.Text(c, phaseTitle).Shrink(1).MinWidth(0).FontSize(textBody).FontWeight(400).TextColor(colText).SingleLine()
 								if phaseDetail != "" {
 									inlineDivider(c)
-									ui.Text(c, phaseDetail).FontSize(12).FontWeight(400).TextColor(colMuted).FontFeatures("tnum").SingleLine().Shrink(0)
+									ui.Text(c, phaseDetail).FontSize(textSmall).FontWeight(400).TextColor(colMuted).FontFeatures("tnum").SingleLine().Shrink(0)
 								}
 							})
 							bytesPart, pctPart := formatRunPullMetric(p)
 							if bytesPart != "" || pctPart != "" {
 								ui.Row(c).Gap(6).AlignItems(ui.Center).Shrink(0).Children(func() {
 									if bytesPart != "" {
-										ui.Text(c, bytesPart).FontSize(11).FontWeight(400).TextColor(colMuted).FontFeatures("tnum").SingleLine()
+										ui.Text(c, bytesPart).FontSize(textCaption).FontWeight(400).TextColor(colMuted).FontFeatures("tnum").SingleLine()
 									}
 									if bytesPart != "" && pctPart != "" {
 										inlineDivider(c)
 									}
 									if pctPart != "" {
-										ui.Text(c, pctPart).FontSize(11).FontWeight(500).TextColor(colSecondary).FontFeatures("tnum").SingleLine()
+										ui.Text(c, pctPart).FontSize(textCaption).FontWeight(500).TextColor(colSecondary).FontFeatures("tnum").SingleLine()
 									}
 								})
 							}
@@ -284,39 +266,11 @@ func (a *App) viewRunSheet(c *ui.Context) {
 						if !p.HasDeterminate {
 							progressBar(c, 4, 0, true, colLayerCached)
 						} else {
-							progressBar(c, 4, p.OverallPct, false, colAccent)
+							progressBar(c, 4, p.OverallPct, false, colProgress)
 						}
 					})
 
-					cancelBtn := ui.ButtonBase(c.Key("sheet-cancel-pull")).
-						Height(32).
-						Padding(0, 16).
-						Radius(radiusSm).
-						AlignItems(ui.Center).
-						Justify(ui.Center).
-						Cursor(ui.CursorPointer).
-						Shrink(0).
-						Label("Cancel")
-					cBg := colChip
-					cBorder := colChipLine
-					cFg := colSecondary
-					if cancelBtn.Pressed() {
-						cBg = colPaneLine
-						cBorder = colFocusRing
-						cFg = colText
-					} else if cancelBtn.Hovered() {
-						cBg = colChipHover
-						cBorder = colFocusRing
-						cFg = colText
-					}
-					cancelBtn.Background(cancelBtn.AnimateColor("bg", cBg, buttonColorAnim(cancelBtn))).
-						Border(1, cancelBtn.AnimateColor("border", cBorder, hoverColorAnim))
-					tc := cancelBtn.AnimateColor("fg", cFg, hoverColorAnim)
-					applyButtonPress(c, cancelBtn, pressChip, false)
-					cancelBtn.Children(func() {
-						ui.Text(c, "Cancel").FontSize(13).FontWeight(500).TextColor(tc).SingleLine()
-					})
-					if cancelBtn.Clicked() {
+					if neutralButton(c.Key("sheet-cancel-pull"), nil, "Cancel", controlLg, false).Shrink(0).Clicked() {
 						a.cancelRunSheet()
 					}
 				})
@@ -331,34 +285,7 @@ func (a *App) viewRunSheet(c *ui.Context) {
 				BorderWidth(1, 0, 0, 0).
 				BorderColor(colHairline).
 				Children(func() {
-					cancelBtn := ui.ButtonBase(c.Key("sheet-cancel")).
-						Height(32).
-						Padding(0, 16).
-						Radius(radiusSm).
-						AlignItems(ui.Center).
-						Justify(ui.Center).
-						Cursor(ui.CursorPointer).
-						Label("Cancel")
-					cBg := colChip
-					cBorder := colChipLine
-					cFg := colSecondary
-					if cancelBtn.Pressed() {
-						cBg = colPaneLine
-						cBorder = colFocusRing
-						cFg = colText
-					} else if cancelBtn.Hovered() {
-						cBg = colChipHover
-						cBorder = colFocusRing
-						cFg = colText
-					}
-					cancelBtn.Background(cancelBtn.AnimateColor("bg", cBg, buttonColorAnim(cancelBtn))).
-						Border(1, cancelBtn.AnimateColor("border", cBorder, hoverColorAnim))
-					tc := cancelBtn.AnimateColor("fg", cFg, hoverColorAnim)
-					applyButtonPress(c, cancelBtn, pressChip, false)
-					cancelBtn.Children(func() {
-						ui.Text(c, "Cancel").FontSize(13).FontWeight(500).TextColor(tc).SingleLine()
-					})
-					if cancelBtn.Clicked() {
+					if neutralButton(c.Key("sheet-cancel"), nil, "Cancel", controlLg, false).Clicked() {
 						if a.runSubmitting {
 							a.cancelRunSheet()
 						} else {
@@ -376,7 +303,7 @@ func (a *App) viewRunSheet(c *ui.Context) {
 							runLbl = "Launching…"
 						}
 					}
-					if primaryCTA(c.Key("sheet-run"), runLbl).Disabled(a.runSubmitting || (!fromSnap && trimmedImg == "")).Clicked() {
+					if primaryButton(c.Key("sheet-run"), runLbl, controlLg, a.runSubmitting || (!fromSnap && trimmedImg == "")).Clicked() {
 						a.submitRunSheet()
 					}
 				})

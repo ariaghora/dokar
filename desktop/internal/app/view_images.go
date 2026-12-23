@@ -11,8 +11,8 @@ import (
 	"github.com/dokar/desktop/internal/dokar"
 )
 
-// viewImagesListIsland renders Island 2 (296px Image List) matching 02 — Images and
-// 05 — Images — Pulling in design/dokar-desktop.design.json.
+// viewImagesListIsland renders Island 2 (296px Image List) matching 02 - Images and
+// 05 - Images - Pulling in design/dokar-desktop.design.json.
 func (a *App) viewImagesListIsland(c *ui.Context) {
 	q := strings.TrimSpace(strings.ToLower(a.filterQuery))
 	var filteredPulls []*pullJob
@@ -56,18 +56,18 @@ func (a *App) viewImagesListIsland(c *ui.Context) {
 					ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
 						if a.sidebarCollapsed {
 							ui.Box(c).Width(64).Height(12)
-							if iconButton(c.Key("expand-sidebar-img"), iconPanelLeft, 16, colIconMuted, "Show Sidebar").Clicked() {
+							if iconButtonSized(c.Key("expand-sidebar-img"), iconPanelLeft, iconBtnMd, colMuted, "Show Sidebar", false, 0).Clicked() {
 								a.sidebarCollapsed = false
 							}
 						}
 						ui.Column(c).Gap(0).Children(func() {
-							ui.Text(c, "Images").FontSize(13).FontWeight(600).TextColor(colText).SingleLine()
+							ui.Text(c, "Images").FontSize(textBody).FontWeight(600).TextColor(colText).SingleLine()
 							if len(a.pulls) > 0 {
-								inlineTokenRow(c, 11, colMuted,
+								inlineTokenRow(c, textCaption, colMuted,
 									fmt.Sprintf("%d pulling", len(a.pulls)),
 									fmt.Sprintf("%d local", len(a.imageStore.Images)))
 							} else {
-								inlineTokenRow(c, 11, colMuted,
+								inlineTokenRow(c, textCaption, colMuted,
 									fmt.Sprintf("%d local", len(a.imageStore.Images)),
 									dokar.FormatBytes(a.imageStore.TotalDiskBytes))
 							}
@@ -79,7 +79,7 @@ func (a *App) viewImagesListIsland(c *ui.Context) {
 						if a.filterOpen {
 							searchCol = colText
 						}
-						if iconButton(c.Key("images-search"), iconSearch, 16, searchCol, "Filter Images (⌘F)").Clicked() {
+						if iconButtonSized(c.Key("images-search"), iconSearch, iconBtnMd, searchCol, "Filter Images (⌘F)", false, 0).Clicked() {
 							a.filterOpen = !a.filterOpen
 							if a.filterOpen {
 								a.filterHandle.Focus()
@@ -87,7 +87,7 @@ func (a *App) viewImagesListIsland(c *ui.Context) {
 								a.filterQuery = ""
 							}
 						}
-						if iconButton(c.Key("images-pull"), iconPlus, 16, colSecondary, "Pull Image (⌘N)").Clicked() {
+						if iconButtonSized(c.Key("images-pull"), iconPlus, iconBtnMd, colSecondary, "Pull Image (⌘N)", false, 0).Clicked() {
 							a.openPullSheet("")
 						}
 					})
@@ -100,38 +100,21 @@ func (a *App) viewImagesListIsland(c *ui.Context) {
 			if len(filteredPulls) == 0 && len(used) == 0 && len(unused) == 0 {
 				ui.Column(c).Grow(1).Center().Padding(24).Gap(6).Children(func() {
 					if q != "" {
-						ui.Text(c, "No matching images").FontSize(13).TextColor(colMuted)
+						ui.Text(c, "No matching images").FontSize(textBody).TextColor(colMuted)
 					} else {
-						ui.Text(c, "No cached OCI images").FontSize(13).FontWeight(500).TextColor(colMuted)
-						hint := ui.ButtonBase(c).Padding(4, 10).Radius(radiusSm).Cursor(ui.CursorPointer).Label("Pull an image")
-						hintBg := ui.Transparent
-						hintFg := colDim
-						if hint.Hovered() {
-							hintBg = colRowHover
-							hintFg = colSecondary
-						}
-						if hint.Pressed() {
-							hintBg = colRowActive
-							hintFg = colText
-						}
-						hint.Background(hint.AnimateColor("bg", hintBg, buttonColorAnim(hint)))
-						fgCol := hint.AnimateColor("fg", hintFg, hoverColorAnim)
-						applyButtonPress(c, hint, pressChip, false)
-						hint.Children(func() {
-							ui.Text(c, "+ Pull image…").FontSize(12).TextColor(fgCol)
-						})
-						if hint.Clicked() {
+						ui.Text(c, "No cached OCI images").FontSize(textBody).FontWeight(500).TextColor(colMuted)
+						if ghostButtonSized(c.Key("empty-pull-hint"), "+ Pull image…", colDim, controlSm, false).Label("Pull an image").Clicked() {
 							a.openPullSheet("")
 						}
 					}
 				})
 			} else {
-				ui.Scroll(c.Key("images-list")).Grow(1).Padding(8, 8, 8, 8).Children(func() {
+				ui.Scroll(c.Key("images-list")).Grow(1).Padding(8, 8, 12, 8).Children(func() {
 					listCol := ui.Column(c.Key("images-rows")).FillWidth().Gap(4)
 					a.imagesGlide.column(c, listCol, listRowGlideLook(), func(r *rowGlideSet) {
 						if len(filteredPulls) > 0 {
-							ui.Row(c).FillWidth().Padding(4, 12, 4, 12).AlignItems(ui.Center).Children(func() {
-								ui.Text(c, "Pulling").FontSize(11).FontWeight(500).TextColor(colMuted).SingleLine()
+							ui.Row(c).FillWidth().Padding(4, 12).AlignItems(ui.Center).Children(func() {
+								ui.Text(c, "Pulling").FontSize(textCaption).FontWeight(500).TextColor(colMuted).SingleLine()
 							})
 							for _, job := range filteredPulls {
 								a.viewPullingRow(c, r, job)
@@ -145,8 +128,8 @@ func (a *App) viewImagesListIsland(c *ui.Context) {
 							}
 							wrap.Children(func() {
 								if len(filteredPulls) > 0 {
-									ui.Row(c).FillWidth().Padding(4, 12, 4, 12).AlignItems(ui.Center).Children(func() {
-										ui.Text(c, "Local").FontSize(11).FontWeight(500).TextColor(colMuted).SingleLine()
+									ui.Row(c).FillWidth().Padding(4, 12).AlignItems(ui.Center).Children(func() {
+										ui.Text(c, "Local").FontSize(textCaption).FontWeight(500).TextColor(colMuted).SingleLine()
 									})
 								}
 								for _, img := range used {
@@ -194,36 +177,13 @@ func (a *App) viewImagesListIsland(c *ui.Context) {
 				Children(func() {
 					if len(a.pulls) > 0 && a.imageStore.UnusedCount == 0 {
 						ui.Textf(c, "%s on disk", dokar.FormatBytesDecimal(a.imageStore.TotalDiskBytes)).
-							FontSize(11).FontWeight(400).TextColor(colMuted).FontFeatures("tnum").SingleLine()
-						ui.Text(c, "linux/arm64").FontSize(11).FontWeight(400).TextColor(colDim).SingleLine()
+							FontSize(textCaption).FontWeight(400).TextColor(colMuted).FontFeatures("tnum").SingleLine()
+						ui.Text(c, "linux/arm64").FontSize(textCaption).FontWeight(400).TextColor(colDim).SingleLine()
 					} else {
 						ui.Textf(c, "%s unused", dokar.FormatBytes(a.imageStore.ReclaimableBytes)).
-							FontSize(11).FontWeight(400).TextColor(colMuted).FontFeatures("tnum").SingleLine()
+							FontSize(textCaption).FontWeight(400).TextColor(colMuted).FontFeatures("tnum").SingleLine()
 						pruneDisabled := a.imageStore.UnusedCount == 0 || a.isBusy()
-						pruneBtn := ui.ButtonBase(c.Key("prune-images")).
-							Padding(4, 8).
-							Radius(6).
-							Cursor(ui.CursorPointer).
-							Disabled(pruneDisabled).
-							Label("Prune")
-						pBg := ui.Transparent
-						pFg := colSecondary
-						if pruneDisabled {
-							pFg = colDim
-						} else if pruneBtn.Pressed() {
-							pBg = colRowActive
-							pFg = colText
-						} else if pruneBtn.Hovered() {
-							pBg = colRowHover
-							pFg = colText
-						}
-						pruneBtn.Background(pruneBtn.AnimateColor("bg", pBg, buttonColorAnim(pruneBtn)))
-						tc := pruneBtn.AnimateColor("fg", pFg, hoverColorAnim)
-						applyButtonPress(c, pruneBtn, pressSmall, pruneDisabled)
-						pruneBtn.Children(func() {
-							ui.Text(c, "Prune").FontSize(13).FontWeight(500).TextColor(tc).SingleLine()
-						})
-						if pruneBtn.Clicked() {
+						if ghostButtonSized(c.Key("prune-images"), "Prune", colSecondary, controlSm, pruneDisabled).Clicked() {
 							a.pruneUnusedImages()
 						}
 					}
@@ -253,55 +213,34 @@ func (a *App) viewPullingRow(c *ui.Context, r *rowGlideSet, job *pullJob) {
 		ui.Row(c).FillWidth().Gap(8).Justify(ui.SpaceBetween).AlignItems(ui.Center).Children(func() {
 			ui.Row(c).Grow(1).Shrink(1).MinWidth(0).Gap(6).AlignItems(ui.Center).Children(func() {
 				if !job.done && p.Phase != dokar.PullPhaseError {
-					liveSpinner(c.Key("pull-row-spin-"+job.id), 11, 1.3, colSecondary)
+					liveSpinner(c.Key("pull-row-spin-"+job.id), 11, 1.3, colProgress)
 				}
-				refEl := ui.Text(c, p.RefInput).Grow(1).Shrink(1).MinWidth(0).FontSize(13).FontWeight(400).TextColor(colText).SingleLine()
+				refEl := ui.Text(c, p.RefInput).Grow(1).Shrink(1).MinWidth(0).FontSize(textBody).FontWeight(400).TextColor(colText).SingleLine()
 				if refEl.Truncated() {
 					refEl.Tooltip(p.RefInput)
 				}
 			})
 			ui.Row(c).Gap(8).AlignItems(ui.Center).Shrink(0).Children(func() {
 				if p.Phase == dokar.PullPhaseError {
-					ui.Text(c, "Failed").FontSize(11).FontWeight(500).TextColor(colDanger).SingleLine()
+					ui.Text(c, "Failed").FontSize(textCaption).FontWeight(500).TextColor(colDanger).SingleLine()
 				} else if p.HasDeterminate {
 					pct := int(math.Round(p.OverallPct))
-					ui.Textf(c, "%d%%", pct).FontSize(11).FontWeight(500).TextColor(colSecondary).FontFeatures("tnum").SingleLine()
+					ui.Textf(c, "%d%%", pct).FontSize(textCaption).FontWeight(500).TextColor(colSecondary).FontFeatures("tnum").SingleLine()
 				}
 				xTip := "Cancel pull"
 				if p.Phase == dokar.PullPhaseError {
 					xTip = "Dismiss failed pull"
 				}
-				xBtn := ui.ButtonBase(c.Key("cancel-pull-" + job.id)).
-					Size(20, 20).
-					Radius(4).
-					AlignItems(ui.Center).
-					Justify(ui.Center).
-					Cursor(ui.CursorPointer).
-					Label(xTip).
-					Tooltip(xTip)
-				xBg := ui.Transparent
 				xFg := colDim
 				if selected {
 					xFg = colMuted
 				}
-				if xBtn.Pressed() {
-					xBg = colPaneLine
-					xFg = colText
-				} else if xBtn.Hovered() {
-					xBg = colChip
-					xFg = colText
-				}
+				xBtn := iconButtonSized(c.Key("cancel-pull-"+job.id), iconCloseBold, iconBtnSm, xFg, xTip, false, 0)
 				visTarget := float32(0.55)
 				if rowHot || xBtn.Hovered() {
 					visTarget = 1.0
 				}
-				xBtn.Background(xBtn.AnimateColor("bg", xBg, buttonColorAnim(xBtn))).
-					Opacity(xBtn.AnimateTo("vis", visTarget, hoverFadeAnim))
-				xCol := xBtn.AnimateColor("fg", xFg, hoverColorAnim)
-				applyButtonPress(c, xBtn, pressSmall, false)
-				xBtn.Children(func() {
-					ui.Icon(c, iconCloseBold).Size(12, 12).TextColor(xCol)
-				})
+				xBtn.Opacity(xBtn.AnimateTo("vis", visTarget, hoverFadeAnim))
 				if xBtn.Clicked() {
 					cancelClicked = true
 				}
@@ -314,7 +253,7 @@ func (a *App) viewPullingRow(c *ui.Context, r *rowGlideSet, job *pullJob) {
 		} else if !p.HasDeterminate {
 			progressBar(c, 4, 0, true, colLayerCached)
 		} else {
-			progressBar(c, 4, p.OverallPct, false, colAccent)
+			progressBar(c, 4, p.OverallPct, false, colProgress)
 		}
 
 		// Single non-clipping status line
@@ -327,13 +266,13 @@ func (a *App) viewPullingRow(c *ui.Context, r *rowGlideSet, job *pullJob) {
 		if p.Phase == dokar.PullPhaseDownload && p.BytesTotal > 0 && p.SpeedBPS >= 1000 {
 			ui.Row(c).FillWidth().Gap(8).Justify(ui.SpaceBetween).AlignItems(ui.Center).Children(func() {
 				ui.Text(c, dokar.FormatBytesPairCompact(p.BytesDone, p.BytesTotal)).
-					FontSize(11).FontWeight(400).TextColor(statusCol).FontFeatures("tnum").SingleLine()
+					FontSize(textCaption).FontWeight(400).TextColor(statusCol).FontFeatures("tnum").SingleLine()
 				ui.Text(c, dokar.FormatSpeedDecimal(p.SpeedBPS)).
-					FontSize(11).FontWeight(400).TextColor(colDim).FontFeatures("tnum").SingleLine().Shrink(0)
+					FontSize(textCaption).FontWeight(400).TextColor(colDim).FontFeatures("tnum").SingleLine().Shrink(0)
 			})
 		} else {
 			stText := p.CompactStatusLine()
-			stEl := ui.Text(c, stText).FillWidth().FontSize(11).FontWeight(400).TextColor(statusCol).FontFeatures("tnum").SingleLine()
+			stEl := ui.Text(c, stText).FillWidth().FontSize(textCaption).FontWeight(400).TextColor(statusCol).FontFeatures("tnum").SingleLine()
 			if stEl.Truncated() {
 				stEl.Tooltip(stText)
 			}
@@ -395,7 +334,7 @@ func (a *App) viewImageRow(c *ui.Context, r *rowGlideSet, img dokar.ImageRecord,
 
 	row.Children(func() {
 		ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Gap(1).Children(func() {
-			repoEl := ui.Text(c, img.DisplayName).FontSize(13).FontWeight(fw).TextColor(repoCol).SingleLine()
+			repoEl := ui.Text(c, img.DisplayName).FontSize(textBody).FontWeight(fw).TextColor(repoCol).SingleLine()
 			if repoEl.Truncated() {
 				repoEl.Tooltip(img.DisplayRef)
 			}
@@ -406,23 +345,23 @@ func (a *App) viewImageRow(c *ui.Context, r *rowGlideSet, img dokar.ImageRecord,
 			}
 			if unused && !selected {
 				ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
-					ui.Text(c, tagText).Shrink(1).MinWidth(0).FontSize(11).FontWeight(400).TextColor(subCol).SingleLine()
+					ui.Text(c, tagText).Shrink(1).MinWidth(0).FontSize(textCaption).FontWeight(400).TextColor(subCol).SingleLine()
 					inlineDivider(c)
-					ui.Text(c, "Unused").FontSize(11).FontWeight(400).TextColor(colDim).SingleLine().Shrink(0)
+					ui.Text(c, "Unused").FontSize(textCaption).FontWeight(400).TextColor(colDim).SingleLine().Shrink(0)
 				})
 			} else if img.RunningCount > 0 {
 				ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
-					ui.Text(c, tagText).Shrink(1).MinWidth(0).FontSize(11).FontWeight(400).TextColor(subCol).SingleLine()
+					ui.Text(c, tagText).Shrink(1).MinWidth(0).FontSize(textCaption).FontWeight(400).TextColor(subCol).SingleLine()
 					inlineDivider(c)
-					ui.Textf(c, "%d running", img.RunningCount).FontSize(11).FontWeight(400).TextColor(colSecondary).FontFeatures("tnum").SingleLine().Shrink(0)
+					ui.Textf(c, "%d running", img.RunningCount).FontSize(textCaption).FontWeight(400).TextColor(colSecondary).FontFeatures("tnum").SingleLine().Shrink(0)
 				})
 			} else {
-				ui.Text(c, tagText).FontSize(11).FontWeight(400).TextColor(subCol).FontFeatures("tnum").SingleLine()
+				ui.Text(c, tagText).FontSize(textCaption).FontWeight(400).TextColor(subCol).FontFeatures("tnum").SingleLine()
 			}
 		})
 
 		ui.Text(c, dokar.FormatBytes(img.TotalDiskBytes)).
-			FontSize(11).FontWeight(400).TextColor(szCol).FontFeatures("tnum").SingleLine()
+			FontSize(textCaption).FontWeight(400).TextColor(szCol).FontFeatures("tnum").SingleLine()
 	})
 
 	if r.clicked(row) {
@@ -454,11 +393,14 @@ func (a *App) viewImageInspectorIsland(c *ui.Context) {
 
 			img := a.selectedImage()
 			if img == nil {
+				if a.errorBanner != "" {
+					a.viewErrorBanner(c)
+				}
 				ui.Column(c).Grow(1).Center().Gap(8).Padding(32).Children(func() {
-					ui.Text(c, "No OCI image selected").FontSize(14).FontWeight(500).TextColor(colMuted)
-					ui.Text(c, "Pull an OCI image with + or run a container with ⌘N.").FontSize(12.5).TextColor(colDim)
+					ui.Text(c, "No OCI image selected").FontSize(textBody).FontWeight(500).TextColor(colMuted)
+					ui.Text(c, "Pull an OCI image with + or run a container with ⌘N.").FontSize(textSmall).TextColor(colDim)
 					ui.Box(c).Height(6)
-					if primaryCTA(c, "Pull Image…").Clicked() {
+					if primaryButton(c, "Pull Image…", controlLg, false).Clicked() {
 						a.openPullSheet("")
 					}
 				})
@@ -469,7 +411,7 @@ func (a *App) viewImageInspectorIsland(c *ui.Context) {
 			ui.Row(c).
 				FillWidth().
 				Height(48).
-				Padding(0, 16).
+				Padding(0, inspectorToolbarPadX).
 				Gap(12).
 				Justify(ui.SpaceBetween).
 				AlignItems(ui.Center).
@@ -477,26 +419,44 @@ func (a *App) viewImageInspectorIsland(c *ui.Context) {
 				BorderColor(colHairline).
 				DragWindow().
 				Children(func() {
-					ui.Text(c, img.DisplayRef).Grow(1).FontSize(13).FontWeight(600).TextColor(colText).SingleLine()
+					titleEl := ui.Text(c, img.DisplayRef).Grow(1).Shrink(1).MinWidth(0).FontSize(textBody).FontWeight(600).TextColor(colText).SingleLine()
+					if titleEl.Truncated() {
+						titleEl.Tooltip(img.DisplayRef)
+					}
 
 					ui.Row(c).Gap(8).AlignItems(ui.Center).Shrink(0).Children(func() {
 						if a.busyAction != "" {
 							ui.Row(c).Gap(6).AlignItems(ui.Center).Shrink(0).Children(func() {
-								liveSpinner(c.Key("img-busy-spin"), 12, 1.4, colMuted)
-								ui.Text(c, a.busyAction).FontSize(11.5).TextColor(colMuted).SingleLine()
+								liveSpinner(c.Key("img-busy-spin"), 12, 1.4, colProgress)
+								ui.Text(c, a.busyAction).FontSize(textCaption).TextColor(colMuted).SingleLine()
 							})
 						}
-						if iconChipButton(c.Key("img-run"), iconPlay, "Run").Clicked() {
+						if neutralButton(c.Key("img-run"), iconPlay, "Run", controlMd, false).Clicked() {
 							a.openRunSheet(img.DisplayRef)
 						}
-						if iconButton(c.Key("img-delete"), iconTrash, 16, colMuted, "Delete image").Disabled(a.isBusy()).Clicked() {
-							a.removeImage(img.CanonicalRef)
+						if iconButtonSized(c.Key("img-delete"), iconTrash, iconBtnMd, colMuted, "Delete image", a.isBusy(), 0).Clicked() {
+							a.confirmDeleteImageID = img.CanonicalRef
 						}
 					})
 				})
 
 			if a.errorBanner != "" {
 				a.viewErrorBanner(c)
+			}
+
+			if a.confirmDeleteImageID == img.CanonicalRef {
+				msg := fmt.Sprintf("Remove image %s from local cache? Cached layers and rootfs will be deleted.", img.DisplayRef)
+				if len(img.UsedBy) > 0 {
+					msg = fmt.Sprintf("Image %s is referenced by %d container(s). Remove it from local cache?", img.DisplayRef, len(img.UsedBy))
+				}
+				ui.Box(c.Key("img-delete-confirm")).FillWidth().BorderWidth(0, 0, 1, 0).BorderColor(colDangerLine).Children(func() {
+					confirmStrip(c, msg, "Cancel", "Remove Image", a.isBusy(), func() {
+						a.confirmDeleteImageID = ""
+					}, func() {
+						a.confirmDeleteImageID = ""
+						a.removeImage(img.CanonicalRef)
+					})
+				})
 			}
 
 			plat := "linux/arm64"
@@ -510,9 +470,9 @@ func (a *App) viewImageInspectorIsland(c *ui.Context) {
 					groupKVRow(c, "Digest", img.ManifestDigest, true, false)
 					groupKVRow(c, "Architecture", plat, false, true)
 					groupKVRow(c, "Size", dokar.FormatBytes(img.TotalDiskBytes), false, true)
-					groupCustomRow(c, "Used by", true, func() {
+					groupCustomRow(c, "Used By", true, func() {
 						if len(img.UsedBy) == 0 {
-							ui.Text(c, "Unused").FontSize(13).TextColor(colDim)
+							ui.Text(c, "Unused").FontSize(textBody).TextColor(colDim)
 							return
 						}
 						ui.Row(c).Wrap().Gap(6).Justify(ui.End).AlignItems(ui.Center).Children(func() {
@@ -521,7 +481,7 @@ func (a *App) viewImageInspectorIsland(c *ui.Context) {
 								btn := ui.ButtonBase(c.Key("usedby-" + cRec.ID)).
 									Padding(3, 8).
 									Gap(5).
-									Radius(6).
+									Radius(radiusCompact).
 									AlignItems(ui.Center).
 									Cursor(ui.CursorPointer).
 									Label("Open logs for " + cRec.Name).
@@ -531,11 +491,11 @@ func (a *App) viewImageInspectorIsland(c *ui.Context) {
 								bIc := colMuted
 								if btn.Pressed() {
 									bBg = colPaneLine
-									bBorder = colFocusRing
+									bBorder = colChipHoverLine
 									bIc = colText
 								} else if btn.Hovered() {
 									bBg = colChipHover
-									bBorder = colFocusRing
+									bBorder = colChipHoverLine
 									bIc = colText
 								}
 								btn.Background(btn.AnimateColor("bg", bBg, buttonColorAnim(btn))).
@@ -547,7 +507,7 @@ func (a *App) viewImageInspectorIsland(c *ui.Context) {
 									if !cRec.IsRunning() {
 										tc = colSecondary
 									}
-									ui.Text(c, cRec.Name).FontSize(12).FontWeight(500).TextColor(tc).SingleLine()
+									ui.Text(c, cRec.Name).FontSize(textSmall).FontWeight(500).TextColor(tc).SingleLine()
 									ui.Icon(c, iconArrowUR).Size(11, 11).TextColor(icCol)
 								})
 								if btn.Clicked() {
@@ -561,36 +521,17 @@ func (a *App) viewImageInspectorIsland(c *ui.Context) {
 				})
 
 				// 2. Dokar Disk Breakdown Group (OCI blobs vs materialized ext2 cache)
-				groupSection(c, "Disk breakdown", func() {
-					total := img.TotalDiskBytes
-					blobsPct := float32(100)
-					rootfsPct := float32(0)
-					if total > 0 {
-						blobsPct = float32(img.BlobsBytes) * 100 / float32(total)
-						rootfsPct = 100 - blobsPct
-					}
+				groupSection(c, "Disk Breakdown", func() {
 					ui.Box(c).FillWidth().Padding(12, 16).Children(func() {
-						ui.Row(c).FillWidth().Height(6).Radius(3).Clip().Background(colHairline).Gap(1).Children(func() {
-							bBox := ui.Box(c.Key("img-bar-blobs")).FillHeight().Background(colBarBlobs)
-							bw := bBox.AnimateTo("pct", blobsPct, progressBarAnim)
-							if bw > 0.01 {
-								bBox.WidthPercent(bw)
-							} else {
-								bBox.Width(0)
-							}
-							rBox := ui.Box(c.Key("img-bar-rootfs")).FillHeight().Background(colBarRootfs)
-							rw := rBox.AnimateTo("pct", rootfsPct, progressBarAnim)
-							if rw > 0.01 {
-								rBox.WidthPercent(rw)
-							} else {
-								rBox.Width(0)
-							}
+						segmentedBar(c.Key("img-disk-bar"), 6, []barSegment{
+							{Key: "blobs", Value: int64(img.BlobsBytes), Color: colBarBlobs},
+							{Key: "rootfs", Value: int64(img.RootfsBytes), Color: colBarRootfs},
 						})
 					})
 					groupCustomRow(c, "OCI Blobs", true, func() {
 						ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-							ui.Box(c).Size(7, 7).Radius(2).Background(colBarBlobs)
-							ui.Text(c, dokar.FormatBytes(img.BlobsBytes)).FontSize(13).TextColor(colText).FontFeatures("tnum")
+							ui.Box(c).Size(8, 8).Radius(radiusBadge).Background(colBarBlobs)
+							ui.Text(c, dokar.FormatBytes(img.BlobsBytes)).FontSize(textBody).TextColor(colText).FontFeatures("tnum")
 						})
 					})
 					rootfsVal := "Not materialized yet"
@@ -599,19 +540,19 @@ func (a *App) viewImageInspectorIsland(c *ui.Context) {
 					}
 					groupCustomRow(c, "ext2 Cache", true, func() {
 						ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-							ui.Box(c).Size(7, 7).Radius(2).Background(colBarRootfs)
-							ui.Text(c, rootfsVal).FontSize(13).TextColor(colText).FontFeatures("tnum")
+							ui.Box(c).Size(8, 8).Radius(radiusBadge).Background(colBarRootfs)
+							ui.Text(c, rootfsVal).FontSize(textBody).TextColor(colText).FontFeatures("tnum")
 						})
 					})
 				})
 
 				// 3. Image Config Group
 				groupCard(c, func() {
-					ep := "—"
+					ep := "-"
 					if len(img.Config.Entrypoint) > 0 {
 						ep = strings.Join(img.Config.Entrypoint, " ")
 					}
-					cmdStr := "—"
+					cmdStr := "-"
 					if len(img.Config.Cmd) > 0 {
 						cmdStr = strings.Join(img.Config.Cmd, " ")
 					}
@@ -641,8 +582,8 @@ func (a *App) viewImageInspectorIsland(c *ui.Context) {
 				if len(img.Layers) > 0 {
 					groupSection(c, "Layers", func() {
 						ui.Row(c).FillWidth().Height(36).Padding(0, 16).Justify(ui.SpaceBetween).AlignItems(ui.Center).Children(func() {
-							ui.Text(c, "Layer").FontSize(11).FontWeight(500).TextColor(colMuted)
-							ui.Text(c, "Size").FontSize(11).FontWeight(500).TextColor(colMuted)
+							ui.Text(c, "Layer").FontSize(textCaption).FontWeight(500).TextColor(colMuted)
+							ui.Text(c, "Size").FontSize(textCaption).FontWeight(500).TextColor(colMuted)
 						})
 						for i, layer := range img.Layers {
 							ui.Row(c.Key(fmt.Sprintf("layer-%d", i))).
@@ -655,8 +596,8 @@ func (a *App) viewImageInspectorIsland(c *ui.Context) {
 								BorderWidth(1, 0, 0, 0).
 								BorderColor(colHairline).
 								Children(func() {
-									ui.Text(c, layer.Digest).Grow(1).Font(monoFont).FontSize(12).TextColor(colText).SingleLine().Selectable()
-									ui.Text(c, dokar.FormatBytes(layer.SizeBytes)).FontSize(13).TextColor(colMuted).FontFeatures("tnum").SingleLine()
+									ui.Text(c, layer.Digest).Grow(1).Font(monoFont).FontSize(textSmall).TextColor(colText).SingleLine().Selectable()
+									ui.Text(c, dokar.FormatBytes(layer.SizeBytes)).FontSize(textBody).TextColor(colMuted).FontFeatures("tnum").SingleLine()
 								})
 						}
 					})
@@ -665,7 +606,7 @@ func (a *App) viewImageInspectorIsland(c *ui.Context) {
 		})
 }
 
-// viewPullInspectorContent renders the right-pane live pull inspector matching 05 — Images — Pulling.
+// viewPullInspectorContent renders the right-pane live pull inspector matching 05 - Images - Pulling.
 func (a *App) viewPullInspectorContent(c *ui.Context, job *pullJob) {
 	p := job.progress
 	isErr := p.Phase == dokar.PullPhaseError
@@ -674,7 +615,7 @@ func (a *App) viewPullInspectorContent(c *ui.Context, job *pullJob) {
 	ui.Row(c).
 		FillWidth().
 		Height(48).
-		Padding(0, 16).
+		Padding(0, inspectorToolbarPadX).
 		Gap(12).
 		Justify(ui.SpaceBetween).
 		AlignItems(ui.Center).
@@ -683,59 +624,39 @@ func (a *App) viewPullInspectorContent(c *ui.Context, job *pullJob) {
 		DragWindow().
 		Children(func() {
 			ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Gap(0).Children(func() {
-				ui.Text(c, p.RefInput).FontSize(13).FontWeight(600).TextColor(colText).SingleLine()
+				refEl := ui.Text(c, p.RefInput).FontSize(textBody).FontWeight(600).TextColor(colText).SingleLine()
+				if refEl.Truncated() {
+					refEl.Tooltip(p.RefInput)
+				}
 				fromLbl := "Pulling from " + p.RegistryLabel
 				if isErr {
 					fromLbl = "Pull failed from " + p.RegistryLabel
 				}
-				inlineTokenRow(c, 11, colMuted, fromLbl, "linux/arm64")
+				inlineTokenRow(c, textCaption, colMuted, fromLbl, "linux/arm64")
 			})
 
 			ui.Row(c).Gap(8).AlignItems(ui.Center).Shrink(0).Children(func() {
 				if isErr {
-					if quietButton(c.Key("pull-dismiss"), "Dismiss").Clicked() {
+					if neutralButton(c.Key("pull-dismiss"), nil, "Dismiss", controlMd, false).Clicked() {
 						a.dismissPull(job.id)
 					}
-					if primaryCTA(c.Key("pull-retry"), "Retry").Height(28).Padding(0, 12).Clicked() {
+					if primaryButton(c.Key("pull-retry"), "Retry", controlMd, false).Clicked() {
 						a.retryPull(job.id)
 					}
 				} else {
-					cancelBtn := ui.ButtonBase(c.Key("pull-inspector-cancel")).
-						Height(28).
-						Padding(0, 12).
-						Radius(radiusSm).
-						AlignItems(ui.Center).
-						Justify(ui.Center).
-						Cursor(ui.CursorPointer).
-						Label("Cancel")
-					cBg := colChip
-					cBorder := colChipLine
-					cFg := colSecondary
-					if cancelBtn.Pressed() {
-						cBg = colPaneLine
-						cBorder = colFocusRing
-						cFg = colText
-					} else if cancelBtn.Hovered() {
-						cBg = colChipHover
-						cBorder = colFocusRing
-						cFg = colText
-					}
-					cancelBtn.Background(cancelBtn.AnimateColor("bg", cBg, buttonColorAnim(cancelBtn))).
-						Border(1, cancelBtn.AnimateColor("border", cBorder, hoverColorAnim))
-					tc := cancelBtn.AnimateColor("fg", cFg, hoverColorAnim)
-					applyButtonPress(c, cancelBtn, pressChip, false)
-					cancelBtn.Children(func() {
-						ui.Text(c, "Cancel").FontSize(13).FontWeight(500).TextColor(tc).SingleLine()
-					})
-					if cancelBtn.Clicked() {
+					if neutralButton(c.Key("pull-inspector-cancel"), nil, "Cancel", controlMd, false).Clicked() {
 						a.cancelPull(job.id)
 					}
 				}
 			})
 		})
 
+	if a.errorBanner != "" {
+		a.viewErrorBanner(c)
+	}
+
 	// Pull Inspector Body
-	ui.Scroll(c.Key("pull-detail-" + job.id)).Grow(1).Padding(20, 24, 24, 24).Gap(20).Transition(inspectorEnterTransition(c)).Children(func() {
+	ui.Scroll(c.Key("pull-detail-" + job.id)).Grow(1).Padding(20, 24, 24, 24).Gap(16).Transition(inspectorEnterTransition(c)).Children(func() {
 		// 1. Overall Progress Card (#16161A, radius 12, 1px #25252B)
 		groupCard(c, func() {
 			ui.Column(c).FillWidth().Padding(16).Gap(12).Children(func() {
@@ -747,17 +668,17 @@ func (a *App) viewPullInspectorContent(c *ui.Context, job *pullJob) {
 					}
 					ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
 						if !job.done && !isErr {
-							liveSpinner(c.Key("pull-insp-spin-"+job.id), 13, 1.5, colAccent)
+							liveSpinner(c.Key("pull-insp-spin-"+job.id), 13, 1.5, colProgress)
 						}
-						ui.Text(c, p.PhaseHeading()).FontSize(13).FontWeight(600).TextColor(headingCol).SingleLine()
+						ui.Text(c, p.PhaseHeading()).FontSize(textBody).FontWeight(600).TextColor(headingCol).SingleLine()
 					})
 					if isErr {
-						ui.Text(c, "Error").FontSize(13).FontWeight(500).TextColor(colDanger).SingleLine()
+						ui.Text(c, "Error").FontSize(textBody).FontWeight(500).TextColor(colDanger).SingleLine()
 					} else if p.HasDeterminate {
 						ui.Textf(c, "%d%%", int(math.Round(p.OverallPct))).
-							FontSize(15).FontWeight(600).TextColor(colText).FontFeatures("tnum").SingleLine()
+							FontSize(textSheetTitle).FontWeight(600).TextColor(colText).FontFeatures("tnum").SingleLine()
 					} else {
-						ui.Text(c, "—").FontSize(15).FontWeight(600).TextColor(colDim).SingleLine()
+						ui.Text(c, "-").FontSize(textSheetTitle).FontWeight(600).TextColor(colDim).SingleLine()
 					}
 				})
 
@@ -767,7 +688,7 @@ func (a *App) viewPullInspectorContent(c *ui.Context, job *pullJob) {
 				} else if !p.HasDeterminate {
 					progressBar(c, 8, 0, true, colLayerCached)
 				} else {
-					progressBar(c, 8, p.OverallPct, false, colAccent)
+					progressBar(c, 8, p.OverallPct, false, colProgress)
 				}
 
 				// 3-Phase Stepper: 1. Resolve > 2. Download > 3. Build rootfs
@@ -810,20 +731,20 @@ func (a *App) viewPullInspectorContent(c *ui.Context, job *pullJob) {
 					ui.Row(c).Gap(20).AlignItems(ui.Center).Children(func() {
 						if p.BytesTotal > 0 {
 							ui.Text(c, dokar.FormatBytesPairOf(p.BytesDone, p.BytesTotal)).
-								FontSize(11).FontWeight(500).TextColor(colSecondary).FontFeatures("tnum").SingleLine()
+								FontSize(textCaption).FontWeight(500).TextColor(colSecondary).FontFeatures("tnum").SingleLine()
 						} else {
-							ui.Text(c, p.StatusNote).FontSize(11).FontWeight(400).TextColor(colMuted).SingleLine()
+							ui.Text(c, p.StatusNote).FontSize(textCaption).FontWeight(400).TextColor(colMuted).SingleLine()
 						}
 						if p.SpeedBPS >= 1000 && p.Phase == dokar.PullPhaseDownload {
 							ui.Text(c, dokar.FormatSpeedDecimal(p.SpeedBPS)).
-								FontSize(11).FontWeight(400).TextColor(colSecondary).FontFeatures("tnum").SingleLine()
+								FontSize(textCaption).FontWeight(400).TextColor(colSecondary).FontFeatures("tnum").SingleLine()
 						}
 						if cur, tot := p.ActiveLayerDisplay(); tot > 0 {
 							if p.Phase == dokar.PullPhaseBuildRootfs && p.StatusNote != "" {
-								ui.Text(c, p.StatusNote).FontSize(11).FontWeight(400).TextColor(colMuted).FontFeatures("tnum").SingleLine()
+								ui.Text(c, p.StatusNote).FontSize(textCaption).FontWeight(400).TextColor(colMuted).FontFeatures("tnum").SingleLine()
 							} else {
 								ui.Textf(c, "Layer %d of %d", cur, tot).
-									FontSize(11).FontWeight(400).TextColor(colMuted).FontFeatures("tnum").SingleLine()
+									FontSize(textCaption).FontWeight(400).TextColor(colMuted).FontFeatures("tnum").SingleLine()
 							}
 						}
 					})
@@ -832,26 +753,32 @@ func (a *App) viewPullInspectorContent(c *ui.Context, job *pullJob) {
 						elapsed = p.UpdatedAt.Sub(p.StartedAt)
 					}
 					ui.Text(c, dokar.FormatElapsedMMSS(elapsed)).
-						FontSize(11).FontWeight(400).TextColor(colMuted).FontFeatures("tnum").SingleLine()
+						FontSize(textCaption).FontWeight(400).TextColor(colMuted).FontFeatures("tnum").SingleLine()
 				})
 		})
 
 		// Error detail card if failed
 		if isErr && p.Error != "" {
-			groupCard(c, func() {
-				ui.Row(c).FillWidth().Padding(12, 16).Gap(12).AlignItems(ui.Center).Children(func() {
-					ui.Text(c, p.Error).Grow(1).FontSize(12.5).TextColor(colDanger).Selectable()
+			ui.Row(c).
+				FillWidth().
+				Padding(12, 16).
+				Gap(12).
+				Radius(radiusMd).
+				AlignItems(ui.Center).
+				Background(colDangerSurface).
+				Border(1, colDangerLine).
+				Children(func() {
+					ui.Text(c, p.Error).Grow(1).FontSize(textSmall).TextColor(colDanger).Selectable()
 				})
-			})
 		}
 
 		// 2. Layers Card (Digest | Progress | Status across all 5 layer states)
 		groupSection(c, "Layers", func() {
 			ui.Row(c).FillWidth().Height(36).Padding(0, 16).Gap(16).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, "Digest").Width(96).Shrink(0).FontSize(11).FontWeight(500).TextColor(colDim).SingleLine()
-				ui.Text(c, "Progress").Grow(1).FontSize(11).FontWeight(500).TextColor(colDim).SingleLine()
+				ui.Text(c, "Digest").Width(96).Shrink(0).FontSize(textCaption).FontWeight(500).TextColor(colMuted).SingleLine()
+				ui.Text(c, "Progress").Grow(1).FontSize(textCaption).FontWeight(500).TextColor(colMuted).SingleLine()
 				ui.Row(c).Width(132).Shrink(0).Justify(ui.End).Children(func() {
-					ui.Text(c, "Status").FontSize(11).FontWeight(500).TextColor(colDim).SingleLine()
+					ui.Text(c, "Status").FontSize(textCaption).FontWeight(500).TextColor(colMuted).SingleLine()
 				})
 			})
 
@@ -861,7 +788,7 @@ func (a *App) viewPullInspectorContent(c *ui.Context, job *pullJob) {
 					if isErr {
 						msg = "No layers downloaded."
 					}
-					ui.Text(c, msg).FontSize(12).TextColor(colDim).SingleLine()
+					ui.Text(c, msg).FontSize(textSmall).TextColor(colDim).SingleLine()
 				})
 				return
 			}
@@ -881,7 +808,7 @@ func (a *App) viewPullInspectorContent(c *ui.Context, job *pullJob) {
 						if dig == "" {
 							dig = fmt.Sprintf("layer-%d", i+1)
 						}
-						ui.Text(c, dig).Width(96).Shrink(0).Font(monoFont).FontSize(11).FontWeight(400).TextColor(colMuted).SingleLine()
+						ui.Text(c, dig).Width(96).Shrink(0).Font(monoFont).FontSize(textCaption).FontWeight(400).TextColor(colMuted).SingleLine()
 
 						// Per-layer 4px progress bar
 						ui.Box(c).Grow(1).Shrink(1).MinWidth(0).Children(func() {
@@ -893,19 +820,19 @@ func (a *App) viewPullInspectorContent(c *ui.Context, job *pullJob) {
 							case dokar.LayerVerifying:
 								progressBar(c, 4, 100, false, colLayerVerify)
 							case dokar.LayerDownloading:
-								progressBar(c, 4, layer.Fraction()*100, false, colAccent)
+								progressBar(c, 4, layer.Fraction()*100, false, colProgress)
 							default: // LayerQueued
-								progressBar(c, 4, 0, false, colAccent)
+								progressBar(c, 4, 0, false, colProgress)
 							}
 						})
 
 						// Right-aligned tabular status
 						stState, stSize, stCol, stWeight := formatLayerStatus(layer)
 						ui.Row(c).Width(132).Shrink(0).Gap(6).Justify(ui.End).AlignItems(ui.Center).Children(func() {
-							ui.Text(c, stState).FontSize(11).FontWeight(stWeight).TextColor(stCol).FontFeatures("tnum").SingleLine()
+							ui.Text(c, stState).FontSize(textCaption).FontWeight(stWeight).TextColor(stCol).FontFeatures("tnum").SingleLine()
 							if stSize != "" {
 								inlineDivider(c)
-								ui.Text(c, stSize).FontSize(11).FontWeight(400).TextColor(stCol).FontFeatures("tnum").SingleLine()
+								ui.Text(c, stSize).FontSize(textCaption).FontWeight(400).TextColor(stCol).FontFeatures("tnum").SingleLine()
 							}
 						})
 					})
@@ -935,7 +862,7 @@ func viewPullPhaseStep(c *ui.Context, label string, activeIcon *ui.SVG, st pullS
 		txtTarget = colSecondary
 		fw = 500
 	case stepActive:
-		icTarget = colAccent
+		icTarget = colProgress
 		txtTarget = colText
 		fw = 600
 	}
@@ -943,7 +870,7 @@ func viewPullPhaseStep(c *ui.Context, label string, activeIcon *ui.SVG, st pullS
 	txtCol := row.AnimateColor("txt", txtTarget, hoverColorAnim)
 	row.Children(func() {
 		ui.Icon(c, ic).Size(12, 12).TextColor(icCol)
-		ui.Text(c, label).FontSize(11).FontWeight(fw).TextColor(txtCol).SingleLine()
+		ui.Text(c, label).FontSize(textCaption).FontWeight(fw).TextColor(txtCol).SingleLine()
 	})
 }
 
