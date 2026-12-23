@@ -65,7 +65,7 @@ Usage:
   dokar network <create|ls|inspect|rm|prune> [options]
   dokar compose [options] <up|down|ps|logs|exec|stop|start|restart|rm|build|config|ls> [args...]
   dokar snapshot <create|ls|rm> [options]
-  dokar system <prune|info> [options]
+  dokar system <df|info|prune> [options]
   dokar version | -v | --version
   dokar info
   dokar boot [options]

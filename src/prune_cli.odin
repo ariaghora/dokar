@@ -651,18 +651,21 @@ cmd_system_prune :: proc(args: []string) -> int {
 
 cmd_system :: proc(args: []string) -> int {
 	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" {
-		fmt.println("Usage: dokar system <prune|info> [options]")
-		fmt.println("  dokar system prune [-a|--all] [--volumes] [-f|--force]")
+		fmt.println("Usage: dokar system <df|info|prune> [options]")
+		fmt.println("  dokar system df [-v|--verbose] [--format <template>]")
 		fmt.println("  dokar system info")
+		fmt.println("  dokar system prune [-a|--all] [--volumes] [-f|--force]")
 		return 0
 	}
 	switch args[0] {
-	case "prune":
-		return cmd_system_prune(args[1:])
+	case "df":
+		return cmd_system_df(args[1:])
 	case "info":
 		return cmd_info(args[1:])
+	case "prune":
+		return cmd_system_prune(args[1:])
 	case:
-		fmt.eprintf("error: unknown system subcommand '%s' (supported: prune, info)\n", args[0])
+		fmt.eprintf("error: unknown system subcommand '%s' (supported: df, info, prune)\n", args[0])
 		return 2
 	}
 }
