@@ -3,6 +3,7 @@ package dokar
 import "core:strings"
 import "core:testing"
 
+import "oci"
 import "vmm"
 
 @(private)
@@ -867,4 +868,194 @@ test_parse_run_args_port_ranges_publish_all_and_dns :: proc(t: ^testing.T) {
 		defer destroy_run_cli_options(&bo)
 		testing.expect(t, !bok, "invalid or excessive --dns must fail")
 	}
+}
+
+@(test)
+test_cli_prog_name_resolution_and_shim_detection :: proc(t: ^testing.T) {
+	defer set_cli_prog_name(DEFAULT_CLI_PROG_NAME)
+
+	// Plain names, paths, trailing slashes, empty, and custom aliases.
+	Case :: struct {
+		argv0:   string,
+		prog:    string,
+		is_shim: bool,
+	}
+	cases := [?]Case{
+		{argv0 = "dokar", prog = "dokar", is_shim = false},
+		{argv0 = "./dokar", prog = "dokar", is_shim = false},
+		{argv0 = "/usr/local/bin/dokar", prog = "dokar", is_shim = false},
+		{argv0 = "/Users/alice/.local/bin/dokar/", prog = "dokar", is_shim = false},
+		{argv0 = "", prog = "dokar", is_shim = false},
+		{argv0 = "/", prog = "dokar", is_shim = false},
+		{argv0 = "///", prog = "dokar", is_shim = false},
+		{argv0 = "docker", prog = "docker", is_shim = true},
+		{argv0 = "./docker", prog = "docker", is_shim = true},
+		{argv0 = "/Users/alice/.local/bin/docker", prog = "docker", is_shim = true},
+		{argv0 = "/Users/alice/.local/bin/docker///", prog = "docker", is_shim = true},
+		{argv0 = "my-docker", prog = "my-docker", is_shim = true},
+		{argv0 = "/opt/bin/dkr", prog = "dkr", is_shim = true},
+	}
+
+	for tc in cases {
+		got := resolve_cli_prog_name(tc.argv0)
+		testing.expectf(t, got == tc.prog, "resolve_cli_prog_name(%q): expected %q, got %q", tc.argv0, tc.prog, got)
+		testing.expectf(t, is_cli_shim_name(got) == tc.is_shim, "is_cli_shim_name(%q): expected %v", got, tc.is_shim)
+
+		set_cli_prog_name(tc.argv0)
+		testing.expect_value(t, cli_prog_name(), tc.prog)
+	}
+
+	testing.expect(t, !is_cli_shim_name(""), "empty prog name is not a shim")
+}
+
+@(test)
+test_top_level_usage_hybrid_formatting_and_conditional_shim_notice :: proc(t: ^testing.T) {
+	defer set_cli_prog_name(DEFAULT_CLI_PROG_NAME)
+
+	// 1. Invoked as "dokar": zero shim notice, dokar commands & examples, Dokar header.
+	dokar_help := format_top_level_usage("dokar", true, context.allocator)
+	defer delete(dokar_help)
+	testing.expect(t, strings.contains(dokar_help, "dokar - minimal Apple Silicon microVM runtime in Odin"), "dokar header intact")
+	testing.expect(t, !strings.contains(dokar_help, "\xe2\x80\x94"), "no em dash in top-level help")
+	testing.expect(t, !strings.contains(dokar_help, "convenience CLI shim"), "dokar help emits zero shim notice")
+	testing.expect(t, !strings.contains(dokar_help, "Note: '"), "dokar help emits no Note line")
+	testing.expect(t, strings.contains(dokar_help, "  dokar run [options]"), "dokar usage uses dokar")
+	testing.expect(t, strings.contains(dokar_help, "  dokar compose [options]"), "dokar compose line uses dokar")
+	testing.expect(t, strings.contains(dokar_help, "  dokar ps && dokar logs -f bg-web && dokar wait bg-web && dokar rm bg-web"), "dokar chained example uses dokar")
+	testing.expect(t, strings.contains(dokar_help, "DOKAR_HOME"), "DOKAR_HOME env preserved")
+	testing.expect(t, strings.contains(dokar_help, "~/.local/share/dokar"), "dokar data path preserved")
+
+	// 2. Invoked as "docker": Dokar identity header retained, single shim note present, all usage/examples use docker.
+	docker_help := format_top_level_usage("docker", true, context.allocator)
+	defer delete(docker_help)
+	testing.expect(t, strings.contains(docker_help, "dokar - minimal Apple Silicon microVM runtime in Odin"), "docker help retains dokar identity header")
+	testing.expect(t, strings.contains(docker_help, "Note: 'docker' is a convenience CLI shim for dokar (daemonless)."), "docker help includes shim notice")
+	testing.expect(t, strings.contains(docker_help, "  docker run [options]"), "docker usage uses docker")
+	testing.expect(t, strings.contains(docker_help, "  docker build [options]"), "docker build usage uses docker")
+	testing.expect(t, strings.contains(docker_help, "  docker compose [options]"), "docker compose usage uses docker")
+	testing.expect(t, strings.contains(docker_help, "  docker --help"), "docker --help line uses docker")
+	testing.expect(t, strings.contains(docker_help, "  docker ps && docker logs -f bg-web && docker wait bg-web && docker rm bg-web"), "docker chained example uses docker")
+	testing.expect(t, strings.contains(docker_help, "  docker snapshot create alpine warm-alpine && docker run --rm --from-snapshot warm-alpine echo hi"), "docker snapshot example uses docker")
+	testing.expect(t, !strings.contains(docker_help, "  dokar "), "no leftover '  dokar ' lines in docker usage/examples")
+	testing.expect(t, strings.contains(docker_help, "DOKAR_HOME"), "DOKAR_HOME env preserved in docker help")
+	testing.expect(t, strings.contains(docker_help, "~/.local/share/dokar"), "dokar data path preserved in docker help")
+
+	// 3. Error-path top-level usage (include_shim_notice = false) uses docker without shim disclaimer.
+	docker_err_usage := format_top_level_usage("docker", false, context.allocator)
+	defer delete(docker_err_usage)
+	testing.expect(t, strings.contains(docker_err_usage, "  docker run [options]"), "error usage uses docker")
+	testing.expect(t, !strings.contains(docker_err_usage, "convenience CLI shim"), "error usage omits shim notice")
+
+	// 4. Custom alias works dynamically.
+	custom_help := format_top_level_usage("dkr", true, context.allocator)
+	defer delete(custom_help)
+	testing.expect(t, strings.contains(custom_help, "Note: 'dkr' is a convenience CLI shim for dokar (daemonless)."), "custom alias notice matches argv[0]")
+	testing.expect(t, strings.contains(custom_help, "  dkr run [options]"), "custom alias usage uses dkr")
+}
+
+@(test)
+test_subcommand_help_errors_hints_and_clean_normal_output :: proc(t: ^testing.T) {
+	defer set_cli_prog_name(DEFAULT_CLI_PROG_NAME)
+
+	// Representative subcommand help renderers across both "dokar" and "docker".
+	Sub_Check :: struct {
+		name:      string,
+		dokar_has: string,
+		docker_has: string,
+		render:    proc(prog: string, include_notice: bool, allocator := context.allocator) -> string,
+	}
+	checks := [?]Sub_Check{
+		{"compose", "Usage: dokar compose ", "Usage: docker compose ", format_compose_usage},
+		{"compose up", "Usage: dokar compose up ", "Usage: docker compose up ", format_compose_up_usage},
+		{"compose config", "Usage: dokar compose config ", "Usage: docker compose config ", format_compose_config_usage},
+		{"compose pull", "Usage: dokar compose pull ", "Usage: docker compose pull ", format_compose_pull_usage},
+		{"compose version", "Usage: dokar compose version ", "Usage: docker compose version ", format_compose_version_usage},
+		{"compose run", "Usage: dokar compose run ", "Usage: docker compose run ", format_compose_run_usage},
+		{"build", "Usage: dokar build ", "Usage: docker build ", format_build_usage},
+		{"cp", "  dokar cp [OPTIONS]", "  docker cp [OPTIONS]", format_cp_usage},
+		{"stats", "Usage: dokar stats ", "Usage: docker stats ", format_stats_usage},
+		{"system df", "Usage: dokar system df ", "Usage: docker system df ", format_system_df_usage},
+		{"network", "Usage: dokar network ", "Usage: docker network ", format_network_usage},
+		{"volume", "Usage: dokar volume ", "Usage: docker volume ", format_volume_usage},
+		{"snapshot", "  dokar snapshot create ", "  docker snapshot create ", format_snapshot_usage},
+		{"container", "Usage: dokar container ", "Usage: docker container ", format_container_usage},
+		{"image", "Usage: dokar image ", "Usage: docker image ", format_image_usage},
+		{"builder", "Usage: dokar builder ", "Usage: docker builder ", format_builder_usage},
+		{"system", "Usage: dokar system ", "Usage: docker system ", format_system_usage},
+	}
+
+	for c in checks {
+		out_dokar := c.render("dokar", true, context.allocator)
+		defer delete(out_dokar)
+		testing.expectf(t, strings.contains(out_dokar, c.dokar_has), "%s (dokar) missing %q", c.name, c.dokar_has)
+		testing.expectf(t, !strings.contains(out_dokar, "convenience CLI shim"), "%s (dokar) must not emit shim notice", c.name)
+
+		out_docker := c.render("docker", true, context.allocator)
+		defer delete(out_docker)
+		testing.expectf(t, strings.contains(out_docker, c.docker_has), "%s (docker) missing %q", c.name, c.docker_has)
+		testing.expectf(t, strings.contains(out_docker, "Note: 'docker' is a convenience CLI shim for dokar (daemonless)."), "%s (docker) help must emit shim notice", c.name)
+
+		out_docker_err := c.render("docker", false, context.allocator)
+		defer delete(out_docker_err)
+		testing.expectf(t, strings.contains(out_docker_err, c.docker_has), "%s (docker err) missing %q", c.name, c.docker_has)
+		testing.expectf(t, !strings.contains(out_docker_err, "convenience CLI shim"), "%s (docker err) must not emit shim notice", c.name)
+	}
+
+	// Standard single-command help & error-line helpers (ps, exec, etc.).
+	ps_dokar := format_subcommand_help("ps [-a|--all]", "List running containers (daemonless).", "dokar", context.allocator)
+	defer delete(ps_dokar)
+	testing.expect(t, strings.contains(ps_dokar, "Usage: dokar ps [-a|--all]"), "ps help uses dokar")
+	testing.expect(t, !strings.contains(ps_dokar, "convenience CLI shim"), "ps help under dokar has no shim notice")
+
+	ps_docker := format_subcommand_help("ps [-a|--all]", "List running containers (daemonless).", "docker", context.allocator)
+	defer delete(ps_docker)
+	testing.expect(t, strings.contains(ps_docker, "Usage: docker ps [-a|--all]"), "ps help uses docker")
+	testing.expect(t, strings.contains(ps_docker, "Note: 'docker' is a convenience CLI shim for dokar (daemonless)."), "ps help under docker has shim notice")
+
+	exec_err_line := format_subcommand_usage_line("exec [options] <container> <cmd>", "docker", context.allocator)
+	defer delete(exec_err_line)
+	testing.expect_value(t, exec_err_line, "Usage: docker exec [options] <container> <cmd>")
+
+	// Dynamic argv[0] in cp argument error and OCI actionable hints.
+	set_cli_prog_name("/Users/alice/.local/bin/docker")
+	cp_opts, cp_ok := parse_cp_args([]string{"only-one-arg"}, context.allocator)
+	defer destroy_cp_cli_options(&cp_opts, context.allocator)
+	testing.expect(t, !cp_ok, "cp with 1 arg fails")
+	testing.expect(t, strings.contains(cp_opts.err_msg, `"docker cp" requires exactly 2 arguments`), "cp error uses resolved docker prog name")
+
+	auth_hint := oci_actionable_hint(.Unauthorized, "alpine:latest", context.allocator)
+	defer delete(auth_hint)
+	testing.expect(t, strings.contains(auth_hint, "'docker login'"), "auth hint uses docker login")
+
+	pull_hint := oci_actionable_hint(.Image_Not_Cached, "alpine:3.21", context.allocator)
+	defer delete(pull_hint)
+	testing.expect(t, strings.contains(pull_hint, "'docker pull alpine:3.21'"), "pull hint uses docker pull")
+
+	plat_hint := oci_actionable_hint(.No_Matching_Platform, "foo:amd64", context.allocator)
+	defer delete(plat_hint)
+	testing.expect(t, strings.contains(plat_hint, "dokar runs native Apple Silicon"), "platform hint retains dokar runtime identity")
+
+	// Normal non-help command outputs MUST stay 100% clean (zero shim notice) and keep dokar identity even under "docker".
+	ver_out := format_version_output(context.allocator)
+	defer delete(ver_out)
+	testing.expect(t, strings.has_prefix(ver_out, "dokar version "), "version output keeps dokar identity")
+	testing.expect(t, !strings.contains(ver_out, "convenience CLI shim"), "version output emits zero shim notice")
+	testing.expect(t, !strings.contains(ver_out, "Note:"), "version output has no Note line")
+
+	info_out := format_info_output(Env_Paths{dokar_home = "/tmp/dokar-test-nonexistent-info"}, context.allocator)
+	defer delete(info_out)
+	testing.expect(t, strings.contains(info_out, "Client / Runtime:    dokar "), "info output keeps dokar identity")
+	testing.expect(t, strings.contains(info_out, "Apple Hypervisor.framework (daemonless)"), "info keeps backend identity")
+	testing.expect(t, !strings.contains(info_out, "convenience CLI shim"), "info output emits zero shim notice")
+
+	cver_out := format_compose_version_output(Compose_Version_Options{}, context.allocator)
+	defer delete(cver_out)
+	testing.expect(t, strings.has_prefix(cver_out, "Dokar Compose version v"), "compose version keeps Dokar Compose identity")
+	testing.expect(t, !strings.contains(cver_out, "convenience CLI shim"), "compose version emits zero shim notice")
+
+	// system df help keeps dokar runtime description while adapting Usage to docker.
+	df_docker := format_system_df_usage("docker", true, context.allocator)
+	defer delete(df_docker)
+	testing.expect(t, strings.contains(df_docker, "Usage: docker system df "), "system df usage uses docker")
+	testing.expect(t, strings.contains(df_docker, "Show dokar disk usage"), "system df description keeps dokar identity")
 }

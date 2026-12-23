@@ -2592,3 +2592,74 @@ services:
 		testing.expect_value(t, jobs_deps[1].image_ref, "alpine:3.21")
 	}
 }
+
+@(test)
+test_compose_config_argv0_shim_help_error_and_clean_normal_output :: proc(t: ^testing.T) {
+	defer set_cli_prog_name(DEFAULT_CLI_PROG_NAME)
+
+	no_env_lookup :: proc(key: string, allocator := context.allocator) -> (string, bool) {
+		return "", false
+	}
+
+	// 1. Under "docker" shim: invalid flag writes Usage: docker compose config to stderr WITHOUT shim notice.
+	set_cli_prog_name("/Users/alice/.local/bin/docker")
+	{
+		gopts, gok := parse_compose_global_args([]string{"config", "--bogus"}, context.allocator)
+		defer destroy_compose_global_options(&gopts)
+		testing.expect(t, gok, "parse global args")
+
+		out_b := strings.builder_make(context.allocator)
+		err_b := strings.builder_make(context.allocator)
+		defer strings.builder_destroy(&out_b)
+		defer strings.builder_destroy(&err_b)
+
+		code := run_compose_config_with_lookup(gopts, ".", no_env_lookup, &out_b, &err_b, context.allocator)
+		testing.expect_value(t, code, 2)
+		testing.expect_value(t, strings.to_string(out_b), "")
+		err_s := strings.to_string(err_b)
+		testing.expect(t, strings.contains(err_s, "Usage: docker compose config"), "stderr usage uses docker")
+		testing.expect(t, !strings.contains(err_s, "convenience CLI shim"), "stderr error omits shim notice")
+	}
+
+	// 2. Under "docker" shim: --help writes Usage: docker compose config AND shim notice to stdout.
+	{
+		gopts, gok := parse_compose_global_args([]string{"config", "--help"}, context.allocator)
+		defer destroy_compose_global_options(&gopts)
+		testing.expect(t, gok, "parse global args")
+
+		out_b := strings.builder_make(context.allocator)
+		err_b := strings.builder_make(context.allocator)
+		defer strings.builder_destroy(&out_b)
+		defer strings.builder_destroy(&err_b)
+
+		code := run_compose_config_with_lookup(gopts, ".", no_env_lookup, &out_b, &err_b, context.allocator)
+		testing.expect_value(t, code, 0)
+		testing.expect_value(t, strings.to_string(err_b), "")
+		out_s := strings.to_string(out_b)
+		testing.expect(t, strings.contains(out_s, "Usage: docker compose config"), "stdout help uses docker")
+		testing.expect(t, strings.contains(out_s, "Note: 'docker' is a convenience CLI shim for dokar (daemonless)."), "stdout help includes shim notice")
+	}
+
+	// 3. Under "docker" shim: normal compose config --services execution emits ZERO shim notice.
+	{
+		tmp_file := "/tmp/dokar_test_compose_shim_clean.yml"
+		yaml := "services:\n  api:\n    image: alpine:3.21\n"
+		werr := os.write_entire_file(tmp_file, transmute([]u8)yaml)
+		testing.expect(t, werr == nil, "write temp compose file")
+		defer _ = os.remove(tmp_file)
+
+		gopts, gok := parse_compose_global_args([]string{"-f", tmp_file, "config", "--services"}, context.allocator)
+		defer destroy_compose_global_options(&gopts)
+		testing.expect(t, gok, "parse global args")
+
+		out_b := strings.builder_make(context.allocator)
+		err_b := strings.builder_make(context.allocator)
+		defer strings.builder_destroy(&out_b)
+		defer strings.builder_destroy(&err_b)
+
+		code := run_compose_config_with_lookup(gopts, "/tmp", no_env_lookup, &out_b, &err_b, context.allocator)
+		testing.expect_value(t, code, 0)
+		testing.expect_value(t, strings.to_string(err_b), "")
+		testing.expect_value(t, strings.to_string(out_b), "api\n")
+	}
+}
