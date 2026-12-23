@@ -83,6 +83,12 @@ Rm_CLI_Options :: struct {
 	err_msg:   string,
 }
 
+Info_CLI_Options :: struct {
+	format:    string,
+	show_help: bool,
+	err_msg:   string,
+}
+
 Wait_Target_Outcome :: struct {
 	target:    string,
 	exit_code: int,
@@ -235,6 +241,39 @@ parse_rm_args :: proc(args: []string, allocator := context.allocator) -> (opts: 
 	if len(opts.targets) == 0 {
 		destroy_rm_cli_options(&opts)
 		opts.err_msg = "rm requires at least 1 container name or ID"
+		return opts, false
+	}
+	return opts, true
+}
+
+parse_info_args :: proc(args: []string) -> (opts: Info_CLI_Options, ok: bool) {
+	for i := 0; i < len(args); i += 1 {
+		arg := args[i]
+		if arg == "-h" || arg == "--help" {
+			opts.show_help = true
+			return opts, true
+		}
+		if strings.has_prefix(arg, "-") {
+			flag, inline_val, has_eq := split_flag_eq(arg)
+			switch flag {
+			case "-f", "--format":
+				val := inline_val
+				if !has_eq {
+					if i + 1 >= len(args) {
+						opts.err_msg = "--format (-f) requires a format string"
+						return opts, false
+					}
+					i += 1
+					val = args[i]
+				}
+				opts.format = val
+			case:
+				opts.err_msg = arg
+				return opts, false
+			}
+			continue
+		}
+		opts.err_msg = "info accepts no positional arguments"
 		return opts, false
 	}
 	return opts, true
@@ -2152,6 +2191,123 @@ format_info_output :: proc(env: Env_Paths, allocator := context.allocator) -> st
 	)
 }
 
+@(private = "file")
+detect_host_name :: proc(allocator := context.allocator) -> string {
+	buf: [256]u8
+	if posix.gethostname(&buf[0], len(buf)) == .OK {
+		n := 0
+		for n < len(buf) && buf[n] != 0 {
+			n += 1
+		}
+		if n > 0 {
+			return strings.clone(string(buf[:n]), allocator)
+		}
+	}
+	return strings.clone("dokar", allocator)
+}
+
+@(private)
+build_info_json_value :: proc(
+	env: Env_Paths,
+	arena_alloc: mem.Allocator,
+	work_alloc := context.allocator,
+) -> json.Value {
+	data_dir := resolve_data_dir_from_env(env, arena_alloc)
+
+	cdir := resolve_containers_dir(env, work_alloc)
+	defer delete(cdir, work_alloc)
+	all_c := list_all_containers(cdir, work_alloc)
+	n_running := 0
+	n_paused := 0
+	n_stopped := 0
+	for c in all_c {
+		st := container_effective_status(c)
+		if st == "running" {
+			n_running += 1
+		} else if st == "paused" {
+			n_paused += 1
+		} else {
+			n_stopped += 1
+		}
+	}
+	n_total := len(all_c)
+	destroy_container_records(all_c, work_alloc)
+
+	n_images := 0
+	store_dir := resolve_oci_store_dir(env, work_alloc)
+	defer delete(store_dir, work_alloc)
+	idx_path := join_dir_file(store_dir, "index.dat", work_alloc)
+	has_idx := os.is_file(idx_path)
+	delete(idx_path, work_alloc)
+	if has_idx {
+		if s, serr := oci.store_open(store_dir, work_alloc); serr == .None {
+			defer oci.store_close(&s)
+			summaries := oci.list_images(&s, work_alloc)
+			n_images = len(summaries)
+			oci.image_summaries_destroy(summaries, work_alloc)
+		}
+	}
+
+	ncpu := detect_host_logical_cpus()
+	if ncpu <= 0 {
+		ncpu = int(resolve_default_run_cpus())
+	}
+	mem_total := i64(detect_host_ram_bytes())
+	host_name := detect_host_name(arena_alloc)
+
+	obj := make(json.Object, 24, arena_alloc)
+	obj["ID"] = json.String("dokar-local")
+	obj["Name"] = json.String(host_name)
+	obj["ServerVersion"] = json.String(DOKAR_VERSION)
+	obj["OperatingSystem"] = json.String("dokar microVM")
+	obj["OSType"] = json.String("linux")
+	obj["Architecture"] = json.String("aarch64")
+	obj["KernelVersion"] = json.String("linux-arm64")
+	obj["NCPU"] = json.Integer(i64(ncpu))
+	obj["MemTotal"] = json.Integer(mem_total)
+	obj["Containers"] = json.Integer(i64(n_total))
+	obj["ContainersRunning"] = json.Integer(i64(n_running))
+	obj["ContainersPaused"] = json.Integer(i64(n_paused))
+	obj["ContainersStopped"] = json.Integer(i64(n_stopped))
+	obj["Images"] = json.Integer(i64(n_images))
+	obj["Driver"] = json.String("apfs-clonefile")
+	obj["DockerRootDir"] = json.String(data_dir)
+	obj["DefaultRuntime"] = json.String("dokar")
+	obj["IndexServerAddress"] = json.String("https://index.docker.io/v1/")
+	obj["Debug"] = json.Boolean(false)
+	obj["ExperimentalBuild"] = json.Boolean(false)
+	return obj
+}
+
+format_info_output_checked :: proc(
+	env: Env_Paths,
+	format_str := "",
+	allocator := context.allocator,
+) -> (out: string, err_msg: string, ok: bool) {
+	if len(format_str) == 0 {
+		return format_info_output(env, allocator), "", true
+	}
+
+	tmpl, perr, pok := template_parse(format_str, allocator)
+	if !pok {
+		return "", perr, false
+	}
+	defer template_destroy(&tmpl)
+
+	if verr, vok := template_validate(&tmpl, nil, false, allocator); !vok {
+		return "", verr, false
+	}
+
+	arena: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&arena, allocator)
+	defer mem.dynamic_arena_destroy(&arena)
+	a := mem.dynamic_arena_allocator(&arena)
+
+	info_val := build_info_json_value(env, a, allocator)
+	items := [1]json.Value{info_val}
+	return template_render_items(&tmpl, items[:], nil, false, allocator)
+}
+
 // =============================================================================
 // CLI Subcommand Entrypoints
 // =============================================================================
@@ -2575,14 +2731,30 @@ cmd_version :: proc(args: []string) -> int {
 }
 
 cmd_info :: proc(args: []string) -> int {
-	if len(args) > 0 && (args[0] == "-h" || args[0] == "--help") {
-		fmt.println("Usage: dokar info")
+	opts, ok := parse_info_args(args)
+	if !ok {
+		if strings.has_prefix(opts.err_msg, "-") && !strings.contains(opts.err_msg, " ") {
+			fmt.eprintf("error: unknown info option '%s'\n", opts.err_msg)
+		} else {
+			fmt.eprintf("error: %s\n", opts.err_msg)
+		}
+		fmt.eprintln("Usage: dokar info [-f|--format TEMPLATE]")
+		return 2
+	}
+	if opts.show_help {
+		fmt.println("Usage: dokar info [-f|--format TEMPLATE]")
+		fmt.println("Display system-wide information.")
 		return 0
 	}
 	env := read_env_paths(context.allocator)
 	defer destroy_env_paths(env, context.allocator)
-	out := format_info_output(env, context.allocator)
+	out, emsg, fok := format_info_output_checked(env, opts.format, context.allocator)
 	defer delete(out)
+	defer delete(emsg)
+	if !fok {
+		fmt.eprintf("error: %s\n", emsg)
+		return 1
+	}
 	fmt.print(out)
 	return 0
 }

@@ -764,3 +764,236 @@ test_images_cli_args_format_and_filters :: proc(t: ^testing.T) {
 	delete(out_bf)
 	delete(err_bf)
 }
+
+// =============================================================================
+// 5. `dokar info` CLI Flag Parsing, Template Formatting, and Standard JSON Fields
+// =============================================================================
+
+@(test)
+test_info_cli_args_format_and_json_fields :: proc(t: ^testing.T) {
+	// 1. CLI flag parsing: default, -h/--help, -f, --format, --format=, -f=, and error cases.
+	{
+		o, ok := parse_info_args(nil)
+		testing.expect(t, ok && !o.show_help && len(o.format) == 0, "default info args")
+	}
+	{
+		o, ok := parse_info_args([]string{"-h"})
+		testing.expect(t, ok && o.show_help, "info -h")
+	}
+	{
+		o, ok := parse_info_args([]string{"--help"})
+		testing.expect(t, ok && o.show_help, "info --help")
+	}
+	{
+		o, ok := parse_info_args([]string{"-f", "{{.DockerRootDir}}"})
+		testing.expect(t, ok && o.format == "{{.DockerRootDir}}", "info -f <template>")
+	}
+	{
+		o, ok := parse_info_args([]string{"--format", "{{.ServerVersion}}"})
+		testing.expect(t, ok && o.format == "{{.ServerVersion}}", "info --format <template>")
+	}
+	{
+		o, ok := parse_info_args([]string{"--format={{.NCPU}}"})
+		testing.expect(t, ok && o.format == "{{.NCPU}}", "info --format=<template>")
+	}
+	{
+		o, ok := parse_info_args([]string{"-f={{.DockerRootDir}}"})
+		testing.expect(t, ok && o.format == "{{.DockerRootDir}}", "info -f=<template>")
+	}
+	{
+		o, ok := parse_info_args([]string{"-f"})
+		testing.expect(t, !ok && len(o.err_msg) > 0, "info missing -f value fails")
+	}
+	{
+		o, ok := parse_info_args([]string{"--format"})
+		testing.expect(t, !ok && len(o.err_msg) > 0, "info missing --format value fails")
+	}
+	{
+		o, ok := parse_info_args([]string{"--unknown-flag"})
+		testing.expect(t, !ok && o.err_msg == "--unknown-flag", "info unknown flag fails")
+	}
+	{
+		o, ok := parse_info_args([]string{"-x"})
+		testing.expect(t, !ok && o.err_msg == "-x", "info unknown short flag fails")
+	}
+	{
+		o, ok := parse_info_args([]string{"unexpected"})
+		testing.expect(t, !ok && len(o.err_msg) > 0, "info unexpected positional argument fails")
+	}
+
+	// 2. Fixture environment with 1 running container, 1 stopped container, and 1 OCI image.
+	base_dir := fmt.aprintf("/tmp/dokar_info_fmt_unit_%d_%d", os.get_pid(), time.tick_now()._nsec)
+	defer {
+		_ = os.remove_all(base_dir)
+		delete(base_dir)
+	}
+	env := Env_Paths{dokar_home = base_dir}
+
+	cdir := resolve_containers_dir(env)
+	defer delete(cdir)
+	self_pid := i32(posix.getpid())
+	now_unix := time.to_unix_seconds(time.now())
+
+	rec_run := Container_Record{
+		id           = "111122223333",
+		name         = "info-live",
+		image        = "demo/app:v1",
+		command      = "/bin/sh",
+		pid          = self_pid,
+		created_unix = now_unix - 120,
+		mem_mib      = 256,
+		vcpus        = 2,
+		status       = "running",
+	}
+	p1, ok1 := save_container_record(cdir, rec_run)
+	defer delete(p1)
+	testing.expect(t, ok1, "save running container fixture")
+
+	rec_stop := Container_Record{
+		id            = "444455556666",
+		name          = "info-exited",
+		image         = "demo/app:v1",
+		command       = "/bin/true",
+		pid           = 0,
+		created_unix  = now_unix - 300,
+		finished_unix = now_unix - 240,
+		mem_mib       = 256,
+		vcpus         = 1,
+		status        = "exited",
+		exit_code     = 0,
+	}
+	p2, ok2 := save_container_record(cdir, rec_stop)
+	defer delete(p2)
+	testing.expect(t, ok2, "save exited container fixture")
+
+	store_dir := resolve_oci_store_dir(env)
+	defer delete(store_dir)
+	store, serr := oci.store_open(store_dir)
+	testing.expectf(t, serr == .None, "store_open: %v", serr)
+	if serr == .None {
+		defer oci.store_close(&store)
+		layer_bytes := transmute([]u8)string("info-test-layer-payload")
+		ldig, lsz, lerr := oci.store_put_blob(&store, layer_bytes)
+		testing.expect_value(t, lerr, oci.OCI_Error.None)
+		defer delete(ldig)
+		cfg := oci.Image_Config{
+			architecture = "arm64",
+			os           = "linux",
+			diff_ids     = []string{ldig},
+		}
+		man_dig, cfg_dig, cerr := oci.store_commit_local_image(&store, []string{"demo/app:v1"}, cfg, []string{ldig}, []i64{lsz}, nil, now_unix)
+		testing.expect_value(t, cerr, oci.OCI_Error.None)
+		defer delete(man_dig)
+		defer delete(cfg_dig)
+	}
+
+	// 3. Default unformatted output matches format_info_output verbatim.
+	def_direct := format_info_output(env)
+	defer delete(def_direct)
+	def_checked, def_err, def_ok := format_info_output_checked(env, "")
+	defer delete(def_checked)
+	defer delete(def_err)
+	testing.expectf(t, def_ok, "default info checked failed: %s", def_err)
+	testing.expect_value(t, def_checked, def_direct)
+	testing.expect(t, strings.contains(def_checked, "Containers Running: 1"), "default info shows 1 running container")
+	testing.expect(t, strings.contains(def_checked, "Images:             1"), "default info shows 1 image")
+
+	// 4. -f '{{.DockerRootDir}}' returns exact data_dir + newline.
+	expected_root := fmt.aprintf("%s\n", base_dir)
+	defer delete(expected_root)
+	out_root, err_root, ok_root := format_info_output_checked(env, "{{.DockerRootDir}}")
+	defer delete(out_root)
+	defer delete(err_root)
+	testing.expectf(t, ok_root, "info DockerRootDir failed: %s", err_root)
+	testing.expect_value(t, out_root, expected_root)
+
+	// 5. --format '{{.ServerVersion}}' and counts.
+	expected_ver := fmt.aprintf("%s\n", DOKAR_VERSION)
+	defer delete(expected_ver)
+	out_ver, err_ver, ok_ver := format_info_output_checked(env, "{{.ServerVersion}}")
+	defer delete(out_ver)
+	defer delete(err_ver)
+	testing.expectf(t, ok_ver, "info ServerVersion failed: %s", err_ver)
+	testing.expect_value(t, out_ver, expected_ver)
+
+	out_counts, err_counts, ok_counts := format_info_output_checked(
+		env,
+		"{{.Containers}} {{.ContainersRunning}} {{.ContainersPaused}} {{.ContainersStopped}} {{.Images}}",
+	)
+	defer delete(out_counts)
+	defer delete(err_counts)
+	testing.expectf(t, ok_counts, "info counts failed: %s", err_counts)
+	testing.expect_value(t, out_counts, "2 1 0 1 1\n")
+
+	// 6. --format '{{json .}}' and --format json produce identical valid JSON with all standard Docker fields.
+	out_json, err_json, ok_json := format_info_output_checked(env, "{{json .}}")
+	defer delete(out_json)
+	defer delete(err_json)
+	testing.expectf(t, ok_json, "info {{json .}} failed: %s", err_json)
+	testing.expect(t, strings.has_suffix(out_json, "\n"), "info json output ends with newline")
+
+	out_json_short, err_json_short, ok_json_short := format_info_output_checked(env, "json")
+	defer delete(out_json_short)
+	defer delete(err_json_short)
+	testing.expectf(t, ok_json_short, "info json shorthand failed: %s", err_json_short)
+	testing.expect_value(t, out_json_short, out_json)
+
+	parsed, jerr := json.parse(transmute([]u8)strings.trim_space(out_json), parse_integers = true)
+	testing.expectf(t, jerr == .None, "info JSON must parse cleanly: %v", jerr)
+	if jerr == .None {
+		defer json.destroy_value(parsed)
+		obj := parsed.(json.Object)
+		testing.expect_value(t, obj["DockerRootDir"].(json.String), base_dir)
+		testing.expect_value(t, obj["ID"].(json.String), "dokar-local")
+		testing.expect(t, len(obj["Name"].(json.String)) > 0, "info Name is non-empty")
+		testing.expect_value(t, obj["ServerVersion"].(json.String), DOKAR_VERSION)
+		testing.expect_value(t, obj["OperatingSystem"].(json.String), "dokar microVM")
+		testing.expect_value(t, obj["OSType"].(json.String), "linux")
+		testing.expect_value(t, obj["Architecture"].(json.String), "aarch64")
+		testing.expect_value(t, obj["KernelVersion"].(json.String), "linux-arm64")
+		ncpu := obj["NCPU"].(json.Integer)
+		testing.expect(t, ncpu > 0, "info NCPU > 0")
+		mem_total := obj["MemTotal"].(json.Integer)
+		when ODIN_OS == .Darwin {
+			testing.expect(t, mem_total > 0, "info MemTotal > 0 on Darwin")
+		}
+		testing.expect_value(t, obj["Containers"].(json.Integer), i64(2))
+		testing.expect_value(t, obj["ContainersRunning"].(json.Integer), i64(1))
+		testing.expect_value(t, obj["ContainersPaused"].(json.Integer), i64(0))
+		testing.expect_value(t, obj["ContainersStopped"].(json.Integer), i64(1))
+		testing.expect_value(t, obj["Images"].(json.Integer), i64(1))
+		testing.expect_value(t, obj["Driver"].(json.String), "apfs-clonefile")
+		testing.expect_value(t, obj["DefaultRuntime"].(json.String), "dokar")
+		testing.expect_value(t, obj["IndexServerAddress"].(json.String), "https://index.docker.io/v1/")
+		testing.expect_value(t, obj["Debug"].(json.Boolean), false)
+		testing.expect_value(t, obj["ExperimentalBuild"].(json.Boolean), false)
+
+		// Verify --format='{{.NCPU}}' and '{{.MemTotal}}' match JSON values exactly.
+		out_ncpu, err_ncpu, ok_ncpu := format_info_output_checked(env, "{{.NCPU}}")
+		defer delete(out_ncpu)
+		defer delete(err_ncpu)
+		testing.expectf(t, ok_ncpu, "info NCPU failed: %s", err_ncpu)
+		exp_ncpu := fmt.aprintf("%d\n", ncpu)
+		defer delete(exp_ncpu)
+		testing.expect_value(t, out_ncpu, exp_ncpu)
+
+		out_mem, err_mem, ok_mem := format_info_output_checked(env, "{{.MemTotal}}")
+		defer delete(out_mem)
+		defer delete(err_mem)
+		testing.expectf(t, ok_mem, "info MemTotal failed: %s", err_mem)
+		exp_mem := fmt.aprintf("%d\n", mem_total)
+		defer delete(exp_mem)
+		testing.expect_value(t, out_mem, exp_mem)
+	}
+
+	// 7. Invalid template syntax and unknown field return clean errors.
+	out_bad, err_bad, ok_bad := format_info_output_checked(env, "{{.DockerRootDir")
+	defer delete(out_bad)
+	defer delete(err_bad)
+	testing.expect(t, !ok_bad && len(err_bad) > 0, "unclosed template fails cleanly")
+
+	out_unk, err_unk, ok_unk := format_info_output_checked(env, "{{.NoSuchInfoField}}")
+	defer delete(out_unk)
+	defer delete(err_unk)
+	testing.expect(t, !ok_unk && len(err_unk) > 0, "unknown info field fails cleanly")
+}
