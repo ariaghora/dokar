@@ -16,11 +16,10 @@ resolve_snapshots_dir :: proc(env: Env_Paths, allocator := context.allocator) ->
 	return join_dir_file(data_dir, "snapshots", allocator)
 }
 
-print_snapshot_usage :: proc() {
-	fmt.println(`Usage:
-  dokar snapshot create [options] <container_or_image> <snapshot_name>
-  dokar snapshot ls [-q|--quiet]
-  dokar snapshot rm <name>...
+SNAPSHOT_USAGE_TEMPLATE :: `Usage:
+  {PROG} snapshot create [options] <container_or_image> <snapshot_name>
+  {PROG} snapshot ls [-q|--quiet]
+  {PROG} snapshot rm <name>...
 
 Subcommands:
   create    Capture a live snapshot of a running container, or boot an image to a warm-ready snapshot
@@ -38,7 +37,20 @@ Create options:
   --ro, --read-only   Attach image rootfs read-only
   -f, --force         Overwrite an existing snapshot with the same name
   --verbose-boot      Print guest kernel boot logs during image snapshot creation
-  -h, --help          Show this help message`)
+  -h, --help          Show this help message`
+
+format_snapshot_usage :: proc(
+	prog := "",
+	include_shim_notice := true,
+	allocator := context.allocator,
+) -> string {
+	return format_templated_usage(SNAPSHOT_USAGE_TEMPLATE, prog, include_shim_notice, allocator)
+}
+
+print_snapshot_usage :: proc() {
+	out := format_snapshot_usage(cli_prog_name(), true, context.allocator)
+	defer delete(out)
+	fmt.print(out)
 }
 
 Snapshot_Create_Options :: struct {
@@ -220,7 +232,7 @@ parse_snapshot_create_args :: proc(args: []string) -> (opts: Snapshot_Create_Opt
 		opts.target = pos[0]
 		opts.snapshot_name = pos[1]
 	} else {
-		opts.err_msg = "usage: dokar snapshot create [options] <container_or_image> <snapshot_name>"
+		opts.err_msg = "snapshot create requires <container_or_image> <snapshot_name>"
 		return opts, false
 	}
 
@@ -395,7 +407,9 @@ cmd_snapshot :: proc(args: []string) -> int {
 		return 0
 	case:
 		fmt.eprintf("error: unknown snapshot subcommand '%s'\n", sub)
-		print_snapshot_usage()
+		out := format_snapshot_usage(cli_prog_name(), false, context.allocator)
+		defer delete(out)
+		fmt.eprint(out)
 		return 2
 	}
 }
@@ -405,6 +419,7 @@ cmd_snapshot_ls :: proc(args: []string) -> int {
 	opts, ok := parse_snapshot_ls_args(args)
 	if !ok {
 		fmt.eprintf("error: unknown snapshot ls option '%s'\n", opts.err_msg)
+		print_subcommand_usage_err("snapshot ls [-q|--quiet]")
 		return 2
 	}
 	if opts.show_help {
@@ -433,6 +448,7 @@ cmd_snapshot_rm :: proc(args: []string) -> int {
 	opts, ok := parse_snapshot_rm_args(args)
 	if !ok {
 		fmt.eprintf("error: %s\n", opts.err_msg)
+		print_subcommand_usage_err("snapshot rm <name>...")
 		return 2
 	}
 	if opts.show_help {
@@ -468,6 +484,7 @@ cmd_snapshot_create :: proc(args: []string) -> int {
 	opts, ok := parse_snapshot_create_args(args)
 	if !ok {
 		fmt.eprintf("error: %s\n", opts.err_msg)
+		print_subcommand_usage_err("snapshot create [options] <container_or_image> <snapshot_name>")
 		return 2
 	}
 	if opts.show_help {
@@ -482,8 +499,8 @@ cmd_snapshot_create :: proc(args: []string) -> int {
 	defer delete(snapshots_dir)
 
 	if !opts.force && snapshot.snapshot_exists(snapshots_dir, opts.snapshot_name) {
-		fmt.eprintf("error: snapshot '%s' already exists (pass --force to overwrite or remove it with 'dokar snapshot rm %s')\n",
-			opts.snapshot_name, opts.snapshot_name)
+		fmt.eprintf("error: snapshot '%s' already exists (pass --force to overwrite or remove it with '%s snapshot rm %s')\n",
+			opts.snapshot_name, cli_prog_name(), opts.snapshot_name)
 		return 1
 	}
 
@@ -733,7 +750,7 @@ run_from_snapshot_internal :: proc(
 	defer delete(snapshots_dir)
 
 	if !snapshot.snapshot_exists(snapshots_dir, opts.from_snapshot) {
-		fmt.eprintf("error: snapshot '%s' not found (run 'dokar snapshot ls' to see available snapshots)\n", opts.from_snapshot)
+		fmt.eprintf("error: snapshot '%s' not found (run '%s snapshot ls' to see available snapshots)\n", opts.from_snapshot, cli_prog_name())
 		return 1
 	}
 

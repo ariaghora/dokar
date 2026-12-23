@@ -436,12 +436,11 @@ cmd_container_prune :: proc(args: []string) -> int {
 	opts, ok := parse_container_prune_args(args)
 	if !ok {
 		fmt.eprintf("error: unknown container prune option '%s'\n", opts.err_msg)
-		fmt.eprintln("Usage: dokar container prune [-f|--force]")
+		print_subcommand_usage_err("container prune [-f|--force]")
 		return 2
 	}
 	if opts.show_help {
-		fmt.println("Usage: dokar container prune [-f|--force]")
-		fmt.println("Remove all stopped containers and their saved rootfs/logs.")
+		print_subcommand_help("container prune [-f|--force]", "Remove all stopped containers and their saved rootfs/logs.")
 		return 0
 	}
 
@@ -476,12 +475,11 @@ cmd_image_prune :: proc(args: []string) -> int {
 	opts, ok := parse_image_prune_args(args)
 	if !ok {
 		fmt.eprintf("error: unknown image prune option '%s'\n", opts.err_msg)
-		fmt.eprintln("Usage: dokar image prune [-a|--all] [-f|--force]")
+		print_subcommand_usage_err("image prune [-a|--all] [-f|--force]")
 		return 2
 	}
 	if opts.show_help {
-		fmt.println("Usage: dokar image prune [-a|--all] [-f|--force]")
-		fmt.println("Remove unreferenced/dangling OCI artifacts (with -a, remove all cached images not used by any container).")
+		print_subcommand_help("image prune [-a|--all] [-f|--force]", "Remove unreferenced/dangling OCI artifacts (with -a, remove all cached images not used by any container).")
 		return 0
 	}
 
@@ -519,12 +517,11 @@ cmd_builder_prune :: proc(args: []string) -> int {
 	opts, ok := parse_builder_prune_args(args)
 	if !ok {
 		fmt.eprintf("error: unknown builder prune option '%s'\n", opts.err_msg)
-		fmt.eprintln("Usage: dokar builder prune [-a|--all] [-f|--force]")
+		print_subcommand_usage_err("builder prune [-a|--all] [-f|--force]")
 		return 2
 	}
 	if opts.show_help {
-		fmt.println("Usage: dokar builder prune [-a|--all] [-f|--force]")
-		fmt.println("Remove build step cache metadata under $DOKAR_HOME/build-cache/ (with -a/--all, also remove persistent RUN --mount=type=cache directories).")
+		print_subcommand_help("builder prune [-a|--all] [-f|--force]", "Remove build step cache metadata under $DOKAR_HOME/build-cache/ (with -a/--all, also remove persistent RUN --mount=type=cache directories).")
 		return 0
 	}
 
@@ -554,10 +551,22 @@ cmd_builder_prune :: proc(args: []string) -> int {
 	return code
 }
 
+BUILDER_USAGE_TEMPLATE :: `Usage: {PROG} builder <prune> [options]
+  {PROG} builder prune [-a|--all] [-f|--force]`
+
+format_builder_usage :: proc(
+	prog := "",
+	include_shim_notice := true,
+	allocator := context.allocator,
+) -> string {
+	return format_templated_usage(BUILDER_USAGE_TEMPLATE, prog, include_shim_notice, allocator)
+}
+
 cmd_builder :: proc(args: []string) -> int {
 	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" {
-		fmt.println("Usage: dokar builder <prune> [options]")
-		fmt.println("  dokar builder prune [-a|--all] [-f|--force]")
+		out := format_builder_usage(cli_prog_name(), true, context.allocator)
+		defer delete(out)
+		fmt.print(out)
 		return 0
 	}
 	switch args[0] {
@@ -573,12 +582,11 @@ cmd_system_prune :: proc(args: []string) -> int {
 	opts, ok := parse_system_prune_args(args)
 	if !ok {
 		fmt.eprintf("error: unknown system prune option '%s'\n", opts.err_msg)
-		fmt.eprintln("Usage: dokar system prune [-a|--all] [--volumes] [-f|--force]")
+		print_subcommand_usage_err("system prune [-a|--all] [--volumes] [-f|--force]")
 		return 2
 	}
 	if opts.show_help {
-		fmt.println("Usage: dokar system prune [-a|--all] [--volumes] [-f|--force]")
-		fmt.println("Remove all stopped containers, unused images (all with -a), build cache (including cache mounts with -a), and optionally unused volumes (--volumes).")
+		print_subcommand_help("system prune [-a|--all] [--volumes] [-f|--force]", "Remove all stopped containers, unused images (all with -a), build cache (including cache mounts with -a), and optionally unused volumes (--volumes).")
 		return 0
 	}
 
@@ -649,12 +657,24 @@ cmd_system_prune :: proc(args: []string) -> int {
 	return code
 }
 
+SYSTEM_USAGE_TEMPLATE :: `Usage: {PROG} system <df|info|prune> [options]
+  {PROG} system df [-v|--verbose] [--format <template>]
+  {PROG} system info
+  {PROG} system prune [-a|--all] [--volumes] [-f|--force]`
+
+format_system_usage :: proc(
+	prog := "",
+	include_shim_notice := true,
+	allocator := context.allocator,
+) -> string {
+	return format_templated_usage(SYSTEM_USAGE_TEMPLATE, prog, include_shim_notice, allocator)
+}
+
 cmd_system :: proc(args: []string) -> int {
 	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" {
-		fmt.println("Usage: dokar system <df|info|prune> [options]")
-		fmt.println("  dokar system df [-v|--verbose] [--format <template>]")
-		fmt.println("  dokar system info")
-		fmt.println("  dokar system prune [-a|--all] [--volumes] [-f|--force]")
+		out := format_system_usage(cli_prog_name(), true, context.allocator)
+		defer delete(out)
+		fmt.print(out)
 		return 0
 	}
 	switch args[0] {

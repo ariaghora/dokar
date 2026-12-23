@@ -1055,6 +1055,22 @@ format_system_df_output_checked :: proc(
 // CLI Entrypoint: `dokar system df`
 // =============================================================================
 
+SYSTEM_DF_USAGE_TEMPLATE :: `Usage: {PROG} system df [-v|--verbose] [--format <template>]
+Show dokar disk usage (images, containers, local volumes, and build cache).
+
+Options:
+  -v, --verbose           Show detailed information on space usage
+      --format string     Format output using a Go template (e.g. '{{json .}}', 'table ...')
+  -h, --help              Show this help message`
+
+format_system_df_usage :: proc(
+	prog := "",
+	include_shim_notice := true,
+	allocator := context.allocator,
+) -> string {
+	return format_templated_usage(SYSTEM_DF_USAGE_TEMPLATE, prog, include_shim_notice, allocator)
+}
+
 cmd_system_df :: proc(args: []string) -> int {
 	opts, ok := parse_system_df_args(args)
 	if !ok {
@@ -1065,17 +1081,13 @@ cmd_system_df :: proc(args: []string) -> int {
 		} else {
 			fmt.eprintf("error: unexpected system df argument '%s'\n", opts.err_msg)
 		}
-		fmt.eprintln("Usage: dokar system df [-v|--verbose] [--format <template>]")
+		print_subcommand_usage_err("system df [-v|--verbose] [--format <template>]")
 		return 2
 	}
 	if opts.show_help {
-		fmt.println("Usage: dokar system df [-v|--verbose] [--format <template>]")
-		fmt.println("Show dokar disk usage (images, containers, local volumes, and build cache).")
-		fmt.println()
-		fmt.println("Options:")
-		fmt.println("  -v, --verbose           Show detailed information on space usage")
-		fmt.println("      --format string     Format output using a Go template (e.g. '{{json .}}', 'table ...')")
-		fmt.println("  -h, --help              Show this help message")
+		out := format_system_df_usage(cli_prog_name(), true, context.allocator)
+		defer delete(out)
+		fmt.print(out)
 		return 0
 	}
 

@@ -236,7 +236,7 @@ parse_pull_args :: proc(args: []string) -> (opts: Pull_CLI_Options, ok: bool) {
 		opts.image_ref = arg
 	}
 	if len(opts.image_ref) == 0 {
-		opts.err_msg = "pull requires an image reference (e.g. 'dokar pull alpine:3.21')"
+		opts.err_msg = "pull requires an image reference"
 		return opts, false
 	}
 	return opts, true
@@ -288,7 +288,7 @@ parse_push_args :: proc(args: []string) -> (opts: Push_CLI_Options, ok: bool) {
 		opts.image_ref = arg
 	}
 	if len(opts.image_ref) == 0 {
-		opts.err_msg = "push requires an image reference (e.g. 'dokar push ghcr.io/org/app:v1')"
+		opts.err_msg = "push requires an image reference"
 		return opts, false
 	}
 	return opts, true
@@ -965,7 +965,7 @@ format_images_output :: proc(
 oci_actionable_hint :: proc(err: oci.OCI_Error, image_ref: string, allocator := context.allocator) -> string {
 	#partial switch err {
 	case .Unauthorized, .Auth_Failed:
-		return strings.clone("authenticate with 'dokar login' or verify credentials in ~/.docker/config.json", allocator)
+		return fmt.aprintf("authenticate with '%s login' or verify credentials in ~/.docker/config.json", cli_prog_name(), allocator = allocator)
 	case .Not_Found:
 		return fmt.aprintf("verify that '%s' exists and its tag/digest is spelled correctly", image_ref, allocator = allocator)
 	case .No_Matching_Platform:
@@ -973,7 +973,7 @@ oci_actionable_hint :: proc(err: oci.OCI_Error, image_ref: string, allocator := 
 	case .HTTP_Failed:
 		return strings.clone("check network connectivity and registry reachability", allocator)
 	case .Image_Not_Cached:
-		return fmt.aprintf("run 'dokar pull %s' first, or omit '--pull=never'", image_ref, allocator = allocator)
+		return fmt.aprintf("run '%s pull %s' first, or omit '--pull=never'", cli_prog_name(), image_ref, allocator = allocator)
 	case .Rootfs_Build_Failed:
 		return strings.clone("check available disk space or re-pull the image", allocator)
 	}
@@ -1346,12 +1346,11 @@ cmd_pull :: proc(args: []string) -> int {
 		} else {
 			fmt.eprintf("error: %s\n", opts.err_msg)
 		}
-		fmt.eprintln("Usage: dokar pull [-q|--quiet] [--progress auto|plain|json|quiet] [--platform linux/arm64] <image>")
+		print_subcommand_usage_err("pull [-q|--quiet] [--progress auto|plain|json|quiet] [--platform linux/arm64] <image>")
 		return 2
 	}
 	if opts.show_help {
-		fmt.println("Usage: dokar pull [-q|--quiet] [--progress auto|plain|json|quiet] [--platform linux/arm64] <image>")
-		fmt.println("Pull a linux/arm64 OCI image and materialize its cached ext2 rootfs.")
+		print_subcommand_help("pull [-q|--quiet] [--progress auto|plain|json|quiet] [--platform linux/arm64] <image>", "Pull a linux/arm64 OCI image and materialize its cached ext2 rootfs.")
 		return 0
 	}
 
@@ -1439,12 +1438,11 @@ cmd_images :: proc(args: []string) -> int {
 		} else {
 			fmt.eprintf("error: %s\n", opts.err_msg)
 		}
-		fmt.eprintln("Usage: dokar images [-q|--quiet] [--no-trunc] [-f|--filter <key=value>] [--format <template>] [repository]")
+		print_subcommand_usage_err("images [-q|--quiet] [--no-trunc] [-f|--filter <key=value>] [--format <template>] [repository]")
 		return 2
 	}
 	if opts.show_help {
-		fmt.println("Usage: dokar images [-q|--quiet] [--no-trunc] [-f|--filter <key=value>] [--format <template>] [repository]")
-		fmt.println("List locally cached OCI images.")
+		print_subcommand_help("images [-q|--quiet] [--no-trunc] [-f|--filter <key=value>] [--format <template>] [repository]", "List locally cached OCI images.")
 		return 0
 	}
 
@@ -1500,12 +1498,11 @@ cmd_rmi :: proc(args: []string) -> int {
 		} else {
 			fmt.eprintf("error: %s\n", opts.err_msg)
 		}
-		fmt.eprintln("Usage: dokar rmi [-f|--force] <image...>")
+		print_subcommand_usage_err("rmi [-f|--force] <image...>")
 		return 2
 	}
 	if opts.show_help {
-		fmt.println("Usage: dokar rmi [-f|--force] <image...>")
-		fmt.println("Remove one or more cached OCI images and garbage-collect unreferenced blobs and rootfs images.")
+		print_subcommand_help("rmi [-f|--force] <image...>", "Remove one or more cached OCI images and garbage-collect unreferenced blobs and rootfs images.")
 		return 0
 	}
 
@@ -1550,15 +1547,27 @@ cmd_rmi :: proc(args: []string) -> int {
 	return code
 }
 
+IMAGE_USAGE_TEMPLATE :: `Usage: {PROG} image <ls|rm|tag|push|inspect|prune> [options]
+  {PROG} image ls [-q|--quiet] [--no-trunc] [-f|--filter <k=v>] [--format <tpl>] [repository]
+  {PROG} image rm [-f|--force] <image...>
+  {PROG} image tag <source_image> <target_image>
+  {PROG} image push [-q|--quiet] [--progress auto|plain|json|quiet] <image>
+  {PROG} image inspect [-f|--format <tpl>] <image...>
+  {PROG} image prune [-a|--all] [-f|--force]`
+
+format_image_usage :: proc(
+	prog := "",
+	include_shim_notice := true,
+	allocator := context.allocator,
+) -> string {
+	return format_templated_usage(IMAGE_USAGE_TEMPLATE, prog, include_shim_notice, allocator)
+}
+
 cmd_image :: proc(args: []string) -> int {
 	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" {
-		fmt.println("Usage: dokar image <ls|rm|tag|push|inspect|prune> [options]")
-		fmt.println("  dokar image ls [-q|--quiet] [--no-trunc] [-f|--filter <k=v>] [--format <tpl>] [repository]")
-		fmt.println("  dokar image rm [-f|--force] <image...>")
-		fmt.println("  dokar image tag <source_image> <target_image>")
-		fmt.println("  dokar image push [-q|--quiet] [--progress auto|plain|json|quiet] <image>")
-		fmt.println("  dokar image inspect [-f|--format <tpl>] <image...>")
-		fmt.println("  dokar image prune [-a|--all] [-f|--force]")
+		out := format_image_usage(cli_prog_name(), true, context.allocator)
+		defer delete(out)
+		fmt.print(out)
 		return 0
 	}
 	switch args[0] {
@@ -1663,12 +1672,11 @@ cmd_login :: proc(args: []string) -> int {
 		} else {
 			fmt.eprintf("error: %s\n", opts.err_msg)
 		}
-		fmt.eprintln("Usage: dokar login [-u|--username <user>] [-p|--password <pass> | --password-stdin] [SERVER]")
+		print_subcommand_usage_err("login [-u|--username <user>] [-p|--password <pass> | --password-stdin] [SERVER]")
 		return 2
 	}
 	if opts.show_help {
-		fmt.println("Usage: dokar login [-u|--username <user>] [-p|--password <pass> | --password-stdin] [SERVER]")
-		fmt.println("Authenticate with an OCI/Docker container registry (defaults to Docker Hub).")
+		print_subcommand_help("login [-u|--username <user>] [-p|--password <pass> | --password-stdin] [SERVER]", "Authenticate with an OCI/Docker container registry (defaults to Docker Hub).")
 		return 0
 	}
 
@@ -1765,12 +1773,11 @@ cmd_logout :: proc(args: []string) -> int {
 		} else {
 			fmt.eprintf("error: %s\n", opts.err_msg)
 		}
-		fmt.eprintln("Usage: dokar logout [SERVER]")
+		print_subcommand_usage_err("logout [SERVER]")
 		return 2
 	}
 	if opts.show_help {
-		fmt.println("Usage: dokar logout [SERVER]")
-		fmt.println("Remove stored credentials for an OCI/Docker registry (defaults to Docker Hub).")
+		print_subcommand_help("logout [SERVER]", "Remove stored credentials for an OCI/Docker registry (defaults to Docker Hub).")
 		return 0
 	}
 
@@ -1799,12 +1806,11 @@ cmd_push :: proc(args: []string) -> int {
 		} else {
 			fmt.eprintf("error: %s\n", opts.err_msg)
 		}
-		fmt.eprintln("Usage: dokar push [-q|--quiet] [--progress auto|plain|json|quiet] <image>")
+		print_subcommand_usage_err("push [-q|--quiet] [--progress auto|plain|json|quiet] <image>")
 		return 2
 	}
 	if opts.show_help {
-		fmt.println("Usage: dokar push [-q|--quiet] [--progress auto|plain|json|quiet] <image>")
-		fmt.println("Push a locally cached or built OCI image to a container registry.")
+		print_subcommand_help("push [-q|--quiet] [--progress auto|plain|json|quiet] <image>", "Push a locally cached or built OCI image to a container registry.")
 		return 0
 	}
 
@@ -1836,7 +1842,7 @@ cmd_push :: proc(args: []string) -> int {
 	if perr != .None {
 		fmt.eprintf("error: failed to push '%s': %s\n", opts.image_ref, oci.oci_error_string(perr))
 		if perr == .Image_Not_Cached {
-			fmt.eprintf("  hint: build or tag '%s' locally first (e.g. 'dokar tag <src> %s')\n", opts.image_ref, opts.image_ref)
+			fmt.eprintf("  hint: build or tag '%s' locally first (e.g. '%s tag <src> %s')\n", opts.image_ref, cli_prog_name(), opts.image_ref)
 		} else {
 			hint := oci_actionable_hint(perr, opts.image_ref)
 			if len(hint) > 0 {

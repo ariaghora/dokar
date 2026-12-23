@@ -78,8 +78,47 @@ Commands:
   version [--short] [-f|--format <pretty|json>]`
 }
 
+COMPOSE_USAGE_TEMPLATE :: `Usage: {PROG} compose [options] <command> [args...]
+
+Manage multi-service container stacks defined in Compose YAML files.
+
+Global options:
+  -f, --file <path>              Compose configuration file (repeatable)
+  -p, --project-name <name>      Specify an alternate project name
+  --env-file <path>              Specify an alternate environment file (repeatable)
+  --project-directory <dir>      Specify an alternate working directory
+  --profile <name>               Enable a Compose profile (repeatable)
+  -h, --help                     Show this help message
+
+Commands:
+  up [-d] [--wait] [--wait-timeout N] [--build] [--force-recreate] [--no-deps] [--remove-orphans] [services...]
+  down [-v|--volumes] [--remove-orphans] [-t|--timeout N]
+  run [--rm] [--build] [-d] [-e K=V] [-v SPEC] [-w dir] [-u user] [--entrypoint cmd] [-p port] [--service-ports] [--use-aliases] [--no-deps] [-T] [-i] [-t] [--name name] [-l K=V] <service> [cmd...]
+  ps [-q|--quiet] [-a|--all] [services...]
+  logs [-f|--follow] [--tail N|all] [-n N] [--no-color] [services...]
+  exec [-T] [-i] [-t] [-d] [-u user] [-w dir] [-e K=V] [--env-file path] <service> <cmd...>
+  stop [-t|--timeout N] [services...]
+  start [services...]
+  restart [-t|--timeout N] [services...]
+  rm [-f|--force] [-s|--stop] [-v|--volumes] [services...]
+  build [--no-cache] [--parallel|--no-parallel] [--progress <auto|plain|quiet>] [--build-arg K=V] [services...]
+  pull [-q|--quiet] [--ignore-pull-failures] [--include-deps] [--policy <always|missing>] [services...]
+  config [--format <yaml|json>] [--services] [--volumes] [--profiles]
+  ls [-q|--quiet]
+  version [--short] [-f|--format <pretty|json>]`
+
+format_compose_usage :: proc(
+	prog := "",
+	include_shim_notice := true,
+	allocator := context.allocator,
+) -> string {
+	return format_templated_usage(COMPOSE_USAGE_TEMPLATE, prog, include_shim_notice, allocator)
+}
+
 print_compose_usage :: proc() {
-	fmt.println(compose_usage_text())
+	out := format_compose_usage(cli_prog_name(), true, context.allocator)
+	defer delete(out)
+	fmt.print(out)
 }
 
 compose_up_usage_text :: proc() -> string {
@@ -101,8 +140,35 @@ Options:
   -h, --help                     Show this help message`
 }
 
+COMPOSE_UP_USAGE_TEMPLATE :: `Usage: {PROG} compose up [-d|--detach] [--wait] [--wait-timeout <seconds>] [--build] [--force-recreate] [--no-deps] [--remove-orphans] [-t|--timeout <seconds>] [services...]
+
+Create and start containers for services defined in Compose files.
+
+Options:
+  -d, --detach                   Detached mode: Run containers in the background
+  --wait                         Wait for services to be running|healthy (implies detached mode)
+  --wait-timeout <seconds>       Maximum duration in seconds to wait for services to be running|healthy
+  --build                        Build images before starting containers
+  --force-recreate               Recreate containers even if their configuration hasn't changed
+  --no-recreate                  If containers already exist, don't recreate them
+  --no-deps                      Don't start linked services
+  --remove-orphans               Remove containers for services not defined in the Compose file
+  --no-color                     Produce monochrome output
+  -t, --timeout <seconds>        Use this timeout in seconds for container shutdown (default: 10)
+  -h, --help                     Show this help message`
+
+format_compose_up_usage :: proc(
+	prog := "",
+	include_shim_notice := true,
+	allocator := context.allocator,
+) -> string {
+	return format_templated_usage(COMPOSE_UP_USAGE_TEMPLATE, prog, include_shim_notice, allocator)
+}
+
 print_compose_up_usage :: proc() {
-	fmt.println(compose_up_usage_text())
+	out := format_compose_up_usage(cli_prog_name(), true, context.allocator)
+	defer delete(out)
+	fmt.print(out)
 }
 
 compose_config_usage_text :: proc() -> string {
@@ -118,8 +184,29 @@ Options:
   -h, --help                     Show this help message`
 }
 
+COMPOSE_CONFIG_USAGE_TEMPLATE :: `Usage: {PROG} compose config [--format <yaml|json>] [--services] [--volumes] [--profiles]
+
+Validate and print the resolved Compose configuration.
+
+Options:
+  --format <yaml|json>           Format the output (yaml, json) (default: yaml)
+  --services                     Print the service names, one per line
+  --volumes                      Print the volume names, one per line
+  --profiles                     Print the profile names, one per line
+  -h, --help                     Show this help message`
+
+format_compose_config_usage :: proc(
+	prog := "",
+	include_shim_notice := true,
+	allocator := context.allocator,
+) -> string {
+	return format_templated_usage(COMPOSE_CONFIG_USAGE_TEMPLATE, prog, include_shim_notice, allocator)
+}
+
 print_compose_config_usage :: proc() {
-	fmt.println(compose_config_usage_text())
+	out := format_compose_config_usage(cli_prog_name(), true, context.allocator)
+	defer delete(out)
+	fmt.print(out)
 }
 
 compose_pull_usage_text :: proc() -> string {
@@ -135,8 +222,29 @@ Options:
   -h, --help                     Show this help message`
 }
 
+COMPOSE_PULL_USAGE_TEMPLATE :: `Usage: {PROG} compose pull [-q|--quiet] [--ignore-pull-failures] [--include-deps] [--policy <always|missing>] [services...]
+
+Pull service images defined in Compose files.
+
+Options:
+  -q, --quiet                    Pull without printing progress information
+  --ignore-pull-failures         Pull what it can and ignores images with pull failures
+  --include-deps                 Also pull services declared as dependencies
+  --policy <always|missing>      Apply pull policy (always, missing) (default: always)
+  -h, --help                     Show this help message`
+
+format_compose_pull_usage :: proc(
+	prog := "",
+	include_shim_notice := true,
+	allocator := context.allocator,
+) -> string {
+	return format_templated_usage(COMPOSE_PULL_USAGE_TEMPLATE, prog, include_shim_notice, allocator)
+}
+
 print_compose_pull_usage :: proc() {
-	fmt.println(compose_pull_usage_text())
+	out := format_compose_pull_usage(cli_prog_name(), true, context.allocator)
+	defer delete(out)
+	fmt.print(out)
 }
 
 parse_compose_global_args :: proc(
@@ -1037,7 +1145,7 @@ run_dokar_streaming :: proc(exe_path: string, subcmd: string, sub_args: []string
 		stdin   = os.stdin,
 	})
 	if serr != nil {
-		fmt.eprintf("error: failed to run 'dokar %s': %v\n", subcmd, serr)
+		fmt.eprintf("error: failed to run '%s %s': %v\n", cli_prog_name(), subcmd, serr)
 		return 1
 	}
 	st, werr := os.process_wait(proc_h)
@@ -2247,7 +2355,7 @@ compose_build_services_parallel :: proc(
 		}
 		for j, i in jobs {
 			res.exit_codes[i] = 1
-			fmt.eprintf("error: service '%s' requires building an image, but 'dokar build' is not yet available in this binary\n", j.service_name)
+			fmt.eprintf("error: service '%s' requires building an image, but '%s build' is not yet available in this binary\n", j.service_name, cli_prog_name())
 			append(&res.failed_services, strings.clone(j.service_name, allocator))
 			for dup_idx in j.dup_service_idxs {
 				if dup_idx >= 0 && dup_idx < len(proj.services) {
@@ -2323,7 +2431,7 @@ compose_build_one_service :: proc(
 	extra_build_args: []string,
 ) -> int {
 	if !caps.build_cli {
-		fmt.eprintf("error: service '%s' requires building an image, but 'dokar build' is not yet available in this binary\n", svc.name)
+		fmt.eprintf("error: service '%s' requires building an image, but '%s build' is not yet available in this binary\n", svc.name, cli_prog_name())
 		return 1
 	}
 	bargs, berr, bok := build_service_build_args(proj, svc, no_cache, extra_build_args, context.allocator)
@@ -2701,7 +2809,9 @@ cmd_compose_up :: proc(gopts: Compose_Global_Options, cwd: string) -> int {
 	defer delete(opts.services)
 	if !ok {
 		fmt.eprintf("error: invalid compose up option '%s'\n", opts.err_msg)
-		fmt.eprintln(compose_up_usage_text())
+		usage := format_compose_up_usage(cli_prog_name(), false, context.allocator)
+		defer delete(usage)
+		fmt.eprint(usage)
 		return 2
 	}
 	if opts.show_help {
@@ -3212,12 +3322,11 @@ cmd_compose_down :: proc(gopts: Compose_Global_Options, cwd: string) -> int {
 	opts, ok := parse_compose_down_args(gopts.sub_args)
 	if !ok {
 		fmt.eprintf("error: invalid compose down option '%s'\n", opts.err_msg)
-		fmt.eprintln("Usage: dokar compose down [-v|--volumes] [--remove-orphans] [-t|--timeout N]")
+		print_subcommand_usage_err("compose down [-v|--volumes] [--remove-orphans] [-t|--timeout N]")
 		return 2
 	}
 	if opts.show_help {
-		fmt.println("Usage: dokar compose down [-v|--volumes] [--remove-orphans] [-t|--timeout N]")
-		fmt.println("Stop and remove containers, networks, and optionally volumes created by compose up.")
+		print_subcommand_help("compose down [-v|--volumes] [--remove-orphans] [-t|--timeout N]", "Stop and remove containers, networks, and optionally volumes created by compose up.")
 		return 0
 	}
 
@@ -3381,12 +3490,11 @@ cmd_compose_ps :: proc(gopts: Compose_Global_Options, cwd: string) -> int {
 	defer delete(opts.services)
 	if !ok {
 		fmt.eprintf("error: invalid compose ps option '%s'\n", opts.err_msg)
-		fmt.eprintln("Usage: dokar compose ps [-q|--quiet] [-a|--all] [services...]")
+		print_subcommand_usage_err("compose ps [-q|--quiet] [-a|--all] [services...]")
 		return 2
 	}
 	if opts.show_help {
-		fmt.println("Usage: dokar compose ps [-q|--quiet] [-a|--all] [services...]")
-		fmt.println("List containers belonging to the Compose project.")
+		print_subcommand_help("compose ps [-q|--quiet] [-a|--all] [services...]", "List containers belonging to the Compose project.")
 		return 0
 	}
 
@@ -3480,12 +3588,11 @@ cmd_compose_logs :: proc(gopts: Compose_Global_Options, cwd: string) -> int {
 	defer delete(opts.services)
 	if !ok {
 		fmt.eprintf("error: invalid compose logs option '%s'\n", opts.err_msg)
-		fmt.eprintln("Usage: dokar compose logs [-f|--follow] [--tail N|all] [-n N] [--no-color] [services...]")
+		print_subcommand_usage_err("compose logs [-f|--follow] [--tail N|all] [-n N] [--no-color] [services...]")
 		return 2
 	}
 	if opts.show_help {
-		fmt.println("Usage: dokar compose logs [-f|--follow] [--tail N|all] [-n N] [--no-color] [services...]")
-		fmt.println("View output from Compose project containers.")
+		print_subcommand_help("compose logs [-f|--follow] [--tail N|all] [-n N] [--no-color] [services...]", "View output from Compose project containers.")
 		return 0
 	}
 
@@ -3555,12 +3662,11 @@ cmd_compose_exec :: proc(gopts: Compose_Global_Options, cwd: string) -> int {
 	}
 	if !ok {
 		fmt.eprintf("error: %s\n", opts.err_msg)
-		fmt.eprintln("Usage: dokar compose exec [-T] [-i] [-t] [-d] [-u user] [-w dir] [-e K=V] [--env-file path] <service> <cmd...>")
+		print_subcommand_usage_err("compose exec [-T] [-i] [-t] [-d] [-u user] [-w dir] [-e K=V] [--env-file path] <service> <cmd...>")
 		return 2
 	}
 	if opts.show_help {
-		fmt.println("Usage: dokar compose exec [-T] [-i] [-t] [-d] [-u user] [-w dir] [-e K=V] [--env-file path] <service> <cmd...>")
-		fmt.println("Execute a command in a running Compose service container.")
+		print_subcommand_help("compose exec [-T] [-i] [-t] [-d] [-u user] [-w dir] [-e K=V] [--env-file path] <service> <cmd...>", "Execute a command in a running Compose service container.")
 		return 0
 	}
 
@@ -3663,12 +3769,11 @@ cmd_compose_stop :: proc(gopts: Compose_Global_Options, cwd: string) -> int {
 	defer delete(opts.services)
 	if !ok {
 		fmt.eprintf("error: invalid compose stop option '%s'\n", opts.err_msg)
-		fmt.eprintln("Usage: dokar compose stop [-t|--timeout N] [services...]")
+		print_subcommand_usage_err("compose stop [-t|--timeout N] [services...]")
 		return 2
 	}
 	if opts.show_help {
-		fmt.println("Usage: dokar compose stop [-t|--timeout N] [services...]")
-		fmt.println("Stop running Compose service containers without removing them.")
+		print_subcommand_help("compose stop [-t|--timeout N] [services...]", "Stop running Compose service containers without removing them.")
 		return 0
 	}
 
@@ -3738,12 +3843,11 @@ cmd_compose_start :: proc(gopts: Compose_Global_Options, cwd: string) -> int {
 	defer delete(opts.services)
 	if !ok {
 		fmt.eprintf("error: invalid compose start option '%s'\n", opts.err_msg)
-		fmt.eprintln("Usage: dokar compose start [services...]")
+		print_subcommand_usage_err("compose start [services...]")
 		return 2
 	}
 	if opts.show_help {
-		fmt.println("Usage: dokar compose start [services...]")
-		fmt.println("Start existing stopped Compose service containers.")
+		print_subcommand_help("compose start [services...]", "Start existing stopped Compose service containers.")
 		return 0
 	}
 
@@ -3786,7 +3890,7 @@ cmd_compose_start :: proc(gopts: Compose_Global_Options, cwd: string) -> int {
 	for t in tracked {
 		ridx, st := resolve_container_target(recs, t.container_name)
 		if st != .Found {
-			fmt.eprintf("error: container '%s' for service '%s' does not exist (run 'dokar compose up' first)\n", t.container_name, t.service)
+			fmt.eprintf("error: container '%s' for service '%s' does not exist (run '%s compose up' first)\n", t.container_name, t.service, cli_prog_name())
 			had_err = true
 			continue
 		}
@@ -3809,12 +3913,11 @@ cmd_compose_restart :: proc(gopts: Compose_Global_Options, cwd: string) -> int {
 	defer delete(opts.services)
 	if !ok {
 		fmt.eprintf("error: invalid compose restart option '%s'\n", opts.err_msg)
-		fmt.eprintln("Usage: dokar compose restart [-t|--timeout N] [services...]")
+		print_subcommand_usage_err("compose restart [-t|--timeout N] [services...]")
 		return 2
 	}
 	if opts.show_help {
-		fmt.println("Usage: dokar compose restart [-t|--timeout N] [services...]")
-		fmt.println("Restart Compose service containers.")
+		print_subcommand_help("compose restart [-t|--timeout N] [services...]", "Restart Compose service containers.")
 		return 0
 	}
 
@@ -3876,12 +3979,11 @@ cmd_compose_rm :: proc(gopts: Compose_Global_Options, cwd: string) -> int {
 	defer delete(opts.services)
 	if !ok {
 		fmt.eprintf("error: invalid compose rm option '%s'\n", opts.err_msg)
-		fmt.eprintln("Usage: dokar compose rm [-f|--force] [-s|--stop] [-v|--volumes] [services...]")
+		print_subcommand_usage_err("compose rm [-f|--force] [-s|--stop] [-v|--volumes] [services...]")
 		return 2
 	}
 	if opts.show_help {
-		fmt.println("Usage: dokar compose rm [-f|--force] [-s|--stop] [-v|--volumes] [services...]")
-		fmt.println("Remove stopped Compose service containers.")
+		print_subcommand_help("compose rm [-f|--force] [-s|--stop] [-v|--volumes] [services...]", "Remove stopped Compose service containers.")
 		return 0
 	}
 
@@ -3956,12 +4058,11 @@ cmd_compose_build :: proc(gopts: Compose_Global_Options, cwd: string) -> int {
 	}
 	if !ok {
 		fmt.eprintf("error: invalid compose build option '%s'\n", opts.err_msg)
-		fmt.eprintln("Usage: dokar compose build [--no-cache] [--parallel|--no-parallel] [--progress <auto|plain|quiet>] [--build-arg K=V] [services...]")
+		print_subcommand_usage_err("compose build [--no-cache] [--parallel|--no-parallel] [--progress <auto|plain|quiet>] [--build-arg K=V] [services...]")
 		return 2
 	}
 	if opts.show_help {
-		fmt.println("Usage: dokar compose build [--no-cache] [--parallel|--no-parallel] [--progress <auto|plain|quiet>] [--build-arg K=V] [services...]")
-		fmt.println("Build or rebuild images for Compose services with a 'build' section.")
+		print_subcommand_help("compose build [--no-cache] [--parallel|--no-parallel] [--progress <auto|plain|quiet>] [--build-arg K=V] [services...]", "Build or rebuild images for Compose services with a 'build' section.")
 		return 0
 	}
 
@@ -4413,7 +4514,9 @@ cmd_compose_pull :: proc(gopts: Compose_Global_Options, cwd: string) -> int {
 	defer destroy_compose_pull_options(&opts)
 	if !ok {
 		fmt.eprintf("error: invalid compose pull option '%s'\n", opts.err_msg)
-		fmt.eprintln(compose_pull_usage_text())
+		usage := format_compose_pull_usage(cli_prog_name(), false, context.allocator)
+		defer delete(usage)
+		fmt.eprint(usage)
 		return 2
 	}
 	if opts.show_help {
@@ -4518,13 +4621,15 @@ run_compose_config_with_lookup :: proc(
 	opts, ok := parse_compose_config_args(gopts.sub_args)
 	if !ok {
 		fmt.sbprintf(stderr_buf, "error: invalid compose config option '%s'\n", opts.err_msg)
-		strings.write_string(stderr_buf, compose_config_usage_text())
-		strings.write_byte(stderr_buf, '\n')
+		usage := format_compose_config_usage(cli_prog_name(), false, allocator)
+		defer delete(usage, allocator)
+		strings.write_string(stderr_buf, usage)
 		return 2
 	}
 	if opts.show_help {
-		strings.write_string(stdout_buf, compose_config_usage_text())
-		strings.write_byte(stdout_buf, '\n')
+		usage := format_compose_config_usage(cli_prog_name(), true, allocator)
+		defer delete(usage, allocator)
+		strings.write_string(stdout_buf, usage)
 		return 0
 	}
 
@@ -4583,14 +4688,13 @@ cmd_compose_ls :: proc(gopts: Compose_Global_Options) -> int {
 	for arg in gopts.sub_args {
 		switch arg {
 		case "-h", "--help":
-			fmt.println("Usage: dokar compose ls [-q|--quiet]")
-			fmt.println("List tracked Compose projects.")
+			print_subcommand_help("compose ls [-q|--quiet]", "List tracked Compose projects.")
 			return 0
 		case "-q", "--quiet":
 			quiet = true
 		case:
 			fmt.eprintf("error: unknown compose ls option '%s'\n", arg)
-			fmt.eprintln("Usage: dokar compose ls [-q|--quiet]")
+			print_subcommand_usage_err("compose ls [-q|--quiet]")
 			return 2
 		}
 	}
@@ -4709,16 +4813,28 @@ format_compose_version_output :: proc(opts: Compose_Version_Options, allocator :
 	return fmt.aprintf("Dokar Compose version v%s\n", DOKAR_VERSION, allocator = allocator)
 }
 
-@(private = "file")
-print_compose_version_usage :: proc() {
-	fmt.println(`Usage: dokar compose version [options]
+COMPOSE_VERSION_USAGE_TEMPLATE :: `Usage: {PROG} compose version [options]
 
 Show the Dokar Compose version information.
 
 Options:
   -f, --format <pretty|json>  Format the output (pretty, json)
       --short                 Show only Compose's version number
-  -h, --help                  Show this help message`)
+  -h, --help                  Show this help message`
+
+format_compose_version_usage :: proc(
+	prog := "",
+	include_shim_notice := true,
+	allocator := context.allocator,
+) -> string {
+	return format_templated_usage(COMPOSE_VERSION_USAGE_TEMPLATE, prog, include_shim_notice, allocator)
+}
+
+@(private = "file")
+print_compose_version_usage :: proc() {
+	out := format_compose_version_usage(cli_prog_name(), true, context.allocator)
+	defer delete(out)
+	fmt.print(out)
 }
 
 @(private = "file")
@@ -4726,7 +4842,7 @@ cmd_compose_version :: proc(gopts: Compose_Global_Options) -> int {
 	opts, ok := parse_compose_version_args(gopts.sub_args)
 	if !ok {
 		fmt.eprintf("error: invalid compose version option '%s'\n", opts.err_msg)
-		fmt.eprintln("Usage: dokar compose version [--short] [-f|--format <pretty|json>]")
+		print_subcommand_usage_err("compose version [--short] [-f|--format <pretty|json>]")
 		return 2
 	}
 	if opts.show_help {
@@ -5102,9 +5218,7 @@ parse_compose_run_args :: proc(args: []string, allocator := context.allocator) -
 	return opts, true
 }
 
-@(private = "file")
-print_compose_run_usage :: proc() {
-	fmt.println(`Usage: dokar compose run [options] <service> [command] [args...]
+COMPOSE_RUN_USAGE_TEMPLATE :: `Usage: {PROG} compose run [options] <service> [command] [args...]
 
 Run a one-off command on a Compose service.
 
@@ -5129,7 +5243,21 @@ Options:
   -u, --user <user>            Run as specified username or uid
   -v, --volume <spec>          Bind mount a volume (repeatable)
   -w, --workdir <dir>          Working directory inside the container
-  -h, --help                   Show this help message`)
+  -h, --help                   Show this help message`
+
+format_compose_run_usage :: proc(
+	prog := "",
+	include_shim_notice := true,
+	allocator := context.allocator,
+) -> string {
+	return format_templated_usage(COMPOSE_RUN_USAGE_TEMPLATE, prog, include_shim_notice, allocator)
+}
+
+@(private = "file")
+print_compose_run_usage :: proc() {
+	out := format_compose_run_usage(cli_prog_name(), true, context.allocator)
+	defer delete(out)
+	fmt.print(out)
 }
 
 compose_oneoff_container_name :: proc(
@@ -5469,7 +5597,7 @@ cmd_compose_run :: proc(gopts: Compose_Global_Options, cwd: string) -> int {
 	defer destroy_compose_run_options(&opts)
 	if !ok {
 		fmt.eprintf("error: %s\n", opts.err_msg)
-		fmt.eprintln("Usage: dokar compose run [options] <service> [command] [args...]")
+		print_subcommand_usage_err("compose run [options] <service> [command] [args...]")
 		return 2
 	}
 	if opts.show_help {
@@ -5825,7 +5953,9 @@ cmd_compose :: proc(args: []string) -> int {
 	defer destroy_compose_global_options(&gopts)
 	if !ok {
 		fmt.eprintf("error: invalid compose option '%s'\n", gopts.err_msg)
-		fmt.eprintln(compose_usage_text())
+		usage := format_compose_usage(cli_prog_name(), false, context.allocator)
+		defer delete(usage)
+		fmt.eprint(usage)
 		return 2
 	}
 	if gopts.show_help || len(gopts.subcommand) == 0 {
@@ -5873,7 +6003,9 @@ cmd_compose :: proc(args: []string) -> int {
 		return 0
 	case:
 		fmt.eprintf("error: unknown compose command '%s'\n\n", gopts.subcommand)
-		fmt.eprintln(compose_usage_text())
+		usage := format_compose_usage(cli_prog_name(), false, context.allocator)
+		defer delete(usage)
+		fmt.eprint(usage)
 		return 2
 	}
 }

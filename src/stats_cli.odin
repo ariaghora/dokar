@@ -673,6 +673,23 @@ stats_write_stdout :: proc(s: string) {
 	_, _ = os.write(os.stdout, transmute([]u8)s)
 }
 
+STATS_USAGE_TEMPLATE :: `Usage: {PROG} stats [OPTIONS] [CONTAINER...]
+Display a live stream of container(s) resource usage statistics (daemonless).
+
+Options:
+  -a, --all            Show all containers (default shows just running)
+      --format string  Format output using a Go template ('json', 'table ...', '{{...}}')
+      --no-stream      Disable streaming stats and only pull the first result
+      --no-trunc       Do not truncate output`
+
+format_stats_usage :: proc(
+	prog := "",
+	include_shim_notice := true,
+	allocator := context.allocator,
+) -> string {
+	return format_templated_usage(STATS_USAGE_TEMPLATE, prog, include_shim_notice, allocator)
+}
+
 cmd_stats :: proc(args: []string) -> int {
 	opts, ok := parse_stats_args(args, context.allocator)
 	defer destroy_stats_cli_options(&opts)
@@ -682,18 +699,13 @@ cmd_stats :: proc(args: []string) -> int {
 		} else {
 			fmt.eprintf("error: %s\n", opts.err_msg)
 		}
-		fmt.eprintln("Usage: dokar stats [OPTIONS] [CONTAINER...]")
+		print_subcommand_usage_err("stats [OPTIONS] [CONTAINER...]")
 		return 2
 	}
 	if opts.show_help {
-		fmt.println("Usage: dokar stats [OPTIONS] [CONTAINER...]")
-		fmt.println("Display a live stream of container(s) resource usage statistics (daemonless).")
-		fmt.println("")
-		fmt.println("Options:")
-		fmt.println("  -a, --all            Show all containers (default shows just running)")
-		fmt.println("      --format string  Format output using a Go template ('json', 'table ...', '{{...}}')")
-		fmt.println("      --no-stream      Disable streaming stats and only pull the first result")
-		fmt.println("      --no-trunc       Do not truncate output")
+		out := format_stats_usage(cli_prog_name(), true, context.allocator)
+		defer delete(out)
+		fmt.print(out)
 		return 0
 	}
 

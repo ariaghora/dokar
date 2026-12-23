@@ -73,12 +73,11 @@ cmd_tag :: proc(args: []string) -> int {
 		} else {
 			fmt.eprintf("error: %s\n", opts.err_msg)
 		}
-		fmt.eprintln("Usage: dokar tag <source_image> <target_image>")
+		print_subcommand_usage_err("tag <source_image> <target_image>")
 		return 2
 	}
 	if opts.show_help {
-		fmt.println("Usage: dokar tag <source_image> <target_image>")
-		fmt.println("Create a tag TARGET_IMAGE that refers to SOURCE_IMAGE in the local OCI store.")
+		print_subcommand_help("tag <source_image> <target_image>", "Create a tag TARGET_IMAGE that refers to SOURCE_IMAGE in the local OCI store.")
 		return 0
 	}
 
@@ -161,8 +160,7 @@ destroy_build_cli_options :: proc(opts: ^Build_CLI_Options) {
 	opts.build_args = nil
 }
 
-print_build_usage :: proc() {
-	fmt.println(`Usage: dokar build [options] <context_path>
+BUILD_USAGE_TEMPLATE :: `Usage: {PROG} build [options] <context_path>
 
 Build a local OCI container image from a Dockerfile using ephemeral Apple Silicon microVMs.
 
@@ -182,7 +180,20 @@ Options:
   --kernel <path>           Override ARM64 Linux kernel Image path
   --initrd <path>           Override initramfs.cpio path
   --verbose-boot            Print guest kernel boot logs to stderr during RUN steps
-  -h, --help                Show this help message`)
+  -h, --help                Show this help message`
+
+format_build_usage :: proc(
+	prog := "",
+	include_shim_notice := true,
+	allocator := context.allocator,
+) -> string {
+	return format_templated_usage(BUILD_USAGE_TEMPLATE, prog, include_shim_notice, allocator)
+}
+
+print_build_usage :: proc() {
+	out := format_build_usage(cli_prog_name(), true, context.allocator)
+	defer delete(out)
+	fmt.print(out)
 }
 
 parse_build_args_with_env :: proc(
@@ -481,7 +492,7 @@ parse_build_args_with_env :: proc(
 
 	if len(opts.context_path) == 0 {
 		destroy_build_cli_options(&opts)
-		opts.err_msg = "build requires a context path argument (e.g. 'dokar build -t myapp .')"
+		opts.err_msg = "build requires a context path argument"
 		return opts, false
 	}
 	return opts, true
@@ -1710,8 +1721,8 @@ cmd_build :: proc(args: []string) -> int {
 		} else {
 			fmt.eprintf("error: %s\n", opts.err_msg)
 		}
-		fmt.eprintln("Usage: dokar build [options] <context_path>")
-		fmt.eprintln("Run 'dokar build --help' for all options.")
+		print_subcommand_usage_err("build [options] <context_path>")
+		fmt.eprintf("Run '%s build --help' for all options.\n", cli_prog_name())
 		return 2
 	}
 	if opts.show_help {

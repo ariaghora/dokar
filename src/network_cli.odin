@@ -1653,12 +1653,11 @@ cmd_network_create :: proc(args: []string) -> int {
 		} else {
 			fmt.eprintf("error: %s\n", opts.err_msg)
 		}
-		fmt.eprintln("Usage: dokar network create [-d|--driver bridge] [--subnet <cidr>] [--gateway <ip>] [--label k=v] <name>")
+		print_subcommand_usage_err("network create [-d|--driver bridge] [--subnet <cidr>] [--gateway <ip>] [--label k=v] <name>")
 		return 2
 	}
 	if opts.show_help {
-		fmt.println("Usage: dokar network create [-d|--driver bridge] [--subnet <cidr>] [--gateway <ip>] [--label k=v] <name>")
-		fmt.println("Create a daemonless user-defined bridge network under $DOKAR_HOME/networks/<name>.")
+		print_subcommand_help("network create [-d|--driver bridge] [--subnet <cidr>] [--gateway <ip>] [--label k=v] <name>", "Create a daemonless user-defined bridge network under $DOKAR_HOME/networks/<name>.")
 		return 0
 	}
 
@@ -1682,12 +1681,11 @@ cmd_network_ls :: proc(args: []string) -> int {
 	opts, ok := parse_network_ls_args(args)
 	if !ok {
 		fmt.eprintf("error: unknown network ls option '%s'\n", opts.err_msg)
-		fmt.eprintln("Usage: dokar network ls [-q|--quiet]")
+		print_subcommand_usage_err("network ls [-q|--quiet]")
 		return 2
 	}
 	if opts.show_help {
-		fmt.println("Usage: dokar network ls [-q|--quiet]")
-		fmt.println("List built-in and user-defined networks.")
+		print_subcommand_help("network ls [-q|--quiet]", "List built-in and user-defined networks.")
 		return 0
 	}
 
@@ -1714,12 +1712,11 @@ cmd_network_inspect :: proc(args: []string) -> int {
 		} else {
 			fmt.eprintf("error: %s\n", opts.err_msg)
 		}
-		fmt.eprintln("Usage: dokar network inspect <name...>")
+		print_subcommand_usage_err("network inspect <name...>")
 		return 2
 	}
 	if opts.show_help {
-		fmt.println("Usage: dokar network inspect <name...>")
-		fmt.println("Display detailed Docker-compatible JSON information on one or more networks.")
+		print_subcommand_help("network inspect <name...>", "Display detailed Docker-compatible JSON information on one or more networks.")
 		return 0
 	}
 
@@ -1752,12 +1749,11 @@ cmd_network_rm :: proc(args: []string) -> int {
 		} else {
 			fmt.eprintf("error: %s\n", opts.err_msg)
 		}
-		fmt.eprintln("Usage: dokar network rm <name...>")
+		print_subcommand_usage_err("network rm <name...>")
 		return 2
 	}
 	if opts.show_help {
-		fmt.println("Usage: dokar network rm <name...>")
-		fmt.println("Remove one or more user-defined networks (refuses networks with running containers).")
+		print_subcommand_help("network rm <name...>", "Remove one or more user-defined networks (refuses networks with running containers).")
 		return 0
 	}
 
@@ -1785,12 +1781,11 @@ cmd_network_prune :: proc(args: []string) -> int {
 	opts, ok := parse_network_prune_args(args)
 	if !ok {
 		fmt.eprintf("error: unknown network prune option '%s'\n", opts.err_msg)
-		fmt.eprintln("Usage: dokar network prune [-f|--force]")
+		print_subcommand_usage_err("network prune [-f|--force]")
 		return 2
 	}
 	if opts.show_help {
-		fmt.println("Usage: dokar network prune [-f|--force]")
-		fmt.println("Remove all unused user-defined networks.")
+		print_subcommand_help("network prune [-f|--force]", "Remove all unused user-defined networks.")
 		return 0
 	}
 
@@ -1819,14 +1814,26 @@ cmd_network_prune :: proc(args: []string) -> int {
 	return code
 }
 
+NETWORK_USAGE_TEMPLATE :: `Usage: {PROG} network <create|ls|inspect|rm|prune> [options]
+  {PROG} network create [-d|--driver bridge] [--subnet <cidr>] [--gateway <ip>] <name>
+  {PROG} network ls [-q|--quiet]
+  {PROG} network inspect <name...>
+  {PROG} network rm <name...>
+  {PROG} network prune [-f|--force]`
+
+format_network_usage :: proc(
+	prog := "",
+	include_shim_notice := true,
+	allocator := context.allocator,
+) -> string {
+	return format_templated_usage(NETWORK_USAGE_TEMPLATE, prog, include_shim_notice, allocator)
+}
+
 cmd_network :: proc(args: []string) -> int {
 	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" {
-		fmt.println("Usage: dokar network <create|ls|inspect|rm|prune> [options]")
-		fmt.println("  dokar network create [-d|--driver bridge] [--subnet <cidr>] [--gateway <ip>] <name>")
-		fmt.println("  dokar network ls [-q|--quiet]")
-		fmt.println("  dokar network inspect <name...>")
-		fmt.println("  dokar network rm <name...>")
-		fmt.println("  dokar network prune [-f|--force]")
+		out := format_network_usage(cli_prog_name(), true, context.allocator)
+		defer delete(out)
+		fmt.print(out)
 		return 0
 	}
 	switch args[0] {

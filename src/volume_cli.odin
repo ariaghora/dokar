@@ -727,12 +727,11 @@ cmd_volume_create :: proc(args: []string) -> int {
 		} else {
 			fmt.eprintf("error: %s\n", opts.err_msg)
 		}
-		fmt.eprintln("Usage: dokar volume create [-d|--driver local] [name]")
+		print_subcommand_usage_err("volume create [-d|--driver local] [name]")
 		return 2
 	}
 	if opts.show_help {
-		fmt.println("Usage: dokar volume create [-d|--driver local] [name]")
-		fmt.println("Create a named local volume under $DOKAR_HOME/volumes/<name>/_data.")
+		print_subcommand_help("volume create [-d|--driver local] [name]", "Create a named local volume under $DOKAR_HOME/volumes/<name>/_data.")
 		return 0
 	}
 
@@ -764,12 +763,11 @@ cmd_volume_ls :: proc(args: []string) -> int {
 	opts, ok := parse_volume_ls_args(args)
 	if !ok {
 		fmt.eprintf("error: unknown volume ls option '%s'\n", opts.err_msg)
-		fmt.eprintln("Usage: dokar volume ls [-q|--quiet]")
+		print_subcommand_usage_err("volume ls [-q|--quiet]")
 		return 2
 	}
 	if opts.show_help {
-		fmt.println("Usage: dokar volume ls [-q|--quiet]")
-		fmt.println("List named volumes.")
+		print_subcommand_help("volume ls [-q|--quiet]", "List named volumes.")
 		return 0
 	}
 
@@ -796,12 +794,11 @@ cmd_volume_inspect :: proc(args: []string) -> int {
 		} else {
 			fmt.eprintf("error: %s\n", opts.err_msg)
 		}
-		fmt.eprintln("Usage: dokar volume inspect <name...>")
+		print_subcommand_usage_err("volume inspect <name...>")
 		return 2
 	}
 	if opts.show_help {
-		fmt.println("Usage: dokar volume inspect <name...>")
-		fmt.println("Display detailed JSON information on one or more volumes.")
+		print_subcommand_help("volume inspect <name...>", "Display detailed JSON information on one or more volumes.")
 		return 0
 	}
 
@@ -832,12 +829,11 @@ cmd_volume_rm :: proc(args: []string) -> int {
 		} else {
 			fmt.eprintf("error: %s\n", opts.err_msg)
 		}
-		fmt.eprintln("Usage: dokar volume rm [-f|--force] <name...>")
+		print_subcommand_usage_err("volume rm [-f|--force] <name...>")
 		return 2
 	}
 	if opts.show_help {
-		fmt.println("Usage: dokar volume rm [-f|--force] <name...>")
-		fmt.println("Remove one or more volumes (refuses volumes mounted by running containers unless -f).")
+		print_subcommand_help("volume rm [-f|--force] <name...>", "Remove one or more volumes (refuses volumes mounted by running containers unless -f).")
 		return 0
 	}
 
@@ -865,12 +861,11 @@ cmd_volume_prune :: proc(args: []string) -> int {
 	opts, ok := parse_volume_prune_args(args)
 	if !ok {
 		fmt.eprintf("error: unknown volume prune option '%s'\n", opts.err_msg)
-		fmt.eprintln("Usage: dokar volume prune [-f|--force]")
+		print_subcommand_usage_err("volume prune [-f|--force]")
 		return 2
 	}
 	if opts.show_help {
-		fmt.println("Usage: dokar volume prune [-f|--force]")
-		fmt.println("Remove all local volumes not referenced by any container.")
+		print_subcommand_help("volume prune [-f|--force]", "Remove all local volumes not referenced by any container.")
 		return 0
 	}
 
@@ -903,14 +898,26 @@ cmd_volume_prune :: proc(args: []string) -> int {
 	return code
 }
 
+VOLUME_USAGE_TEMPLATE :: `Usage: {PROG} volume <create|ls|inspect|rm|prune> [options]
+  {PROG} volume create [-d|--driver local] [name]
+  {PROG} volume ls [-q|--quiet]
+  {PROG} volume inspect <name...>
+  {PROG} volume rm [-f|--force] <name...>
+  {PROG} volume prune [-f|--force]`
+
+format_volume_usage :: proc(
+	prog := "",
+	include_shim_notice := true,
+	allocator := context.allocator,
+) -> string {
+	return format_templated_usage(VOLUME_USAGE_TEMPLATE, prog, include_shim_notice, allocator)
+}
+
 cmd_volume :: proc(args: []string) -> int {
 	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" {
-		fmt.println("Usage: dokar volume <create|ls|inspect|rm|prune> [options]")
-		fmt.println("  dokar volume create [-d|--driver local] [name]")
-		fmt.println("  dokar volume ls [-q|--quiet]")
-		fmt.println("  dokar volume inspect <name...>")
-		fmt.println("  dokar volume rm [-f|--force] <name...>")
-		fmt.println("  dokar volume prune [-f|--force]")
+		out := format_volume_usage(cli_prog_name(), true, context.allocator)
+		defer delete(out)
+		fmt.print(out)
 		return 0
 	}
 	switch args[0] {
