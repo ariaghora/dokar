@@ -1,5 +1,6 @@
 package dokar
 
+import "core:encoding/json"
 import "core:fmt"
 import "core:os"
 import "core:strings"
@@ -372,4 +373,430 @@ test_builder_prune_and_system_prune_build_cache_cleanup :: proc(t: ^testing.T) {
 	testing.expect_value(t, sys2.build_cache.bytes_reclaimed, u64(len(e2_data) + len(mount_data)))
 	testing.expect_value(t, sys2.total_bytes_reclaimed, u64(len(e2_data) + len(mount_data)))
 	testing.expect(t, !os.is_file(mount_file), "system prune -a removes cache mounts")
+}
+
+@(test)
+test_system_df_args_size_format_and_dispatch :: proc(t: ^testing.T) {
+	// Argument parsing
+	d0, dok0 := parse_system_df_args([]string{})
+	testing.expect(t, dok0 && !d0.verbose && len(d0.format) == 0 && !d0.show_help, "system df defaults")
+
+	d1, dok1 := parse_system_df_args([]string{"-v"})
+	testing.expect(t, dok1 && d1.verbose, "system df -v")
+
+	d2, dok2 := parse_system_df_args([]string{"--verbose", "--format", "{{json .}}"})
+	testing.expect(t, dok2 && d2.verbose && d2.format == "{{json .}}", "system df --verbose --format <tpl>")
+
+	d3, dok3 := parse_system_df_args([]string{"--format={{.Type}}"})
+	testing.expect(t, dok3 && d3.format == "{{.Type}}", "system df --format=<tpl>")
+
+	d4, dok4 := parse_system_df_args([]string{"-h"})
+	testing.expect(t, dok4 && d4.show_help, "system df -h")
+
+	d5, dok5 := parse_system_df_args([]string{"--help"})
+	testing.expect(t, dok5 && d5.show_help, "system df --help")
+
+	_, bad_missing := parse_system_df_args([]string{"--format"})
+	testing.expect(t, !bad_missing, "system df --format without value rejected")
+
+	_, bad_flag := parse_system_df_args([]string{"--bogus"})
+	testing.expect(t, !bad_flag, "system df unknown flag rejected")
+
+	_, bad_pos := parse_system_df_args([]string{"extra"})
+	testing.expect(t, !bad_pos, "system df unexpected positional arg rejected")
+
+	// Human size formatting
+	check_sz :: proc(t: ^testing.T, bytes: u64, expected: string) {
+		s := format_df_size(bytes)
+		defer delete(s)
+		testing.expect_value(t, s, expected)
+	}
+	check_sz(t, 0, "0B")
+	check_sz(t, 512, "512B")
+	check_sz(t, 4096, "4.1KB")
+	check_sz(t, 999_999, "1MB")
+	check_sz(t, 12_400_000, "12.4MB")
+	check_sz(t, 512_000_000, "512MB")
+	check_sz(t, 1_230_000_000, "1.23GB")
+	check_sz(t, 2_500_000_000_000, "2.5TB")
+
+	// Reclaimable formatting
+	check_rec :: proc(t: ^testing.T, rec: u64, tot: u64, expected: string) {
+		s := format_df_reclaimable(rec, tot)
+		defer delete(s)
+		testing.expect_value(t, s, expected)
+	}
+	check_rec(t, 0, 0, "0B")
+	check_rec(t, 0, 1000, "0B (0%)")
+	check_rec(t, 512_000_000, 1_024_000_000, "512MB (50%)")
+	check_rec(t, 4096, 4096, "4.1KB (100%)")
+
+	// cmd_system dispatch
+	testing.expect_value(t, cmd_system([]string{"--help"}), 0)
+	testing.expect_value(t, cmd_system([]string{"df", "--help"}), 0)
+	testing.expect_value(t, cmd_system([]string{"df", "-h"}), 0)
+	testing.expect_value(t, cmd_system([]string{"df", "--bogus"}), 2)
+	testing.expect_value(t, cmd_system([]string{"unknown-subcmd"}), 2)
+}
+
+@(test)
+test_system_df_empty_home_is_read_only_and_zeroed :: proc(t: ^testing.T) {
+	base := fmt.aprintf("/tmp/dokar_df_empty_test_%d_%d", posix.getpid(), time.tick_now()._nsec)
+	defer {
+		_ = os.remove_all(base)
+		delete(base)
+	}
+
+	// Nonexistent $DOKAR_HOME produces clean zeroed report without creating directories.
+	r0 := collect_system_df_in_dir(base)
+	defer destroy_system_df_report(&r0)
+	testing.expect(t, !os.exists(base), "system df must not create nonexistent DOKAR_HOME")
+	testing.expect_value(t, r0.images_summary.total_count, 0)
+	testing.expect_value(t, r0.images_summary.size_bytes, u64(0))
+	testing.expect_value(t, r0.containers_summary.total_count, 0)
+	testing.expect_value(t, r0.containers_summary.size_bytes, u64(0))
+	testing.expect_value(t, r0.volumes_summary.total_count, 0)
+	testing.expect_value(t, r0.volumes_summary.size_bytes, u64(0))
+	testing.expect_value(t, r0.build_cache_summary.total_count, 0)
+	testing.expect_value(t, r0.build_cache_summary.size_bytes, u64(0))
+
+	// Empty existing $DOKAR_HOME stays untouched.
+	testing.expect(t, os.make_directory_all(base) == nil, "mkdir empty base")
+	r1 := collect_system_df_in_dir(base)
+	defer destroy_system_df_report(&r1)
+	entries, derr := os.read_all_directory_by_path(base, context.allocator)
+	testing.expect(t, derr == nil, "read empty base")
+	defer os.file_info_slice_delete(entries, context.allocator)
+	testing.expect_value(t, len(entries), 0)
+
+	// Default summary table
+	tbl, terr, tok := format_system_df_output_checked(r1, System_DF_CLI_Options{}, 1700003600)
+	testing.expect(t, tok && len(terr) == 0, "default summary table ok")
+	defer delete(tbl)
+	testing.expect(t, strings.contains(tbl, "TYPE"), "header TYPE")
+	testing.expect(t, strings.contains(tbl, "TOTAL"), "header TOTAL")
+	testing.expect(t, strings.contains(tbl, "ACTIVE"), "header ACTIVE")
+	testing.expect(t, strings.contains(tbl, "SIZE"), "header SIZE")
+	testing.expect(t, strings.contains(tbl, "RECLAIMABLE"), "header RECLAIMABLE")
+	testing.expect(t, strings.contains(tbl, "Images"), "row Images")
+	testing.expect(t, strings.contains(tbl, "Containers"), "row Containers")
+	testing.expect(t, strings.contains(tbl, "Local Volumes"), "row Local Volumes")
+	testing.expect(t, strings.contains(tbl, "Build Cache"), "row Build Cache")
+
+	// Verbose empty output
+	vout, verr, vok := format_system_df_output_checked(r1, System_DF_CLI_Options{verbose = true}, 1700003600)
+	testing.expect(t, vok && len(verr) == 0, "verbose empty ok")
+	defer delete(vout)
+	testing.expect(t, strings.contains(vout, "Images space usage:"), "verbose images heading")
+	testing.expect(t, strings.contains(vout, "Containers space usage:"), "verbose containers heading")
+	testing.expect(t, strings.contains(vout, "Local Volumes space usage:"), "verbose volumes heading")
+	testing.expect(t, strings.contains(vout, "Build cache usage: 0B"), "verbose build cache heading")
+
+	// Invalid template field rejected
+	_, bad_err, bad_ok := format_system_df_output_checked(r1, System_DF_CLI_Options{format = "{{.BogusField}}"}, 1700003600)
+	testing.expect(t, !bad_ok, "invalid template field rejected")
+	delete(bad_err)
+}
+
+@(test)
+test_system_df_populated_sparse_hardlink_verbose_and_templates :: proc(t: ^testing.T) {
+	base := fmt.aprintf("/tmp/dokar_df_pop_test_%d_%d", posix.getpid(), time.tick_now()._nsec)
+	defer {
+		_ = os.remove_all(base)
+		delete(base)
+	}
+	env := Env_Paths{dokar_home = base}
+	cdir := resolve_containers_dir(env)
+	ldir := resolve_logs_dir(env)
+	vdir := resolve_volumes_dir(env)
+	sdir := resolve_oci_store_dir(env)
+	sroot := resolve_container_storage_root(env)
+	bdir := resolve_build_cache_dir(env)
+	defer {
+		delete(cdir)
+		delete(ldir)
+		delete(vdir)
+		delete(sdir)
+		delete(sroot)
+		delete(bdir)
+	}
+	testing.expect(t, os.make_directory_all(ldir) == nil, "mkdir logs")
+
+	// 1. Populate OCI store: 2 images sharing a common layer blob + unique rootfs images (one sparse 32 MiB!) + orphan blob.
+	store, serr := oci.store_open(sdir)
+	testing.expect_value(t, serr, oci.OCI_Error.None)
+	testing.expect(t, os.make_directory_all(store.rootfs_dir) == nil, "mkdir rootfs")
+
+	hex_used := "1111111111111111111111111111111111111111111111111111111111111111"
+	hex_free := "2222222222222222222222222222222222222222222222222222222222222222"
+	hex_shared := "3333333333333333333333333333333333333333333333333333333333333333"
+	hex_orphan := "4444444444444444444444444444444444444444444444444444444444444444"
+
+	used_rootfs := fmt.aprintf("%s/%s.img", store.rootfs_dir, hex_used)
+	free_rootfs := fmt.aprintf("%s/%s.img", store.rootfs_dir, hex_free)
+	shared_blob := fmt.aprintf("%s/%s", store.blobs_dir, hex_shared)
+	orphan_blob := fmt.aprintf("%s/%s", store.blobs_dir, hex_orphan)
+	defer { delete(used_rootfs); delete(free_rootfs); delete(shared_blob); delete(orphan_blob) }
+
+	// Create a 32 MiB sparse file for used_rootfs with only 4 KiB written so we verify st_blocks * 512!
+	{
+		c_sparse := strings.clone_to_cstring(used_rootfs)
+		defer delete(c_sparse)
+		fd := posix.open(c_sparse, {.RDWR, .CREAT, .TRUNC, .CLOEXEC}, {.IRUSR, .IWUSR})
+		testing.expect(t, fd >= 0, "open sparse rootfs")
+		if fd >= 0 {
+			buf: [4096]u8
+			for bi in 0 ..< len(buf) do buf[bi] = 'A'
+			_ = posix.write(fd, &buf[0], len(buf))
+			testing.expect(t, posix.ftruncate(fd, 32 * 1024 * 1024) == .OK, "ftruncate sparse 32 MiB")
+			posix.close(fd)
+		}
+	}
+
+	payload_16k := make([]u8, 16 * 1024)
+	defer delete(payload_16k)
+	for i in 0 ..< len(payload_16k) do payload_16k[i] = u8((i * 7 + 3) & 0xFF)
+
+	testing.expect(t, os.write_entire_file(free_rootfs, payload_16k) == nil, "write free_rootfs")
+	testing.expect(t, os.write_entire_file(shared_blob, payload_16k) == nil, "write shared_blob")
+	testing.expect(t, os.write_entire_file(orphan_blob, payload_16k) == nil, "write orphan_blob")
+
+	shared_dig := fmt.aprintf("sha256:%s", hex_shared)
+	defer delete(shared_dig)
+	append(&store.index.layer_digests, strings.clone(shared_dig, store.allocator))
+	append(&store.index.layer_digests, strings.clone(shared_dig, store.allocator))
+
+	append_soa(&store.index.entries, oci.Image_Index_Entry{
+		canonical_ref   = strings.clone("registry-1.docker.io/library/alpine:3.21", store.allocator),
+		registry        = strings.clone(oci.DEFAULT_REGISTRY, store.allocator),
+		repository      = strings.clone("library/alpine", store.allocator),
+		tag             = strings.clone("3.21", store.allocator),
+		manifest_digest = strings.clone(fmt.tprintf("sha256:%s", hex_used), store.allocator),
+		config_digest   = strings.clone(fmt.tprintf("sha256:%s", hex_used), store.allocator),
+		total_size      = 16 * 1024,
+		pulled_at       = 1700000100,
+		layer_start     = 0,
+		layer_count     = 1,
+	})
+	append_soa(&store.index.entries, oci.Image_Index_Entry{
+		canonical_ref   = strings.clone("registry-1.docker.io/library/unused:1.0", store.allocator),
+		registry        = strings.clone(oci.DEFAULT_REGISTRY, store.allocator),
+		repository      = strings.clone("library/unused", store.allocator),
+		tag             = strings.clone("1.0", store.allocator),
+		manifest_digest = strings.clone(fmt.tprintf("sha256:%s", hex_free), store.allocator),
+		config_digest   = strings.clone(fmt.tprintf("sha256:%s", hex_free), store.allocator),
+		total_size      = 16 * 1024,
+		pulled_at       = 1700000050,
+		layer_start     = 1,
+		layer_count     = 1,
+	})
+	testing.expect_value(t, oci.store_save_index(&store), oci.OCI_Error.None)
+	oci.store_close(&store)
+
+	// 2. Populate volumes: vol_live (mounted) and vol_unused (unmounted).
+	v_live_mp, _, vok1 := ensure_named_volume(vdir, "vol_live")
+	v_free_mp, _, vok2 := ensure_named_volume(vdir, "vol_unused")
+	defer { delete(v_live_mp); delete(v_free_mp) }
+	testing.expect(t, vok1 && vok2, "create volumes")
+	v_live_f := fmt.aprintf("%s/db.dat", v_live_mp)
+	v_free_f := fmt.aprintf("%s/stale.dat", v_free_mp)
+	defer { delete(v_live_f); delete(v_free_f) }
+	testing.expect(t, os.write_entire_file(v_live_f, payload_16k) == nil, "write vol_live data")
+	testing.expect(t, os.write_entire_file(v_free_f, payload_16k) == nil, "write vol_unused data")
+
+	// 3. Populate containers: 1 running + 1 stopped (with a hardlink to verify inode dedup!).
+	live_sdir := container_storage_dir(sroot, "1111aaaa0001")
+	live_rpath := container_rootfs_path(sroot, "1111aaaa0001")
+	dead_sdir := container_storage_dir(sroot, "2222bbbb0002")
+	dead_rpath := container_rootfs_path(sroot, "2222bbbb0002")
+	dead_link := fmt.aprintf("%s/rootfs_hardlink.img", dead_sdir)
+	dead_log := container_log_path(ldir, "2222bbbb0002")
+	defer {
+		delete(live_sdir); delete(live_rpath)
+		delete(dead_sdir); delete(dead_rpath); delete(dead_link); delete(dead_log)
+	}
+	testing.expect(t, os.make_directory_all(live_sdir) == nil, "mkdir live_sdir")
+	testing.expect(t, os.make_directory_all(dead_sdir) == nil, "mkdir dead_sdir")
+	testing.expect(t, os.write_entire_file(live_rpath, payload_16k) == nil, "write live rootfs")
+	testing.expect(t, os.write_entire_file(dead_rpath, payload_16k) == nil, "write dead rootfs")
+	{
+		c_src := strings.clone_to_cstring(dead_rpath)
+		c_dst := strings.clone_to_cstring(dead_link)
+		defer { delete(c_src); delete(c_dst) }
+		testing.expect(t, posix.link(c_src, c_dst) == .OK, "create hardlink in stopped container dir")
+	}
+	testing.expect(t, os.write_entire_file(dead_log, transmute([]u8)string("done\n")) == nil, "write dead log")
+
+	live_mounts := []vmm.Bind_Mount{
+		{kind = .Volume, volume_name = "vol_live", host_path = v_live_mp, guest_path = "/data"},
+	}
+	p_live, ok_live := save_container_record(cdir, Container_Record{
+		id               = "1111aaaa0001",
+		name             = "live-svc",
+		pid              = 50011,
+		image            = "alpine:3.21",
+		command          = "sleep 60",
+		created_unix     = 1700001000,
+		mem_mib          = 128,
+		vcpus            = 1,
+		mounts           = live_mounts,
+		network_mode     = "user",
+		status           = "running",
+		rootfs_path      = live_rpath,
+		rootfs_owned     = true,
+		base_rootfs_path = used_rootfs,
+	})
+	defer delete(p_live)
+	testing.expect(t, ok_live, "save live container")
+
+	p_dead, ok_dead := save_container_record(cdir, Container_Record{
+		id            = "2222bbbb0002",
+		name          = "stopped-job",
+		pid           = 0,
+		image         = "busybox:1.37",
+		command       = "echo done",
+		created_unix  = 1700000500,
+		finished_unix = 1700000600,
+		mem_mib       = 128,
+		vcpus         = 1,
+		network_mode  = "user",
+		status        = "exited",
+		exit_code     = 0,
+		log_path      = dead_log,
+		rootfs_path   = dead_rpath,
+		rootfs_owned  = true,
+	})
+	defer delete(p_dead)
+	testing.expect(t, ok_dead, "save dead container")
+
+	// 4. Populate build-cache: 2 step entries + 1 persistent mount directory.
+	mounts_dir := fmt.aprintf("%s/mounts/cache-id-1", bdir)
+	bc_e1 := fmt.aprintf("%s/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.json", bdir)
+	bc_e2 := fmt.aprintf("%s/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.json", bdir)
+	bc_mf := fmt.aprintf("%s/pkg.bin", mounts_dir)
+	defer { delete(mounts_dir); delete(bc_e1); delete(bc_e2); delete(bc_mf) }
+	testing.expect(t, os.make_directory_all(mounts_dir) == nil, "mkdir build-cache mount")
+	testing.expect(t, os.write_entire_file(bc_e1, transmute([]u8)string(`{"has_layer":true}`)) == nil, "write bc_e1")
+	testing.expect(t, os.write_entire_file(bc_e2, transmute([]u8)string(`{"has_layer":false}`)) == nil, "write bc_e2")
+	testing.expect(t, os.write_entire_file(bc_mf, payload_16k) == nil, "write bc_mf")
+
+	alive_50011 :: proc(pid: i32) -> bool { return pid == 50011 }
+	now_unix :: i64(1700003600)
+
+	rep := collect_system_df_in_dir(base, alive_50011)
+	defer destroy_system_df_report(&rep)
+
+	// Verify Images summary & sparse accuracy + shared/unique breakdown
+	testing.expect_value(t, rep.images_summary.total_count, 2)
+	testing.expect_value(t, rep.images_summary.active_count, 1)
+	testing.expect(t, rep.images_summary.size_bytes > 0, "images size > 0")
+	testing.expect(t, rep.images_summary.size_bytes < 1024 * 1024, "sparse 32 MiB rootfs must report < 1 MiB allocated")
+	testing.expect(t, rep.images_summary.reclaimable_bytes >= 32 * 1024, "reclaimable covers free_rootfs + orphan_blob")
+	testing.expect(t, rep.images_summary.reclaimable_bytes < rep.images_summary.size_bytes, "active image & shared blob not reclaimable")
+	testing.expect_value(t, len(rep.images), 2)
+	if len(rep.images) == 2 {
+		// Sorted newest first: alpine:3.21 (pulled_at 1700000100) then unused:1.0 (1700000050)
+		testing.expect_value(t, rep.images[0].repository, "alpine")
+		testing.expect_value(t, rep.images[0].tag, "3.21")
+		testing.expect_value(t, rep.images[0].container_count, 1)
+		testing.expect(t, rep.images[0].shared_bytes >= 16 * 1024, "shared_blob counted in shared_bytes")
+		testing.expect(t, rep.images[0].unique_bytes > 0 && rep.images[0].unique_bytes < 1024 * 1024, "sparse used_rootfs in unique_bytes")
+		testing.expect_value(t, rep.images[1].repository, "unused")
+		testing.expect_value(t, rep.images[1].container_count, 0)
+		testing.expect(t, rep.images[1].shared_bytes >= 16 * 1024, "unused shares shared_blob")
+		testing.expect(t, rep.images[1].unique_bytes >= 16 * 1024, "unused owns free_rootfs")
+	}
+
+	// Verify Containers summary & hardlink dedup
+	testing.expect_value(t, rep.containers_summary.total_count, 2)
+	testing.expect_value(t, rep.containers_summary.active_count, 1)
+	testing.expect(t, rep.containers_summary.reclaimable_bytes > 0, "stopped container reclaimable")
+	testing.expect(t, rep.containers_summary.reclaimable_bytes < rep.containers_summary.size_bytes, "running container not reclaimable")
+	// dead_rpath (16 KiB) + hardlink to same inode must NOT double-count to >= 32 KiB for rootfs!
+	for c in rep.containers {
+		if c.id == "2222bbbb0002" {
+			testing.expect(t, c.size_bytes < 32 * 1024, "hardlink in stopped container must be deduplicated")
+		}
+	}
+
+	// Verify Local Volumes summary
+	testing.expect_value(t, rep.volumes_summary.total_count, 2)
+	testing.expect_value(t, rep.volumes_summary.active_count, 1)
+	testing.expect(t, rep.volumes_summary.size_bytes >= 32 * 1024, "both volumes counted")
+	testing.expect(t, rep.volumes_summary.reclaimable_bytes >= 16 * 1024, "vol_unused reclaimable")
+	testing.expect(t, rep.volumes_summary.reclaimable_bytes < rep.volumes_summary.size_bytes, "vol_live protected")
+
+	// Verify Build Cache summary (100% reclaimable when idle)
+	testing.expect_value(t, rep.build_cache_summary.total_count, 3)
+	testing.expect_value(t, rep.build_cache_summary.active_count, 0)
+	testing.expect(t, rep.build_cache_summary.size_bytes >= 16 * 1024, "build-cache size includes mount & metadata")
+	testing.expect_value(t, rep.build_cache_summary.reclaimable_bytes, rep.build_cache_summary.size_bytes)
+
+	// Verify -v / --verbose output layout
+	vout, verr, vok := format_system_df_output_checked(rep, System_DF_CLI_Options{verbose = true}, now_unix)
+	testing.expect(t, vok && len(verr) == 0, "verbose output ok")
+	defer delete(vout)
+	testing.expect(t, strings.contains(vout, "REPOSITORY"), "verbose images header")
+	testing.expect(t, strings.contains(vout, "alpine"), "verbose alpine row")
+	testing.expect(t, strings.contains(vout, "unused"), "verbose unused row")
+	testing.expect(t, strings.contains(vout, "CONTAINER ID"), "verbose containers header")
+	testing.expect(t, strings.contains(vout, "live-svc"), "verbose live-svc row")
+	testing.expect(t, strings.contains(vout, "stopped-job"), "verbose stopped-job row")
+	testing.expect(t, strings.contains(vout, "VOLUME NAME"), "verbose volumes header")
+	testing.expect(t, strings.contains(vout, "vol_live"), "verbose vol_live row")
+	testing.expect(t, strings.contains(vout, "vol_unused"), "verbose vol_unused row")
+	testing.expect(t, strings.contains(vout, "CACHE ID"), "verbose build cache header")
+	testing.expect(t, strings.contains(vout, "exec.cachemount"), "verbose cache mount row")
+	testing.expect(t, strings.contains(vout, "regular"), "verbose regular cache row")
+
+	// Verify --format Go template
+	tout, terr, tok := format_system_df_output_checked(
+		rep,
+		System_DF_CLI_Options{format = "{{.Type}}:{{.TotalCount}}/{{.Active}}"},
+		now_unix,
+	)
+	testing.expect(t, tok && len(terr) == 0, "go template format ok")
+	defer delete(tout)
+	testing.expect_value(t, tout, "Images:2/1\nContainers:2/1\nLocal Volumes:2/1\nBuild Cache:3/0\n")
+
+	// Verify --format table template
+	tbl_out, tbl_err, tbl_ok := format_system_df_output_checked(
+		rep,
+		System_DF_CLI_Options{format = "table {{.Type}}\t{{.TotalCount}}\t{{.Active}}\t{{.Size}}\t{{.Reclaimable}}"},
+		now_unix,
+	)
+	testing.expect(t, tbl_ok && len(tbl_err) == 0, "table format ok")
+	defer delete(tbl_out)
+	testing.expect(t, strings.has_prefix(tbl_out, "TYPE"), "table format starts with TYPE header")
+	testing.expect(t, strings.contains(tbl_out, "100%)"), "build cache shows 100% reclaimable")
+
+	// Verify --format '{{json .}}' emits 4 valid JSON lines with all 5 Docker CLI fields
+	jout, jerr, jok := format_system_df_output_checked(
+		rep,
+		System_DF_CLI_Options{format = "{{json .}}"},
+		now_unix,
+	)
+	testing.expect(t, jok && len(jerr) == 0, "json template format ok")
+	defer delete(jout)
+	jlines := strings.split(strings.trim_right(jout, "\n"), "\n")
+	defer delete(jlines)
+	testing.expect_value(t, len(jlines), 4)
+	expected_types := [4]string{"Images", "Containers", "Local Volumes", "Build Cache"}
+	for line, idx in jlines {
+		val, perr := json.parse(transmute([]u8)line)
+		testing.expectf(t, perr == .None, "json line %d parse failed: %v", idx, perr)
+		if perr == .None {
+			defer json.destroy_value(val)
+			obj, is_obj := val.(json.Object)
+			testing.expect(t, is_obj, "json line is object")
+			if is_obj {
+				testing.expect_value(t, obj["Type"].(json.String), expected_types[idx])
+				_, has_tc := obj["TotalCount"]
+				_, has_ac := obj["Active"]
+				_, has_sz := obj["Size"]
+				_, has_rc := obj["Reclaimable"]
+				testing.expect(t, has_tc && has_ac && has_sz && has_rc, "all 5 Docker df JSON keys present")
+			}
+		}
+	}
 }
