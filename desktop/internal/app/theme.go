@@ -39,7 +39,6 @@ var (
 	colOnAccent  = ui.Hex("#FFFFFF") // Crisp white text on filled CTAs
 	colSecondary = ui.Hex("#B4B4C0") // color.secondary
 	colMuted     = ui.Hex("#9494A2") // color.muted (labels & inactive monochrome icons)
-	colIconMuted = colMuted          // Deprecated alias folded into colMuted (removed in Wave 3)
 	colDim       = ui.Hex("#7E7E8C") // color.dim (disabled & lowest-emphasis text)
 
 	// Brand accent & active progress
@@ -111,7 +110,6 @@ const (
 	radiusSm      float32 = 8  // controls 28-32px, rows, inputs
 	radiusMd      float32 = 12 // cards, preview wells
 	radiusPane    float32 = 16 // islands, sheets, palette, popover
-	radiusPill    float32 = 20 // Deprecated compatibility alias; prefer radiusFull(h)
 )
 
 // radiusFull returns an exact pill/capsule radius (h/2) for tracks, segments, count pills, bars, and dots.
@@ -198,31 +196,6 @@ func dokarTheme() *ui.Theme {
 	t.Spacing = 4
 	t.FontSize = textBody
 	return t
-}
-
-// quietButton delegates to neutralButton(controlMd) (compatibility wrapper until Wave 3).
-func quietButton(c *ui.Context, label string) ui.Element {
-	return neutralButton(c, nil, label, controlMd, false)
-}
-
-// iconChipButton delegates to neutralButton(controlMd) with leading icon (compatibility wrapper until Wave 3).
-func iconChipButton(c *ui.Context, svg *ui.SVG, label string) ui.Element {
-	return neutralButton(c, svg, label, controlMd, false)
-}
-
-// dangerChipButton delegates to dangerChipButtonSized(controlMd) (compatibility wrapper until Wave 3).
-func dangerChipButton(c *ui.Context, svg *ui.SVG, label string) ui.Element {
-	return dangerChipButtonSized(c, svg, label, controlMd, false)
-}
-
-// ghostButton delegates to ghostButtonSized(controlMd) (compatibility wrapper until Wave 3).
-func ghostButton(c *ui.Context, label string, textColor ui.Color) ui.Element {
-	return ghostButtonSized(c, label, textColor, controlMd, false)
-}
-
-// primaryCTA delegates to primaryButton(controlLg) (compatibility wrapper until Wave 3).
-func primaryCTA(c *ui.Context, label string) ui.Element {
-	return primaryButton(c, label, controlLg, false)
 }
 
 // primaryButton renders the raspberry primary call-to-action button (Run, Pull, Create).
@@ -787,19 +760,6 @@ func healthStatusPalette(status string) (fg, bg, border ui.Color, title string) 
 		return colDanger, colHealthUnhealthyBg, colHealthUnhealthyLine, "Unhealthy"
 	default:
 		return colMuted, colChip, colChipLine, ""
-	}
-}
-
-// healthStatusPill renders a quiet healthcheck status badge.
-// Delegates to uiBadge; kept as a compatibility wrapper for row exception badges.
-func healthStatusPill(c *ui.Context, status string, _ bool) {
-	switch strings.ToLower(strings.TrimSpace(status)) {
-	case "healthy":
-		uiBadge(c, "healthy", badgeHealthy)
-	case "starting":
-		uiBadge(c, "starting", badgeWarning)
-	case "unhealthy":
-		uiBadge(c, "unhealthy", badgeDanger)
 	}
 }
 

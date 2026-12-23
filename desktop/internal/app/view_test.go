@@ -150,7 +150,7 @@ func TestViewsInteractiveAndNoPanic(t *testing.T) {
 		t.Fatalf("expected Popover entries matching design; got texts: %v", pt.Texts())
 	}
 
-	// 7. 06 — Pull Image modal sheet: untagged :latest hint, live registry resolution, tag chips
+	// 7. 06 Pull Image modal sheet: untagged :latest hint, live registry resolution, tag chips
 	a.page = PageImages
 	a.openPullSheet("python")
 	tt.Frame()
@@ -166,7 +166,7 @@ func TestViewsInteractiveAndNoPanic(t *testing.T) {
 	}
 	a.pullSheetOpen = false
 
-	// 8. 05 — Images — Pulling: concurrent pulls + all 5 layer states + local image clickable during pull
+	// 8. 05 Images Pulling: concurrent pulls + all 5 layer states + local image clickable during pull
 	now := time.Now()
 	p1 := dokar.NewPullProgress("pull-demo-1", "python:latest", now.Add(-3*time.Second))
 	p1.Phase = dokar.PullPhaseDownload
@@ -247,12 +247,12 @@ func TestViewsInteractiveAndNoPanic(t *testing.T) {
 	a.selectedPullID = ""
 	a.selectedImageRef = a.imageStore.Images[0].CanonicalRef
 	tt.Frame()
-	if !tt.HasText("Disk breakdown") || !tt.HasText("1 pulling") || !tt.HasText("1 local") {
+	if !tt.HasText("Disk Breakdown") || !tt.HasText("1 pulling") || !tt.HasText("1 local") {
 		t.Fatalf("expected local image inspector while pull runs; got texts: %v", tt.Texts())
 	}
 	a.pulls = nil
 
-	// 9. 07 — Run Container — Pulling: Not cached badge + 76px progress footer + working Cancel
+	// 9. 07 Run Container Pulling: Not cached badge + 76px progress footer + working Cancel
 	a.openRunSheet("python:3.12-slim")
 	a.runName = "py-script"
 	a.runCommand = "python -m http.server 8000"
@@ -327,7 +327,7 @@ func TestCaptureLiveScreenshots(t *testing.T) {
 		}
 	}
 
-	// 1. Containers — Default Info tab (3-island layout)
+	// 1. Containers: Default Info tab (3-island layout)
 	a.page = PageContainers
 	a.containerTab = TabInfo
 	if len(a.containers) > 0 {
@@ -335,18 +335,18 @@ func TestCaptureLiveScreenshots(t *testing.T) {
 	}
 	save("01-containers-info.png", 1280, 800, a.ViewMain)
 
-	// 2. Containers — Logs tab
+	// 2. Containers: Logs tab
 	a.containerTab = TabLogs
 	save("02-containers-logs.png", 1280, 800, a.ViewMain)
 
-	// 3. Images — 3-island layout with Disk breakdown + Used by + Config + Layers
+	// 3. Images: 3-island layout with Disk Breakdown + Used By + Config + Layers
 	a.page = PageImages
 	if len(a.imageStore.Images) > 0 {
 		a.selectedImageRef = a.imageStore.Images[0].CanonicalRef
 	}
 	save("03-images.png", 1280, 800, a.ViewMain)
 
-	// 4. Settings — Floating island inside main window
+	// 4. Settings: Floating island inside main window
 	a.showSettingsWindow()
 	save("04-settings.png", 1280, 800, a.ViewMain)
 
@@ -367,7 +367,7 @@ func TestCaptureLiveScreenshots(t *testing.T) {
 	// 6. Menu Bar Companion Popover
 	save("06-popover.png", 344, 260, a.ViewPopover)
 
-	// 7. 05 — Images — Pulling (live pull progress inspector + concurrent resolving pull)
+	// 7. 05 Images Pulling (live pull progress inspector + concurrent resolving pull)
 	a.page = PageImages
 	now := time.Now()
 	p1 := dokar.NewPullProgress("shot-pull-1", "python:latest", now.Add(-3*time.Second))
@@ -396,14 +396,14 @@ func TestCaptureLiveScreenshots(t *testing.T) {
 	a.selectedPullID = "shot-pull-1"
 	save("07-images-pulling.png", 1280, 800, a.ViewMain)
 
-	// 8. 06 — Pull Image Modal Sheet
+	// 8. 06 Pull Image Modal Sheet
 	a.pulls = nil
 	a.selectedPullID = ""
 	a.openPullSheet("python")
 	save("08-pull-sheet.png", 1280, 800, a.ViewMain)
 	a.pullSheetOpen = false
 
-	// 9. 07 — Run Container — Pulling Modal Sheet
+	// 9. 07 Run Container Pulling Modal Sheet
 	a.page = PageContainers
 	a.openRunSheet("python:3.12-slim")
 	a.runPorts = "8000:8000"
@@ -424,7 +424,7 @@ func TestCaptureLiveScreenshots(t *testing.T) {
 	a.runPullProgress = nil
 	a.runSheetOpen = false
 
-	// 10. Containers — Multi-select bulk inspector (mixed running + stopped)
+	// 10. Containers: Multi-select bulk inspector (mixed running + stopped)
 	a.page = PageContainers
 	if len(a.containers) >= 2 {
 		a.selectAllVisibleContainers()
@@ -434,7 +434,7 @@ func TestCaptureLiveScreenshots(t *testing.T) {
 		a.exitContainerMultiSelect()
 	}
 
-	// 11. Images — Multi-select bulk inspector (coexisting with Prune footer)
+	// 11. Images: Multi-select bulk inspector (coexisting with Prune footer)
 	a.page = PageImages
 	if len(a.imageStore.Images) >= 2 {
 		a.selectAllVisibleImages()
@@ -1307,7 +1307,7 @@ esac
 		t.Fatalf("expected positive BuildCache and Volumes bytes, got %+v", a.storageUsage)
 	}
 
-	// 1. Inline confirmation open + cancel flow (Volumes — must mention named volumes).
+	// 1. Inline confirmation open + cancel flow (Volumes: must mention named volumes).
 	if err := st.Click("Prune Unused Volumes"); err != nil {
 		t.Fatalf("click Prune Unused Volumes: %v", err)
 	}
@@ -1693,13 +1693,13 @@ fi
 	if a.page != PageSnapshots {
 		t.Fatalf("expected PageSnapshots after Cmd+5, got %d", a.page)
 	}
-	if !tt.HasText("warm-alpine") || !tt.HasText("256 MB") || !tt.HasText("2 vCPU") || !tt.HasText("Launch from Snapshot") {
+	if !tt.HasText("warm-alpine") || !tt.HasText("256 MB") || !tt.HasText("2 vCPU") || !tt.HasText("Launch") {
 		t.Fatalf("expected Snapshot inspector details; got: %v", tt.Texts())
 	}
 
-	// Click Launch from Snapshot -> opens Run sheet pre-wired to --from-snapshot.
-	if err := tt.Click("Launch from Snapshot"); err != nil {
-		t.Fatalf("click Launch from Snapshot: %v", err)
+	// Click Launch -> opens Run sheet pre-wired to --from-snapshot.
+	if err := tt.Click("Launch"); err != nil {
+		t.Fatalf("click Launch: %v", err)
 	}
 	tt.Frame()
 	if !a.runSheetOpen || a.runFromSnapshot != "warm-alpine" || !tt.HasText("dokar run -d --from-snapshot warm-alpine") {
@@ -2579,7 +2579,7 @@ func TestContainerInspectorHealthcheckRestartPolicyAndLabels(t *testing.T) {
 		"Timeout",
 		"5s",
 		"Start Period",
-		"—",
+		"-",
 		"Retries",
 		"3",
 		"Latest Probe",
@@ -2833,4 +2833,160 @@ func TestExceptionOnlyHealthAndZeroMiddotsAcrossViews(t *testing.T) {
 	pt := ui.NewTester(a.ViewPopover, 344, 300)
 	pt.Frame()
 	assertZeroMiddots("popover", pt.Texts())
+}
+
+func TestDesignSystemInlineConfirmAndSettingsErrorBanner(t *testing.T) {
+	a := newMultiSelectTestApp(t)
+	defer a.Stop()
+
+	tt := ui.NewTester(a.ViewMain, 1280, 800)
+
+	// 1. Containers inline delete confirmation: toolbar Remove opens confirmStrip (Cancel first, Stop & Remove second).
+	a.page = PageContainers
+	a.selectContainer("c11111111111") // running container "api"
+	tt.Frame()
+	if err := tt.Click("Remove"); err != nil {
+		t.Fatalf("click container Remove: %v", err)
+	}
+	tt.Frame()
+	if a.confirmDeleteContainerID != "c11111111111" {
+		t.Fatalf("expected confirmDeleteContainerID=%q after toolbar Remove, got %q", "c11111111111", a.confirmDeleteContainerID)
+	}
+	if !tt.HasText("Cancel") || !tt.HasText("Stop & Remove") {
+		t.Fatalf("expected inline confirmStrip with Cancel and Stop & Remove; got texts: %v", tt.Texts())
+	}
+	cancelRect, okCancel := tt.Find("Cancel")
+	confirmRect, okConfirm := tt.Find("Stop & Remove")
+	if !okCancel || !okConfirm {
+		t.Fatalf("expected both Cancel and Stop & Remove buttons in confirmStrip (okCancel=%v okConfirm=%v)", okCancel, okConfirm)
+	}
+	if cancelRect.X >= confirmRect.X {
+		t.Fatalf("expected Cancel (X=%.1f) to be placed left of Stop & Remove (X=%.1f)", cancelRect.X, confirmRect.X)
+	}
+	if err := tt.Click("Cancel"); err != nil {
+		t.Fatalf("click container delete Cancel: %v", err)
+	}
+	tt.Frame()
+	if a.confirmDeleteContainerID != "" {
+		t.Fatalf("expected Cancel to clear confirmDeleteContainerID, got %q", a.confirmDeleteContainerID)
+	}
+
+	// Stopped container inline delete confirmation uses "Remove Container" and clears on Esc.
+	a.selectContainer("c33333333333") // stopped container "migrate"
+	tt.Frame()
+	if err := tt.Click("Remove"); err != nil {
+		t.Fatalf("click stopped container Remove: %v", err)
+	}
+	tt.Frame()
+	if a.confirmDeleteContainerID != "c33333333333" || !tt.HasText("Remove Container") {
+		t.Fatalf("expected stopped container confirmStrip with Remove Container; got id=%q texts=%v", a.confirmDeleteContainerID, tt.Texts())
+	}
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+	if a.confirmDeleteContainerID != "" {
+		t.Fatalf("expected Esc to clear confirmDeleteContainerID, got %q", a.confirmDeleteContainerID)
+	}
+
+	// 2. Images inline delete confirmation: toolbar Delete image opens confirmStrip (Cancel first, Remove Image second).
+	a.switchPage(PageImages)
+	tt.Frame()
+	wantImg := a.selectedImageRef
+	if err := tt.Click("Delete image"); err != nil {
+		t.Fatalf("click Delete image: %v", err)
+	}
+	tt.Frame()
+	if a.confirmDeleteImageID != wantImg {
+		t.Fatalf("expected confirmDeleteImageID=%q after toolbar Delete image, got %q", wantImg, a.confirmDeleteImageID)
+	}
+	imgCancelRect, okIC := tt.Find("Cancel")
+	imgConfirmRect, okIR := tt.Find("Remove Image")
+	if !okIC || !okIR {
+		t.Fatalf("expected Cancel and Remove Image in image confirmStrip (okIC=%v okIR=%v)", okIC, okIR)
+	}
+	if imgCancelRect.X >= imgConfirmRect.X {
+		t.Fatalf("expected image confirm Cancel (X=%.1f) left of Remove Image (X=%.1f)", imgCancelRect.X, imgConfirmRect.X)
+	}
+	if err := tt.Click("Cancel"); err != nil {
+		t.Fatalf("click image delete Cancel: %v", err)
+	}
+	tt.Frame()
+	if a.confirmDeleteImageID != "" {
+		t.Fatalf("expected Cancel to clear confirmDeleteImageID, got %q", a.confirmDeleteImageID)
+	}
+
+	// 3. Universal error banner renders in empty Containers/Images states and during live pull.
+	a.errorBanner = "daemonless runtime error test"
+	savedContainers := a.containers
+	a.containers = nil
+	a.selectedContainerID = ""
+	a.switchPage(PageContainers)
+	tt.Frame()
+	if !tt.HasText("daemonless runtime error test") || !tt.HasText("Dismiss") {
+		t.Fatalf("expected error banner in empty Containers inspector; texts: %v", tt.Texts())
+	}
+	a.containers = savedContainers
+
+	savedImages := a.imageStore.Images
+	a.imageStore.Images = nil
+	a.selectedImageRef = ""
+	a.switchPage(PageImages)
+	tt.Frame()
+	if !tt.HasText("daemonless runtime error test") {
+		t.Fatalf("expected error banner in empty Images inspector; texts: %v", tt.Texts())
+	}
+	p := dokar.NewPullProgress("err-pull", "alpine:3.21", time.Now())
+	a.pulls = []*pullJob{{id: "err-pull", progress: p}}
+	a.selectedPullID = "err-pull"
+	tt.Frame()
+	if !tt.HasText("daemonless runtime error test") {
+		t.Fatalf("expected error banner in live pull inspector; texts: %v", tt.Texts())
+	}
+	a.pulls = nil
+	a.selectedPullID = ""
+	a.imageStore.Images = savedImages
+	a.errorBanner = ""
+
+	// 4. Settings error banner (settingsError) vs neutral notice (settingsNotice) + Cancel-first confirmStrip.
+	a.showSettingsWindow()
+	a.settingsError = "shim symlink permission denied"
+	a.settingsNotice = "Checked CLI, guest assets, and storage usage."
+	a.storageScanned = true
+	a.storageUsage = dokar.StorageUsage{
+		DataDir: a.dataDir,
+		Volumes: dokar.StorageCategory{Bytes: 4096},
+	}
+	a.storageConfirm = storageCleanupVolumes
+	tt.Frame()
+	if !tt.HasText("shim symlink permission denied") || !tt.HasText("Dismiss") || !tt.HasText("Checked CLI, guest assets, and storage usage.") {
+		t.Fatalf("expected both settingsError banner and settingsNotice in Settings; texts: %v", tt.Texts())
+	}
+	setCancelRect, okSC := tt.Find("Cancel")
+	setConfirmRect, okSR := tt.Find("Confirm Prune Volumes")
+	if !okSC || !okSR {
+		t.Fatalf("expected Cancel and Confirm Prune Volumes in Settings confirmStrip (okSC=%v okSR=%v)", okSC, okSR)
+	}
+	if setCancelRect.X >= setConfirmRect.X {
+		t.Fatalf("expected Settings confirm Cancel (X=%.1f) left of Confirm Prune Volumes (X=%.1f)", setCancelRect.X, setConfirmRect.X)
+	}
+	if err := tt.Click("Dismiss"); err != nil {
+		t.Fatalf("click Settings error Dismiss: %v", err)
+	}
+	tt.Frame()
+	if a.settingsError != "" {
+		t.Fatalf("expected Dismiss to clear settingsError, got %q", a.settingsError)
+	}
+	if a.settingsNotice == "" {
+		t.Fatalf("expected dismissing settingsError to preserve settingsNotice")
+	}
+
+	// 5. Verify zero em dashes across rendered UI frames.
+	for _, pg := range []int{PageContainers, PageImages, PageVolumes, PageNetworks, PageSnapshots, PageSettings} {
+		a.page = pg
+		tt.Frame()
+		for _, txt := range tt.Texts() {
+			if strings.Contains(txt, "\u2014") {
+				t.Fatalf("page %d rendered forbidden em dash in text %q", pg, txt)
+			}
+		}
+	}
 }

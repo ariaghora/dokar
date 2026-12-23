@@ -7,7 +7,7 @@ import (
 	"github.com/dokar/desktop/internal/dokar"
 )
 
-// ViewPopover builds the compact menu bar companion popover matching 03 — Menu Bar in design/dokar-desktop.design.json.
+// ViewPopover builds the compact menu bar companion popover matching 03 Menu Bar in design/dokar-desktop.design.json.
 func (a *App) ViewPopover(c *ui.Context) {
 	c.SetTheme(dokarTheme())
 

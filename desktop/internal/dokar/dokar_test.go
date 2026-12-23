@@ -847,8 +847,8 @@ func TestContainerMetadataLabelsHealthAndRestartDecoding(t *testing.T) {
 		t.Fatalf("ScheduleFields() = (%q, %q, %q, %q), want (15s, 5s, 10s, 3)", iv, to, sp, ret)
 	}
 	unsetStart := &HealthcheckConfig{Test: []string{"CMD-SHELL", "true"}, IntervalNS: int64(10 * time.Second)}
-	if iv2, to2, sp2, ret2 := unsetStart.ScheduleFields(); iv2 != "10s" || to2 != "30s" || sp2 != "—" || ret2 != "3" {
-		t.Fatalf("ScheduleFields(unset) = (%q, %q, %q, %q), want (10s, 30s, —, 3)", iv2, to2, sp2, ret2)
+	if iv2, to2, sp2, ret2 := unsetStart.ScheduleFields(); iv2 != "10s" || to2 != "30s" || sp2 != "-" || ret2 != "3" {
+		t.Fatalf("ScheduleFields(unset) = (%q, %q, %q, %q), want (10s, 30s, -, 3)", iv2, to2, sp2, ret2)
 	}
 	latest := rec.LatestHealthLog()
 	if latest == nil || latest.ExitCode != 1 || strings.TrimSpace(latest.Output) != "connection refused" {

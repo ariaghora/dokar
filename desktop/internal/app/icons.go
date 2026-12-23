@@ -52,16 +52,6 @@ var (
 	iconHardDrive = lucideIcon(iconStrokeRegular, "M10 16L10.01 16M2.212 11.577C2.073 11.855 2 12.162 2 12.473L2 18C2 19.105 2.895 20 4 20L20 20C21.105 20 22 19.105 22 18L22 12.473C22 12.162 21.927 11.855 21.788 11.577L18.55 5.11C18.212 4.43 17.519 4 16.76 4L7.24 4C6.481 4 5.788 4.43 5.45 5.11ZM21.946 12.013L2.054 12.013M6 16L6.01 16")
 )
 
-// iconButton delegates to renderIconButton (28x28, radiusSm; compatibility wrapper until Wave 3).
-func iconButton(c *ui.Context, svg *ui.SVG, iconSize float32, iconColor ui.Color, label string) ui.Element {
-	return renderIconButton(c, svg, 28, iconSize, radiusSm, iconColor, label, false, 0)
-}
-
-// iconButtonSpin delegates to renderIconButton (28x28, radiusSm) with spin target (compatibility wrapper until Wave 3).
-func iconButtonSpin(c *ui.Context, svg *ui.SVG, iconSize float32, iconColor ui.Color, label string, spinDeg float32) ui.Element {
-	return renderIconButton(c, svg, 28, iconSize, radiusSm, iconColor, label, false, spinDeg)
-}
-
 // iconButtonSize standardizes icon-only action button dimensions, glyph sizes, and corner radii.
 type iconButtonSize int
 

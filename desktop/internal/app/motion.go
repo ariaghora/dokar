@@ -10,7 +10,7 @@ import (
 )
 
 // Motion tokens tuned for a slightly serious macOS developer tool:
-// near-critically damped, disciplined, and smooth — never stiff/instant,
+// near-critically damped, disciplined, and smooth, never stiff/instant,
 // never bouncy/rubbery.
 const (
 	durFast  time.Duration = 120 * time.Millisecond

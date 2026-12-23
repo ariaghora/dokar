@@ -567,7 +567,7 @@ func (a *App) viewContainerInspectorIsland(c *ui.Context) {
 }
 
 // viewContainerInfo renders the default Info tab with grouped #16161A radius-12 cards
-// matching 01 — Containers in design/dokar-desktop.design.json, backed strictly by real Container_Record fields.
+// matching 01 Containers in design/dokar-desktop.design.json, backed strictly by real Container_Record fields.
 func (a *App) viewContainerInfo(c *ui.Context, rec dokar.ContainerRecord) {
 	now := time.Now()
 	runCmd := dokar.FormatRunCommand(dokar.RunSpecFromContainer(rec, true))
@@ -660,7 +660,7 @@ func (a *App) viewContainerInfo(c *ui.Context, rec dokar.ContainerRecord) {
 					ui.Text(c, dokar.FormatMemLimitMiB(rec.EffectiveMemMiB())).FontSize(textBody).FontWeight(400).TextColor(colText).FontFeatures("tnum").SingleLine()
 				})
 			})
-			pidVal := "—"
+			pidVal := "-"
 			if rec.IsRunning() && rec.PID > 0 {
 				pidVal = fmt.Sprintf("%d", rec.PID)
 			}
@@ -722,7 +722,7 @@ func (a *App) viewContainerInfo(c *ui.Context, rec dokar.ContainerRecord) {
 									cell.BorderWidth(0, 0, 0, 1).BorderColor(colHairline)
 								}
 								valCol := colText
-								if col.val == "—" {
+								if col.val == "-" {
 									valCol = colDim
 								}
 								cell.Children(func() {
@@ -1073,7 +1073,7 @@ func (a *App) viewContainerLabelsSection(c *ui.Context, rec dokar.ContainerRecor
 				copied := a.isCopied(copyKey)
 				valDisplay := lbl.Value
 				if valDisplay == "" {
-					valDisplay = "—"
+					valDisplay = "-"
 				}
 				tip := "Copy " + lbl.Key
 				if copied {

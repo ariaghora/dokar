@@ -75,7 +75,7 @@ func (a *App) viewContainerLiveResources(c *ui.Context, rec dokar.ContainerRecor
 							ui.Text(c, dokar.FormatCPUPercent(m.CPUPercent)).
 								FontSize(textMetric).FontWeight(600).TextColor(colText).FontFeatures("tnum").SingleLine().Selectable()
 						} else {
-							ui.Text(c, "—").
+							ui.Text(c, "-").
 								FontSize(textMetric).FontWeight(600).TextColor(colDim).FontFeatures("tnum").SingleLine()
 						}
 
@@ -125,7 +125,7 @@ func (a *App) viewContainerLiveResources(c *ui.Context, rec dokar.ContainerRecor
 							ui.Textf(c, "/ %s", dokar.FormatMemBytes(memLimitBytes)).
 								Shrink(1).MinWidth(0).FontSize(textSmall).FontWeight(400).TextColor(colMuted).FontFeatures("tnum").SingleLine()
 						} else {
-							ui.Text(c, "—").
+							ui.Text(c, "-").
 								FontSize(textMetric).FontWeight(600).TextColor(colDim).FontFeatures("tnum").SingleLine()
 							ui.Textf(c, "/ %s", dokar.FormatMemBytes(memLimitBytes)).
 								FontSize(textSmall).FontWeight(400).TextColor(colDim).FontFeatures("tnum").SingleLine()
