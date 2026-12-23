@@ -2837,20 +2837,19 @@ func TestExceptionOnlyHealthAndZeroMiddotsAcrossViews(t *testing.T) {
 
 func TestDesignSystemInlineConfirmAndSettingsErrorBanner(t *testing.T) {
 	a := newMultiSelectTestApp(t)
-	defer a.Stop()
 
 	tt := ui.NewTester(a.ViewMain, 1280, 800)
 
 	// 1. Containers inline delete confirmation: toolbar Remove opens confirmStrip (Cancel first, Stop & Remove second).
 	a.page = PageContainers
-	a.selectContainer("c11111111111") // running container "api"
+	a.selectContainer("c-api") // running container "api"
 	tt.Frame()
 	if err := tt.Click("Remove"); err != nil {
 		t.Fatalf("click container Remove: %v", err)
 	}
 	tt.Frame()
-	if a.confirmDeleteContainerID != "c11111111111" {
-		t.Fatalf("expected confirmDeleteContainerID=%q after toolbar Remove, got %q", "c11111111111", a.confirmDeleteContainerID)
+	if a.confirmDeleteContainerID != "c-api" {
+		t.Fatalf("expected confirmDeleteContainerID=%q after toolbar Remove, got %q", "c-api", a.confirmDeleteContainerID)
 	}
 	if !tt.HasText("Cancel") || !tt.HasText("Stop & Remove") {
 		t.Fatalf("expected inline confirmStrip with Cancel and Stop & Remove; got texts: %v", tt.Texts())
@@ -2872,13 +2871,13 @@ func TestDesignSystemInlineConfirmAndSettingsErrorBanner(t *testing.T) {
 	}
 
 	// Stopped container inline delete confirmation uses "Remove Container" and clears on Esc.
-	a.selectContainer("c33333333333") // stopped container "migrate"
+	a.selectContainer("c-migrate") // stopped container "migrate"
 	tt.Frame()
 	if err := tt.Click("Remove"); err != nil {
 		t.Fatalf("click stopped container Remove: %v", err)
 	}
 	tt.Frame()
-	if a.confirmDeleteContainerID != "c33333333333" || !tt.HasText("Remove Container") {
+	if a.confirmDeleteContainerID != "c-migrate" || !tt.HasText("Remove Container") {
 		t.Fatalf("expected stopped container confirmStrip with Remove Container; got id=%q texts=%v", a.confirmDeleteContainerID, tt.Texts())
 	}
 	tt.Key(0, ui.KeyEscape)
