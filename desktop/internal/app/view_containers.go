@@ -54,13 +54,13 @@ func (a *App) viewContainersListIsland(c *ui.Context) {
 						if a.sidebarCollapsed {
 							// Keep clear of traffic lights when sidebar is collapsed
 							ui.Box(c).Width(64).Height(12)
-							if iconButton(c.Key("expand-sidebar"), iconPanelLeft, 16, colIconMuted, "Show Sidebar").Clicked() {
+							if iconButtonSized(c.Key("expand-sidebar"), iconPanelLeft, iconBtnMd, colMuted, "Show Sidebar", false, 0).Clicked() {
 								a.sidebarCollapsed = false
 							}
 						}
 						ui.Column(c).Gap(0).Children(func() {
-							ui.Text(c, "Containers").FontSize(13).FontWeight(600).TextColor(colText).SingleLine()
-							ui.Textf(c, "%d running", totalRunning).FontSize(11).FontWeight(400).TextColor(colMuted).FontFeatures("tnum").SingleLine()
+							ui.Text(c, "Containers").FontSize(textBody).FontWeight(600).TextColor(colText).SingleLine()
+							ui.Textf(c, "%d running", totalRunning).FontSize(textCaption).FontWeight(400).TextColor(colMuted).FontFeatures("tnum").SingleLine()
 						})
 					})
 
@@ -69,7 +69,7 @@ func (a *App) viewContainersListIsland(c *ui.Context) {
 						if a.filterOpen {
 							searchCol = colText
 						}
-						if iconButton(c.Key("containers-search"), iconSearch, 16, searchCol, "Filter Containers (⌘F)").Clicked() {
+						if iconButtonSized(c.Key("containers-search"), iconSearch, iconBtnMd, searchCol, "Filter Containers (⌘F)", false, 0).Clicked() {
 							a.filterOpen = !a.filterOpen
 							if a.filterOpen {
 								a.filterHandle.Focus()
@@ -77,7 +77,7 @@ func (a *App) viewContainersListIsland(c *ui.Context) {
 								a.filterQuery = ""
 							}
 						}
-						if iconButton(c.Key("containers-new"), iconPlus, 16, colSecondary, "Run Container (⌘N)").Clicked() {
+						if iconButtonSized(c.Key("containers-new"), iconPlus, iconBtnMd, colSecondary, "Run Container (⌘N)", false, 0).Clicked() {
 							a.openRunSheet("")
 						}
 					})
@@ -90,26 +90,11 @@ func (a *App) viewContainersListIsland(c *ui.Context) {
 			if !hasAny {
 				ui.Column(c).Grow(1).Center().Padding(24).Gap(6).Children(func() {
 					if q != "" {
-						ui.Text(c, "No matching containers").FontSize(13).TextColor(colMuted)
+						ui.Text(c, "No matching containers").FontSize(textBody).TextColor(colMuted)
 					} else {
-						ui.Text(c, "No containers running").FontSize(13).FontWeight(500).TextColor(colMuted)
-						hint := ui.ButtonBase(c).Padding(4, 10).Radius(radiusSm).Cursor(ui.CursorPointer).Label("Run a container")
-						hintBg := ui.Transparent
-						hintFg := colDim
-						if hint.Hovered() {
-							hintBg = colRowHover
-							hintFg = colSecondary
-						}
-						if hint.Pressed() {
-							hintBg = colRowActive
-							hintFg = colText
-						}
-						hint.Background(hint.AnimateColor("bg", hintBg, buttonColorAnim(hint)))
-						applyButtonPress(c, hint, pressChip, false)
-						fgCol := hint.AnimateColor("fg", hintFg, hoverColorAnim)
-						hint.Children(func() {
-							ui.Text(c, "⌘N to run").FontSize(12).TextColor(fgCol)
-						})
+						ui.Text(c, "No containers running").FontSize(textBody).FontWeight(500).TextColor(colMuted)
+						hint := ghostButtonSized(c.Key("empty-run-hint"), "⌘N to run", colDim, controlSm, false).
+							Label("Run a container")
 						if hint.Clicked() {
 							a.openRunSheet("")
 						}
@@ -182,44 +167,8 @@ func (a *App) viewContainersListIsland(c *ui.Context) {
 
 func viewContainerSectionHeader(c *ui.Context, title string) {
 	ui.Row(c).FillWidth().Padding(2, 12, 2, 12).AlignItems(ui.Center).Children(func() {
-		ui.Text(c, title).FontSize(11).FontWeight(500).TextColor(colMuted).SingleLine()
+		ui.Text(c, title).FontSize(textCaption).FontWeight(500).TextColor(colMuted).SingleLine()
 	})
-}
-
-func compactStackIconButton(c *ui.Context, svg *ui.SVG, iconSize float32, iconColor ui.Color, label, tooltip string, disabled bool, spinDeg float32) ui.Element {
-	b := ui.ButtonBase(c).
-		Size(24, 24).
-		Radius(6).
-		AlignItems(ui.Center).
-		Justify(ui.Center).
-		Cursor(ui.CursorPointer).
-		Disabled(disabled).
-		Label(label).
-		Tooltip(tooltip)
-	bg := ui.Transparent
-	ic := iconColor
-	if disabled {
-		ic = colDim
-	} else if b.Pressed() {
-		bg = colRowActive
-		ic = colText
-	} else if b.Hovered() {
-		bg = colRowHover
-		ic = colText
-	}
-	b.Background(b.AnimateColor("bg", bg, buttonColorAnim(b)))
-	icCol := b.AnimateColor("ic", ic, hoverColorAnim)
-	applyButtonPress(c, b, pressSmall, disabled)
-	b.Children(func() {
-		el := ui.Icon(c, svg).Size(iconSize, iconSize).TextColor(icCol)
-		if !c.Preferences().ReduceMotion && spinDeg != 0 {
-			deg := el.AnimateTo("spin", spinDeg, refreshSpinAnim)
-			if deg != 0 {
-				el.Rotate(deg)
-			}
-		}
-	})
-	return b
 }
 
 func (a *App) viewComposeStackHeader(c *ui.Context, stack composeStackGroup) {
@@ -238,7 +187,7 @@ func (a *App) viewComposeStackHeader(c *ui.Context, stack composeStackGroup) {
 				Height(30).
 				Padding(0, 6).
 				Gap(6).
-				Radius(6).
+				Radius(radiusCompact).
 				AlignItems(ui.Center).
 				Cursor(ui.CursorPointer).
 				Label("Toggle stack " + stack.Project)
@@ -253,6 +202,7 @@ func (a *App) viewComposeStackHeader(c *ui.Context, stack composeStackGroup) {
 			}
 			toggle.Background(toggle.AnimateColor("bg", tBg, buttonColorAnim(toggle)))
 			fgCol := toggle.AnimateColor("fg", tFg, hoverColorAnim)
+			applyButtonPress(c, toggle, pressChip, false)
 			toggle.Children(func() {
 				chevTarget := float32(90)
 				if stack.Collapsed {
@@ -265,7 +215,7 @@ func (a *App) viewComposeStackHeader(c *ui.Context, stack composeStackGroup) {
 				if deg := chev.AnimateTo("rot", chevTarget, glideSpring); deg != 0 {
 					chev.Rotate(deg)
 				}
-				nameEl := ui.Text(c, stack.Project).Grow(1).Shrink(1).MinWidth(0).FontSize(12).FontWeight(600).TextColor(fgCol).SingleLine()
+				nameEl := ui.Text(c, stack.Project).Grow(1).Shrink(1).MinWidth(0).FontSize(textSmall).FontWeight(600).TextColor(fgCol).SingleLine()
 				if nameEl.Truncated() {
 					nameEl.Tooltip(stack.Project)
 				}
@@ -276,13 +226,13 @@ func (a *App) viewComposeStackHeader(c *ui.Context, stack composeStackGroup) {
 				ui.Row(c).
 					Height(18).
 					Padding(0, 6).
-					Radius(radiusPill).
+					Radius(radiusFull(18)).
 					Shrink(0).
 					AlignItems(ui.Center).
 					Background(colChip).
 					Children(func() {
 						ui.Textf(c, "%d/%d", stack.RunningCount, stack.TotalCount).
-							FontSize(10.5).FontWeight(500).TextColor(badgeFg).FontFeatures("tnum").SingleLine()
+							FontSize(textMicro).FontWeight(500).TextColor(badgeFg).FontFeatures("tnum").SingleLine()
 					})
 			})
 			if toggle.Clicked() {
@@ -292,16 +242,16 @@ func (a *App) viewComposeStackHeader(c *ui.Context, stack composeStackGroup) {
 			// Quick stack-level lifecycle controls
 			ui.Row(c).Gap(2).AlignItems(ui.Center).Shrink(0).Children(func() {
 				if stack.RunningCount < stack.TotalCount {
-					if compactStackIconButton(c.Key("stack-start-"+stack.Project), iconPlay, 11, colMuted, "Start stack "+stack.Project, "Start stack", busy, 0).Clicked() {
+					if iconButtonSized(c.Key("stack-start-"+stack.Project), iconPlay, iconBtnSm, colMuted, "Start stack "+stack.Project, busy, 0).Tooltip("Start stack").Clicked() {
 						a.startComposeStack(stack.Project)
 					}
 				}
 				if stack.RunningCount > 0 {
-					if compactStackIconButton(c.Key("stack-restart-"+stack.Project), iconRotateCW, 11, colMuted, "Restart stack "+stack.Project, "Restart stack", busy, a.spinDegrees("stack-restart-"+stack.Project)).Clicked() {
+					if iconButtonSized(c.Key("stack-restart-"+stack.Project), iconRotateCW, iconBtnSm, colMuted, "Restart stack "+stack.Project, busy, a.spinDegrees("stack-restart-"+stack.Project)).Tooltip("Restart stack").Clicked() {
 						a.triggerSpin("stack-restart-" + stack.Project)
 						a.restartComposeStack(stack.Project)
 					}
-					if compactStackIconButton(c.Key("stack-stop-"+stack.Project), iconSquare, 10, colMuted, "Stop stack "+stack.Project, "Stop stack", busy, 0).Clicked() {
+					if iconButtonSized(c.Key("stack-stop-"+stack.Project), iconSquare, iconBtnSm, colMuted, "Stop stack "+stack.Project, busy, 0).Tooltip("Stop stack").Clicked() {
 						a.stopComposeStack(stack.Project)
 					}
 				}
@@ -364,7 +314,7 @@ func (a *App) viewContainerRow(c *ui.Context, r *rowGlideSet, rec dokar.Containe
 					}
 					livePulseDot(c.Key("dot-"+rec.ID), dotCol, 4.5, 9, pulse)
 				}
-				nameEl := ui.Text(c, rec.Name).Grow(1).Shrink(1).MinWidth(0).FontSize(13).FontWeight(fw).TextColor(nameCol).SingleLine()
+				nameEl := ui.Text(c, rec.Name).Grow(1).Shrink(1).MinWidth(0).FontSize(textBody).FontWeight(fw).TextColor(nameCol).SingleLine()
 				if nameEl.Truncated() {
 					nameEl.Tooltip(rec.Name)
 				}
@@ -380,11 +330,11 @@ func (a *App) viewContainerRow(c *ui.Context, r *rowGlideSet, rec dokar.Containe
 					svcCol = colMuted
 				}
 				ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
-					ui.Text(c, svc).FontSize(11).FontWeight(500).TextColor(svcCol).SingleLine().Shrink(0)
-					ui.Text(c, imgLabel).Grow(1).Shrink(1).MinWidth(0).FontSize(11).FontWeight(400).TextColor(subCol).SingleLine()
+					ui.Text(c, svc).FontSize(textCaption).FontWeight(500).TextColor(svcCol).SingleLine().Shrink(0)
+					ui.Text(c, imgLabel).Grow(1).Shrink(1).MinWidth(0).FontSize(textCaption).FontWeight(400).TextColor(subCol).SingleLine()
 				})
 			} else {
-				ui.Text(c, imgLabel).FontSize(11).FontWeight(400).TextColor(subCol).SingleLine()
+				ui.Text(c, imgLabel).FontSize(textCaption).FontWeight(400).TextColor(subCol).SingleLine()
 			}
 		})
 
@@ -392,17 +342,17 @@ func (a *App) viewContainerRow(c *ui.Context, r *rowGlideSet, rec dokar.Containe
 		ui.Row(c).Gap(6).AlignItems(ui.Center).Shrink(0).Children(func() {
 			switch healthStatus {
 			case "unhealthy":
-				healthStatusPill(c.Key("row-health-"+rec.ID), "unhealthy", true)
+				uiBadge(c.Key("row-health-"+rec.ID), "unhealthy", badgeDanger)
 			case "starting":
 				if running {
-					ui.Text(c, "starting").FontSize(10.5).FontWeight(500).TextColor(colHealthStarting).SingleLine()
+					ui.Text(c, "starting").FontSize(textMicro).FontWeight(500).TextColor(colHealthStarting).SingleLine()
 				}
 			}
 			if running && len(ports) > 0 && ports[0].HostPort > 0 {
 				pm := ports[0]
 				pBtn := ui.ButtonBase(c.Key("port-" + rec.ID)).
 					Padding(2, 5).
-					Radius(5).
+					Radius(radiusCompact).
 					Cursor(ui.CursorPointer).
 					Label("Open " + pm.URL()).
 					Tooltip("Open " + pm.URL())
@@ -422,7 +372,7 @@ func (a *App) viewContainerRow(c *ui.Context, r *rowGlideSet, rec dokar.Containe
 				pc := pBtn.AnimateColor("fg", pcTarget, hoverColorAnim)
 				applyButtonPress(c, pBtn, pressSmall, false)
 				pBtn.Children(func() {
-					t := ui.Text(c, pm.ShortLabel()).FontSize(11).FontWeight(400).TextColor(pc).FontFeatures("tnum").SingleLine()
+					t := ui.Text(c, pm.ShortLabel()).FontSize(textCaption).FontWeight(400).TextColor(pc).FontFeatures("tnum").SingleLine()
 					if pBtn.Hovered() {
 						t.Underline()
 					}
@@ -433,8 +383,7 @@ func (a *App) viewContainerRow(c *ui.Context, r *rowGlideSet, rec dokar.Containe
 				}
 			} else if !running && rec.ExitCode != 0 {
 				ui.Textf(c, "exit %d", rec.ExitCode).
-					Font(monoFont).
-					FontSize(11).
+					FontSize(textCaption).
 					FontWeight(400).
 					TextColor(colDanger).
 					FontFeatures("tnum").
@@ -467,11 +416,14 @@ func (a *App) viewContainerInspectorIsland(c *ui.Context) {
 
 			rec := a.selectedContainer()
 			if rec == nil {
+				if a.errorBanner != "" {
+					a.viewErrorBanner(c)
+				}
 				ui.Column(c).Grow(1).Center().Gap(8).Padding(32).Children(func() {
-					ui.Text(c, "No container selected").FontSize(14).FontWeight(500).TextColor(colMuted)
-					ui.Text(c, "Run a new container with ⌘N or start one from your terminal.").FontSize(12.5).TextColor(colDim)
+					ui.Text(c, "No container selected").FontSize(textBody).FontWeight(500).TextColor(colMuted)
+					ui.Text(c, "Run a new container with ⌘N or start one from your terminal.").FontSize(textSmall).TextColor(colDim)
 					ui.Box(c).Height(6)
-					if primaryCTA(c, "Run Container").Clicked() {
+					if primaryButton(c, "Run Container", controlLg, false).Clicked() {
 						a.openRunSheet("")
 					}
 				})
@@ -485,7 +437,7 @@ func (a *App) viewContainerInspectorIsland(c *ui.Context) {
 			ui.Row(c).
 				FillWidth().
 				Height(48).
-				Padding(0, 16).
+				Padding(0, inspectorToolbarPadX).
 				Gap(12).
 				Justify(ui.SpaceBetween).
 				AlignItems(ui.Center).
@@ -496,30 +448,20 @@ func (a *App) viewContainerInspectorIsland(c *ui.Context) {
 					// Left slot (equal grow to keep pill track centered)
 					ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Gap(0).Children(func() {
 						ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
-							nameEl := ui.Text(c, rec.Name).Shrink(1).MinWidth(0).FontSize(13).FontWeight(600).TextColor(colText).SingleLine()
+							nameEl := ui.Text(c, rec.Name).Shrink(1).MinWidth(0).FontSize(textBody).FontWeight(600).TextColor(colText).SingleLine()
 							if nameEl.Truncated() {
 								nameEl.Tooltip(rec.Name)
 							}
 							switch rec.HealthStatus() {
 							case "unhealthy":
-								ui.Row(c.Key("hdr-health-"+rec.ID)).
-									Height(19).
-									Padding(0, 6).
-									Radius(5).
-									Shrink(0).
-									AlignItems(ui.Center).
-									Background(colHealthUnhealthyBg).
-									Border(1, colHealthUnhealthyLine).
-									Children(func() {
-										ui.Text(c, "Unhealthy").FontSize(11).FontWeight(500).TextColor(colDanger).SingleLine()
-									})
+								uiBadge(c.Key("hdr-health-"+rec.ID), "Unhealthy", badgeDanger)
 							case "starting":
 								if running {
-									ui.Text(c, "Starting").FontSize(11).FontWeight(500).TextColor(colHealthStarting).SingleLine().Shrink(0)
+									uiBadge(c.Key("hdr-health-"+rec.ID), "Starting", badgeWarning)
 								}
 							default:
 								if !running && rec.ExitCode != 0 {
-									ui.Text(c, "Exited").FontSize(11).FontWeight(500).TextColor(colDanger).SingleLine().Shrink(0)
+									uiBadge(c.Key("hdr-exit-"+rec.ID), "Exited", badgeDanger)
 								}
 							}
 						})
@@ -528,15 +470,15 @@ func (a *App) viewContainerInspectorIsland(c *ui.Context) {
 							img = "alpine"
 						}
 						if running {
-							ui.Text(c, img).FontSize(11).FontWeight(400).TextColor(colMuted).SingleLine()
+							ui.Text(c, img).FontSize(textCaption).FontWeight(400).TextColor(colMuted).SingleLine()
 						} else {
 							ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
-								ui.Text(c, img).Shrink(1).MinWidth(0).FontSize(11).FontWeight(400).TextColor(colMuted).SingleLine()
+								ui.Text(c, img).Shrink(1).MinWidth(0).FontSize(textCaption).FontWeight(400).TextColor(colMuted).SingleLine()
 								inlineDivider(c)
 								if rec.ExitCode != 0 {
-									ui.Textf(c, "exit %d", rec.ExitCode).FontSize(11).FontWeight(400).TextColor(colDanger).FontFeatures("tnum").SingleLine().Shrink(0)
+									ui.Textf(c, "exit %d", rec.ExitCode).FontSize(textCaption).FontWeight(400).TextColor(colDanger).FontFeatures("tnum").SingleLine().Shrink(0)
 								} else {
-									ui.Text(c, "exited").FontSize(11).FontWeight(400).TextColor(colDim).SingleLine().Shrink(0)
+									ui.Text(c, "exited").FontSize(textCaption).FontWeight(400).TextColor(colDim).SingleLine().Shrink(0)
 								}
 							})
 						}
@@ -553,29 +495,30 @@ func (a *App) viewContainerInspectorIsland(c *ui.Context) {
 
 					// Right slot: Monochrome icon-only header actions (matching design)
 					ui.Row(c).Grow(1).Shrink(1).MinWidth(0).Gap(4).Justify(ui.End).AlignItems(ui.Center).Children(func() {
+						busy := a.isBusy()
 						if a.busyAction != "" {
 							ui.Row(c).Gap(6).AlignItems(ui.Center).Shrink(0).Children(func() {
-								liveSpinner(c.Key("c-busy-spin"), 12, 1.4, colMuted)
-								ui.Text(c, a.busyAction).FontSize(11.5).TextColor(colMuted).SingleLine()
+								liveSpinner(c.Key("c-busy-spin"), 12, 1.4, colProgress)
+								ui.Text(c, a.busyAction).FontSize(textCaption).TextColor(colMuted).SingleLine()
 							})
 						}
 						if running {
-							if iconButtonSpin(c.Key("act-restart"), iconRotateCW, 16, colMuted, "Restart", a.spinDegrees("restart-"+rec.ID)).Disabled(a.isBusy()).Clicked() {
+							if iconButtonSized(c.Key("act-restart"), iconRotateCW, iconBtnMd, colMuted, "Restart", busy, a.spinDegrees("restart-"+rec.ID)).Clicked() {
 								a.triggerSpin("restart-" + rec.ID)
 								a.restartContainer(*rec)
 							}
-							if iconButton(c.Key("act-stop"), iconSquare, 16, colMuted, "Stop").Disabled(a.isBusy()).Clicked() {
+							if iconButtonSized(c.Key("act-stop"), iconSquare, iconBtnMd, colMuted, "Stop", busy, 0).Clicked() {
 								a.stopContainer(rec.ID)
 							}
-							if iconButton(c.Key("act-remove"), iconTrash, 16, colMuted, "Remove").Disabled(a.isBusy()).Clicked() {
-								a.removeContainer(*rec)
+							if iconButtonSized(c.Key("act-remove"), iconTrash, iconBtnMd, colMuted, "Remove", busy, 0).Clicked() {
+								a.confirmDeleteContainerID = rec.ID
 							}
 						} else {
-							if iconChipButton(c.Key("act-start"), iconPlay, "Start").Tooltip("Start container in place").Disabled(a.isBusy()).Clicked() {
+							if neutralButton(c.Key("act-start"), iconPlay, "Start", controlMd, busy).Tooltip("Start container in place").Clicked() {
 								a.startContainer(*rec)
 							}
-							if iconButton(c.Key("act-remove"), iconTrash, 16, colMuted, "Remove").Disabled(a.isBusy()).Clicked() {
-								a.removeContainer(*rec)
+							if iconButtonSized(c.Key("act-remove"), iconTrash, iconBtnMd, colMuted, "Remove", busy, 0).Clicked() {
+								a.confirmDeleteContainerID = rec.ID
 							}
 						}
 					})
@@ -583,6 +526,26 @@ func (a *App) viewContainerInspectorIsland(c *ui.Context) {
 
 			if a.errorBanner != "" {
 				a.viewErrorBanner(c)
+			}
+
+			if a.confirmDeleteContainerID == rec.ID {
+				msg := fmt.Sprintf("Remove container %q? Its writable rootfs layer will be permanently deleted.", rec.Name)
+				confirmLbl := "Remove Container"
+				if running {
+					msg = fmt.Sprintf("Stop and remove running container %q? Its writable rootfs layer will be permanently deleted.", rec.Name)
+					confirmLbl = "Stop & Remove"
+				}
+				ui.Box(c).FillWidth().BorderWidth(0, 0, 1, 0).BorderColor(colDangerLine).Children(func() {
+					confirmStrip(
+						c.Key("confirm-del-ct-"+rec.ID),
+						msg,
+						"Cancel",
+						confirmLbl,
+						a.isBusy(),
+						func() { a.confirmDeleteContainerID = "" },
+						func() { a.removeContainer(*rec) },
+					)
+				})
 			}
 
 			ui.Column(c.Key(fmt.Sprintf("ctab-%s-%d", rec.ID, a.containerTab))).
@@ -643,28 +606,28 @@ func (a *App) viewContainerInfo(c *ui.Context, rec dokar.ContainerRecord) {
 						livePulseDot(c.Key("info-dot-"+rec.ID), dotCol, 5, 10, pulse)
 						switch healthStatus {
 						case "healthy":
-							ui.Text(c, "Running (healthy)").FontSize(13).FontWeight(400).TextColor(colText).SingleLine().Selectable()
+							ui.Text(c, "Running (healthy)").FontSize(textBody).FontWeight(400).TextColor(colText).SingleLine().Selectable()
 						case "unhealthy":
-							ui.Text(c, "Running").FontSize(13).FontWeight(400).TextColor(colText).SingleLine().Selectable()
+							ui.Text(c, "Running").FontSize(textBody).FontWeight(400).TextColor(colText).SingleLine().Selectable()
 							inlineDivider(c)
-							ui.Text(c, "Unhealthy").FontSize(13).FontWeight(500).TextColor(colDanger).SingleLine()
+							ui.Text(c, "Unhealthy").FontSize(textBody).FontWeight(500).TextColor(colDanger).SingleLine()
 						case "starting":
-							ui.Text(c, "Running").FontSize(13).FontWeight(400).TextColor(colText).SingleLine().Selectable()
+							ui.Text(c, "Running").FontSize(textBody).FontWeight(400).TextColor(colText).SingleLine().Selectable()
 							inlineDivider(c)
-							ui.Text(c, "Starting").FontSize(13).FontWeight(500).TextColor(colHealthStarting).SingleLine()
+							ui.Text(c, "Starting").FontSize(textBody).FontWeight(500).TextColor(colHealthStarting).SingleLine()
 						default:
-							ui.Text(c, "Running").FontSize(13).FontWeight(400).TextColor(colText).SingleLine().Selectable()
+							ui.Text(c, "Running").FontSize(textBody).FontWeight(400).TextColor(colText).SingleLine().Selectable()
 						}
 					} else {
 						exitCol := colText
 						if rec.ExitCode != 0 {
 							exitCol = colDanger
 						}
-						ui.Textf(c, "Exited (%d)", rec.ExitCode).FontSize(13).FontWeight(400).TextColor(exitCol).FontFeatures("tnum").SingleLine().Selectable()
+						ui.Textf(c, "Exited (%d)", rec.ExitCode).FontSize(textBody).FontWeight(400).TextColor(exitCol).FontFeatures("tnum").SingleLine().Selectable()
 					}
 					if dur := rec.StatusDuration(now); dur != "" {
 						inlineDivider(c)
-						ui.Text(c, dur).FontSize(13).FontWeight(400).TextColor(colMuted).FontFeatures("tnum").SingleLine()
+						ui.Text(c, dur).FontSize(textBody).FontWeight(400).TextColor(colMuted).FontFeatures("tnum").SingleLine()
 					}
 				})
 			})
@@ -677,7 +640,7 @@ func (a *App) viewContainerInfo(c *ui.Context, rec dokar.ContainerRecord) {
 			}
 			groupCustomRow(c, "Restart Policy", true, func() {
 				ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-					ui.Text(c, rec.RestartPolicyLabel()).Font(monoFont).FontSize(12).TextColor(colText).SingleLine().Selectable()
+					ui.Text(c, rec.RestartPolicyLabel()).Font(monoFont).FontSize(textSmall).TextColor(colText).SingleLine().Selectable()
 					if rec.RestartCount > 0 {
 						unit := "restarts"
 						if rec.RestartCount == 1 {
@@ -685,16 +648,16 @@ func (a *App) viewContainerInfo(c *ui.Context, rec dokar.ContainerRecord) {
 						}
 						inlineDivider(c)
 						ui.Textf(c, "%d %s", rec.RestartCount, unit).
-							FontSize(12).TextColor(colMuted).FontFeatures("tnum").SingleLine()
+							FontSize(textSmall).TextColor(colMuted).FontFeatures("tnum").SingleLine()
 					}
 				})
 			})
 			groupKVRow(c, "Rootfs", rec.RootfsModeLabel(), false, true)
 			groupCustomRow(c, "Resources", true, func() {
 				ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-					ui.Textf(c, "%d vCPU", rec.EffectiveVCPUs()).FontSize(13).FontWeight(400).TextColor(colText).FontFeatures("tnum").SingleLine()
+					ui.Textf(c, "%d vCPU", rec.EffectiveVCPUs()).FontSize(textBody).FontWeight(400).TextColor(colText).FontFeatures("tnum").SingleLine()
 					inlineDivider(c)
-					ui.Text(c, dokar.FormatMemLimitMiB(rec.EffectiveMemMiB())).FontSize(13).FontWeight(400).TextColor(colText).FontFeatures("tnum").SingleLine()
+					ui.Text(c, dokar.FormatMemLimitMiB(rec.EffectiveMemMiB())).FontSize(textBody).FontWeight(400).TextColor(colText).FontFeatures("tnum").SingleLine()
 				})
 			})
 			pidVal := "—"
@@ -713,7 +676,7 @@ func (a *App) viewContainerInfo(c *ui.Context, rec dokar.ContainerRecord) {
 					fg, _, _, title := healthStatusPalette(healthStatus)
 					groupCustomRow(c, "State", false, func() {
 						ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-							ui.Text(c, title).FontSize(13).FontWeight(500).TextColor(fg).SingleLine()
+							ui.Text(c, title).FontSize(textBody).FontWeight(500).TextColor(fg).SingleLine()
 							if streak := rec.HealthFailingStreak(); streak > 0 {
 								unit := "failures"
 								if streak == 1 {
@@ -721,7 +684,7 @@ func (a *App) viewContainerInfo(c *ui.Context, rec dokar.ContainerRecord) {
 								}
 								inlineDivider(c)
 								ui.Textf(c, "%d consecutive %s", streak, unit).
-									FontSize(12).TextColor(colDanger).FontFeatures("tnum").SingleLine()
+									FontSize(textSmall).TextColor(colDanger).FontFeatures("tnum").SingleLine()
 							}
 						})
 					})
@@ -763,8 +726,8 @@ func (a *App) viewContainerInfo(c *ui.Context, rec dokar.ContainerRecord) {
 									valCol = colDim
 								}
 								cell.Children(func() {
-									ui.Text(c, col.label).FontSize(11).FontWeight(400).TextColor(colMuted).SingleLine()
-									ui.Text(c, col.val).FontSize(13).FontWeight(500).TextColor(valCol).FontFeatures("tnum").SingleLine()
+									ui.Text(c, col.label).FontSize(textCaption).FontWeight(400).TextColor(colMuted).SingleLine()
+									ui.Text(c, col.val).FontSize(textBody).FontWeight(500).TextColor(valCol).FontFeatures("tnum").SingleLine()
 								})
 							}
 						})
@@ -779,10 +742,10 @@ func (a *App) viewContainerInfo(c *ui.Context, rec dokar.ContainerRecord) {
 								exitCol = colDanger
 							}
 							ui.Textf(c, "exit %d", latest.ExitCode).
-								Font(monoFont).FontSize(12).FontWeight(500).TextColor(exitCol).FontFeatures("tnum").SingleLine()
+								Font(monoFont).FontSize(textSmall).FontWeight(500).TextColor(exitCol).FontFeatures("tnum").SingleLine()
 							if tsLabel, tsRaw := formatHealthProbeTime(*latest, now); tsLabel != "" {
 								inlineDivider(c)
-								tsEl := ui.Text(c, tsLabel).FontSize(12).TextColor(colMuted).FontFeatures("tnum").SingleLine()
+								tsEl := ui.Text(c, tsLabel).FontSize(textSmall).TextColor(colMuted).FontFeatures("tnum").SingleLine()
 								if tsRaw != "" && tsRaw != tsLabel {
 									tsEl.Tooltip(tsRaw)
 								}
@@ -804,7 +767,7 @@ func (a *App) viewContainerInfo(c *ui.Context, rec dokar.ContainerRecord) {
 							BorderWidth(1, 0, 0, 0).
 							BorderColor(colHairline)
 						outRow.Children(func() {
-							ui.Text(c, displayOut).Grow(1).Font(monoFont).FontSize(11.5).LineHeight(1.45).TextColor(colSecondary).Selectable()
+							ui.Text(c, displayOut).Grow(1).Font(monoFont).FontSize(textSmall).LineHeight(monoLineHeight).TextColor(colSecondary).Selectable()
 							ic := iconCopy
 							icCol := colMuted
 							tip := "Copy probe output"
@@ -813,7 +776,7 @@ func (a *App) viewContainerInfo(c *ui.Context, rec dokar.ContainerRecord) {
 								icCol = colText
 								tip = "Copied"
 							}
-							if iconButton(c.Key("copy-health-out-"+rec.ID), ic, 14, icCol, tip).Clicked() {
+							if iconButtonSized(c.Key("copy-health-out-"+rec.ID), ic, iconBtnSm, icCol, tip, false, 0).Clicked() {
 								a.copyWithFeedback("health-out-"+rec.ID, out)
 							}
 						})
@@ -824,7 +787,7 @@ func (a *App) viewContainerInfo(c *ui.Context, rec dokar.ContainerRecord) {
 						waitRow.BorderWidth(1, 0, 0, 0).BorderColor(colHairline)
 					}
 					waitRow.Children(func() {
-						ui.Text(c, "Waiting for first probe…").FontSize(12.5).TextColor(colDim)
+						ui.Text(c, "Waiting for first probe…").FontSize(textSmall).TextColor(colDim)
 					})
 				}
 			})
@@ -847,7 +810,7 @@ func (a *App) viewContainerInfo(c *ui.Context, rec dokar.ContainerRecord) {
 						link := ui.ButtonBase(c).
 							Padding(3, 6).
 							Gap(6).
-							Radius(6).
+							Radius(radiusCompact).
 							AlignItems(ui.Center).
 							Cursor(ui.CursorPointer).
 							Label("Open " + p.URL()).
@@ -869,7 +832,7 @@ func (a *App) viewContainerInfo(c *ui.Context, rec dokar.ContainerRecord) {
 							if proto == "" {
 								proto = "tcp"
 							}
-							t := ui.Textf(c, "%s/%s", p.DetailLabel(), proto).FontSize(13).TextColor(colText).SingleLine()
+							t := ui.Textf(c, "%s/%s", p.DetailLabel(), proto).FontSize(textBody).TextColor(colText).SingleLine()
 							if link.Hovered() {
 								t.Underline()
 							}
@@ -898,15 +861,15 @@ func (a *App) viewContainerInfo(c *ui.Context, rec dokar.ContainerRecord) {
 		groupSection(c, "Mounts", func() {
 			if len(rec.Mounts) == 0 {
 				ui.Row(c).FillWidth().Height(40).Padding(0, 16).AlignItems(ui.Center).Children(func() {
-					ui.Text(c, "No host mounts").FontSize(13).TextColor(colDim)
+					ui.Text(c, "No host mounts").FontSize(textBody).TextColor(colDim)
 				})
 				return
 			}
 			// Table header (h=36)
 			ui.Row(c).FillWidth().Height(36).Padding(0, 16).Gap(16).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, "Source").Grow(5).Shrink(1).MinWidth(0).FontSize(11).FontWeight(500).TextColor(colMuted).SingleLine()
-				ui.Text(c, "Destination").Grow(4).Shrink(1).MinWidth(0).FontSize(11).FontWeight(500).TextColor(colMuted).SingleLine()
-				ui.Text(c, "Mode").Width(92).Shrink(0).FontSize(11).FontWeight(500).TextColor(colMuted).SingleLine()
+				ui.Text(c, "Source").Grow(5).Shrink(1).MinWidth(0).FontSize(textCaption).FontWeight(500).TextColor(colMuted).SingleLine()
+				ui.Text(c, "Destination").Grow(4).Shrink(1).MinWidth(0).FontSize(textCaption).FontWeight(500).TextColor(colMuted).SingleLine()
+				ui.Text(c, "Mode").Width(92).Shrink(0).FontSize(textCaption).FontWeight(500).TextColor(colMuted).SingleLine()
 			})
 			for i, m := range rec.Mounts {
 				mount := m
@@ -928,21 +891,26 @@ func (a *App) viewContainerInfo(c *ui.Context, rec dokar.ContainerRecord) {
 							Shrink(1).
 							MinWidth(0).
 							Padding(2, 4).
-							Radius(5).
+							Radius(radiusCompact).
 							Justify(ui.Start).
 							AlignItems(ui.Center).
 							Cursor(ui.CursorPointer).
 							Label("Reveal " + mount.Source + " in Finder").
 							Tooltip("Reveal in Finder")
 						sBg := ui.Transparent
+						sFg := colSecondary
 						if srcBtn.Pressed() {
 							sBg = colRowActive
+							sFg = colText
 						} else if srcBtn.Hovered() {
 							sBg = colRowHover
+							sFg = colText
 						}
 						srcBtn.Background(srcBtn.AnimateColor("bg", sBg, buttonColorAnim(srcBtn)))
+						fgCol := srcBtn.AnimateColor("fg", sFg, hoverColorAnim)
+						applyButtonPress(c, srcBtn, pressChip, false)
 						srcBtn.Children(func() {
-							t := ui.Text(c, mount.Source).Font(monoFont).FontSize(12).TextColor(colText).SingleLine()
+							t := ui.Text(c, mount.Source).Font(monoFont).FontSize(textSmall).TextColor(fgCol).SingleLine()
 							if srcBtn.Hovered() {
 								t.Underline()
 							}
@@ -951,8 +919,8 @@ func (a *App) viewContainerInfo(c *ui.Context, rec dokar.ContainerRecord) {
 							a.revealInFinder(mount.Source)
 						}
 
-						ui.Text(c, mount.Destination).Grow(4).Shrink(1).MinWidth(0).Font(monoFont).FontSize(12).TextColor(colSecondary).SingleLine().Selectable()
-						ui.Text(c, mode).Width(92).Shrink(0).FontSize(13).TextColor(colMuted).SingleLine()
+						ui.Text(c, mount.Destination).Grow(4).Shrink(1).MinWidth(0).Font(monoFont).FontSize(textSmall).TextColor(colSecondary).SingleLine().Selectable()
+						ui.Text(c, mode).Width(92).Shrink(0).FontSize(textBody).TextColor(colMuted).SingleLine()
 					})
 			}
 		})
@@ -970,10 +938,10 @@ func (a *App) viewContainerInfo(c *ui.Context, rec dokar.ContainerRecord) {
 				rowIdx++
 			}
 			if rec.LogPath != "" {
-				groupCustomRow(c, "Log file", rowIdx > 0, func() {
+				groupCustomRow(c, "Log File", rowIdx > 0, func() {
 					btn := ui.ButtonBase(c).
 						Padding(3, 6).
-						Radius(5).
+						Radius(radiusCompact).
 						Cursor(ui.CursorPointer).
 						Label("Reveal log file in Finder").
 						Tooltip("Reveal in Finder")
@@ -988,8 +956,9 @@ func (a *App) viewContainerInfo(c *ui.Context, rec dokar.ContainerRecord) {
 					}
 					btn.Background(btn.AnimateColor("bg", bBg, buttonColorAnim(btn)))
 					fgCol := btn.AnimateColor("fg", bFg, hoverColorAnim)
+					applyButtonPress(c, btn, pressChip, false)
 					btn.Children(func() {
-						t := ui.Text(c, rec.LogPath).Font(monoFont).FontSize(12).TextColor(fgCol).SingleLine()
+						t := ui.Text(c, rec.LogPath).Font(monoFont).FontSize(textSmall).TextColor(fgCol).SingleLine()
 						if btn.Hovered() {
 							t.Underline()
 						}
@@ -1012,7 +981,7 @@ func (a *App) viewContainerInfo(c *ui.Context, rec dokar.ContainerRecord) {
 				cmdRow.BorderWidth(1, 0, 0, 0).BorderColor(colHairline)
 			}
 			cmdRow.Children(func() {
-				ui.Text(c, runCmd).Grow(1).Font(monoFont).FontSize(11.5).LineHeight(1.45).TextColor(colMuted).Selectable()
+				ui.Text(c, runCmd).Grow(1).Font(monoFont).FontSize(textSmall).LineHeight(monoLineHeight).TextColor(colMuted).Selectable()
 				ic := iconCopy
 				icCol := colMuted
 				tip := "Copy command"
@@ -1021,7 +990,7 @@ func (a *App) viewContainerInfo(c *ui.Context, rec dokar.ContainerRecord) {
 					icCol = colText
 					tip = "Copied"
 				}
-				if iconButton(c.Key("copy-run-cmd"), ic, 14, icCol, tip).Clicked() {
+				if iconButtonSized(c.Key("copy-run-cmd"), ic, iconBtnSm, icCol, tip, false, 0).Clicked() {
 					a.copyWithFeedback("run-cmd", runCmd)
 				}
 			})
@@ -1094,11 +1063,9 @@ func (a *App) viewContainerLabelsSection(c *ui.Context, rec dokar.ContainerRecor
 					if isPrimaryCompose {
 						keyCol = colSecondary
 					}
-					ui.Text(c, lbl.Key).Font(monoFont).FontSize(12).TextColor(keyCol).SingleLine()
+					ui.Text(c, lbl.Key).Font(monoFont).FontSize(textSmall).TextColor(keyCol).SingleLine()
 					if isPrimaryCompose {
-						ui.Row(c).Height(17).Padding(0, 5).Radius(4).Background(colChip).Border(1, colChipLine).AlignItems(ui.Center).Children(func() {
-							ui.Text(c, "Compose").FontSize(10).FontWeight(500).TextColor(colSecondary).SingleLine()
-						})
+						uiBadge(c, "Compose", badgeNeutral)
 					}
 				})
 
@@ -1117,7 +1084,7 @@ func (a *App) viewContainerLabelsSection(c *ui.Context, rec dokar.ContainerRecor
 					MinWidth(0).
 					Padding(3, 6).
 					Gap(6).
-					Radius(6).
+					Radius(radiusCompact).
 					AlignItems(ui.Center).
 					Cursor(ui.CursorPointer).
 					Label("Copy label " + lbl.Key).
@@ -1126,7 +1093,7 @@ func (a *App) viewContainerLabelsSection(c *ui.Context, rec dokar.ContainerRecor
 				vFg := colText
 				icColTarget := colDim
 				if copied {
-					icColTarget = colHealthHealthy
+					icColTarget = colText
 				} else if valBtn.Pressed() {
 					vBg = colRowActive
 					icColTarget = colText
@@ -1138,7 +1105,7 @@ func (a *App) viewContainerLabelsSection(c *ui.Context, rec dokar.ContainerRecor
 				icCol := valBtn.AnimateColor("ic", icColTarget, hoverColorAnim)
 				applyButtonPress(c, valBtn, pressChip, false)
 				valBtn.Children(func() {
-					valEl := ui.Text(c, valDisplay).Shrink(1).MinWidth(0).Font(monoFont).FontSize(12).TextColor(vFg).SingleLine()
+					valEl := ui.Text(c, valDisplay).Shrink(1).MinWidth(0).Font(monoFont).FontSize(textSmall).TextColor(vFg).SingleLine()
 					if valEl.Truncated() {
 						valEl.Tooltip(lbl.Value)
 					}
@@ -1160,8 +1127,8 @@ func (a *App) viewContainerLogs(c *ui.Context, rec dokar.ContainerRecord) {
 	// Fallback for legacy container records created without a recorded log file.
 	if rec.LogPath == "" {
 		ui.Column(c).Grow(1).Center().Background(colTerminal).Padding(32).Gap(6).Children(func() {
-			ui.Text(c, "No log file recorded for this container").FontSize(13.5).FontWeight(500).TextColor(colSecondary)
-			ui.Text(c, "Start or recreate this container to record logs to disk.").FontSize(12).TextColor(colMuted)
+			ui.Text(c, "No log file recorded for this container").FontSize(textBody).FontWeight(500).TextColor(colSecondary)
+			ui.Text(c, "Start or recreate this container to record logs to disk.").FontSize(textSmall).TextColor(colMuted)
 		})
 		return
 	}
@@ -1184,15 +1151,15 @@ func (a *App) viewContainerLogs(c *ui.Context, rec dokar.ContainerRecord) {
 		Children(func() {
 			ui.TextInput(c.Key("log-filter"), &a.logFilter).
 				Width(220).
-				Height(30).
-				FontSize(12).
+				Height(28).
+				FontSize(textSmall).
 				Placeholder("Filter logs…").
 				Label("Filter logs")
 			ui.Spacer(c)
 			if a.logFilter != "" {
-				ui.Textf(c, "%d lines", len(lines)).FontSize(11.5).TextColor(colDim).FontFeatures("tnum")
+				ui.Textf(c, "%d lines", len(lines)).FontSize(textCaption).TextColor(colDim).FontFeatures("tnum")
 			}
-			if ghostButton(c, "Clear", colMuted).Disabled(len(lines) == 0).Clicked() {
+			if ghostButtonSized(c.Key("logs-clear"), "Clear", colMuted, controlMd, len(lines) == 0).Clicked() {
 				if a.tailer != nil {
 					a.tailer.Clear()
 				}
@@ -1202,7 +1169,7 @@ func (a *App) viewContainerLogs(c *ui.Context, rec dokar.ContainerRecord) {
 			if a.isCopied("logs") {
 				copyLbl = "Copied"
 			}
-			if ghostButton(c, copyLbl, colSecondary).Disabled(len(lines) == 0).Clicked() {
+			if ghostButtonSized(c.Key("logs-copy"), copyLbl, colSecondary, controlMd, len(lines) == 0).Clicked() {
 				if a.tailer != nil {
 					a.copyWithFeedback("logs", a.tailer.CopyText(a.logFilter))
 				}
@@ -1223,11 +1190,11 @@ func (a *App) viewContainerLogs(c *ui.Context, rec dokar.ContainerRecord) {
 		if len(lines) == 0 {
 			ui.Column(c).Fill().Center().Padding(24).Children(func() {
 				if a.logFilter != "" {
-					ui.Text(c, "No matching log lines").FontSize(12.5).TextColor(colDim)
+					ui.Text(c, "No matching log lines").FontSize(textSmall).TextColor(colDim)
 				} else if rec.IsRunning() {
-					ui.Text(c, "Waiting for output…").FontSize(12.5).TextColor(colDim)
+					ui.Text(c, "Waiting for output…").FontSize(textSmall).TextColor(colDim)
 				} else {
-					ui.Text(c, "No log output recorded").FontSize(12.5).TextColor(colDim)
+					ui.Text(c, "No log output recorded").FontSize(textSmall).TextColor(colDim)
 				}
 			})
 		} else {
@@ -1245,8 +1212,8 @@ func (a *App) viewContainerLogs(c *ui.Context, rec dokar.ContainerRecord) {
 						}
 						ui.Text(c.Key(i), txt).
 							Font(monoFont).
-							FontSize(12).
-							LineHeight(1.48).
+							FontSize(textSmall).
+							LineHeight(monoLineHeight).
 							TextColor(colSecondary)
 					}
 				})
@@ -1261,7 +1228,7 @@ func (a *App) viewContainerLogs(c *ui.Context, rec dokar.ContainerRecord) {
 				Bottom(14).
 				Height(28).
 				Padding(0, 12).
-				Radius(14).
+				Radius(radiusFull(28)).
 				AlignItems(ui.Center).
 				Cursor(ui.CursorPointer).
 				Label("Jump to bottom").
@@ -1270,16 +1237,16 @@ func (a *App) viewContainerLogs(c *ui.Context, rec dokar.ContainerRecord) {
 			jBorder := colChipLine
 			if jump.Pressed() {
 				jBg = colPaneLine
-				jBorder = colFocusRing
+				jBorder = colChipHoverLine
 			} else if jump.Hovered() {
 				jBg = colChipHover
-				jBorder = colFocusRing
+				jBorder = colChipHoverLine
 			}
 			jump.Background(jump.AnimateColor("bg", jBg, buttonColorAnim(jump))).
 				Border(1, jump.AnimateColor("border", jBorder, hoverColorAnim))
 			applyButtonPress(c, jump, pressChip, false)
 			jump.Children(func() {
-				ui.Text(c, "Jump to bottom ↓").FontSize(11.5).FontWeight(500).TextColor(colText).SingleLine()
+				ui.Text(c, "Jump to bottom ↓").FontSize(textSmall).FontWeight(500).TextColor(colText).SingleLine()
 			})
 			if jump.Clicked() {
 				a.logFollow = true
@@ -1292,9 +1259,9 @@ func (a *App) viewContainerLogs(c *ui.Context, rec dokar.ContainerRecord) {
 func (a *App) viewContainerTerminal(c *ui.Context, rec dokar.ContainerRecord) {
 	if !rec.IsRunning() {
 		ui.Column(c).Grow(1).Center().Background(colTerminal).Padding(32).Gap(10).Children(func() {
-			ui.Text(c, "Container is not running").FontSize(13.5).FontWeight(500).TextColor(colSecondary)
-			ui.Text(c, "Start the container to attach an interactive shell.").FontSize(12).TextColor(colMuted)
-			if iconChipButton(c, iconPlay, "Start").Tooltip("Start container in place").Disabled(a.busyAction != "").Clicked() {
+			ui.Text(c, "Container is not running").FontSize(textBody).FontWeight(500).TextColor(colSecondary)
+			ui.Text(c, "Start the container to attach an interactive shell.").FontSize(textSmall).TextColor(colMuted)
+			if neutralButton(c.Key("term-start"), iconPlay, "Start", controlMd, a.isBusy()).Tooltip("Start container in place").Clicked() {
 				a.startContainer(rec)
 			}
 		})
@@ -1318,7 +1285,7 @@ func (a *App) viewContainerTerminal(c *ui.Context, rec dokar.ContainerRecord) {
 			ui.Text(c, execCmd).
 				Grow(1).
 				Font(monoFont).
-				FontSize(11.5).
+				FontSize(textSmall).
 				TextColor(colMuted).
 				SingleLine().
 				Selectable()
@@ -1327,14 +1294,14 @@ func (a *App) viewContainerTerminal(c *ui.Context, rec dokar.ContainerRecord) {
 			if a.isCopied("exec") {
 				copyLbl = "Copied"
 			}
-			if ghostButton(c, copyLbl, colMuted).Clicked() {
+			if ghostButtonSized(c.Key("term-copy"), copyLbl, colMuted, controlMd, false).Clicked() {
 				a.copyWithFeedback("exec", execCmd)
 			}
-			if quietButton(c, "Reconnect").Clicked() {
+			if neutralButton(c.Key("term-reconnect"), nil, "Reconnect", controlMd, false).Clicked() {
 				a.closeTerminal()
 				a.ensureEmbeddedTerminal(rec)
 			}
-			if iconChipButton(c, iconTerminal, "Open in "+a.prefs.PreferredTerminal).Clicked() {
+			if neutralButton(c.Key("term-ext"), iconTerminal, "Open in "+a.prefs.PreferredTerminal, controlMd, false).Clicked() {
 				a.openExternalTerminal(rec.Name)
 			}
 		})
@@ -1345,16 +1312,16 @@ func (a *App) viewContainerTerminal(c *ui.Context, rec dokar.ContainerRecord) {
 			terminal.View(c.Key("term-"+rec.ID), a.term).Bind(&a.termHandle).Fill().AutoFocus()
 		case a.termStarting:
 			ui.Column(c).Fill().Center().Gap(8).Children(func() {
-				liveSpinner(c.Key("term-spin"), 16, 1.5, colMuted)
-				ui.Text(c, "Attaching shell…").FontSize(12.5).TextColor(colMuted)
+				liveSpinner(c.Key("term-spin"), 16, 1.5, colProgress)
+				ui.Text(c, "Attaching shell…").FontSize(textSmall).TextColor(colMuted)
 			})
 		default:
 			ui.Column(c).Fill().Center().Padding(28).Gap(10).Children(func() {
-				ui.Text(c, "Embedded terminal unavailable").FontSize(13.5).FontWeight(500).TextColor(colSecondary)
+				ui.Text(c, "Embedded terminal unavailable").FontSize(textBody).FontWeight(500).TextColor(colSecondary)
 				if a.termErr != "" {
-					ui.Text(c, a.termErr).Font(monoFont).FontSize(11.5).TextColor(colMuted).MaxWidth(460)
+					ui.Text(c, a.termErr).Font(monoFont).FontSize(textSmall).TextColor(colMuted).MaxWidth(460)
 				}
-				if iconChipButton(c, iconTerminal, "Open in "+a.prefs.PreferredTerminal).Clicked() {
+				if neutralButton(c.Key("term-ext-fallback"), iconTerminal, "Open in "+a.prefs.PreferredTerminal, controlMd, false).Clicked() {
 					a.openExternalTerminal(rec.Name)
 				}
 			})

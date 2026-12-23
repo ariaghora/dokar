@@ -66,17 +66,17 @@ func (a *App) viewContainerLiveResources(c *ui.Context, rec dokar.ContainerRecor
 				Gap(8).
 				Children(func() {
 					ui.Row(c).FillWidth().Justify(ui.SpaceBetween).AlignItems(ui.Center).Gap(8).Children(func() {
-						ui.Text(c, "CPU").FontSize(11.5).FontWeight(500).TextColor(colMuted).SingleLine()
-						ui.Textf(c, "%d vCPU", vcpus).FontSize(11).FontWeight(400).TextColor(colDim).FontFeatures("tnum").SingleLine()
+						ui.Text(c, "CPU").FontSize(textSmall).FontWeight(500).TextColor(colMuted).SingleLine()
+						ui.Textf(c, "%d vCPU", vcpus).FontSize(textCaption).FontWeight(400).TextColor(colDim).FontFeatures("tnum").SingleLine()
 					})
 
 					ui.Row(c).FillWidth().Justify(ui.SpaceBetween).AlignItems(ui.Baseline).Gap(8).Children(func() {
 						if hasSample {
 							ui.Text(c, dokar.FormatCPUPercent(m.CPUPercent)).
-								FontSize(18).FontWeight(600).TextColor(colText).FontFeatures("tnum").SingleLine().Selectable()
+								FontSize(textMetric).FontWeight(600).TextColor(colText).FontFeatures("tnum").SingleLine().Selectable()
 						} else {
 							ui.Text(c, "—").
-								FontSize(18).FontWeight(600).TextColor(colDim).FontFeatures("tnum").SingleLine()
+								FontSize(textMetric).FontWeight(600).TextColor(colDim).FontFeatures("tnum").SingleLine()
 						}
 
 						cpuMeta := "Sampling…"
@@ -90,10 +90,10 @@ func (a *App) viewContainerLiveResources(c *ui.Context, rec dokar.ContainerRecor
 								cpuMeta = "Idle"
 							}
 						}
-						ui.Text(c, cpuMeta).FontSize(11).FontWeight(400).TextColor(colDim).FontFeatures("tnum").SingleLine()
+						ui.Text(c, cpuMeta).FontSize(textCaption).FontWeight(400).TextColor(colDim).FontFeatures("tnum").SingleLine()
 					})
 
-					metricsUtilBar(c.Key("cpu-bar-"+rec.ID), cpuBarPct, colMetricCPU)
+					utilizationBar(c.Key("cpu-bar-"+rec.ID), 4, cpuBarPct, colMetricCPU)
 					sparklineChart(c.Key("spark-cpu-"+rec.ID), cpuSeries, cpuScaleMax, colMetricCPU)
 				})
 
@@ -108,60 +108,34 @@ func (a *App) viewContainerLiveResources(c *ui.Context, rec dokar.ContainerRecor
 				BorderColor(colHairline).
 				Children(func() {
 					ui.Row(c).FillWidth().Justify(ui.SpaceBetween).AlignItems(ui.Center).Gap(8).Children(func() {
-						ui.Text(c, "Physical RAM").FontSize(11.5).FontWeight(500).TextColor(colMuted).SingleLine()
+						ui.Text(c, "Physical RAM").FontSize(textSmall).FontWeight(500).TextColor(colMuted).SingleLine()
 						if hasSample && m.PeakMemBytes > m.MemBytes+2*1024*1024 {
 							ui.Textf(c, "Peak %s", dokar.FormatMemBytes(m.PeakMemBytes)).
-								FontSize(11).FontWeight(400).TextColor(colDim).FontFeatures("tnum").SingleLine()
+								FontSize(textCaption).FontWeight(400).TextColor(colDim).FontFeatures("tnum").SingleLine()
 						} else if hasSample {
 							ui.Text(c, dokar.FormatPercent(m.MemPercent)).
-								FontSize(11).FontWeight(500).TextColor(colSecondary).FontFeatures("tnum").SingleLine()
+								FontSize(textCaption).FontWeight(500).TextColor(colSecondary).FontFeatures("tnum").SingleLine()
 						}
 					})
 
 					ui.Row(c).FillWidth().AlignItems(ui.Baseline).Gap(6).Children(func() {
 						if hasSample {
 							ui.Text(c, dokar.FormatMemBytes(m.MemBytes)).
-								FontSize(18).FontWeight(600).TextColor(colText).FontFeatures("tnum").SingleLine().Selectable()
+								FontSize(textMetric).FontWeight(600).TextColor(colText).FontFeatures("tnum").SingleLine().Selectable()
 							ui.Textf(c, "/ %s", dokar.FormatMemBytes(memLimitBytes)).
-								Shrink(1).MinWidth(0).FontSize(11.5).FontWeight(400).TextColor(colMuted).FontFeatures("tnum").SingleLine()
+								Shrink(1).MinWidth(0).FontSize(textSmall).FontWeight(400).TextColor(colMuted).FontFeatures("tnum").SingleLine()
 						} else {
 							ui.Text(c, "—").
-								FontSize(18).FontWeight(600).TextColor(colDim).FontFeatures("tnum").SingleLine()
+								FontSize(textMetric).FontWeight(600).TextColor(colDim).FontFeatures("tnum").SingleLine()
 							ui.Textf(c, "/ %s", dokar.FormatMemBytes(memLimitBytes)).
-								FontSize(11.5).FontWeight(400).TextColor(colDim).FontFeatures("tnum").SingleLine()
+								FontSize(textSmall).FontWeight(400).TextColor(colDim).FontFeatures("tnum").SingleLine()
 						}
 					})
 
-					metricsUtilBar(c.Key("mem-bar-"+rec.ID), memBarPct, colMetricMem)
+					utilizationBar(c.Key("mem-bar-"+rec.ID), 4, memBarPct, colMetricMem)
 					sparklineChart(c.Key("spark-mem-"+rec.ID), memSeries, memScaleMax, colMetricMem)
 				})
 		})
-	})
-}
-
-// metricsUtilBar renders a quiet 4px utilization bar with smooth AnimateTo interpolation
-// (jumping immediately with zero pending animation frames under ReduceMotion).
-func metricsUtilBar(c *ui.Context, pct float64, fillColor ui.Color) {
-	pct = clampFloat64(pct, 0, 100)
-	track := ui.Row(c).
-		FillWidth().
-		Height(4).
-		Radius(2).
-		Clip().
-		Background(colGroupLine)
-
-	track.Children(func() {
-		fill := ui.Box(c.Key("fill")).FillHeight().Radius(2)
-		target := float32(pct)
-		if c.Preferences().ReduceMotion {
-			fill.Jump("pct", target)
-		}
-		w := fill.AnimateTo("pct", target, progressBarAnim)
-		if w > 0.01 {
-			fill.WidthPercent(w).Background(fillColor)
-		} else {
-			fill.Width(0)
-		}
 	})
 }
 
@@ -172,7 +146,7 @@ func sparklineChart(c *ui.Context, values []float64, scaleMax float64, strokeCol
 	box := ui.Box(c).
 		FillWidth().
 		Height(sparklineHeight).
-		Radius(6).
+		Radius(radiusCompact).
 		Clip().
 		Background(colTerminal).
 		IgnoreInput(true).
