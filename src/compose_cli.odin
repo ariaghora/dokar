@@ -72,7 +72,8 @@ Commands:
   restart [-t|--timeout N] [services...]
   rm [-f|--force] [-s|--stop] [-v|--volumes] [services...]
   build [--no-cache] [--parallel|--no-parallel] [--progress <auto|plain|quiet>] [--build-arg K=V] [services...]
-  config [--services] [--volumes] [--profiles]
+  pull [-q|--quiet] [--ignore-pull-failures] [--include-deps] [--policy <always|missing>] [services...]
+  config [--format <yaml|json>] [--services] [--volumes] [--profiles]
   ls [-q|--quiet]
   version [--short] [-f|--format <pretty|json>]`
 }
@@ -105,11 +106,12 @@ print_compose_up_usage :: proc() {
 }
 
 compose_config_usage_text :: proc() -> string {
-	return `Usage: dokar compose config [--services] [--volumes] [--profiles]
+	return `Usage: dokar compose config [--format <yaml|json>] [--services] [--volumes] [--profiles]
 
 Validate and print the resolved Compose configuration.
 
 Options:
+  --format <yaml|json>           Format the output (yaml, json) (default: yaml)
   --services                     Print the service names, one per line
   --volumes                      Print the volume names, one per line
   --profiles                     Print the profile names, one per line
@@ -118,6 +120,23 @@ Options:
 
 print_compose_config_usage :: proc() {
 	fmt.println(compose_config_usage_text())
+}
+
+compose_pull_usage_text :: proc() -> string {
+	return `Usage: dokar compose pull [-q|--quiet] [--ignore-pull-failures] [--include-deps] [--policy <always|missing>] [services...]
+
+Pull service images defined in Compose files.
+
+Options:
+  -q, --quiet                    Pull without printing progress information
+  --ignore-pull-failures         Pull what it can and ignores images with pull failures
+  --include-deps                 Also pull services declared as dependencies
+  --policy <always|missing>      Apply pull policy (always, missing) (default: always)
+  -h, --help                     Show this help message`
+}
+
+print_compose_pull_usage :: proc() {
+	fmt.println(compose_pull_usage_text())
 }
 
 parse_compose_global_args :: proc(
@@ -327,8 +346,24 @@ Compose_Config_Options :: struct {
 	services_only: bool,
 	volumes_only:  bool,
 	profiles_only: bool,
+	format:        string, // "yaml" | "json"
 	show_help:     bool,
 	err_msg:       string,
+}
+
+Compose_Pull_Options :: struct {
+	quiet:                bool,
+	ignore_pull_failures: bool,
+	include_deps:         bool,
+	policy:               string, // "always" | "missing"
+	services:             [dynamic]string,
+	show_help:            bool,
+	err_msg:              string,
+}
+
+destroy_compose_pull_options :: proc(opts: ^Compose_Pull_Options) {
+	delete(opts.services)
+	opts.services = nil
 }
 
 parse_compose_up_args :: proc(args: []string, allocator := context.allocator) -> (opts: Compose_Up_Options, ok: bool) {
@@ -804,21 +839,118 @@ parse_compose_build_args :: proc(args: []string, allocator := context.allocator)
 }
 
 parse_compose_config_args :: proc(args: []string) -> (opts: Compose_Config_Options, ok: bool) {
-	for arg in args {
-		switch arg {
-		case "-h", "--help":
+	opts.format = "yaml"
+	for i := 0; i < len(args); i += 1 {
+		arg := args[i]
+		if arg == "-h" || arg == "--help" {
 			opts.show_help = true
 			return opts, true
+		}
+		flag, inline_val, has_eq := split_flag_eq(arg)
+		switch flag {
 		case "--services":
+			if has_eq {
+				opts.err_msg = arg
+				return opts, false
+			}
 			opts.services_only = true
 		case "--volumes":
+			if has_eq {
+				opts.err_msg = arg
+				return opts, false
+			}
 			opts.volumes_only = true
 		case "--profiles":
+			if has_eq {
+				opts.err_msg = arg
+				return opts, false
+			}
 			opts.profiles_only = true
+		case "--format":
+			val := inline_val
+			if !has_eq {
+				if i + 1 >= len(args) {
+					opts.err_msg = "--format requires 'yaml' or 'json'"
+					return opts, false
+				}
+				i += 1
+				val = args[i]
+			}
+			if val != "yaml" && val != "json" {
+				opts.err_msg = "--format must be 'yaml' or 'json'"
+				return opts, false
+			}
+			opts.format = val
 		case:
 			opts.err_msg = arg
 			return opts, false
 		}
+	}
+	return opts, true
+}
+
+parse_compose_pull_args :: proc(args: []string, allocator := context.allocator) -> (opts: Compose_Pull_Options, ok: bool) {
+	opts.policy = "always"
+	opts.services = make([dynamic]string, 0, len(args), allocator)
+	for i := 0; i < len(args); i += 1 {
+		arg := args[i]
+		if arg == "-h" || arg == "--help" {
+			destroy_compose_pull_options(&opts)
+			opts.show_help = true
+			return opts, true
+		}
+		if strings.has_prefix(arg, "-") {
+			flag, inline_val, has_eq := split_flag_eq(arg)
+			switch flag {
+			case "-q", "--quiet":
+				bval, bok := parse_compose_bool_flag(inline_val, has_eq)
+				if !bok {
+					destroy_compose_pull_options(&opts)
+					opts.err_msg = arg
+					return opts, false
+				}
+				opts.quiet = bval
+			case "--ignore-pull-failures":
+				bval, bok := parse_compose_bool_flag(inline_val, has_eq)
+				if !bok {
+					destroy_compose_pull_options(&opts)
+					opts.err_msg = arg
+					return opts, false
+				}
+				opts.ignore_pull_failures = bval
+			case "--include-deps":
+				bval, bok := parse_compose_bool_flag(inline_val, has_eq)
+				if !bok {
+					destroy_compose_pull_options(&opts)
+					opts.err_msg = arg
+					return opts, false
+				}
+				opts.include_deps = bval
+			case "--policy":
+				val := inline_val
+				if !has_eq {
+					if i + 1 >= len(args) {
+						destroy_compose_pull_options(&opts)
+						opts.err_msg = "--policy requires 'always' or 'missing'"
+						return opts, false
+					}
+					i += 1
+					val = args[i]
+				}
+				if val != "always" && val != "missing" {
+					destroy_compose_pull_options(&opts)
+					opts.err_msg = "--policy must be 'always' or 'missing'"
+					return opts, false
+				}
+				opts.policy = val
+			case:
+				destroy_compose_pull_options(&opts)
+				opts.err_msg = arg
+				return opts, false
+			}
+			continue
+		}
+		append(&opts.services, arg)
 	}
 	return opts, true
 }
@@ -3888,6 +4020,476 @@ cmd_compose_build :: proc(gopts: Compose_Global_Options, cwd: string) -> int {
 	return 0
 }
 
+// =============================================================================
+// `dokar compose pull`
+// =============================================================================
+
+Compose_Pull_Job :: struct {
+	service_idx:      int,
+	service_name:     string,
+	image_ref:        string,
+	canonical_key:    string,
+	platform:         string,
+	dup_service_idxs: [dynamic]int,
+}
+
+destroy_compose_pull_jobs :: proc(jobs: ^[dynamic]Compose_Pull_Job, allocator := context.allocator) {
+	for &j in jobs^ {
+		delete(j.image_ref, allocator)
+		delete(j.canonical_key, allocator)
+		delete(j.dup_service_idxs)
+	}
+	delete(jobs^)
+	jobs^ = nil
+}
+
+// Plans distinct OCI image pull jobs for target services in `order`.
+// Skips services without an `image:` field (e.g. build-only services) or with pull_policy never/build,
+// skips already-present local images when policy == "missing", and deduplicates equivalent image references.
+plan_compose_pull_jobs :: proc(
+	proj: ^Compose_Project,
+	order: []int,
+	policy: string = "always",
+	exists_fn: Compose_Image_Exists_Fn = nil,
+	exists_ud: rawptr = nil,
+	allocator := context.allocator,
+) -> [dynamic]Compose_Pull_Job {
+	jobs := make([dynamic]Compose_Pull_Job, 0, len(order), allocator)
+	only_missing := (policy == "missing")
+	for idx in order {
+		if idx < 0 || idx >= len(proj.services) {
+			continue
+		}
+		svc := &proj.services[idx]
+		img_ref := strings.trim_space(svc.image)
+		if len(img_ref) == 0 {
+			continue
+		}
+		if svc.pull_policy == "never" || svc.pull_policy == "build" {
+			continue
+		}
+
+		canon_key: string
+		if parsed, rerr := oci.parse_image_ref(img_ref, allocator); rerr == .None {
+			canon_key = strings.clone(parsed.canonical, allocator)
+			oci.destroy_image_ref(&parsed, allocator)
+		} else {
+			canon_key = strings.clone(img_ref, allocator)
+		}
+
+		if only_missing && exists_fn != nil && exists_fn(exists_ud, img_ref) {
+			delete(canon_key, allocator)
+			continue
+		}
+
+		dup_of := -1
+		for j, ji in jobs {
+			if j.canonical_key == canon_key && j.platform == svc.platform {
+				dup_of = ji
+				break
+			}
+		}
+		if dup_of >= 0 {
+			delete(canon_key, allocator)
+			append(&jobs[dup_of].dup_service_idxs, idx)
+			continue
+		}
+
+		append(&jobs, Compose_Pull_Job{
+			service_idx      = idx,
+			service_name     = svc.name,
+			image_ref        = strings.clone(img_ref, allocator),
+			canonical_key    = canon_key,
+			platform         = svc.platform,
+			dup_service_idxs = make([dynamic]int, 0, 1, allocator),
+		})
+	}
+	return jobs
+}
+
+Compose_Pull_Exec_Fn :: proc(
+	user_data: rawptr,
+	job_idx: int,
+	job: ^Compose_Pull_Job,
+	stop_flag: ^bool,
+	allocator: mem.Allocator,
+) -> (
+	exit_code: int,
+	err_msg: string,
+)
+
+Compose_Parallel_Pull_Result :: struct {
+	exit_codes:        []int,
+	err_msgs:          []string,
+	failed_services:   [dynamic]string,
+	failed_images:     [dynamic]string,
+	effective_workers: int,
+	any_failed:        bool,
+	interrupted:       bool,
+}
+
+destroy_compose_parallel_pull_result :: proc(res: ^Compose_Parallel_Pull_Result, allocator := context.allocator) {
+	delete(res.exit_codes, allocator)
+	for m in res.err_msgs {
+		delete(m, allocator)
+	}
+	delete(res.err_msgs, allocator)
+	destroy_compose_string_list(&res.failed_services, allocator)
+	destroy_compose_string_list(&res.failed_images, allocator)
+	res^ = {}
+}
+
+@(private = "file")
+Compose_Pull_Pool :: struct {
+	proj:                 ^Compose_Project,
+	jobs:                 []Compose_Pull_Job,
+	exit_codes:           []int,
+	err_msgs:             []string,
+	next_job:             int,
+	exec_fn:              Compose_Pull_Exec_Fn,
+	exec_ud:              rawptr,
+	stop_flag:            ^bool,
+	quiet:                bool,
+	ignore_pull_failures: bool,
+	out_mu:               sync.Mutex,
+	allocator:            mem.Allocator,
+}
+
+@(private = "file")
+compose_pull_job_label :: proc(proj: ^Compose_Project, job: ^Compose_Pull_Job, allocator := context.temp_allocator) -> string {
+	if len(job.dup_service_idxs) == 0 {
+		return strings.clone(job.service_name, allocator)
+	}
+	sb := strings.builder_make(allocator)
+	strings.write_string(&sb, job.service_name)
+	for dup_idx in job.dup_service_idxs {
+		if dup_idx >= 0 && dup_idx < len(proj.services) {
+			strings.write_string(&sb, ", ")
+			strings.write_string(&sb, proj.services[dup_idx].name)
+		}
+	}
+	return strings.to_string(sb)
+}
+
+@(private = "file")
+compose_pull_worker_run :: proc(pool: ^Compose_Pull_Pool) {
+	for {
+		if pool.stop_flag != nil && sync.atomic_load(pool.stop_flag) {
+			break
+		}
+		idx := sync.atomic_add(&pool.next_job, 1)
+		if idx >= len(pool.jobs) {
+			break
+		}
+		job := &pool.jobs[idx]
+		label := compose_pull_job_label(pool.proj, job, context.temp_allocator)
+		if !pool.quiet {
+			sync.mutex_lock(&pool.out_mu)
+			fmt.printf("Pulling %s (%s)...\n", label, job.image_ref)
+			sync.mutex_unlock(&pool.out_mu)
+		}
+
+		code, emsg := pool.exec_fn(pool.exec_ud, idx, job, pool.stop_flag, pool.allocator)
+		cancelled := pool.stop_flag != nil && sync.atomic_load(pool.stop_flag) && code != 0
+		final_code := 130 if cancelled else code
+		pool.exit_codes[idx] = final_code
+		pool.err_msgs[idx] = emsg
+
+		if !pool.quiet || (final_code != 0 && !cancelled) {
+			sync.mutex_lock(&pool.out_mu)
+			if final_code == 0 {
+				fmt.printf("Pulled %s (%s)\n", label, job.image_ref)
+			} else if !cancelled {
+				prefix := "warning" if pool.ignore_pull_failures else "error"
+				if len(emsg) > 0 {
+					fmt.eprintf("%s: failed to pull %s (%s): %s\n", prefix, label, job.image_ref, emsg)
+				} else {
+					fmt.eprintf("%s: failed to pull %s (%s)\n", prefix, label, job.image_ref)
+				}
+			}
+			sync.mutex_unlock(&pool.out_mu)
+		}
+		delete(label, context.temp_allocator)
+	}
+}
+
+@(private = "file")
+compose_pull_worker_thread_proc :: proc(th: ^thread.Thread) {
+	defer free_all(context.temp_allocator)
+	pool := (^Compose_Pull_Pool)(th.data)
+	if pool == nil do return
+	compose_pull_worker_run(pool)
+}
+
+compose_run_parallel_pulls :: proc(
+	proj: ^Compose_Project,
+	jobs: []Compose_Pull_Job,
+	exec_fn: Compose_Pull_Exec_Fn,
+	exec_ud: rawptr,
+	quiet := false,
+	ignore_pull_failures := false,
+	stop_flag: ^bool = nil,
+	lookup_env: Env_Lookup_Fn = os.lookup_env,
+	allocator := context.allocator,
+) -> Compose_Parallel_Pull_Result {
+	res := Compose_Parallel_Pull_Result{
+		exit_codes      = make([]int, len(jobs), allocator),
+		err_msgs        = make([]string, len(jobs), allocator),
+		failed_services = make([dynamic]string, 0, len(jobs), allocator),
+		failed_images   = make([dynamic]string, 0, len(jobs), allocator),
+	}
+	if len(jobs) == 0 {
+		res.effective_workers = 0
+		return res
+	}
+
+	eff_workers := resolve_compose_build_concurrency(len(jobs), true, lookup_env)
+	res.effective_workers = eff_workers
+
+	pool := Compose_Pull_Pool{
+		proj                 = proj,
+		jobs                 = jobs,
+		exit_codes           = res.exit_codes,
+		err_msgs             = res.err_msgs,
+		exec_fn              = exec_fn,
+		exec_ud              = exec_ud,
+		stop_flag            = stop_flag,
+		quiet                = quiet,
+		ignore_pull_failures = ignore_pull_failures,
+		allocator            = allocator,
+	}
+
+	if eff_workers <= 1 {
+		compose_pull_worker_run(&pool)
+	} else {
+		workers := make([dynamic]^thread.Thread, 0, eff_workers, allocator)
+		defer delete(workers)
+		for _ in 0 ..< eff_workers {
+			th := thread.create(compose_pull_worker_thread_proc)
+			if th == nil {
+				break
+			}
+			th.data = &pool
+			append(&workers, th)
+			thread.start(th)
+		}
+		if len(workers) == 0 {
+			compose_pull_worker_run(&pool)
+		} else {
+			for th in workers {
+				thread.join(th)
+				thread.destroy(th)
+			}
+		}
+	}
+
+	res.interrupted = stop_flag != nil && sync.atomic_load(stop_flag)
+	for job, i in jobs {
+		if res.exit_codes[i] != 0 {
+			res.any_failed = true
+			append(&res.failed_images, strings.clone(job.image_ref, allocator))
+			append(&res.failed_services, strings.clone(job.service_name, allocator))
+			for dup_idx in job.dup_service_idxs {
+				if dup_idx >= 0 && dup_idx < len(proj.services) {
+					append(&res.failed_services, strings.clone(proj.services[dup_idx].name, allocator))
+				}
+			}
+		}
+	}
+	return res
+}
+
+@(private = "file")
+Compose_Child_Pull_Ctx :: struct {
+	exe_path: string,
+}
+
+@(private = "file")
+compose_pull_child_exec :: proc(
+	user_data: rawptr,
+	job_idx: int,
+	job: ^Compose_Pull_Job,
+	stop_flag: ^bool,
+	allocator: mem.Allocator,
+) -> (
+	exit_code: int,
+	err_msg: string,
+) {
+	_ = job_idx
+	ctx := (^Compose_Child_Pull_Ctx)(user_data)
+	if ctx == nil || job == nil {
+		return 1, strings.clone("internal compose pull context error", allocator)
+	}
+	if stop_flag != nil && sync.atomic_load(stop_flag) {
+		return 130, ""
+	}
+
+	arena: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&arena)
+	defer mem.dynamic_arena_destroy(&arena)
+	a := mem.dynamic_arena_allocator(&arena)
+
+	cmd := make([dynamic]string, 0, 6, a)
+	append(&cmd, ctx.exe_path, "pull", "-q")
+	if len(job.platform) > 0 {
+		append(&cmd, "--platform", job.platform)
+	}
+	append(&cmd, job.image_ref)
+
+	pipe_r, pipe_w, perr := os.pipe()
+	if perr != nil {
+		return 1, strings.clone("failed to create pipe for pull subprocess", allocator)
+	}
+
+	proc_h, serr := os.process_start(os.Process_Desc{
+		command = cmd[:],
+		stdout  = pipe_w,
+		stderr  = pipe_w,
+	})
+	_ = os.close(pipe_w)
+	if serr != nil {
+		_ = os.close(pipe_r)
+		return 1, fmt.aprintf("failed to start dokar pull: %v", serr, allocator = allocator)
+	}
+
+	out_buf := make([dynamic]u8, 0, 256, a)
+	rfd := posix.FD(os.fd(pipe_r))
+	signalled_child := false
+	buf: [1024]u8
+	for {
+		if stop_flag != nil && sync.atomic_load(stop_flag) && !signalled_child {
+			signalled_child = true
+			if proc_h.pid > 0 {
+				_ = posix.kill(posix.pid_t(proc_h.pid), .SIGTERM)
+			}
+		}
+		pfd := posix.pollfd{fd = rfd, events = {.IN}}
+		pr := posix.poll(&pfd, 1, 50)
+		if pr == 0 {
+			continue
+		}
+		if pr < 0 {
+			if posix.errno() == .EINTR {
+				continue
+			}
+			break
+		}
+		n, rerr := os.read(pipe_r, buf[:])
+		if n > 0 {
+			for b in buf[:n] {
+				append(&out_buf, b)
+			}
+		}
+		if n <= 0 || rerr != nil {
+			break
+		}
+	}
+	_ = os.close(pipe_r)
+
+	st, werr := os.process_wait(proc_h)
+	if werr != nil {
+		return 130 if signalled_child else 1, strings.clone("failed waiting for dokar pull", allocator)
+	}
+	if signalled_child {
+		return 130, ""
+	}
+	if st.exit_code != 0 {
+		raw := strings.trim_space(string(out_buf[:]))
+		if nl := strings.index_byte(raw, '\n'); nl >= 0 {
+			raw = strings.trim_space(raw[:nl])
+		}
+		raw = strings.trim_prefix(raw, "error: ")
+		if len(raw) > 0 {
+			return st.exit_code, strings.clone(raw, allocator)
+		}
+		return st.exit_code, fmt.aprintf("dokar pull exited with code %d", st.exit_code, allocator = allocator)
+	}
+	return 0, ""
+}
+
+@(private = "file")
+cmd_compose_pull :: proc(gopts: Compose_Global_Options, cwd: string) -> int {
+	opts, ok := parse_compose_pull_args(gopts.sub_args, context.allocator)
+	defer destroy_compose_pull_options(&opts)
+	if !ok {
+		fmt.eprintf("error: invalid compose pull option '%s'\n", opts.err_msg)
+		fmt.eprintln(compose_pull_usage_text())
+		return 2
+	}
+	if opts.show_help {
+		print_compose_pull_usage()
+		return 0
+	}
+
+	proj, perr, pok := load_compose_project(gopts.files[:], gopts.env_files[:], gopts.project_name, gopts.project_dir, cwd, os.lookup_env, context.allocator)
+	defer destroy_compose_project(&proj, context.allocator)
+	defer delete(perr)
+	if !pok {
+		fmt.eprintf("error: %s\n", perr)
+		return 1
+	}
+
+	active_profiles := collect_active_profiles(gopts.profiles[:], proj.dotenv_compose_profiles, context.allocator)
+	defer destroy_compose_string_list(&active_profiles, context.allocator)
+
+	order, oerr, ook := compose_resolve_service_order(&proj, opts.services[:], active_profiles[:], !opts.include_deps, context.allocator)
+	defer delete(order)
+	defer delete(oerr)
+	if !ook {
+		fmt.eprintf("error: %s\n", oerr)
+		return 1
+	}
+
+	env := read_env_paths(context.allocator)
+	defer destroy_env_paths(env, context.allocator)
+
+	exists_env_cb :: proc(ud: rawptr, img: string) -> bool {
+		e := (^Env_Paths)(ud)
+		return compose_image_exists_locally(e^, img)
+	}
+
+	jobs := plan_compose_pull_jobs(&proj, order[:], opts.policy, exists_env_cb, &env, context.allocator)
+	defer destroy_compose_pull_jobs(&jobs, context.allocator)
+	if len(jobs) == 0 {
+		return 0
+	}
+
+	exe_path := resolve_self_exe_path(context.allocator)
+	defer delete(exe_path)
+
+	sync.atomic_store(&g_compose_signal_stop, false)
+	posix.signal(.SIGINT, on_compose_signal)
+	posix.signal(.SIGTERM, on_compose_signal)
+	defer {
+		posix.signal(.SIGINT, cast(proc "c" (posix.Signal))posix.SIG_DFL)
+		posix.signal(.SIGTERM, cast(proc "c" (posix.Signal))posix.SIG_DFL)
+	}
+
+	child_ctx := Compose_Child_Pull_Ctx{exe_path = exe_path}
+	pres := compose_run_parallel_pulls(
+		&proj,
+		jobs[:],
+		compose_pull_child_exec,
+		&child_ctx,
+		opts.quiet,
+		opts.ignore_pull_failures,
+		&g_compose_signal_stop,
+		os.lookup_env,
+		context.allocator,
+	)
+	defer destroy_compose_parallel_pull_result(&pres, context.allocator)
+	if pres.interrupted {
+		return 130
+	}
+	if pres.any_failed && !opts.ignore_pull_failures {
+		failed_list := strings.join(pres.failed_services[:], ", ", context.allocator)
+		defer delete(failed_list)
+		fmt.eprintf("error: failed to pull %d service(s): %s\n", len(pres.failed_services), failed_list)
+		return 1
+	}
+	return 0
+}
+
 @(private = "file")
 cmd_compose_config :: proc(gopts: Compose_Global_Options, cwd: string) -> int {
 	stdout_buf := strings.builder_make(context.allocator)
@@ -3964,7 +4566,12 @@ run_compose_config_with_lookup :: proc(
 		return 0
 	}
 
-	rendered := render_compose_config_yaml_for_profiles(&proj, active_profiles[:], allocator)
+	rendered: string
+	if opts.format == "json" {
+		rendered = render_compose_config_json_for_profiles(&proj, active_profiles[:], allocator)
+	} else {
+		rendered = render_compose_config_yaml_for_profiles(&proj, active_profiles[:], allocator)
+	}
 	defer delete(rendered, allocator)
 	strings.write_string(stdout_buf, rendered)
 	return 0
@@ -3983,6 +4590,7 @@ cmd_compose_ls :: proc(gopts: Compose_Global_Options) -> int {
 			quiet = true
 		case:
 			fmt.eprintf("error: unknown compose ls option '%s'\n", arg)
+			fmt.eprintln("Usage: dokar compose ls [-q|--quiet]")
 			return 2
 		}
 	}
@@ -5252,6 +5860,8 @@ cmd_compose :: proc(args: []string) -> int {
 		return cmd_compose_rm(gopts, eff_cwd)
 	case "build":
 		return cmd_compose_build(gopts, eff_cwd)
+	case "pull":
+		return cmd_compose_pull(gopts, eff_cwd)
 	case "config":
 		return cmd_compose_config(gopts, eff_cwd)
 	case "ls":

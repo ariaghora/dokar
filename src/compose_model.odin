@@ -2653,3 +2653,480 @@ render_compose_config_yaml_for_profiles :: proc(
 
 	return strings.to_string(sb)
 }
+
+// =============================================================================
+// Compose Config JSON Renderer
+// =============================================================================
+
+@(private = "file")
+json_is_valid_number :: proc(s: string) -> bool {
+	if len(s) == 0 do return false
+	i := 0
+	if s[i] == '-' {
+		i += 1
+		if i >= len(s) do return false
+	}
+	if s[i] == '0' {
+		i += 1
+	} else if s[i] >= '1' && s[i] <= '9' {
+		for i < len(s) && s[i] >= '0' && s[i] <= '9' do i += 1
+	} else {
+		return false
+	}
+	if i < len(s) && s[i] == '.' {
+		i += 1
+		if i >= len(s) || s[i] < '0' || s[i] > '9' do return false
+		for i < len(s) && s[i] >= '0' && s[i] <= '9' do i += 1
+	}
+	if i < len(s) && (s[i] == 'e' || s[i] == 'E') {
+		i += 1
+		if i < len(s) && (s[i] == '+' || s[i] == '-') do i += 1
+		if i >= len(s) || s[i] < '0' || s[i] > '9' do return false
+		for i < len(s) && s[i] >= '0' && s[i] <= '9' do i += 1
+	}
+	return i == len(s)
+}
+
+@(private = "file")
+write_json_indent :: proc(sb: ^strings.Builder, depth: int) {
+	for _ in 0 ..< depth {
+		strings.write_string(sb, "  ")
+	}
+}
+
+@(private = "file")
+write_json_field_prefix :: proc(sb: ^strings.Builder, depth: int, first: ^bool, key: string) {
+	if !first^ {
+		strings.write_string(sb, ",\n")
+	} else {
+		strings.write_byte(sb, '\n')
+		first^ = false
+	}
+	write_json_indent(sb, depth)
+	write_json_escaped_string(sb, key)
+	strings.write_string(sb, ": ")
+}
+
+@(private = "file")
+write_json_string_array :: proc(sb: ^strings.Builder, items: []string, depth: int) {
+	if len(items) == 0 {
+		strings.write_string(sb, "[]")
+		return
+	}
+	strings.write_string(sb, "[\n")
+	for item, idx in items {
+		if idx > 0 {
+			strings.write_string(sb, ",\n")
+		}
+		write_json_indent(sb, depth + 1)
+		write_json_escaped_string(sb, item)
+	}
+	strings.write_byte(sb, '\n')
+	write_json_indent(sb, depth)
+	strings.write_byte(sb, ']')
+}
+
+render_compose_config_json :: proc(proj: ^Compose_Project, allocator := context.allocator) -> string {
+	return render_compose_config_json_for_profiles(proj, nil, allocator)
+}
+
+render_compose_config_json_for_profiles :: proc(
+	proj: ^Compose_Project,
+	active_profiles: []string,
+	allocator := context.allocator,
+) -> string {
+	sb := strings.builder_make(allocator)
+	strings.write_byte(&sb, '{')
+	top_first := true
+
+	write_json_field_prefix(&sb, 1, &top_first, "name")
+	write_json_escaped_string(&sb, proj.name)
+
+	write_json_field_prefix(&sb, 1, &top_first, "services")
+	strings.write_byte(&sb, '{')
+	svcs_first := true
+	for &svc in proj.services {
+		if !compose_service_matches_profiles(svc, active_profiles) {
+			continue
+		}
+		write_json_field_prefix(&sb, 2, &svcs_first, svc.name)
+		strings.write_byte(&sb, '{')
+		svc_first := true
+
+		if len(svc.image) > 0 {
+			write_json_field_prefix(&sb, 3, &svc_first, "image")
+			write_json_escaped_string(&sb, svc.image)
+		}
+		if svc.build.has_build {
+			write_json_field_prefix(&sb, 3, &svc_first, "build")
+			strings.write_byte(&sb, '{')
+			b_first := true
+			write_json_field_prefix(&sb, 4, &b_first, "context")
+			write_json_escaped_string(&sb, svc.build.context_dir)
+			if len(svc.build.dockerfile) > 0 {
+				write_json_field_prefix(&sb, 4, &b_first, "dockerfile")
+				write_json_escaped_string(&sb, svc.build.dockerfile)
+			}
+			if len(svc.build.target) > 0 {
+				write_json_field_prefix(&sb, 4, &b_first, "target")
+				write_json_escaped_string(&sb, svc.build.target)
+			}
+			if len(svc.build.args) > 0 {
+				write_json_field_prefix(&sb, 4, &b_first, "args")
+				strings.write_byte(&sb, '{')
+				ba_first := true
+				for kv in svc.build.args {
+					write_json_field_prefix(&sb, 5, &ba_first, kv.key)
+					if kv.has_value {
+						write_json_escaped_string(&sb, kv.value)
+					} else {
+						strings.write_string(&sb, "null")
+					}
+				}
+				strings.write_byte(&sb, '\n')
+				write_json_indent(&sb, 4)
+				strings.write_byte(&sb, '}')
+			}
+			strings.write_byte(&sb, '\n')
+			write_json_indent(&sb, 3)
+			strings.write_byte(&sb, '}')
+		}
+		if len(svc.container_name) > 0 {
+			write_json_field_prefix(&sb, 3, &svc_first, "container_name")
+			write_json_escaped_string(&sb, svc.container_name)
+		}
+		if svc.has_entrypoint {
+			write_json_field_prefix(&sb, 3, &svc_first, "entrypoint")
+			write_json_string_array(&sb, svc.entrypoint[:], 3)
+		}
+		if svc.has_command && len(svc.command) > 0 {
+			write_json_field_prefix(&sb, 3, &svc_first, "command")
+			write_json_string_array(&sb, svc.command[:], 3)
+		}
+		if len(svc.working_dir) > 0 {
+			write_json_field_prefix(&sb, 3, &svc_first, "working_dir")
+			write_json_escaped_string(&sb, svc.working_dir)
+		}
+		if len(svc.user) > 0 {
+			write_json_field_prefix(&sb, 3, &svc_first, "user")
+			write_json_escaped_string(&sb, svc.user)
+		}
+		if len(svc.hostname) > 0 {
+			write_json_field_prefix(&sb, 3, &svc_first, "hostname")
+			write_json_escaped_string(&sb, svc.hostname)
+		}
+		if len(svc.restart) > 0 {
+			write_json_field_prefix(&sb, 3, &svc_first, "restart")
+			write_json_escaped_string(&sb, svc.restart)
+		}
+		if len(svc.cpus) > 0 {
+			write_json_field_prefix(&sb, 3, &svc_first, "cpus")
+			if json_is_valid_number(svc.cpus) {
+				strings.write_string(&sb, svc.cpus)
+			} else {
+				write_json_escaped_string(&sb, svc.cpus)
+			}
+		}
+		if len(svc.mem_limit) > 0 {
+			write_json_field_prefix(&sb, 3, &svc_first, "mem_limit")
+			write_json_escaped_string(&sb, svc.mem_limit)
+		}
+		if svc.read_only {
+			write_json_field_prefix(&sb, 3, &svc_first, "read_only")
+			strings.write_string(&sb, "true")
+		}
+		if svc.init {
+			write_json_field_prefix(&sb, 3, &svc_first, "init")
+			strings.write_string(&sb, "true")
+		}
+		if svc.stdin_open {
+			write_json_field_prefix(&sb, 3, &svc_first, "stdin_open")
+			strings.write_string(&sb, "true")
+		}
+		if svc.tty {
+			write_json_field_prefix(&sb, 3, &svc_first, "tty")
+			strings.write_string(&sb, "true")
+		}
+		if len(svc.env_files) > 0 {
+			write_json_field_prefix(&sb, 3, &svc_first, "env_file")
+			write_json_string_array(&sb, svc.env_files[:], 3)
+		}
+		if len(svc.environment) > 0 {
+			write_json_field_prefix(&sb, 3, &svc_first, "environment")
+			strings.write_byte(&sb, '{')
+			env_first := true
+			for kv in svc.environment {
+				write_json_field_prefix(&sb, 4, &env_first, kv.key)
+				if kv.has_value {
+					write_json_escaped_string(&sb, kv.value)
+				} else {
+					strings.write_string(&sb, "null")
+				}
+			}
+			strings.write_byte(&sb, '\n')
+			write_json_indent(&sb, 3)
+			strings.write_byte(&sb, '}')
+		}
+		if len(svc.ports) > 0 {
+			write_json_field_prefix(&sb, 3, &svc_first, "ports")
+			strings.write_string(&sb, "[\n")
+			for p, pi in svc.ports {
+				if pi > 0 {
+					strings.write_string(&sb, ",\n")
+				}
+				write_json_indent(&sb, 4)
+				strings.write_byte(&sb, '{')
+				p_first := true
+				write_json_field_prefix(&sb, 5, &p_first, "mode")
+				write_json_escaped_string(&sb, "ingress")
+				if len(p.host_ip) > 0 {
+					write_json_field_prefix(&sb, 5, &p_first, "host_ip")
+					write_json_escaped_string(&sb, p.host_ip)
+				}
+				write_json_field_prefix(&sb, 5, &p_first, "target")
+				fmt.sbprintf(&sb, "%d", p.target)
+				if len(p.published) > 0 {
+					write_json_field_prefix(&sb, 5, &p_first, "published")
+					write_json_escaped_string(&sb, p.published)
+				}
+				proto := p.protocol if len(p.protocol) > 0 else "tcp"
+				write_json_field_prefix(&sb, 5, &p_first, "protocol")
+				write_json_escaped_string(&sb, proto)
+				strings.write_byte(&sb, '\n')
+				write_json_indent(&sb, 4)
+				strings.write_byte(&sb, '}')
+			}
+			strings.write_byte(&sb, '\n')
+			write_json_indent(&sb, 3)
+			strings.write_byte(&sb, ']')
+		}
+		if len(svc.volumes) > 0 {
+			write_json_field_prefix(&sb, 3, &svc_first, "volumes")
+			strings.write_string(&sb, "[\n")
+			for v, vi in svc.volumes {
+				if vi > 0 {
+					strings.write_string(&sb, ",\n")
+				}
+				write_json_indent(&sb, 4)
+				strings.write_byte(&sb, '{')
+				v_first := true
+				write_json_field_prefix(&sb, 5, &v_first, "type")
+				switch v.mount_type {
+				case .Bind:
+					write_json_escaped_string(&sb, "bind")
+				case .Volume:
+					write_json_escaped_string(&sb, "volume")
+				case .Tmpfs:
+					write_json_escaped_string(&sb, "tmpfs")
+				}
+				if len(v.source) > 0 {
+					write_json_field_prefix(&sb, 5, &v_first, "source")
+					write_json_escaped_string(&sb, v.source)
+				}
+				write_json_field_prefix(&sb, 5, &v_first, "target")
+				write_json_escaped_string(&sb, v.target)
+				if v.read_only {
+					write_json_field_prefix(&sb, 5, &v_first, "read_only")
+					strings.write_string(&sb, "true")
+				}
+				strings.write_byte(&sb, '\n')
+				write_json_indent(&sb, 4)
+				strings.write_byte(&sb, '}')
+			}
+			strings.write_byte(&sb, '\n')
+			write_json_indent(&sb, 3)
+			strings.write_byte(&sb, ']')
+		}
+		if len(svc.tmpfs) > 0 {
+			write_json_field_prefix(&sb, 3, &svc_first, "tmpfs")
+			write_json_string_array(&sb, svc.tmpfs[:], 3)
+		}
+		if len(svc.extra_hosts) > 0 {
+			write_json_field_prefix(&sb, 3, &svc_first, "extra_hosts")
+			write_json_string_array(&sb, svc.extra_hosts[:], 3)
+		}
+		if len(svc.depends_on) > 0 {
+			write_json_field_prefix(&sb, 3, &svc_first, "depends_on")
+			strings.write_byte(&sb, '{')
+			dep_first := true
+			for d in svc.depends_on {
+				write_json_field_prefix(&sb, 4, &dep_first, d.service)
+				strings.write_byte(&sb, '{')
+				df_first := true
+				write_json_field_prefix(&sb, 5, &df_first, "condition")
+				write_json_escaped_string(&sb, d.condition)
+				write_json_field_prefix(&sb, 5, &df_first, "required")
+				strings.write_string(&sb, "true" if d.required else "false")
+				strings.write_byte(&sb, '\n')
+				write_json_indent(&sb, 4)
+				strings.write_byte(&sb, '}')
+			}
+			strings.write_byte(&sb, '\n')
+			write_json_indent(&sb, 3)
+			strings.write_byte(&sb, '}')
+		}
+		if len(svc.network_mode) > 0 {
+			write_json_field_prefix(&sb, 3, &svc_first, "network_mode")
+			write_json_escaped_string(&sb, svc.network_mode)
+		} else if len(svc.networks) > 0 {
+			write_json_field_prefix(&sb, 3, &svc_first, "networks")
+			strings.write_byte(&sb, '{')
+			sn_first := true
+			for sn in svc.networks {
+				write_json_field_prefix(&sb, 4, &sn_first, sn.key)
+				if len(sn.aliases) > 0 {
+					strings.write_byte(&sb, '{')
+					al_first := true
+					write_json_field_prefix(&sb, 5, &al_first, "aliases")
+					write_json_string_array(&sb, sn.aliases[:], 5)
+					strings.write_byte(&sb, '\n')
+					write_json_indent(&sb, 4)
+					strings.write_byte(&sb, '}')
+				} else {
+					strings.write_string(&sb, "{}")
+				}
+			}
+			strings.write_byte(&sb, '\n')
+			write_json_indent(&sb, 3)
+			strings.write_byte(&sb, '}')
+		}
+		if len(svc.labels) > 0 {
+			write_json_field_prefix(&sb, 3, &svc_first, "labels")
+			strings.write_byte(&sb, '{')
+			lb_first := true
+			for kv in svc.labels {
+				write_json_field_prefix(&sb, 4, &lb_first, kv.key)
+				write_json_escaped_string(&sb, kv.value)
+			}
+			strings.write_byte(&sb, '\n')
+			write_json_indent(&sb, 3)
+			strings.write_byte(&sb, '}')
+		}
+		if len(svc.profiles) > 0 {
+			write_json_field_prefix(&sb, 3, &svc_first, "profiles")
+			write_json_string_array(&sb, svc.profiles[:], 3)
+		}
+		if len(svc.platform) > 0 {
+			write_json_field_prefix(&sb, 3, &svc_first, "platform")
+			write_json_escaped_string(&sb, svc.platform)
+		}
+		if len(svc.pull_policy) > 0 {
+			write_json_field_prefix(&sb, 3, &svc_first, "pull_policy")
+			write_json_escaped_string(&sb, svc.pull_policy)
+		}
+		if svc.healthcheck.has_healthcheck {
+			write_json_field_prefix(&sb, 3, &svc_first, "healthcheck")
+			strings.write_byte(&sb, '{')
+			hc_first := true
+			if svc.healthcheck.disabled {
+				write_json_field_prefix(&sb, 4, &hc_first, "disable")
+				strings.write_string(&sb, "true")
+			}
+			if len(svc.healthcheck.test) > 0 {
+				write_json_field_prefix(&sb, 4, &hc_first, "test")
+				write_json_string_array(&sb, svc.healthcheck.test[:], 4)
+			}
+			if len(svc.healthcheck.interval) > 0 {
+				write_json_field_prefix(&sb, 4, &hc_first, "interval")
+				write_json_escaped_string(&sb, svc.healthcheck.interval)
+			}
+			if len(svc.healthcheck.timeout) > 0 {
+				write_json_field_prefix(&sb, 4, &hc_first, "timeout")
+				write_json_escaped_string(&sb, svc.healthcheck.timeout)
+			}
+			if len(svc.healthcheck.start_period) > 0 {
+				write_json_field_prefix(&sb, 4, &hc_first, "start_period")
+				write_json_escaped_string(&sb, svc.healthcheck.start_period)
+			}
+			if len(svc.healthcheck.start_interval) > 0 {
+				write_json_field_prefix(&sb, 4, &hc_first, "start_interval")
+				write_json_escaped_string(&sb, svc.healthcheck.start_interval)
+			}
+			if svc.healthcheck.retries > 0 {
+				write_json_field_prefix(&sb, 4, &hc_first, "retries")
+				fmt.sbprintf(&sb, "%d", svc.healthcheck.retries)
+			}
+			if !hc_first {
+				strings.write_byte(&sb, '\n')
+				write_json_indent(&sb, 3)
+			}
+			strings.write_byte(&sb, '}')
+		}
+
+		if !svc_first {
+			strings.write_byte(&sb, '\n')
+			write_json_indent(&sb, 2)
+		}
+		strings.write_byte(&sb, '}')
+	}
+	if !svcs_first {
+		strings.write_byte(&sb, '\n')
+		write_json_indent(&sb, 1)
+	}
+	strings.write_byte(&sb, '}')
+
+	if len(proj.networks) > 0 || proj.uses_default_network {
+		write_json_field_prefix(&sb, 1, &top_first, "networks")
+		strings.write_byte(&sb, '{')
+		net_first := true
+		wrote_default := false
+		for n in proj.networks {
+			if n.key == "default" do wrote_default = true
+			write_json_field_prefix(&sb, 2, &net_first, n.key)
+			strings.write_byte(&sb, '{')
+			nf_first := true
+			write_json_field_prefix(&sb, 3, &nf_first, "name")
+			write_json_escaped_string(&sb, n.resolved_name)
+			if n.external {
+				write_json_field_prefix(&sb, 3, &nf_first, "external")
+				strings.write_string(&sb, "true")
+			}
+			strings.write_byte(&sb, '\n')
+			write_json_indent(&sb, 2)
+			strings.write_byte(&sb, '}')
+		}
+		if proj.uses_default_network && !wrote_default {
+			write_json_field_prefix(&sb, 2, &net_first, "default")
+			strings.write_byte(&sb, '{')
+			nf_first := true
+			write_json_field_prefix(&sb, 3, &nf_first, "name")
+			write_json_escaped_string(&sb, proj.default_network_name)
+			strings.write_byte(&sb, '\n')
+			write_json_indent(&sb, 2)
+			strings.write_byte(&sb, '}')
+		}
+		if !net_first {
+			strings.write_byte(&sb, '\n')
+			write_json_indent(&sb, 1)
+		}
+		strings.write_byte(&sb, '}')
+	}
+
+	if len(proj.volumes) > 0 {
+		write_json_field_prefix(&sb, 1, &top_first, "volumes")
+		strings.write_byte(&sb, '{')
+		vol_first := true
+		for v in proj.volumes {
+			write_json_field_prefix(&sb, 2, &vol_first, v.key)
+			strings.write_byte(&sb, '{')
+			vf_first := true
+			write_json_field_prefix(&sb, 3, &vf_first, "name")
+			write_json_escaped_string(&sb, v.resolved_name)
+			if v.external {
+				write_json_field_prefix(&sb, 3, &vf_first, "external")
+				strings.write_string(&sb, "true")
+			}
+			strings.write_byte(&sb, '\n')
+			write_json_indent(&sb, 2)
+			strings.write_byte(&sb, '}')
+		}
+		if !vol_first {
+			strings.write_byte(&sb, '\n')
+			write_json_indent(&sb, 1)
+		}
+		strings.write_byte(&sb, '}')
+	}
+
+	strings.write_string(&sb, "\n}\n")
+	return strings.to_string(sb)
+}
