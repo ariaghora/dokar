@@ -997,3 +997,270 @@ test_info_cli_args_format_and_json_fields :: proc(t: ^testing.T) {
 	defer delete(err_unk)
 	testing.expect(t, !ok_unk && len(err_unk) > 0, "unknown info field fails cleanly")
 }
+
+@(test)
+test_version_cli_args_format_and_json_fields :: proc(t: ^testing.T) {
+	// 1. CLI arg parsing (-f, --format, --format=, -f=, -h/--help, errors).
+	v0, ok0 := parse_version_args([]string{})
+	testing.expect(t, ok0 && !v0.show_help && len(v0.format) == 0, "bare version args")
+
+	vh, okh := parse_version_args([]string{"--help"})
+	testing.expect(t, okh && vh.show_help, "version --help")
+
+	v1, ok1 := parse_version_args([]string{"-f", "{{.Client.Version}}"})
+	testing.expect(t, ok1 && v1.format == "{{.Client.Version}}", "version -f")
+
+	v2, ok2 := parse_version_args([]string{"--format", "json"})
+	testing.expect(t, ok2 && v2.format == "json", "version --format json")
+
+	v3, ok3 := parse_version_args([]string{"--format={{.Server.ApiVersion}}"})
+	testing.expect(t, ok3 && v3.format == "{{.Server.ApiVersion}}", "version --format=")
+
+	v4, ok4 := parse_version_args([]string{"-f={{json .}}"})
+	testing.expect(t, ok4 && v4.format == "{{json .}}", "version -f=")
+
+	_, bad_missing := parse_version_args([]string{"-f"})
+	testing.expect(t, !bad_missing, "version -f missing value rejected")
+
+	_, bad_flag := parse_version_args([]string{"--bogus"})
+	testing.expect(t, !bad_flag, "version unknown flag rejected")
+
+	_, bad_pos := parse_version_args([]string{"extra"})
+	testing.expect(t, !bad_pos, "version positional arg rejected")
+
+	// 2. Bare version output remains untouched.
+	def_out, def_err, def_ok := format_version_output_checked("")
+	defer delete(def_out)
+	defer delete(def_err)
+	plain_out := format_version_output()
+	defer delete(plain_out)
+	testing.expect(t, def_ok && def_out == plain_out, "empty format matches default format_version_output")
+
+	// 3. Template fields (.Client.* and .Server.*).
+	tpl := "{{.Client.Version}}|{{.Client.Os}}/{{.Client.Arch}}|{{.Server.Version}}|{{.Server.Os}}/{{.Server.Arch}}|{{.Server.KernelVersion}}|{{.Server.ApiVersion}}"
+	out_tpl, err_tpl, ok_tpl := format_version_output_checked(tpl)
+	defer delete(out_tpl)
+	defer delete(err_tpl)
+	testing.expectf(t, ok_tpl, "version template failed: %s", err_tpl)
+	exp_tpl := fmt.aprintf("%s|darwin/arm64|%s|linux/arm64|linux-arm64|%s\n", DOKAR_VERSION, DOKAR_VERSION, DOKAR_API_VERSION)
+	defer delete(exp_tpl)
+	testing.expect_value(t, out_tpl, exp_tpl)
+
+	// 4. `json` shorthand and `{{json .}}` produce valid JSON with Client & Server objects.
+	fmt_specs := [2]string{"json", "{{json .}}"}
+	for fmt_spec in fmt_specs {
+		jout, jerr_s, jok := format_version_output_checked(fmt_spec)
+		defer delete(jout)
+		defer delete(jerr_s)
+		testing.expectf(t, jok, "version %s failed: %s", fmt_spec, jerr_s)
+		jval, perr := json.parse(transmute([]u8)jout)
+		testing.expect_value(t, perr, json.Error.None)
+		defer json.destroy_value(jval)
+		root := jval.(json.Object)
+		client_o := root["Client"].(json.Object)
+		server_o := root["Server"].(json.Object)
+		testing.expect_value(t, client_o["Version"].(json.String), DOKAR_VERSION)
+		testing.expect_value(t, client_o["Os"].(json.String), "darwin")
+		testing.expect_value(t, client_o["Arch"].(json.String), "arm64")
+		testing.expect_value(t, server_o["Version"].(json.String), DOKAR_VERSION)
+		testing.expect_value(t, server_o["Os"].(json.String), "linux")
+		testing.expect_value(t, server_o["Arch"].(json.String), "arm64")
+		testing.expect_value(t, server_o["KernelVersion"].(json.String), "linux-arm64")
+		testing.expect_value(t, server_o["ApiVersion"].(json.String), DOKAR_API_VERSION)
+	}
+}
+
+@(test)
+test_ps_last_and_port_before_since_filters :: proc(t: ^testing.T) {
+	now_unix := i64(1_700_005_000)
+	recs := []Container_Record{
+		{
+			id = "cccc33330003", name = "newest-dns", pid = i32(os.get_pid()), image = "coredns:latest",
+			command = "coredns", created_unix = now_unix - 10, status = "running",
+			ports = []string{"0.0.0.0:5353->53/udp"},
+		},
+		{
+			id = "bbbb22220002", name = "mid-web", pid = 0, image = "nginx:alpine",
+			command = "nginx", created_unix = now_unix - 50, finished_unix = now_unix - 40,
+			status = "exited", exit_code = 0,
+			ports = []string{"127.0.0.1:8080->80/tcp", "0.0.0.0:8443->443/tcp"},
+		},
+		{
+			id = "aaaa11110001", name = "oldest-api", pid = i32(os.get_pid()), image = "alpine:3.21",
+			command = "api", created_unix = now_unix - 100, status = "running",
+			ports = []string{"0.0.0.0:8085->8000/tcp"},
+		},
+	}
+
+	// 1. -n / --last parsing and invalid values.
+	o_last, ok_last := parse_ps_args([]string{"-n", "2", "--format", "{{.Names}}"})
+	defer destroy_ps_cli_options(&o_last)
+	testing.expect(t, ok_last && o_last.has_last && o_last.last_n == 2, "ps -n 2 parsed")
+	testing.expect(t, ps_should_include_all(o_last), "ps -n implies -a")
+	out_last, err_last, fok_last := format_ps_output_checked(recs, o_last, now_unix)
+	defer delete(out_last)
+	defer delete(err_last)
+	testing.expect(t, fok_last, "ps -n 2 format ok")
+	testing.expect_value(t, out_last, "newest-dns\nmid-web\n")
+
+	o_last_eq, ok_last_eq := parse_ps_args([]string{"--last=0", "--format", "{{.Names}}"})
+	defer destroy_ps_cli_options(&o_last_eq)
+	testing.expect(t, ok_last_eq && o_last_eq.has_last && o_last_eq.last_n == 0, "ps --last=0 parsed")
+	out_zero, err_zero, fok_zero := format_ps_output_checked(recs, o_last_eq, now_unix)
+	defer delete(out_zero)
+	defer delete(err_zero)
+	testing.expect(t, fok_zero && out_zero == "", "ps --last=0 yields empty output")
+
+	_, bad_last := parse_ps_args([]string{"-n", "-1"})
+	testing.expect(t, !bad_last, "ps -n -1 rejected")
+
+	check_ps_filter :: proc(t: ^testing.T, recs: []Container_Record, filter_args: []string, now: i64, expected: string, msg: string) {
+		full_args := make([dynamic]string, 0, len(filter_args) + 2)
+		defer delete(full_args)
+		for a in filter_args do append(&full_args, a)
+		append(&full_args, "--format", "{{.Names}}")
+		opts, ok := parse_ps_args(full_args[:])
+		defer destroy_ps_cli_options(&opts)
+		testing.expectf(t, ok, "%s: parse_ps_args failed: %s", msg, opts.err_msg)
+		if !ok do return
+		out, err_s, fok := format_ps_output_checked(recs, opts, now)
+		defer delete(out)
+		defer delete(err_s)
+		testing.expectf(t, fok, "%s: format failed: %s", msg, err_s)
+		testing.expect_value(t, out, expected)
+	}
+
+	// 2. publish= and expose= filters (exact port, proto, and range).
+	check_ps_filter(t, recs, []string{"-f", "publish=8080"}, now_unix, "mid-web\n", "publish=8080 matches host port 8080/tcp")
+	check_ps_filter(t, recs, []string{"-f", "publish=5353/udp"}, now_unix, "newest-dns\n", "publish=5353/udp matches UDP host port")
+	check_ps_filter(t, recs, []string{"-f", "publish=5353/tcp"}, now_unix, "", "publish=5353/tcp rejects UDP-only port")
+	check_ps_filter(t, recs, []string{"-f", "publish=8080-8090"}, now_unix, "mid-web\noldest-api\n", "publish range matches host ports 8080 and 8085")
+	check_ps_filter(t, recs, []string{"-f", "expose=80"}, now_unix, "mid-web\n", "expose=80 matches guest port 80/tcp")
+	check_ps_filter(t, recs, []string{"-f", "expose=53/udp"}, now_unix, "newest-dns\n", "expose=53/udp matches guest port 53/udp")
+	check_ps_filter(t, recs, []string{"-f", "expose=7990-8010/tcp"}, now_unix, "oldest-api\n", "expose range matches guest port 8000/tcp")
+
+	_, bad_pub := parse_ps_args([]string{"-f", "publish=8080:80"})
+	testing.expect(t, !bad_pub, "publish= rejects colon syntax")
+
+	// 3. before= and since= filters by name or ID prefix + nonexistent error.
+	check_ps_filter(t, recs, []string{"-f", "before=mid-web"}, now_unix, "oldest-api\n", "before=mid-web returns older container")
+	check_ps_filter(t, recs, []string{"-f", "since=bbbb2222"}, now_unix, "newest-dns\n", "since=<id prefix> returns newer container")
+
+	o_missing, ok_missing := parse_ps_args([]string{"-f", "before=does-not-exist"})
+	defer destroy_ps_cli_options(&o_missing)
+	testing.expect(t, ok_missing, "before=does-not-exist parses")
+	out_m, err_m, fok_m := format_ps_output_checked(recs, o_missing, now_unix)
+	defer delete(out_m)
+	defer delete(err_m)
+	testing.expect(t, !fok_m && strings.contains(err_m, "No such container"), "missing before= anchor errors cleanly")
+
+	// 4. Disk-backed list_ps_containers_checked: -n 2 includes exited across all states;
+	//    before=mid-web without -a resolves stopped anchor and returns only running older container.
+	tmp_dir := fmt.aprintf("/tmp/dokar_ps_polish_%d_%d", os.get_pid(), time.tick_now()._nsec)
+	defer {
+		_ = os.remove_all(tmp_dir)
+		delete(tmp_dir)
+	}
+	for r in recs {
+		p, sok := save_container_record(tmp_dir, r)
+		delete(p)
+		testing.expect(t, sok, "save container record")
+	}
+	d_last, _ := parse_ps_args([]string{"-n", "2"})
+	defer destroy_ps_cli_options(&d_last)
+	res_last, lerr1, lok1 := list_ps_containers_checked(tmp_dir, d_last)
+	defer delete(lerr1)
+	defer destroy_container_records(res_last)
+	testing.expect(t, lok1 && len(res_last) == 2, "list_ps_containers_checked -n 2 returns 2 newest across states")
+	if len(res_last) == 2 {
+		testing.expect_value(t, res_last[0].name, "newest-dns")
+		testing.expect_value(t, res_last[1].name, "mid-web")
+	}
+
+	d_before, _ := parse_ps_args([]string{"-f", "before=mid-web"})
+	defer destroy_ps_cli_options(&d_before)
+	res_before, lerr2, lok2 := list_ps_containers_checked(tmp_dir, d_before)
+	defer delete(lerr2)
+	defer destroy_container_records(res_before)
+	testing.expect(t, lok2 && len(res_before) == 1 && res_before[0].name == "oldest-api", "before=<stopped> resolves anchor and returns older running container")
+}
+
+@(test)
+test_images_label_filter_and_store_roundtrip :: proc(t: ^testing.T) {
+	store_dir := fmt.aprintf("/tmp/dokar_img_label_test_%d_%d", os.get_pid(), time.tick_now()._nsec)
+	defer {
+		_ = os.remove_all(store_dir)
+		delete(store_dir)
+	}
+	store, serr := oci.store_open(store_dir)
+	testing.expect_value(t, serr, oci.OCI_Error.None)
+	defer oci.store_close(&store)
+
+	// Commit two local images with distinct OCI config labels.
+	layer := []u8{0x1f, 0x8b, 0x08, 0x00}
+	dig, _, put_err := oci.store_put_blob(&store, layer)
+	testing.expect_value(t, put_err, oci.OCI_Error.None)
+	defer delete(dig)
+
+	cfg1 := oci.Image_Config{
+		architecture = "arm64",
+		os           = "linux",
+		labels       = []oci.Config_KV{
+			{key = "org.dokar.env", value = "prod"},
+			{key = "org.dokar.tier", value = "web"},
+		},
+	}
+	m1, c1, e1 := oci.store_commit_local_image(&store, []string{"app:prod"}, cfg1, []string{dig}, []i64{i64(len(layer))})
+	testing.expect_value(t, e1, oci.OCI_Error.None)
+	delete(m1)
+	delete(c1)
+
+	cfg2 := oci.Image_Config{
+		architecture = "arm64",
+		os           = "linux",
+		labels       = []oci.Config_KV{
+			{key = "org.dokar.env", value = "staging"},
+		},
+	}
+	m2, c2, e2 := oci.store_commit_local_image(&store, []string{"app:staging"}, cfg2, []string{dig}, []i64{i64(len(layer))})
+	testing.expect_value(t, e2, oci.OCI_Error.None)
+	delete(m2)
+	delete(c2)
+
+	summaries := oci.list_images(&store)
+	defer oci.image_summaries_destroy(summaries)
+	testing.expect_value(t, len(summaries), 2)
+
+	// Key existence filter.
+	o_key, ok_key := parse_images_args([]string{"-f", "label=org.dokar.tier", "--format", "{{.Repository}}:{{.Tag}}"})
+	defer destroy_images_cli_options(&o_key)
+	testing.expect(t, ok_key, "parse images -f label=<key>")
+	out_key, err_key, fok_key := format_images_output_checked(summaries, o_key)
+	defer delete(out_key)
+	defer delete(err_key)
+	testing.expect(t, fok_key, "format images label=<key>")
+	testing.expect_value(t, out_key, "app:prod\n")
+
+	// Key=value filter + multi-label AND.
+	o_kv, ok_kv := parse_images_args([]string{"--filter", "label=org.dokar.env=prod", "--filter", "label=org.dokar.tier=web", "--format", "{{.Repository}}:{{.Tag}}"})
+	defer destroy_images_cli_options(&o_kv)
+	testing.expect(t, ok_kv, "parse images multi-label AND")
+	out_kv, err_kv, fok_kv := format_images_output_checked(summaries, o_kv)
+	defer delete(out_kv)
+	defer delete(err_kv)
+	testing.expect(t, fok_kv, "format images multi-label AND")
+	testing.expect_value(t, out_kv, "app:prod\n")
+
+	// Mismatched second label excludes all.
+	o_miss, ok_miss := parse_images_args([]string{"-f", "label=org.dokar.env=prod", "-f", "label=org.dokar.tier=db", "--format", "{{.Repository}}:{{.Tag}}"})
+	defer destroy_images_cli_options(&o_miss)
+	testing.expect(t, ok_miss, "parse images mismatched multi-label")
+	out_miss, err_miss, fok_miss := format_images_output_checked(summaries, o_miss)
+	defer delete(out_miss)
+	defer delete(err_miss)
+	testing.expect(t, fok_miss && out_miss == "", "mismatched AND label excludes image")
+
+	// Malformed label filter rejected.
+	_, bad_lbl := parse_images_args([]string{"-f", "label==val"})
+	testing.expect(t, !bad_lbl, "images label==val rejected")
+}

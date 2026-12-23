@@ -1035,3 +1035,42 @@ test_stats_snapshot_codec_and_publisher_lifecycle :: proc(t: ^testing.T) {
 	stats_publisher_stop(&pub)
 	testing.expect(t, !os.is_file(stats_path), "stats_publisher_stop removes stats file on exit")
 }
+
+@(test)
+test_log_timestamp_writer_and_serial_tracker_companion_ts :: proc(t: ^testing.T) {
+	tag := fmt.aprintf("dokar-tslog-%d-%d", posix.getpid(), time.tick_now()._nsec)
+	defer delete(tag)
+	raw_path := fmt.aprintf("/tmp/%s.log", tag)
+	defer delete(raw_path)
+	defer _ = os.remove(raw_path)
+	ts_path := fmt.aprintf("%s.ts", raw_path)
+	defer delete(ts_path)
+	defer _ = os.remove(ts_path)
+
+	// Verify format_rfc3339_nano_buf exact formatting (2026-01-02T03:04:05.000000007Z).
+	ts_ns := i64(1_767_323_045) * 1_000_000_000 + 7
+	buf: [32]u8
+	n := format_rfc3339_nano_buf(buf[:], ts_ns)
+	testing.expect_value(t, n, 30)
+	testing.expect_value(t, string(buf[:n]), "2026-01-02T03:04:05.000000007Z")
+
+	// Verify multi-chunk partial lines get exactly one timestamp prefix per line.
+	w: Log_Timestamp_Writer
+	testing.expect(t, log_ts_writer_open(&w, ts_path), "open companion ts writer")
+	c1 := "hello "
+	c2 := "world\nsecond line\npart"
+	c3 := "ial end\n"
+	log_ts_writer_write(&w, transmute([]u8)c1, ts_ns)
+	log_ts_writer_write(&w, transmute([]u8)c2, ts_ns + 1_000_000_000)
+	log_ts_writer_write(&w, transmute([]u8)c3, ts_ns + 2_000_000_000)
+	log_ts_writer_close(&w)
+
+	data, rerr := os.read_entire_file(ts_path, context.allocator)
+	testing.expect(t, rerr == nil, "read ts companion log")
+	defer delete(data)
+	expected :=
+		"2026-01-02T03:04:05.000000007Z hello world\n" +
+		"2026-01-02T03:04:06.000000007Z second line\n" +
+		"2026-01-02T03:04:06.000000007Z partial end\n"
+	testing.expect_value(t, string(data), expected)
+}

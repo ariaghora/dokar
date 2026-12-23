@@ -956,3 +956,266 @@ test_container_labels_persistence_ps_filter_format_and_inspect :: proc(t: ^testi
 	testing.expect_value(t, lbl_obj["traefik.enable"].(json.String), "true")
 	testing.expect_value(t, lbl_obj["com.example.role"].(json.String), "web")
 }
+
+@(test)
+test_port_command_and_port_mapping_formatting :: proc(t: ^testing.T) {
+	// 1. CLI arg parsing.
+	po1, ok1 := parse_port_args([]string{"web"})
+	testing.expect(t, ok1 && po1.target == "web" && po1.private_port == "", "port <container>")
+
+	po2, ok2 := parse_port_args([]string{"web", "80/tcp"})
+	testing.expect(t, ok2 && po2.target == "web" && po2.private_port == "80/tcp", "port <container> <port/proto>")
+
+	poh, okh := parse_port_args([]string{"-h"})
+	testing.expect(t, okh && poh.show_help, "port -h")
+
+	_, bad0 := parse_port_args([]string{})
+	testing.expect(t, !bad0, "port requires container")
+	_, bad3 := parse_port_args([]string{"web", "80", "extra"})
+	testing.expect(t, !bad3, "port rejects >2 args")
+	_, badf := parse_port_args([]string{"--unknown", "web"})
+	testing.expect(t, !badf, "port rejects unknown flag")
+
+	// 2. End-to-end container port lookups (running, specific port, UDP, default 0.0.0.0, stopped, missing).
+	cdir := fmt.aprintf("/tmp/dokar_port_cmd_test_%d_%d", os.get_pid(), time.tick_now()._nsec)
+	defer {
+		_ = os.remove_all(cdir)
+		delete(cdir)
+	}
+
+	running_rec := Container_Record{
+		id           = "1111aaaa0001",
+		name         = "web-live",
+		pid          = i32(posix.getpid()),
+		image        = "nginx:alpine",
+		command      = "nginx",
+		created_unix = 1_700_000_100,
+		status       = "running",
+		ports        = []string{"127.0.0.1:8080->80/tcp", ":5353->53/udp", "9000->9000"},
+	}
+	p1, s1 := save_container_record(cdir, running_rec)
+	delete(p1)
+	testing.expect(t, s1, "save running container")
+
+	stopped_rec := Container_Record{
+		id           = "2222bbbb0002",
+		name         = "web-stopped",
+		pid          = 0,
+		image        = "nginx:alpine",
+		command      = "nginx",
+		created_unix = 1_700_000_050,
+		status       = "exited",
+		ports        = []string{"0.0.0.0:8081->80/tcp"},
+	}
+	p2, s2 := save_container_record(cdir, stopped_rec)
+	delete(p2)
+	testing.expect(t, s2, "save stopped container")
+
+	no_ports_rec := Container_Record{
+		id           = "3333cccc0003",
+		name         = "worker-noport",
+		pid          = i32(posix.getpid()),
+		image        = "alpine:latest",
+		command      = "sleep 60",
+		created_unix = 1_700_000_120,
+		status       = "running",
+	}
+	p3, s3 := save_container_record(cdir, no_ports_rec)
+	delete(p3)
+	testing.expect(t, s3, "save no-port container")
+
+	// List all mapped ports for running container (normalizing empty bind IP -> 0.0.0.0 and missing proto -> tcp).
+	out_all, err_all, ok_all := format_container_ports_in_dir(cdir, "web-live", "")
+	defer delete(out_all)
+	defer delete(err_all)
+	testing.expectf(t, ok_all, "port web-live failed: %s", err_all)
+	testing.expect_value(t, out_all, "80/tcp -> 127.0.0.1:8080\n53/udp -> 0.0.0.0:5353\n9000/tcp -> 0.0.0.0:9000\n")
+
+	// Specific port queries (default tcp and explicit udp).
+	out_80, err_80, ok_80 := format_container_ports_in_dir(cdir, "1111aaaa", "80")
+	defer delete(out_80)
+	defer delete(err_80)
+	testing.expect(t, ok_80 && out_80 == "127.0.0.1:8080\n", "port <prefix> 80 defaults to tcp")
+
+	out_53, err_53, ok_53 := format_container_ports_in_dir(cdir, "web-live", "53/udp")
+	defer delete(out_53)
+	defer delete(err_53)
+	testing.expect(t, ok_53 && out_53 == "0.0.0.0:5353\n", "port web-live 53/udp")
+
+	// Unpublished port errors cleanly.
+	out_443, err_443, ok_443 := format_container_ports_in_dir(cdir, "web-live", "443")
+	defer delete(out_443)
+	defer delete(err_443)
+	testing.expect(t, !ok_443 && strings.contains(err_443, "443/tcp"), "unpublished port returns error")
+
+	// Stopped container errors cleanly.
+	out_stop, err_stop, ok_stop := format_container_ports_in_dir(cdir, "web-stopped", "")
+	defer delete(out_stop)
+	defer delete(err_stop)
+	testing.expect(t, !ok_stop && strings.contains(err_stop, "not running"), "stopped container returns error")
+
+	// Missing container errors cleanly.
+	out_miss, err_miss, ok_miss := format_container_ports_in_dir(cdir, "nope", "")
+	defer delete(out_miss)
+	defer delete(err_miss)
+	testing.expect(t, !ok_miss && strings.contains(err_miss, "No such container"), "missing container returns error")
+
+	// Running container with no ports prints nothing and succeeds.
+	out_np, err_np, ok_np := format_container_ports_in_dir(cdir, "worker-noport", "")
+	defer delete(out_np)
+	defer delete(err_np)
+	testing.expect(t, ok_np && out_np == "", "running container with no ports succeeds with empty output")
+}
+
+@(test)
+test_logs_timestamps_since_until_and_legacy_compat :: proc(t: ^testing.T) {
+	// 1. CLI arg parsing for -t/--timestamps, --since, --until, -ft.
+	lo1, ok1 := parse_logs_args([]string{"-t", "--since", "10m", "--until=1m", "--tail", "5", "mybox"})
+	testing.expect(t, ok1 && lo1.timestamps && lo1.has_since && lo1.since_raw == "10m" && lo1.has_until && lo1.until_raw == "1m" && !lo1.tail_all && lo1.tail_lines == 5 && lo1.target == "mybox", "logs -t --since --until --tail")
+
+	lo2, ok2 := parse_logs_args([]string{"-ft", "--since=2026-01-02T03:04:05.123Z", "mybox"})
+	testing.expect(t, ok2 && lo2.follow && lo2.timestamps && lo2.has_since, "logs -ft --since=<rfc3339>")
+
+	_, bad_since := parse_logs_args([]string{"--since", "not-a-time", "mybox"})
+	testing.expect(t, !bad_since, "logs --since invalid rejected")
+
+	_, bad_until := parse_logs_args([]string{"--until", "bogus", "mybox"})
+	testing.expect(t, !bad_until, "logs --until invalid rejected")
+
+	// 2. Timestamp parsing: RFC3339Nano, timezone offset, Unix seconds, Go relative duration.
+	now_ns := i64(1_767_323_045) * 1_000_000_000 // 2026-01-02T03:04:05Z
+	ts_rfc, ok_rfc := parse_log_timestamp_spec("2026-01-02T03:04:05.250000000Z", now_ns)
+	testing.expect(t, ok_rfc && ts_rfc == now_ns + 250_000_000, "RFC3339Nano parsed accurately")
+
+	ts_tz, ok_tz := parse_log_timestamp_spec("2026-01-02T12:04:05+09:00", now_ns)
+	testing.expect(t, ok_tz && ts_tz == now_ns, "RFC3339 +09:00 offset converts to UTC")
+
+	ts_unix, ok_unix := parse_log_timestamp_spec("1767323045", now_ns)
+	testing.expect(t, ok_unix && ts_unix == now_ns, "Unix epoch seconds parsed")
+
+	ts_dur, ok_dur := parse_log_timestamp_spec("1h30m", now_ns)
+	testing.expect(t, ok_dur && ts_dur == now_ns - 5400 * 1_000_000_000, "relative duration 1h30m subtracted from now")
+
+	// 3. End-to-end reading from companion .ts file vs raw console.log.
+	base := fmt.aprintf("/tmp/dokar_logs_ts_test_%d_%d", os.get_pid(), time.tick_now()._nsec)
+	defer {
+		_ = os.remove_all(base)
+		delete(base)
+	}
+	cdir := fmt.aprintf("%s/run/containers", base)
+	defer delete(cdir)
+	ldir := fmt.aprintf("%s/run/logs", base)
+	defer delete(ldir)
+	_ = os.make_directory_all(ldir)
+
+	raw_log := fmt.aprintf("%s/c1.log", ldir)
+	defer delete(raw_log)
+	ts_log := container_log_ts_path(raw_log)
+	defer delete(ts_log)
+
+	raw_body := "line one\nline two\nline three\nline four\n"
+	ts_body :=
+		"2026-01-02T03:00:00.000000001Z line one\n" +
+		"2026-01-02T03:02:00.000000002Z line two\n" +
+		"2026-01-02T03:03:30.000000003Z line three\n" +
+		"2026-01-02T03:04:00.000000004Z line four\n"
+	testing.expect(t, os.write_entire_file(raw_log, transmute([]u8)raw_body) == nil, "write raw log")
+	testing.expect(t, os.write_entire_file(ts_log, transmute([]u8)ts_body) == nil, "write ts companion log")
+
+	rec := Container_Record{
+		id = "aabbccdd1122", name = "log-ctr", pid = 0, image = "alpine", command = "sh",
+		created_unix = 1_767_322_800, status = "exited", log_path = raw_log,
+	}
+	rp, rok := save_container_record(cdir, rec)
+	delete(rp)
+	testing.expect(t, rok, "save log container record")
+
+	// Default without -t/--since/--until returns raw container output untouched.
+	o_raw, _ := parse_logs_args([]string{"log-ctr"})
+	d_raw, e_raw, ok_raw := read_container_logs_in_dir_with_opts(cdir, o_raw, now_ns)
+	defer delete(d_raw)
+	defer delete(e_raw)
+	testing.expect(t, ok_raw && string(d_raw) == raw_body, "default logs returns exact raw output")
+
+	// -t prefixes each line with RFC3339Nano timestamp.
+	o_ts, _ := parse_logs_args([]string{"-t", "log-ctr"})
+	d_ts, e_ts, ok_ts := read_container_logs_in_dir_with_opts(cdir, o_ts, now_ns)
+	defer delete(d_ts)
+	defer delete(e_ts)
+	testing.expect(t, ok_ts && string(d_ts) == ts_body, "logs -t returns timestamped lines")
+
+	// --since 3m --until 30s (relative to 03:04:05Z -> window [03:01:05Z, 03:03:35Z]) without -t strips timestamps.
+	o_win, _ := parse_logs_args([]string{"--since", "3m", "--until", "30s", "log-ctr"})
+	d_win, e_win, ok_win := read_container_logs_in_dir_with_opts(cdir, o_win, now_ns)
+	defer delete(d_win)
+	defer delete(e_win)
+	testing.expect(t, ok_win && string(d_win) == "line two\nline three\n", "logs --since --until filters lines and omits timestamps without -t")
+
+	// --since + -t + --tail 1 returns only the last matching timestamped line.
+	o_tail, _ := parse_logs_args([]string{"-t", "--since", "2026-01-02T03:01:00Z", "--until", "1767323015", "--tail", "1", "log-ctr"})
+	d_tail, e_tail, ok_tail := read_container_logs_in_dir_with_opts(cdir, o_tail, now_ns)
+	defer delete(d_tail)
+	defer delete(e_tail)
+	testing.expect(t, ok_tail && string(d_tail) == "2026-01-02T03:03:30.000000003Z line three\n", "logs -t --since --until --tail 1")
+
+	// 4. Legacy untimestamped plain console.log (no .ts companion file) works cleanly without crashing or corruption.
+	legacy_log := fmt.aprintf("%s/legacy.log", ldir)
+	defer delete(legacy_log)
+	legacy_body := "plain legacy line 1\nplain legacy line 2\n"
+	testing.expect(t, os.write_entire_file(legacy_log, transmute([]u8)legacy_body) == nil, "write legacy plain log")
+	leg_rec := Container_Record{
+		id = "eeff00112233", name = "legacy-ctr", pid = 0, image = "alpine", command = "sh",
+		created_unix = 1_767_322_800, status = "exited", log_path = legacy_log,
+	}
+	lp, lok := save_container_record(cdir, leg_rec)
+	delete(lp)
+	testing.expect(t, lok, "save legacy container record")
+
+	o_leg_raw, _ := parse_logs_args([]string{"legacy-ctr"})
+	d_lraw, e_lraw, ok_lraw := read_container_logs_in_dir_with_opts(cdir, o_leg_raw)
+	defer delete(d_lraw)
+	defer delete(e_lraw)
+	testing.expect(t, ok_lraw && string(d_lraw) == legacy_body, "legacy plain log raw read unchanged")
+
+	o_leg_ts, _ := parse_logs_args([]string{"-t", "--tail", "1", "legacy-ctr"})
+	d_lts, e_lts, ok_lts := read_container_logs_in_dir_with_opts(cdir, o_leg_ts)
+	defer delete(d_lts)
+	defer delete(e_lts)
+	testing.expect(t, ok_lts && strings.has_suffix(string(d_lts), " plain legacy line 2\n"), "legacy plain log with -t prefixes cleanly without corruption")
+
+	// 5. cleanup_container_storage removes both raw log and companion .ts file.
+	cleanup_container_storage(cdir, rec)
+	testing.expect(t, !os.is_file(raw_log), "cleanup removes raw log")
+	testing.expect(t, !os.is_file(ts_log), "cleanup removes companion .ts log")
+}
+
+@(test)
+test_compose_build_and_exec_unknown_flag_no_double_free :: proc(t: ^testing.T) {
+	// Regression test for `dokar compose build --bogus` / `-z` / `--foo` / `--unknown`
+	// aborting with malloc double-free (exit 134) when caller defers delete() after error.
+	cases := [5][]string{
+		{"--bogus"},
+		{"--foo"},
+		{"-z"},
+		{"--unknown"},
+		{"--no-cache", "--bogus"},
+	}
+	for args in cases {
+		opts, ok := parse_compose_build_args(args, context.allocator)
+		delete(opts.build_args)
+		delete(opts.services)
+		testing.expect(t, !ok, "compose build unknown flag must fail cleanly without double-free")
+	}
+
+	exec_cases := [3][]string{
+		{"--bogus", "svc", "sh"},
+		{"-u"},
+		{"svc"},
+	}
+	for args in exec_cases {
+		eopts, eok := parse_compose_exec_args(args, context.allocator)
+		delete(eopts.envs)
+		delete(eopts.env_files)
+		testing.expect(t, !eok, "compose exec invalid args must fail cleanly without double-free")
+	}
+}
