@@ -1456,3 +1456,271 @@ test_compose_up_wait_options_help_and_readiness_states :: proc(t: ^testing.T) {
 	defer destroy_compose_dep_wait_result(&w_int)
 	testing.expect_value(t, w_int.status, Compose_Dep_Wait_Status.Interrupted)
 }
+
+@(test)
+test_compose_version_options_and_output :: proc(t: ^testing.T) {
+	// Global args routing for `dokar compose version ...`
+	g, gok := parse_compose_global_args([]string{"version", "--short"}, context.allocator)
+	defer destroy_compose_global_options(&g)
+	testing.expect(t, gok && g.subcommand == "version" && len(g.sub_args) == 1 && g.sub_args[0] == "--short", "global args route compose version")
+
+	// Default pretty output
+	v_def, ok_def := parse_compose_version_args(nil)
+	testing.expect(t, ok_def && !v_def.short && !v_def.show_help && v_def.format == "", "default compose version parse")
+	out_def := format_compose_version_output(v_def, context.allocator)
+	defer delete(out_def)
+	expected_def := fmt.tprintf("Dokar Compose version v%s\n", DOKAR_VERSION)
+	testing.expect_value(t, out_def, expected_def)
+
+	// --short output
+	v_short, ok_short := parse_compose_version_args([]string{"--short"})
+	testing.expect(t, ok_short && v_short.short, "parse --short")
+	out_short := format_compose_version_output(v_short, context.allocator)
+	defer delete(out_short)
+	expected_short := fmt.tprintf("%s\n", DOKAR_VERSION)
+	testing.expect_value(t, out_short, expected_short)
+
+	// -f json and --format=json output
+	v_json1, ok_json1 := parse_compose_version_args([]string{"-f", "json"})
+	testing.expect(t, ok_json1 && v_json1.format == "json", "parse -f json")
+	out_json := format_compose_version_output(v_json1, context.allocator)
+	defer delete(out_json)
+	expected_json := fmt.tprintf("{{\"version\":\"v%s\"}}\n", DOKAR_VERSION)
+	testing.expect_value(t, out_json, expected_json)
+
+	v_json2, ok_json2 := parse_compose_version_args([]string{"--format=json"})
+	testing.expect(t, ok_json2 && v_json2.format == "json", "parse --format=json")
+
+	// --format pretty
+	v_pretty, ok_pretty := parse_compose_version_args([]string{"--format", "pretty"})
+	testing.expect(t, ok_pretty && v_pretty.format == "pretty", "parse --format pretty")
+	out_pretty := format_compose_version_output(v_pretty, context.allocator)
+	defer delete(out_pretty)
+	testing.expect_value(t, out_pretty, expected_def)
+
+	// --help / -h
+	v_h1, ok_h1 := parse_compose_version_args([]string{"--help"})
+	testing.expect(t, ok_h1 && v_h1.show_help, "parse --help")
+	v_h2, ok_h2 := parse_compose_version_args([]string{"-h"})
+	testing.expect(t, ok_h2 && v_h2.show_help, "parse -h")
+
+	// Error cases
+	_, bad_fmt := parse_compose_version_args([]string{"--format", "xml"})
+	testing.expect(t, !bad_fmt, "reject unsupported format")
+	_, missing_fmt := parse_compose_version_args([]string{"-f"})
+	testing.expect(t, !missing_fmt, "reject missing -f value")
+	_, bad_flag := parse_compose_version_args([]string{"--bogus"})
+	testing.expect(t, !bad_flag, "reject unknown compose version flag")
+}
+
+@(test)
+test_compose_run_flag_parsing_and_argv_translation :: proc(t: ^testing.T) {
+	has_token :: proc(list: []string, tok: string) -> bool {
+		for a in list {
+			if a == tok do return true
+		}
+		return false
+	}
+	has_pair :: proc(list: []string, k, v: string) -> bool {
+		for i := 0; i + 1 < len(list); i += 1 {
+			if list[i] == k && list[i + 1] == v do return true
+		}
+		return false
+	}
+
+	// 1. Global --profile test + full compose run flag parsing & command passthrough
+	g, gok := parse_compose_global_args([]string{
+		"--profile", "test", "run",
+		"--rm", "--build", "--service-ports", "--use-aliases", "--no-deps",
+		"-T", "-i", "-t", "-e", "MODE=ci", "--env=DEBUG=1",
+		"-v", "/tmp/cache:/cache:ro", "-w", "/tests", "-u", "1000:1000",
+		"--entrypoint", "/bin/sh", "-p", "9090:8080",
+		"--name", "custom-test-run", "-l", "run.id=42",
+		"--quiet-pull", "--remove-orphans", "--pull", "always",
+		"backend-test", "pytest", "-v", "--tb=short", "--help",
+	}, context.allocator)
+	defer destroy_compose_global_options(&g)
+	testing.expect(t, gok && g.subcommand == "run" && len(g.profiles) == 1 && g.profiles[0] == "test", "global compose run routing")
+
+	ro, rok := parse_compose_run_args(g.sub_args, context.allocator)
+	defer destroy_compose_run_options(&ro)
+	testing.expectf(t, rok, "parse_compose_run_args failed: %s", ro.err_msg)
+	testing.expect(t, ro.rm && ro.build && ro.service_ports && ro.use_aliases && ro.no_deps, "boolean compose run flags")
+	testing.expect(t, ro.no_tty && ro.interactive && ro.tty && ro.quiet_pull && ro.remove_orphans, "tty/pull/orphan flags")
+	testing.expect_value(t, ro.pull_policy, "always")
+	testing.expect_value(t, ro.workdir, "/tests")
+	testing.expect_value(t, ro.user, "1000:1000")
+	testing.expect(t, ro.has_entrypoint && ro.entrypoint == "/bin/sh", "entrypoint parsed")
+	testing.expect_value(t, ro.name, "custom-test-run")
+	testing.expect_value(t, len(ro.envs), 2)
+	testing.expect_value(t, ro.envs[0], "MODE=ci")
+	testing.expect_value(t, ro.envs[1], "DEBUG=1")
+	testing.expect_value(t, len(ro.volumes), 1)
+	testing.expect_value(t, ro.volumes[0], "/tmp/cache:/cache:ro")
+	testing.expect_value(t, len(ro.ports), 1)
+	testing.expect_value(t, ro.ports[0], "9090:8080")
+	testing.expect_value(t, len(ro.labels), 1)
+	testing.expect_value(t, ro.labels[0], "run.id=42")
+	testing.expect_value(t, ro.service, "backend-test")
+	testing.expect_value(t, len(ro.command), 4)
+	testing.expect_value(t, ro.command[0], "pytest")
+	testing.expect_value(t, ro.command[3], "--help")
+
+	// Help, empty --entrypoint="", --pull build, combined -it, optional command, error cases
+	rh, rh_ok := parse_compose_run_args([]string{"--help"}, context.allocator)
+	defer destroy_compose_run_options(&rh)
+	testing.expect(t, rh_ok && rh.show_help, "compose run --help")
+
+	re, re_ok := parse_compose_run_args([]string{"-it", "--entrypoint=", "--pull=build", "backend-test"}, context.allocator)
+	defer destroy_compose_run_options(&re)
+	testing.expect(t, re_ok && re.interactive && re.tty && re.has_entrypoint && re.entrypoint == "" && re.build && re.service == "backend-test" && len(re.command) == 0, "combined flags, empty entrypoint, --pull=build, optional command")
+
+	rmiss, rmiss_ok := parse_compose_run_args([]string{"--rm"}, context.allocator)
+	defer destroy_compose_run_options(&rmiss)
+	testing.expect(t, !rmiss_ok, "missing service rejected")
+
+	rbad, rbad_ok := parse_compose_run_args([]string{"--unknown-flag", "backend-test"}, context.allocator)
+	defer destroy_compose_run_options(&rbad)
+	testing.expect(t, !rbad_ok, "unknown flag rejected")
+
+	rbadp, rbadp_ok := parse_compose_run_args([]string{"--pull", "bogus", "backend-test"}, context.allocator)
+	defer destroy_compose_run_options(&rbadp)
+	testing.expect(t, !rbadp_ok, "invalid --pull policy rejected")
+
+	// 2. Compose project with profiled test service, ports, restart, network aliases, and depends_on
+	yaml_src := `
+services:
+  db:
+    image: postgres:16
+    networks:
+      - app-net
+  backend-test:
+    image: alpine:3.21
+    container_name: fixed-backend-test
+    profiles: [test]
+    working_dir: /app
+    user: root
+    restart: always
+    environment:
+      MODE: dev
+      KEEP: yes
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./src:/app/src
+    labels:
+      svc.role: tester
+    networks:
+      app-net:
+        aliases:
+          - test-runner
+    depends_on:
+      - db
+    command: ["echo", "default-cmd"]
+networks:
+  app-net: {}
+`
+	dotenv := make(map[string]string, 2, context.allocator)
+	defer destroy_string_map(&dotenv, context.allocator)
+	proj, perr, pok := parse_compose_documents(
+		[]string{yaml_src},
+		[]string{"/work"},
+		[]string{"/work/compose.yml"},
+		"demo",
+		"/work",
+		dotenv,
+		nil,
+		context.allocator,
+	)
+	defer destroy_compose_project(&proj, context.allocator)
+	defer delete(perr)
+	testing.expectf(t, pok, "parse_compose_documents failed: %s", perr)
+
+	// Profiled service targeting works with and without --profile test, honoring --no-deps
+	ord_with_prof, oerr1, ook1 := compose_resolve_service_order(&proj, []string{"backend-test"}, []string{"test"}, false, context.allocator)
+	defer delete(ord_with_prof)
+	defer delete(oerr1)
+	testing.expect(t, ook1 && len(ord_with_prof) == 2 && proj.services[ord_with_prof[0]].name == "db" && proj.services[ord_with_prof[1]].name == "backend-test", "profiled target resolves deps in order")
+
+	ord_no_prof, oerr2, ook2 := compose_resolve_service_order(&proj, []string{"backend-test"}, nil, false, context.allocator)
+	defer delete(ord_no_prof)
+	defer delete(oerr2)
+	testing.expect(t, ook2 && len(ord_no_prof) == 2 && proj.services[ord_no_prof[1]].name == "backend-test", "explicit profiled target works without --profile")
+
+	ord_nodeps, oerr3, ook3 := compose_resolve_service_order(&proj, []string{"backend-test"}, nil, true, context.allocator)
+	defer delete(ord_nodeps)
+	defer delete(oerr3)
+	testing.expect(t, ook3 && len(ord_nodeps) == 1 && proj.services[ord_nodeps[0]].name == "backend-test", "--no-deps excludes db")
+
+	svc, has_svc := compose_find_service(&proj, "backend-test")
+	testing.expect(t, has_svc, "backend-test exists")
+
+	// Default one-off name uses <project>-<service>-run-<12hex>, ignoring service container_name
+	def_name := compose_oneoff_container_name(&proj, svc, "", context.allocator)
+	defer delete(def_name)
+	testing.expect(t, strings.has_prefix(def_name, "demo-backend-test-run-"), "default one-off name prefix")
+	testing.expect_value(t, len(def_name), len("demo-backend-test-run-") + 12)
+
+	cust_name := compose_oneoff_container_name(&proj, svc, "my-run", context.allocator)
+	defer delete(cust_name)
+	testing.expect_value(t, cust_name, "my-run")
+
+	// 3a. Default compose run (no --service-ports, no --use-aliases, non-TTY stdio, default command)
+	opt_def, ok_d := parse_compose_run_args([]string{"--rm", "backend-test"}, context.allocator)
+	defer destroy_compose_run_options(&opt_def)
+	testing.expect(t, ok_d, "parse default compose run")
+	argv_def, aerr1, aok1 := build_service_oneoff_run_args(&proj, svc, &opt_def, def_name, false, COMPOSE_FULL_CAPABILITIES, nil, context.allocator)
+	defer destroy_compose_string_list(&argv_def, context.allocator)
+	defer delete(aerr1)
+	testing.expectf(t, aok1, "build default oneoff argv failed: %s", aerr1)
+	testing.expect(t, has_token(argv_def[:], "--rm"), "passes --rm")
+	testing.expect(t, !has_token(argv_def[:], "-d"), "foreground omits -d")
+	testing.expect(t, has_token(argv_def[:], "-i") && has_token(argv_def[:], "--no-tty") && !has_token(argv_def[:], "-t"), "non-TTY stdio auto-disables TTY")
+	testing.expect(t, !has_token(argv_def[:], "-p"), "service ports omitted without --service-ports")
+	testing.expect(t, has_pair(argv_def[:], "--network", "demo_app-net"), "attached to service network")
+	testing.expect(t, !has_token(argv_def[:], "--network-alias"), "aliases omitted without --use-aliases")
+	testing.expect(t, !has_token(argv_def[:], "--restart"), "one-off container omits restart policy")
+	testing.expect(t, has_pair(argv_def[:], "-l", "com.docker.compose.project=demo"), "compose project label")
+	testing.expect(t, has_pair(argv_def[:], "-l", "com.docker.compose.service=backend-test"), "compose service label")
+	testing.expect(t, has_pair(argv_def[:], "-l", "com.docker.compose.oneoff=True"), "compose oneoff=True label")
+	testing.expect(t, has_pair(argv_def[:], "-e", "MODE=dev"), "keeps service env")
+	testing.expect(t, has_pair(argv_def[:], "-w", "/app"), "keeps service workdir")
+	testing.expect(t, has_pair(argv_def[:], "-u", "root"), "keeps service user")
+	testing.expect(t, has_pair(argv_def[:], "--", "echo"), "uses service default command when none passed")
+
+	// 3b. TTY enabled when stdio is TTY and -T not set
+	argv_tty, aerr_tty, aok_tty := build_service_oneoff_run_args(&proj, svc, &opt_def, def_name, true, COMPOSE_FULL_CAPABILITIES, nil, context.allocator)
+	defer destroy_compose_string_list(&argv_tty, context.allocator)
+	defer delete(aerr_tty)
+	testing.expect(t, aok_tty && has_token(argv_tty[:], "-t") && !has_token(argv_tty[:], "--no-tty"), "TTY stdio allocates -t")
+
+	// 3c. Full overrides: --service-ports, --use-aliases, -T (even on TTY), -e override, -v append, -w, -u, -p, -l, --entrypoint, command override
+	argv_ov, aerr2, aok2 := build_service_oneoff_run_args(&proj, svc, &ro, ro.name, true, COMPOSE_FULL_CAPABILITIES, nil, context.allocator)
+	defer destroy_compose_string_list(&argv_ov, context.allocator)
+	defer delete(aerr2)
+	testing.expectf(t, aok2, "build overridden oneoff argv failed: %s", aerr2)
+	testing.expect(t, has_pair(argv_ov[:], "--name", "custom-test-run"), "custom --name applied")
+	testing.expect(t, has_token(argv_ov[:], "--no-tty") && !has_token(argv_ov[:], "-t"), "-T disables TTY even when stdio is TTY")
+	testing.expect(t, has_pair(argv_ov[:], "-p", "8000:8000"), "--service-ports publishes service ports")
+	testing.expect(t, has_pair(argv_ov[:], "-p", "9090:8080"), "CLI -p published")
+	testing.expect(t, has_pair(argv_ov[:], "--network-alias", "backend-test"), "--use-aliases registers service alias")
+	testing.expect(t, has_pair(argv_ov[:], "--network-alias", "test-runner"), "--use-aliases registers custom alias")
+	testing.expect(t, has_pair(argv_ov[:], "-e", "MODE=ci") && !has_pair(argv_ov[:], "-e", "MODE=dev"), "CLI -e overrides service env")
+	testing.expect(t, has_pair(argv_ov[:], "-e", "KEEP=yes") && has_pair(argv_ov[:], "-e", "DEBUG=1"), "unmodified service env kept + CLI env added")
+	testing.expect(t, has_pair(argv_ov[:], "-v", "/work/src:/app/src") && has_pair(argv_ov[:], "-v", "/tmp/cache:/cache:ro"), "CLI -v appends to service mounts")
+	testing.expect(t, has_pair(argv_ov[:], "-w", "/tests") && !has_pair(argv_ov[:], "-w", "/app"), "CLI -w overrides workdir")
+	testing.expect(t, has_pair(argv_ov[:], "-u", "1000:1000") && !has_pair(argv_ov[:], "-u", "root"), "CLI -u overrides user")
+	testing.expect(t, has_pair(argv_ov[:], "-l", "run.id=42") && has_pair(argv_ov[:], "-l", "svc.role=tester"), "CLI -l appended to service labels")
+	testing.expect(t, has_pair(argv_ov[:], "--pull", "always") && has_pair(argv_ov[:], "--progress", "quiet"), "--pull and --quiet-pull forwarded")
+	testing.expect(t, has_pair(argv_ov[:], "--entrypoint", "/bin/sh"), "--entrypoint override applied")
+	testing.expect(t, has_pair(argv_ov[:], "--", "pytest") && !has_token(argv_ov[:], "default-cmd"), "CLI command overrides service command")
+
+	// 3d. --entrypoint override without CLI command clears service default command
+	opt_ep, ok_ep := parse_compose_run_args([]string{"--entrypoint", "/bin/ash", "backend-test"}, context.allocator)
+	defer destroy_compose_run_options(&opt_ep)
+	testing.expect(t, ok_ep, "parse --entrypoint only")
+	argv_ep, aerr3, aok3 := build_service_oneoff_run_args(&proj, svc, &opt_ep, def_name, false, COMPOSE_FULL_CAPABILITIES, nil, context.allocator)
+	defer destroy_compose_string_list(&argv_ep, context.allocator)
+	defer delete(aerr3)
+	testing.expect(t, aok3 && has_pair(argv_ep[:], "--entrypoint", "/bin/ash") && !has_token(argv_ep[:], "default-cmd"), "--entrypoint without CLI cmd clears service cmd")
+}
