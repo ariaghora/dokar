@@ -2171,6 +2171,181 @@ write_yaml_quoted :: proc(sb: ^strings.Builder, s: string) {
 	write_json_escaped_string(sb, s)
 }
 
+@(private = "file")
+yaml_ascii_eq_fold :: proc(a, b: string) -> bool {
+	if len(a) != len(b) do return false
+	for i := 0; i < len(a); i += 1 {
+		ca := a[i]
+		cb := b[i]
+		if ca >= 'A' && ca <= 'Z' do ca += 'a' - 'A'
+		if cb >= 'A' && cb <= 'Z' do cb += 'a' - 'A'
+		if ca != cb do return false
+	}
+	return true
+}
+
+@(private = "file")
+yaml_looks_numeric :: proc(s: string) -> bool {
+	if len(s) == 0 do return false
+	i := 0
+	if s[i] == '+' || s[i] == '-' {
+		i += 1
+		if i >= len(s) do return false
+	}
+
+	// Hex / octal / binary prefixes (0x, 0o, 0b)
+	if i + 2 <= len(s) && s[i] == '0' {
+		prefix := s[i + 1]
+		if prefix == 'x' || prefix == 'X' {
+			j := i + 2
+			digits := 0
+			for j < len(s) {
+				c := s[j]
+				if (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') {
+					digits += 1
+				} else if c != '_' {
+					return false
+				}
+				j += 1
+			}
+			return digits > 0
+		}
+		if prefix == 'o' || prefix == 'O' {
+			j := i + 2
+			digits := 0
+			for j < len(s) {
+				c := s[j]
+				if c >= '0' && c <= '7' {
+					digits += 1
+				} else if c != '_' {
+					return false
+				}
+				j += 1
+			}
+			return digits > 0
+		}
+		if prefix == 'b' || prefix == 'B' {
+			j := i + 2
+			digits := 0
+			for j < len(s) {
+				c := s[j]
+				if c == '0' || c == '1' {
+					digits += 1
+				} else if c != '_' {
+					return false
+				}
+				j += 1
+			}
+			return digits > 0
+		}
+	}
+
+	// Decimal integer, float, or scientific notation
+	int_digits := 0
+	for i < len(s) {
+		c := s[i]
+		if c >= '0' && c <= '9' {
+			int_digits += 1
+			i += 1
+		} else if c == '_' && int_digits > 0 {
+			i += 1
+		} else {
+			break
+		}
+	}
+
+	frac_digits := 0
+	if i < len(s) && s[i] == '.' {
+		i += 1
+		for i < len(s) {
+			c := s[i]
+			if c >= '0' && c <= '9' {
+				frac_digits += 1
+				i += 1
+			} else if c == '_' && frac_digits > 0 {
+				i += 1
+			} else {
+				break
+			}
+		}
+	}
+
+	if int_digits == 0 && frac_digits == 0 do return false
+
+	if i < len(s) && (s[i] == 'e' || s[i] == 'E') {
+		i += 1
+		if i < len(s) && (s[i] == '+' || s[i] == '-') {
+			i += 1
+		}
+		exp_digits := 0
+		for i < len(s) {
+			c := s[i]
+			if c >= '0' && c <= '9' {
+				exp_digits += 1
+				i += 1
+			} else if c == '_' && exp_digits > 0 {
+				i += 1
+			} else {
+				return false
+			}
+		}
+		if exp_digits == 0 do return false
+	}
+
+	return i == len(s)
+}
+
+yaml_scalar_needs_quoting :: proc(s: string) -> bool {
+	if len(s) == 0 do return true
+
+	// Leading dash (sequence indicator / document marker)
+	if s[0] == '-' do return true
+
+	// Control chars, whitespace, and YAML indicator characters
+	for i := 0; i < len(s); i += 1 {
+		c := s[i]
+		if c <= 0x20 || c == 0x7f {
+			return true
+		}
+		switch c {
+		case ':', '#', '{', '}', '[', ']', ',', '&', '*', '?', '|', '>', '!', '%', '@', '`', '"', '\'', '\\':
+			return true
+		}
+	}
+
+	// YAML boolean, null, special float, and document marker literals
+	if yaml_ascii_eq_fold(s, "true") ||
+	   yaml_ascii_eq_fold(s, "false") ||
+	   yaml_ascii_eq_fold(s, "yes") ||
+	   yaml_ascii_eq_fold(s, "no") ||
+	   yaml_ascii_eq_fold(s, "on") ||
+	   yaml_ascii_eq_fold(s, "off") ||
+	   yaml_ascii_eq_fold(s, "y") ||
+	   yaml_ascii_eq_fold(s, "n") ||
+	   yaml_ascii_eq_fold(s, "null") ||
+	   s == "~" ||
+	   yaml_ascii_eq_fold(s, ".inf") ||
+	   yaml_ascii_eq_fold(s, "+.inf") ||
+	   yaml_ascii_eq_fold(s, "-.inf") ||
+	   yaml_ascii_eq_fold(s, ".nan") ||
+	   s == "..." ||
+	   s == "---" {
+		return true
+	}
+
+	if yaml_looks_numeric(s) do return true
+
+	return false
+}
+
+write_yaml_scalar :: proc(sb: ^strings.Builder, s: string) {
+	if yaml_scalar_needs_quoting(s) {
+		write_yaml_quoted(sb, s)
+	} else {
+		strings.write_string(sb, s)
+	}
+}
+
 render_compose_config_yaml :: proc(proj: ^Compose_Project, allocator := context.allocator) -> string {
 	return render_compose_config_yaml_for_profiles(proj, nil, allocator)
 }
@@ -2182,7 +2357,7 @@ render_compose_config_yaml_for_profiles :: proc(
 ) -> string {
 	sb := strings.builder_make(allocator)
 	strings.write_string(&sb, "name: ")
-	write_yaml_quoted(&sb, proj.name)
+	write_yaml_scalar(&sb, proj.name)
 	strings.write_byte(&sb, '\n')
 
 	matched_count := 0

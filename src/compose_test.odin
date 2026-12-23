@@ -1724,3 +1724,124 @@ networks:
 	defer delete(aerr3)
 	testing.expect(t, aok3 && has_pair(argv_ep[:], "--entrypoint", "/bin/ash") && !has_token(argv_ep[:], "default-cmd"), "--entrypoint without CLI cmd clears service cmd")
 }
+
+@(test)
+test_compose_config_yaml_name_scalar_quoting :: proc(t: ^testing.T) {
+	// 1. Direct checks for yaml_scalar_needs_quoting
+	plain_names := []string{
+		"alabs-local",
+		"demo_1",
+		"my-project",
+		"app123",
+		"v1.2.3",
+	}
+	for name in plain_names {
+		testing.expectf(t, !yaml_scalar_needs_quoting(name), "expected plain scalar without quotes: %q", name)
+	}
+
+	quoted_names := []string{
+		"",
+		"my project",
+		" lead",
+		"trail ",
+		"a\tb",
+		"a\nb",
+		"-proj",
+		"-",
+		"foo:bar",
+		"foo#bar",
+		"{a}",
+		"[a]",
+		"a,b",
+		"&anchor",
+		"*alias",
+		"?key",
+		"|block",
+		">fold",
+		"!tag",
+		"%dir",
+		"@at",
+		"`tick",
+		"a\"b",
+		"a'b",
+		"a\\b",
+		"true",
+		"True",
+		"FALSE",
+		"yes",
+		"No",
+		"on",
+		"OFF",
+		"y",
+		"n",
+		"null",
+		"Null",
+		"~",
+		".inf",
+		"+.inf",
+		"-.inf",
+		".NaN",
+		"---",
+		"...",
+		"0",
+		"123",
+		"+42",
+		"3.14",
+		".5",
+		"1e5",
+		"1.2e-3",
+		"0x1f",
+		"0o755",
+		"0b101",
+		"1_000",
+	}
+	for name in quoted_names {
+		testing.expectf(t, yaml_scalar_needs_quoting(name), "expected scalar to require quotes: %q", name)
+	}
+
+	// 2. End-to-end compose config YAML rendering for plain project names
+	for name in plain_names {
+		proj := Compose_Project{name = name}
+		rendered := render_compose_config_yaml(&proj, context.allocator)
+		defer delete(rendered)
+
+		expected_prefix := fmt.aprintf("name: %s\n", name, allocator = context.allocator)
+		defer delete(expected_prefix)
+		testing.expectf(t, strings.has_prefix(rendered, expected_prefix), "plain name %q rendered as: %q", name, rendered)
+
+		reparsed, rerr, rok := yaml_parse(rendered, context.allocator)
+		defer yaml_node_destroy(&reparsed, context.allocator)
+		defer delete(rerr)
+		testing.expectf(t, rok, "plain rendered YAML for %q failed to parse: %s", name, rerr)
+		name_n, has_name := yaml_map_get(&reparsed, "name")
+		testing.expectf(t, has_name && name_n.kind == .Scalar && name_n.scalar == name, "reparsed plain name mismatch for %q", name)
+	}
+
+	// 3. End-to-end compose config YAML rendering for special/reserved names (must remain quoted)
+	special_cases := []struct {
+		name:     string,
+		expected: string,
+	}{
+		{name = "my project", expected = "name: \"my project\"\n"},
+		{name = "foo:bar", expected = "name: \"foo:bar\"\n"},
+		{name = "true", expected = "name: \"true\"\n"},
+		{name = "null", expected = "name: \"null\"\n"},
+		{name = "123", expected = "name: \"123\"\n"},
+		{name = "", expected = "name: \"\"\n"},
+		{name = "-leading", expected = "name: \"-leading\"\n"},
+	}
+	for tc in special_cases {
+		proj := Compose_Project{name = tc.name}
+		rendered := render_compose_config_yaml(&proj, context.allocator)
+		defer delete(rendered)
+
+		testing.expectf(t, strings.has_prefix(rendered, tc.expected), "special name %q expected prefix %q, got %q", tc.name, tc.expected, rendered)
+
+		reparsed, rerr, rok := yaml_parse(rendered, context.allocator)
+		defer yaml_node_destroy(&reparsed, context.allocator)
+		defer delete(rerr)
+		testing.expectf(t, rok, "quoted rendered YAML for %q failed to parse: %s", tc.name, rerr)
+		name_n, has_name := yaml_map_get(&reparsed, "name")
+		testing.expectf(t, has_name && name_n.kind == .Scalar && name_n.scalar == tc.name, "reparsed quoted name mismatch for %q", tc.name)
+	}
+}
