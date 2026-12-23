@@ -4,18 +4,27 @@ import "core:encoding/endian"
 import "core:sync"
 import "../net"
 
-VIRTIO_NET_F_MTU    :: u64(1) << 3
-VIRTIO_NET_F_MAC    :: u64(1) << 5
-VIRTIO_NET_F_STATUS :: u64(1) << 16
+VIRTIO_NET_F_CSUM       :: u64(1) << 0
+VIRTIO_NET_F_GUEST_CSUM :: u64(1) << 1
+VIRTIO_NET_F_MTU        :: u64(1) << 3
+VIRTIO_NET_F_MAC        :: u64(1) << 5
+VIRTIO_NET_F_GUEST_TSO4 :: u64(1) << 7
+VIRTIO_NET_F_HOST_TSO4  :: u64(1) << 11
+VIRTIO_NET_F_STATUS     :: u64(1) << 16
 
 VIRTIO_NET_S_LINK_UP :: u16(1)
+
+VIRTIO_NET_HDR_F_NEEDS_CSUM :: u8(1 << 0)
+VIRTIO_NET_HDR_F_DATA_VALID :: u8(1 << 1)
+VIRTIO_NET_HDR_GSO_NONE     :: u8(0)
+VIRTIO_NET_HDR_GSO_TCPV4    :: u8(1)
 
 VIRTIO_NET_HDR_SIZE :: 12
 NET_QUEUE_RX        :: 0
 NET_QUEUE_TX        :: 1
 NET_QUEUE_SIZE      :: u16(512)
 NET_DEFAULT_MTU     :: u16(1500)
-NET_MAX_FRAME_SIZE  :: 2048
+NET_MAX_FRAME_SIZE  :: 65536 + 64
 
 Net_Stats :: struct {
 	tx_kicks:   u64,
@@ -55,9 +64,15 @@ net_init :: proc(
 	features := VIRTIO_F_VERSION_1 |
 		VIRTIO_RING_F_INDIRECT_DESC |
 		VIRTIO_RING_F_EVENT_IDX |
+		VIRTIO_NET_F_CSUM |
+		VIRTIO_NET_F_GUEST_CSUM |
+		VIRTIO_NET_F_GUEST_TSO4 |
 		VIRTIO_NET_F_MAC |
 		VIRTIO_NET_F_STATUS |
 		VIRTIO_NET_F_MTU
+	if stack == nil || !stack.peer_switch.enabled {
+		features |= VIRTIO_NET_F_HOST_TSO4
+	}
 
 	q_sizes := [2]u16{NET_QUEUE_SIZE, NET_QUEUE_SIZE}
 	mmio_init(&d.transport, VIRTIO_ID_NET, features, q_sizes[:], on_irq, irq_ctx)
@@ -79,6 +94,33 @@ net_init :: proc(
 	}
 }
 
+@(private)
+net_sync_offload_features :: #force_inline proc(d: ^Net_Device) {
+	if d.stack == nil {
+		return
+	}
+	guest_csum := mmio_has_feature(&d.transport, VIRTIO_NET_F_GUEST_CSUM)
+	d.stack.rx_csum_offload = guest_csum
+	d.stack.rx_gso_enabled = guest_csum && mmio_has_feature(&d.transport, VIRTIO_NET_F_GUEST_TSO4)
+}
+
+// Completes a VirtIO partial L4 checksum in-place (VirtIO 1.2 §5.1.6.2) when forwarding
+// raw Ethernet frames to a peer VM over the L2 switch.
+@(private)
+net_complete_partial_csum :: proc(frame: []u8, csum_start: u16, csum_offset: u16) {
+	start := int(csum_start)
+	off := start + int(csum_offset)
+	if start >= len(frame) || off + 2 > len(frame) {
+		return
+	}
+	csum := net.checksum_fold(net.checksum_add(0, frame[start:]))
+	if csum == 0 && csum_offset == 6 {
+		// UDP checksum 0x0000 is transmitted as 0xFFFF per RFC 768.
+		csum = 0xFFFF
+	}
+	endian.put_u16(frame[off : off + 2], .Big, csum)
+}
+
 // Drains the entire TX available ring (queue 1) in one batch, stripping the
 // 12-byte virtio_net_hdr_v1 prefix and forwarding each raw Ethernet frame to
 // the user-space network stack. Coalesces at most one SPI interrupt. Zero allocs.
@@ -91,6 +133,10 @@ net_process_tx :: proc(d: ^Net_Device, gmem: Guest_Mem) -> int {
 	event_idx := mmio_has_feature(&d.transport, VIRTIO_RING_F_EVENT_IDX)
 	old_used := q.last_used_idx
 	processed := 0
+	if d.stack != nil {
+		net_sync_offload_features(d)
+		net.stack_begin_tx_batch(d.stack)
+	}
 
 	for {
 		has_item, valid := queue_pop(q, gmem, event_idx)
@@ -132,15 +178,33 @@ net_process_tx :: proc(d: ^Net_Device, gmem: Guest_Mem) -> int {
 			continue
 		}
 
+		hdr_flags := d.tx_scratch[0]
+		needs_csum := (hdr_flags & VIRTIO_NET_HDR_F_NEEDS_CSUM) != 0
 		frame := d.tx_scratch[VIRTIO_NET_HDR_SIZE:total_len]
 		if d.stack != nil {
-			net.stack_push_tx_frame(d.stack, frame)
+			skip_csum := needs_csum
+			if needs_csum && d.stack.peer_switch.enabled && len(frame) >= 6 {
+				// Frames destined for peer VMs on the L2 switch need a finalized L4 checksum.
+				if frame[0] != d.stack.gateway_mac[0] || frame[1] != d.stack.gateway_mac[1] ||
+					frame[2] != d.stack.gateway_mac[2] || frame[3] != d.stack.gateway_mac[3] ||
+					frame[4] != d.stack.gateway_mac[4] || frame[5] != d.stack.gateway_mac[5] {
+					csum_start, _ := endian.get_u16(d.tx_scratch[6:8], .Little)
+					csum_off, _ := endian.get_u16(d.tx_scratch[8:10], .Little)
+					net_complete_partial_csum(frame, csum_start, csum_off)
+					skip_csum = false
+				}
+			}
+			net.stack_push_tx_frame_ex(d.stack, frame, skip_csum)
 		}
 		d.stats.tx_packets += 1
 		sync.atomic_add_explicit(&d.stats.tx_bytes, u64(len(frame)), .Relaxed)
 		processed += 1
 
 		_ = queue_push_used(q, gmem, q.chain.head_idx, 0)
+	}
+
+	if d.stack != nil {
+		net.stack_end_tx_batch(d.stack)
 	}
 
 	if queue_needs_irq(q, gmem, old_used, event_idx) {
@@ -150,11 +214,27 @@ net_process_tx :: proc(d: ^Net_Device, gmem: Guest_Mem) -> int {
 	return processed
 }
 
-// Writes a single Ethernet frame (prepended with zeroed 12-byte virtio_net_hdr_v1
-// with num_buffers = 1) into the already-popped RX descriptor chain q.chain.
+// Writes a single Ethernet frame (prepended with 12-byte virtio_net_hdr_v1 carrying
+// any negotiated checksum/GSO offload metadata) into the already-popped RX chain q.chain.
 @(private)
-net_write_rx_chain :: proc(q: ^Queue, gmem: Guest_Mem, frame: []u8) -> (written: u32, ok: bool) {
+net_write_rx_chain :: proc(
+	q: ^Queue,
+	gmem: Guest_Mem,
+	frame: []u8,
+	rx_flags: u8 = 0,
+	gso_size: u16 = 0,
+) -> (written: u32, ok: bool) {
 	hdr: [VIRTIO_NET_HDR_SIZE]u8
+	if (rx_flags & net.RX_FRAME_FLAG_GSO_TCPV4) != 0 && gso_size > 0 {
+		hdr[0] = VIRTIO_NET_HDR_F_NEEDS_CSUM
+		hdr[1] = VIRTIO_NET_HDR_GSO_TCPV4
+		endian.put_u16(hdr[2:4], .Little, u16(net.TCP_GSO_HDR_LEN)) // hdr_len = 54
+		endian.put_u16(hdr[4:6], .Little, gso_size)                 // gso_size = MSS
+		endian.put_u16(hdr[6:8], .Little, u16(net.ETH_HDR_LEN + net.IPV4_MIN_HDR_LEN)) // csum_start = 34
+		endian.put_u16(hdr[8:10], .Little, 16)                      // csum_offset = TCP check offset
+	} else if (rx_flags & net.RX_FRAME_FLAG_CSUM_VALID) != 0 {
+		hdr[0] = VIRTIO_NET_HDR_F_DATA_VALID
+	}
 	endian.put_u16(hdr[10:12], .Little, 1) // num_buffers = 1
 
 	total_needed := VIRTIO_NET_HDR_SIZE + len(frame)
@@ -252,12 +332,13 @@ net_flush_rx :: proc(d: ^Net_Device, gmem: Guest_Mem) -> int {
 	if !q.ready {
 		return 0
 	}
+	net_sync_offload_features(d)
 	event_idx := mmio_has_feature(&d.transport, VIRTIO_RING_F_EVENT_IDX)
 	old_used := q.last_used_idx
 	delivered := 0
 
 	for {
-		frame, has_frame := net.stack_peek_rx_frame(d.stack)
+		frame, rx_flags, gso_size, has_frame := net.stack_peek_rx_frame_meta(d.stack)
 		if !has_frame {
 			break
 		}
@@ -271,7 +352,7 @@ net_flush_rx :: proc(d: ^Net_Device, gmem: Guest_Mem) -> int {
 			_ = queue_push_used(q, gmem, q.chain.head_idx, 0)
 			continue
 		}
-		written, ok := net_write_rx_chain(q, gmem, frame)
+		written, ok := net_write_rx_chain(q, gmem, frame, rx_flags, gso_size)
 		if !ok {
 			d.stats.rx_errors += 1
 			_ = queue_push_used(q, gmem, q.chain.head_idx, 0)
@@ -293,12 +374,19 @@ net_flush_rx :: proc(d: ^Net_Device, gmem: Guest_Mem) -> int {
 
 // Dispatches a guest QueueNotify kick for either RX (queue 0) or TX (queue 1).
 net_handle_kick :: proc(d: ^Net_Device, queue_idx: int, gmem: Guest_Mem) {
+	net_sync_offload_features(d)
 	switch queue_idx {
 	case NET_QUEUE_RX:
 		d.stats.rx_kicks += 1
 		_ = net_flush_rx(d, gmem)
+		if d.stack != nil && d.stack.active_tcp_flows > 0 && net.stack_rx_pending(d.stack) == 0 {
+			_ = net_poll(d, gmem, 0)
+		}
 	case NET_QUEUE_TX:
 		_ = net_process_tx(d, gmem)
+		if d.stack != nil && d.stack.active_tcp_flows > 0 {
+			_ = net.stack_poll(d.stack, 0)
+		}
 		_ = net_flush_rx(d, gmem)
 	}
 }
@@ -309,6 +397,7 @@ net_poll :: proc(d: ^Net_Device, gmem: Guest_Mem, timeout_ms: i32) -> int {
 	if d.stack == nil {
 		return 0
 	}
+	net_sync_offload_features(d)
 	_ = net.stack_poll(d.stack, timeout_ms)
 	return net_flush_rx(d, gmem)
 }

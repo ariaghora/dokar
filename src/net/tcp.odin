@@ -18,9 +18,11 @@ TCP_State :: enum u8 {
 }
 
 TCP_Flow :: struct {
-	state:          TCP_State,
-	guest_fin_rcvd: bool,
-	host_shut_wr:   bool,
+	state:            TCP_State,
+	guest_fin_rcvd:   bool,
+	host_shut_wr:     bool,
+	pending_ack:      bool,
+	pending_tx_flush: bool,
 	fd:             posix.FD,
 	guest_ip:       [4]u8,
 	guest_port:     u16,
@@ -64,14 +66,29 @@ tcp_tx_free :: #force_inline proc(s: ^Stack, i: int) -> u32 {
 }
 
 @(private)
+tcp_set_state :: #force_inline proc(s: ^Stack, i: int, next: TCP_State) {
+	prev := s.tcp_flows.state[i]
+	if prev == .Closed && next != .Closed {
+		s.active_tcp_flows += 1
+	} else if prev != .Closed && next == .Closed {
+		if s.active_tcp_flows > 0 {
+			s.active_tcp_flows -= 1
+		}
+	}
+	s.tcp_flows.state[i] = next
+}
+
+@(private)
 tcp_close_slot :: proc(s: ^Stack, i: int) {
 	if s.tcp_flows.fd[i] >= 0 {
 		posix.close(s.tcp_flows.fd[i])
 	}
 	s.tcp_flows.fd[i] = -1
-	s.tcp_flows.state[i] = .Closed
+	tcp_set_state(s, i, .Closed)
 	s.tcp_flows.guest_fin_rcvd[i] = false
 	s.tcp_flows.host_shut_wr[i] = false
+	s.tcp_flows.pending_ack[i] = false
+	s.tcp_flows.pending_tx_flush[i] = false
 	s.tcp_flows.tx_head[i] = 0
 	s.tcp_flows.tx_tail[i] = 0
 	s.tcp_flows.snd_wscale[i] = 0
@@ -95,6 +112,7 @@ tcp_emit :: proc(
 		s.stats.rx_dropped += 1
 		return false
 	}
+	skip_csum := s.rx_csum_offload
 	n := build_tcp_frame(
 		slot_buf,
 		s.guest_mac,
@@ -111,11 +129,13 @@ tcp_emit :: proc(
 		payload,
 		next_ip_id(s),
 		send_wscale,
+		skip_csum,
 	)
 	if n <= 0 {
 		return false
 	}
-	rx_ring_commit(&s.rx_ring, u16(n))
+	rx_flags := RX_FRAME_FLAG_CSUM_VALID if skip_csum else u8(0)
+	rx_ring_commit(&s.rx_ring, u16(n), rx_flags)
 	s.stats.rx_frames += 1
 	s.stats.tcp_rx += 1
 	if (flags & TCP_RST) != 0 {
@@ -125,8 +145,17 @@ tcp_emit :: proc(
 }
 
 @(private)
+tcp_flow_advertised_wnd :: #force_inline proc(s: ^Stack, i: int, flags: u8) -> u16 {
+	free_bytes := tcp_tx_free(s, i)
+	if (flags & TCP_SYN) == 0 && s.tcp_flows.wscale_enabled[i] {
+		return u16(min(free_bytes >> TCP_RCV_WSCALE, u32(65535)))
+	}
+	return u16(min(free_bytes, u32(65535)))
+}
+
+@(private)
 tcp_emit_flow :: proc(s: ^Stack, i: int, flags: u8, mss: u16, payload: []u8) -> bool {
-	wnd := u16(min(tcp_tx_free(s, i), u32(65535)))
+	wnd := tcp_flow_advertised_wnd(s, i, flags)
 	send_ws := ((flags & TCP_SYN) != 0) && s.tcp_flows.wscale_enabled[i]
 	return tcp_emit(
 		s,
@@ -238,8 +267,29 @@ tcp_next_isn :: proc(s: ^Stack) -> u32 {
 }
 
 @(private)
-handle_tcp :: proc(s: ^Stack, ip_hdr: IPv4_Header, raw_tcp: []u8) {
-	hdr, payload, ok := parse_tcp(ip_hdr.src_ip, ip_hdr.dst_ip, raw_tcp)
+tcp_flush_tx_batch :: proc(s: ^Stack) {
+	for i in 0 ..< MAX_TCP_FLOWS {
+		if s.tcp_flows.state[i] == .Closed {
+			continue
+		}
+		if s.tcp_flows.pending_tx_flush[i] {
+			s.tcp_flows.pending_tx_flush[i] = false
+			if !tcp_tx_flush(s, i) {
+				continue
+			}
+		}
+		if s.tcp_flows.pending_ack[i] {
+			s.tcp_flows.pending_ack[i] = false
+			if s.tcp_flows.state[i] != .Closed {
+				_ = tcp_emit_flow(s, i, TCP_ACK, 0, nil)
+			}
+		}
+	}
+}
+
+@(private)
+handle_tcp :: proc(s: ^Stack, ip_hdr: IPv4_Header, raw_tcp: []u8, skip_csum := false) {
+	hdr, payload, ok := parse_tcp(ip_hdr.src_ip, ip_hdr.dst_ip, raw_tcp, skip_csum)
 	if !ok {
 		s.stats.malformed_dropped += 1
 		return
@@ -320,15 +370,17 @@ handle_tcp :: proc(s: ^Stack, ip_hdr: IPv4_Header, raw_tcp: []u8) {
 		s.tcp_flows.tx_tail[slot] = 0
 		s.tcp_flows.guest_fin_rcvd[slot] = false
 		s.tcp_flows.host_shut_wr[slot] = false
+		s.tcp_flows.pending_ack[slot] = false
+		s.tcp_flows.pending_tx_flush[slot] = false
 		s.tcp_flows.last_active_ns[slot] = now_ns
 
 		if res == .OK {
 			// Loopback connect completed immediately
-			s.tcp_flows.state[slot] = .Syn_Rcvd
+			tcp_set_state(s, slot, .Syn_Rcvd)
 			_ = tcp_emit_flow(s, slot, TCP_SYN | TCP_ACK, TCP_MSS, nil)
 			s.tcp_flows.snd_nxt[slot] += 1
 		} else if posix.errno() == .EINPROGRESS {
-			s.tcp_flows.state[slot] = .Connecting
+			tcp_set_state(s, slot, .Connecting)
 		} else {
 			tcp_close_slot(s, slot)
 			_ = tcp_emit(s, ip_hdr.dst_ip, ip_hdr.src_ip, hdr.dst_port, hdr.src_port, 0, hdr.seq + 1, TCP_RST | TCP_ACK, 0, 0, nil)
@@ -362,7 +414,7 @@ handle_tcp :: proc(s: ^Stack, ip_hdr: IPv4_Header, raw_tcp: []u8) {
 			if hdr.mss >= 536 && hdr.mss < s.tcp_flows.mss[slot] {
 				s.tcp_flows.mss[slot] = hdr.mss
 			}
-			s.tcp_flows.state[slot] = .Established
+			tcp_set_state(s, slot, .Established)
 			_ = tcp_emit_flow(s, slot, TCP_ACK, 0, nil)
 		}
 		return
@@ -379,7 +431,7 @@ handle_tcp :: proc(s: ^Stack, ip_hdr: IPv4_Header, raw_tcp: []u8) {
 
 	if state == .Syn_Rcvd {
 		if (hdr.flags & TCP_ACK) != 0 && hdr.ack == s.tcp_flows.snd_nxt[slot] {
-			s.tcp_flows.state[slot] = .Established
+			tcp_set_state(s, slot, .Established)
 			state = .Established
 		} else {
 			return
@@ -407,9 +459,21 @@ handle_tcp :: proc(s: ^Stack, ip_hdr: IPv4_Header, raw_tcp: []u8) {
 			fresh := payload[int(delta):]
 			written := tcp_tx_write(s, slot, fresh)
 			s.tcp_flows.rcv_nxt[slot] = rcv_nxt + u32(written)
-			need_ack = true
-			if !tcp_tx_flush(s, slot) {
-				return
+			if s.tx_batch_active && (hdr.flags & TCP_FIN) == 0 {
+				s.tcp_flows.pending_ack[slot] = true
+				if tcp_tx_free(s, slot) < 16384 {
+					s.tcp_flows.pending_tx_flush[slot] = false
+					if !tcp_tx_flush(s, slot) {
+						return
+					}
+				} else {
+					s.tcp_flows.pending_tx_flush[slot] = true
+				}
+			} else {
+				need_ack = true
+				if !tcp_tx_flush(s, slot) {
+					return
+				}
 			}
 		} else {
 			// Duplicate or out-of-order segment -> re-ACK current rcv_nxt
@@ -424,12 +488,14 @@ handle_tcp :: proc(s: ^Stack, ip_hdr: IPv4_Header, raw_tcp: []u8) {
 			s.tcp_flows.rcv_nxt[slot] += 1
 			s.tcp_flows.guest_fin_rcvd[slot] = true
 			need_ack = true
+			s.tcp_flows.pending_tx_flush[slot] = false
 			if !tcp_tx_flush(s, slot) {
 				return
 			}
 			if state == .Established {
-				s.tcp_flows.state[slot] = .Close_Wait
+				tcp_set_state(s, slot, .Close_Wait)
 			} else if state == .Fin_Wait {
+				s.tcp_flows.pending_ack[slot] = false
 				_ = tcp_emit_flow(s, slot, TCP_ACK, 0, nil)
 				tcp_close_slot(s, slot)
 				return
@@ -438,6 +504,7 @@ handle_tcp :: proc(s: ^Stack, ip_hdr: IPv4_Header, raw_tcp: []u8) {
 	}
 
 	if need_ack {
+		s.tcp_flows.pending_ack[slot] = false
 		_ = tcp_emit_flow(s, slot, TCP_ACK, 0, nil)
 	}
 }
@@ -478,7 +545,7 @@ tcp_poll_event :: proc(s: ^Stack, slot: int, revents: posix.Poll_Event, now_ns: 
 				tcp_close_slot(s, slot)
 				return 1
 			}
-			s.tcp_flows.state[slot] = .Syn_Rcvd
+			tcp_set_state(s, slot, .Syn_Rcvd)
 			s.tcp_flows.last_active_ns[slot] = now_ns
 			if tcp_emit_flow(s, slot, TCP_SYN | TCP_ACK, TCP_MSS, nil) {
 				s.tcp_flows.snd_nxt[slot] += 1
@@ -490,9 +557,16 @@ tcp_poll_event :: proc(s: ^Stack, slot: int, revents: posix.Poll_Event, now_ns: 
 
 	// 2. Flush buffered guest -> host TX bytes if writable
 	if (.OUT in revents || .ERR in revents || .HUP in revents) && tcp_tx_used(s, slot) > 0 {
+		prev_free := tcp_tx_free(s, slot)
 		s.tcp_flows.last_active_ns[slot] = now_ns
 		if !tcp_tx_flush(s, slot) {
 			return 1
+		}
+		// Send a window update ACK when significant TX buffer space reopened so the guest never stalls on zero-window.
+		if prev_free < u32(TCP_TX_BUF_SIZE) / 2 && tcp_tx_free(s, slot) >= u32(TCP_TX_BUF_SIZE) / 2 {
+			if tcp_emit_flow(s, slot, TCP_ACK, 0, nil) {
+				emitted += 1
+			}
 		}
 	}
 
@@ -502,9 +576,84 @@ tcp_poll_event :: proc(s: ^Stack, slot: int, revents: posix.Poll_Event, now_ns: 
 		if mss <= 0 {
 			mss = int(TCP_MSS)
 		}
-		buf: [32 * TCP_MSS]u8
+		if s.rx_gso_enabled {
+			// Zero-copy GSO fast path: recv() up to 64 KiB directly into a GSO ring slab
+			// after the 54-byte Eth+IP+TCP header, avoiding intermediate copies and 44x
+			// per-MSS framing/virtqueue/skb overhead.
+			for _ in 0 ..< 16 {
+				in_flight := s.tcp_flows.snd_nxt[slot] - s.tcp_flows.snd_una[slot]
+				if in_flight >= s.tcp_flows.snd_wnd[slot] {
+					break
+				}
+				avail_wnd := int(s.tcp_flows.snd_wnd[slot] - in_flight)
+				max_read := min(avail_wnd, TCP_GSO_MAX_DATA)
+				if max_read <= 0 {
+					break
+				}
+				gbuf, gslot, gok := rx_ring_alloc_gso(&s.rx_ring)
+				if !gok {
+					break
+				}
+				rn := posix.recv(fd, &gbuf[TCP_GSO_HDR_LEN], c.size_t(max_read), {})
+				if rn > 0 {
+					s.tcp_flows.last_active_ns[slot] = now_ns
+					is_gso := int(rn) > mss
+					wnd := tcp_flow_advertised_wnd(s, slot, TCP_PSH | TCP_ACK)
+					total_len := build_tcp_hdr_inplace(
+						gbuf,
+						s.guest_mac,
+						s.gateway_mac,
+						s.tcp_flows.dst_ip[slot],
+						s.tcp_flows.guest_ip[slot],
+						s.tcp_flows.dst_port[slot],
+						s.tcp_flows.guest_port[slot],
+						s.tcp_flows.snd_nxt[slot],
+						s.tcp_flows.rcv_nxt[slot],
+						TCP_PSH | TCP_ACK,
+						wnd,
+						int(rn),
+						next_ip_id(s),
+						is_gso,
+					)
+					if total_len <= 0 {
+						break
+					}
+					rx_flags := RX_FRAME_FLAG_GSO_TCPV4 if is_gso else RX_FRAME_FLAG_CSUM_VALID
+					gso_sz := u16(mss) if is_gso else u16(0)
+					rx_ring_commit_gso(&s.rx_ring, gslot, u32(total_len), rx_flags, gso_sz)
+					s.stats.rx_frames += 1
+					s.stats.tcp_rx += 1
+					s.tcp_flows.snd_nxt[slot] += u32(rn)
+					emitted += 1
+					if int(rn) < max_read {
+						break
+					}
+					continue
+				}
+				if rn == 0 {
+					s.tcp_flows.last_active_ns[slot] = now_ns
+					if tcp_emit_flow(s, slot, TCP_FIN | TCP_ACK, 0, nil) {
+						s.tcp_flows.snd_nxt[slot] += 1
+						emitted += 1
+					}
+					tcp_set_state(s, slot, .Fin_Wait if state == .Established else .Last_Ack)
+					break
+				}
+				err := posix.errno()
+				if err == .EAGAIN || err == .EWOULDBLOCK || err == .EINTR {
+					break
+				}
+				_ = tcp_emit_flow(s, slot, TCP_RST | TCP_ACK, 0, nil)
+				tcp_close_slot(s, slot)
+				emitted += 1
+				break
+			}
+			return emitted
+		}
+
+		buf: [64 * int(TCP_MSS)]u8
 		segs_emitted := 0
-		for segs_emitted < 128 {
+		for segs_emitted < 256 {
 			free_slots := rx_ring_free(&s.rx_ring) - 1
 			if free_slots <= 0 {
 				break
@@ -514,7 +663,7 @@ tcp_poll_event :: proc(s: ^Stack, slot: int, revents: posix.Poll_Event, now_ns: 
 				break
 			}
 			avail_wnd := int(s.tcp_flows.snd_wnd[slot] - in_flight)
-			max_segs := min(free_slots, 128 - segs_emitted)
+			max_segs := min(free_slots, 256 - segs_emitted)
 			max_read := min(avail_wnd, min(max_segs * mss, len(buf)))
 			if max_read <= 0 {
 				break
@@ -547,11 +696,7 @@ tcp_poll_event :: proc(s: ^Stack, slot: int, revents: posix.Poll_Event, now_ns: 
 					s.tcp_flows.snd_nxt[slot] += 1
 					emitted += 1
 				}
-				if state == .Established {
-					s.tcp_flows.state[slot] = .Fin_Wait
-				} else {
-					s.tcp_flows.state[slot] = .Last_Ack
-				}
+				tcp_set_state(s, slot, .Fin_Wait if state == .Established else .Last_Ack)
 				break
 			}
 			// rn < 0
@@ -607,7 +752,7 @@ port_forward_accept :: proc(s: ^Stack, pf_slot: int, now_ns: i64) -> int {
 
 		isn := tcp_next_isn(s)
 		s.tcp_flows.fd[slot] = cfd
-		s.tcp_flows.state[slot] = .Syn_Sent
+		tcp_set_state(s, slot, .Syn_Sent)
 		s.tcp_flows.guest_ip[slot] = s.guest_ip
 		s.tcp_flows.guest_port[slot] = s.port_forwards.guest_port[pf_slot]
 		s.tcp_flows.dst_ip[slot] = s.gateway_ip
@@ -623,6 +768,8 @@ port_forward_accept :: proc(s: ^Stack, pf_slot: int, now_ns: i64) -> int {
 		s.tcp_flows.tx_tail[slot] = 0
 		s.tcp_flows.guest_fin_rcvd[slot] = false
 		s.tcp_flows.host_shut_wr[slot] = false
+		s.tcp_flows.pending_ack[slot] = false
+		s.tcp_flows.pending_tx_flush[slot] = false
 		s.tcp_flows.last_active_ns[slot] = now_ns
 
 		s.stats.port_fwd_accepts += 1

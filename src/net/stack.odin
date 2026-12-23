@@ -11,15 +11,30 @@ MAX_UDP_FLOWS     :: 128
 MAX_ICMP_FLOWS    :: 32
 MAX_TCP_FLOWS     :: 128
 MAX_PORT_FORWARDS :: 32
-TCP_TX_BUF_SIZE   :: 32768
+TCP_TX_BUF_SIZE   :: 131072
 MAX_POLL_FDS      :: MAX_UDP_FLOWS + MAX_ICMP_FLOWS + MAX_TCP_FLOWS + MAX_PORT_FORWARDS + 1
 
+GSO_RING_CAP      :: 32
+GSO_RING_MASK     :: GSO_RING_CAP - 1
+GSO_BUF_SIZE      :: 65536
+TCP_GSO_MAX_DATA  :: 44 * int(TCP_MSS) // 64240 B payload (54B hdr + 64240B <= 65536B, IP total_len = 64280 <= 65535)
+
+RX_FRAME_FLAG_CSUM_VALID :: u8(1 << 0) // Offloaded/verified L4 csum -> VIRTIO_NET_HDR_F_DATA_VALID
+RX_FRAME_FLAG_GSO_TCPV4  :: u8(1 << 1) // TCPv4 GSO super-frame -> VIRTIO_NET_HDR_F_NEEDS_CSUM + GSO_TCPV4
+
 // Pre-allocated fixed 2 KiB packet buffer ring pool (zero heap allocs on TX/RX).
+// Large TCP GSO frames use the separate 32 x 64 KiB slab (untouched pages stay unmapped on macOS).
 RX_Ring :: struct {
-	frames: [RX_RING_CAP][FRAME_BUF_SIZE]u8,
-	lens:   [RX_RING_CAP]u16,
-	head:   u32,
-	tail:   u32,
+	frames:     [RX_RING_CAP][FRAME_BUF_SIZE]u8,
+	lens:       [RX_RING_CAP]u32,
+	flags:      [RX_RING_CAP]u8,
+	gso_slot:   [RX_RING_CAP]i16,
+	gso_size:   [RX_RING_CAP]u16,
+	head:       u32,
+	tail:       u32,
+	gso_frames: [GSO_RING_CAP][GSO_BUF_SIZE]u8,
+	gso_head:   u32,
+	gso_tail:   u32,
 }
 
 @(private)
@@ -90,6 +105,10 @@ Stack :: struct {
 	ip_id_counter:     u16,
 	tcp_isn_counter:   u32,
 	pf_port_counter:   u16,
+	active_tcp_flows:  int,
+	tx_batch_active:   bool,
+	rx_csum_offload:   bool,
+	rx_gso_enabled:    bool,
 
 	// Pre-allocated flat SoA NAT tables & packet ring pool
 	rx_ring:       RX_Ring,
@@ -127,9 +146,42 @@ rx_ring_alloc :: proc(r: ^RX_Ring) -> ([]u8, bool) {
 }
 
 @(private)
-rx_ring_commit :: proc(r: ^RX_Ring, length: u16) {
+rx_ring_commit :: proc(r: ^RX_Ring, length: u16, flags: u8 = 0) {
+	idx := r.tail & RX_RING_MASK
+	r.lens[idx] = u32(length)
+	r.flags[idx] = flags
+	r.gso_slot[idx] = -1
+	r.gso_size[idx] = 0
+	r.tail += 1
+}
+
+@(private)
+gso_ring_count :: #force_inline proc(r: ^RX_Ring) -> int {
+	return int(r.gso_tail - r.gso_head)
+}
+
+@(private)
+gso_ring_free :: #force_inline proc(r: ^RX_Ring) -> int {
+	return GSO_RING_CAP - gso_ring_count(r)
+}
+
+@(private)
+rx_ring_alloc_gso :: proc(r: ^RX_Ring) -> ([]u8, u32, bool) {
+	if rx_ring_free(r) == 0 || gso_ring_free(r) == 0 {
+		return nil, 0, false
+	}
+	gslot := r.gso_tail & GSO_RING_MASK
+	return r.gso_frames[gslot][:], gslot, true
+}
+
+@(private)
+rx_ring_commit_gso :: proc(r: ^RX_Ring, gslot: u32, length: u32, flags: u8, gso_size: u16) {
 	idx := r.tail & RX_RING_MASK
 	r.lens[idx] = length
+	r.flags[idx] = flags
+	r.gso_slot[idx] = i16(gslot)
+	r.gso_size[idx] = gso_size
+	r.gso_tail += 1
 	r.tail += 1
 }
 
@@ -156,7 +208,7 @@ set_nonblocking :: proc(fd: posix.FD) {
 set_tcp_socket_opts :: proc(fd: posix.FD) {
 	one: c.int = 1
 	_ = posix.setsockopt(fd, c.int(posix.Protocol.TCP), posix.Sock_Option(posix.TCP_NODELAY), &one, size_of(one))
-	buf_sz: c.int = 1024 * 1024
+	buf_sz: c.int = 2 * 1024 * 1024
 	_ = posix.setsockopt(fd, posix.SOL_SOCKET, .RCVBUF, &buf_sz, size_of(buf_sz))
 	_ = posix.setsockopt(fd, posix.SOL_SOCKET, .SNDBUF, &buf_sz, size_of(buf_sz))
 	when ODIN_OS == .Darwin {
@@ -212,13 +264,26 @@ parse_ipv4_ascii :: proc(s: []u8) -> (ip: [4]u8, ok: bool) {
 }
 
 stack_init :: proc(s: ^Stack, cfg: Stack_Config = {}) {
-	s^ = {}
+	// Initialize scalar & SoA metadata fields WITHOUT zeroing the large packet/TX
+	// ring data slabs (rx_ring.frames, rx_ring.gso_frames, tcp_flows.tx_buf), so
+	// untouched virtual pages are never faulted into physical RSS on idle microVMs.
+	s.rx_ring.head = 0
+	s.rx_ring.tail = 0
+	s.rx_ring.gso_head = 0
+	s.rx_ring.gso_tail = 0
+	s.stats = {}
+	s.peer_switch = {}
 	s.gateway_ip = cfg.gateway_ip if cfg.gateway_ip != {} else DEFAULT_GATEWAY_IP
 	s.guest_ip = cfg.guest_ip if cfg.guest_ip != {} else DEFAULT_GUEST_IP
 	s.dns_ip = cfg.dns_ip if cfg.dns_ip != {} else DEFAULT_DNS_IP
 	s.netmask = cfg.netmask if cfg.netmask != {} else DEFAULT_NETMASK
 	s.gateway_mac = cfg.gateway_mac if cfg.gateway_mac != {} else DEFAULT_GATEWAY_MAC
 	s.guest_mac = cfg.guest_mac if cfg.guest_mac != {} else DEFAULT_GUEST_MAC
+	s.upstream_dns_ips = {}
+	s.upstream_dns_count = 0
+	s.dns_route_count = 0
+	s.extra_host_count = 0
+	s.ip_id_counter = 0
 	if cfg.upstream_dns_ip != {} {
 		s.upstream_dns_ip = cfg.upstream_dns_ip
 		s.upstream_dns_ips[0] = cfg.upstream_dns_ip
@@ -233,17 +298,35 @@ stack_init :: proc(s: ^Stack, cfg: Stack_Config = {}) {
 	s.upstream_dns_port = cfg.upstream_dns_port if cfg.upstream_dns_port != 0 else 53
 	s.tcp_isn_counter = 0x4100_0000
 	s.pf_port_counter = 49152
+	s.active_tcp_flows = 0
+	s.tx_batch_active = false
+	s.rx_csum_offload = false
+	s.rx_gso_enabled = false
 
 	for i in 0 ..< MAX_UDP_FLOWS {
+		s.udp_flows.active[i] = false
+		s.udp_flows.is_dns[i] = false
 		s.udp_flows.fd[i] = -1
 	}
+	for i in 0 ..< MAX_UDP_PF_PEERS {
+		s.udp_pf_peers.active[i] = false
+	}
 	for i in 0 ..< MAX_ICMP_FLOWS {
+		s.icmp_flows.active[i] = false
 		s.icmp_flows.fd[i] = -1
 	}
 	for i in 0 ..< MAX_TCP_FLOWS {
+		s.tcp_flows.state[i] = .Closed
 		s.tcp_flows.fd[i] = -1
+		s.tcp_flows.tx_head[i] = 0
+		s.tcp_flows.tx_tail[i] = 0
+		s.tcp_flows.pending_ack[i] = false
+		s.tcp_flows.pending_tx_flush[i] = false
+		s.tcp_flows.snd_wscale[i] = 0
+		s.tcp_flows.wscale_enabled[i] = false
 	}
 	for i in 0 ..< MAX_PORT_FORWARDS {
+		s.port_forwards.active[i] = false
 		s.port_forwards.listen_fd[i] = -1
 	}
 	s.peer_switch.sock_fd = -1
@@ -383,6 +466,10 @@ handle_arp :: proc(s: ^Stack, data: []u8) {
 // Ingests a raw Ethernet frame transmitted by the guest (zero heap allocations).
 // Immediate replies (ARP, DHCP, gateway ICMP, TCP ACK/SYN-ACK) are queued in rx_ring.
 stack_push_tx_frame :: proc(s: ^Stack, eth_frame: []u8) {
+	stack_push_tx_frame_ex(s, eth_frame, false)
+}
+
+stack_push_tx_frame_ex :: proc(s: ^Stack, eth_frame: []u8, skip_l4_csum: bool) {
 	s.stats.tx_frames += 1
 	eth, payload, ok := parse_eth(eth_frame)
 	if !ok {
@@ -411,11 +498,27 @@ stack_push_tx_frame :: proc(s: ^Stack, eth_frame: []u8) {
 		case IP_PROTO_ICMP:
 			handle_icmp(s, ip_hdr, ip_pay)
 		case IP_PROTO_UDP:
-			handle_udp(s, ip_hdr, ip_pay)
+			handle_udp(s, ip_hdr, ip_pay, skip_l4_csum)
 		case IP_PROTO_TCP:
-			handle_tcp(s, ip_hdr, ip_pay)
+			handle_tcp(s, ip_hdr, ip_pay, skip_l4_csum)
 		}
 	}
+}
+
+// Begins a batched TX kick drain so per-segment TCP send() calls and pure ACKs
+// can be coalesced across the entire virtqueue burst. Zero heap allocations.
+stack_begin_tx_batch :: proc(s: ^Stack) {
+	s.tx_batch_active = true
+}
+
+// Ends a batched TX kick drain, flushing any buffered guest->host TCP bytes in
+// one send() per active flow and emitting at most one coalesced ACK per flow.
+stack_end_tx_batch :: proc(s: ^Stack) {
+	s.tx_batch_active = false
+	if s.active_tcp_flows <= 0 {
+		return
+	}
+	tcp_flush_tx_batch(s)
 }
 
 @(private)
@@ -486,7 +589,8 @@ stack_fill_poll_fds :: proc(s: ^Stack, out_fds: []posix.pollfd, fill_meta: bool)
 			if tcp_tx_used(s, i) > 0 {
 				ev |= {.OUT}
 			}
-			if (st == .Established || st == .Close_Wait) && has_rx_room {
+			has_tcp_rx_room := has_rx_room && (!s.rx_gso_enabled || gso_ring_free(&s.rx_ring) > 0)
+			if (st == .Established || st == .Close_Wait) && has_tcp_rx_room {
 				in_flight := s.tcp_flows.snd_nxt[i] - s.tcp_flows.snd_una[i]
 				if in_flight < s.tcp_flows.snd_wnd[i] {
 					ev |= {.IN}
@@ -610,16 +714,33 @@ stack_rx_pending :: proc(s: ^Stack) -> int {
 
 // Returns a zero-copy slice of the next queued RX frame without removing it.
 stack_peek_rx_frame :: proc(s: ^Stack) -> ([]u8, bool) {
+	frame, _, _, ok := stack_peek_rx_frame_meta(s)
+	return frame, ok
+}
+
+// Returns a zero-copy slice of the next queued RX frame plus offload metadata without removing it.
+stack_peek_rx_frame_meta :: proc(s: ^Stack) -> (frame: []u8, flags: u8, gso_size: u16, ok: bool) {
 	if rx_ring_count(&s.rx_ring) == 0 {
-		return nil, false
+		return nil, 0, 0, false
 	}
 	idx := s.rx_ring.head & RX_RING_MASK
-	return s.rx_ring.frames[idx][:s.rx_ring.lens[idx]], true
+	length := s.rx_ring.lens[idx]
+	flags = s.rx_ring.flags[idx]
+	gso_size = s.rx_ring.gso_size[idx]
+	gslot := s.rx_ring.gso_slot[idx]
+	if gslot >= 0 {
+		return s.rx_ring.gso_frames[gslot][:length], flags, gso_size, true
+	}
+	return s.rx_ring.frames[idx][:length], flags, gso_size, true
 }
 
 // Advances the RX ring consumer head after stack_peek_rx_frame().
 stack_consume_rx_frame :: proc(s: ^Stack) {
 	if rx_ring_count(&s.rx_ring) > 0 {
+		idx := s.rx_ring.head & RX_RING_MASK
+		if s.rx_ring.gso_slot[idx] >= 0 {
+			s.rx_ring.gso_head += 1
+		}
 		s.rx_ring.head += 1
 	}
 }

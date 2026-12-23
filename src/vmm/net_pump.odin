@@ -17,6 +17,8 @@ Net_Pump :: struct {
 	wake_requested: ^bool,
 	wake_pipe:      [2]posix.FD,
 	stop:           bool,
+	sleeping:       bool,
+	wake_pending:   bool,
 	th:             ^thread.Thread,
 	started:        bool,
 }
@@ -56,8 +58,18 @@ net_pump_proc :: proc(t: ^thread.Thread) {
 			break
 		}
 
+		// Publish sleeping=true and re-check wake_pending (Dekker protocol) so
+		// net_pump_wake() can elide wake_pipe write() syscalls while active without losing wakeups.
+		sync.atomic_store(&p.sleeping, true)
+		if sync.atomic_exchange(&p.wake_pending, false) || sync.atomic_load(&p.stop) {
+			sync.atomic_store(&p.sleeping, false)
+			continue
+		}
+
 		pfds[0] = posix.pollfd{fd = p.wake_pipe[0], events = {.IN}}
 		_ = posix.poll(&pfds[0], posix.nfds_t(1 + n), timeout_ms)
+		sync.atomic_store(&p.sleeping, false)
+		sync.atomic_store(&p.wake_pending, false)
 
 		wrev := pfds[0].revents
 		if .IN in wrev {
@@ -107,8 +119,11 @@ net_pump_wake :: proc(p: ^Net_Pump) {
 	if !p.started || p.wake_pipe[1] < 0 {
 		return
 	}
-	b: u8 = 'W'
-	_ = posix.write(p.wake_pipe[1], &b, 1)
+	already_pending := sync.atomic_exchange(&p.wake_pending, true)
+	if !already_pending && sync.atomic_load(&p.sleeping) {
+		b: u8 = 'W'
+		_ = posix.write(p.wake_pipe[1], &b, 1)
+	}
 }
 
 net_pump_stop :: proc(p: ^Net_Pump) {

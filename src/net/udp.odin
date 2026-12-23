@@ -248,8 +248,8 @@ udp_pf_expire_idle :: proc(s: ^Stack, now_ns: i64) {
 }
 
 @(private)
-handle_udp :: proc(s: ^Stack, ip_hdr: IPv4_Header, raw_udp: []u8) {
-	hdr, payload, ok := parse_udp(ip_hdr.src_ip, ip_hdr.dst_ip, raw_udp)
+handle_udp :: proc(s: ^Stack, ip_hdr: IPv4_Header, raw_udp: []u8, skip_csum := false) {
+	hdr, payload, ok := parse_udp(ip_hdr.src_ip, ip_hdr.dst_ip, raw_udp, skip_csum)
 	if !ok {
 		s.stats.malformed_dropped += 1
 		return

@@ -23,6 +23,8 @@ ICMP_ECHO_REQUEST :: u8(8)
 UDP_HDR_LEN       :: 8
 TCP_MIN_HDR_LEN   :: 20
 TCP_MSS           :: u16(1460)
+TCP_RCV_WSCALE    :: u8(4) // Advertised RFC 7323 window scale shift (supports up to 1 MiB receive window)
+TCP_GSO_HDR_LEN   :: ETH_HDR_LEN + IPV4_MIN_HDR_LEN + TCP_MIN_HDR_LEN
 
 TCP_FIN :: u8(0x01)
 TCP_SYN :: u8(0x02)
@@ -113,20 +115,30 @@ TCP_Header :: struct {
 	has_wscale: bool,
 }
 
-// RFC 1071 one's complement accumulator over big-endian 16-bit words.
+// RFC 1071 one's complement accumulator over big-endian 16-bit words (64-bit batched).
 checksum_add :: proc(sum: u32, data: []u8) -> u32 {
-	s := sum
+	s := u64(sum)
 	n := len(data)
 	i := 0
+	for i + 8 <= n {
+		w0 := (u64(data[i + 0]) << 8) | u64(data[i + 1])
+		w1 := (u64(data[i + 2]) << 8) | u64(data[i + 3])
+		w2 := (u64(data[i + 4]) << 8) | u64(data[i + 5])
+		w3 := (u64(data[i + 6]) << 8) | u64(data[i + 7])
+		s += w0 + w1 + w2 + w3
+		i += 8
+	}
 	for i + 1 < n {
-		word := (u32(data[i]) << 8) | u32(data[i + 1])
-		s += word
+		s += (u64(data[i]) << 8) | u64(data[i + 1])
 		i += 2
 	}
 	if i < n {
-		s += u32(data[i]) << 8
+		s += u64(data[i]) << 8
 	}
-	return s
+	for (s >> 32) != 0 {
+		s = (s & 0xFFFF_FFFF) + (s >> 32)
+	}
+	return u32(s)
 }
 
 checksum_fold :: proc(sum: u32) -> u16 {
@@ -151,6 +163,22 @@ transport_checksum :: proc(src_ip, dst_ip: [4]u8, proto: u8, segment: []u8) -> u
 	s += u32(len(segment))
 	s = checksum_add(s, segment)
 	return checksum_fold(s)
+}
+
+// Returns the uncomplemented RFC 1071 16-bit fold of the IPv4 transport pseudo-header
+// (used in TCP header checksum for VIRTIO_NET_HDR_F_NEEDS_CSUM / GSO_TCPV4).
+pseudo_header_partial_sum :: proc(src_ip, dst_ip: [4]u8, proto: u8, length: u16) -> u16 {
+	s: u32 = 0
+	s += (u32(src_ip[0]) << 8) | u32(src_ip[1])
+	s += (u32(src_ip[2]) << 8) | u32(src_ip[3])
+	s += (u32(dst_ip[0]) << 8) | u32(dst_ip[1])
+	s += (u32(dst_ip[2]) << 8) | u32(dst_ip[3])
+	s += u32(proto)
+	s += u32(length)
+	for (s >> 16) != 0 {
+		s = (s & 0xFFFF) + (s >> 16)
+	}
+	return u16(s)
 }
 
 verify_ipv4_checksum :: proc(hdr: []u8) -> bool {
@@ -234,7 +262,7 @@ parse_icmp :: proc(data: []u8) -> (hdr: ICMP_Header, payload: []u8, ok: bool) {
 	return hdr, data[ICMP_HDR_LEN:], true
 }
 
-parse_udp :: proc(src_ip, dst_ip: [4]u8, data: []u8) -> (hdr: UDP_Header, payload: []u8, ok: bool) {
+parse_udp :: proc(src_ip, dst_ip: [4]u8, data: []u8, skip_csum := false) -> (hdr: UDP_Header, payload: []u8, ok: bool) {
 	if len(data) < UDP_HDR_LEN {
 		return {}, nil, false
 	}
@@ -246,13 +274,13 @@ parse_udp :: proc(src_ip, dst_ip: [4]u8, data: []u8) -> (hdr: UDP_Header, payloa
 		return {}, nil, false
 	}
 	seg := data[:int(hdr.length)]
-	if hdr.checksum != 0 && !verify_transport_checksum(src_ip, dst_ip, IP_PROTO_UDP, seg) {
+	if !skip_csum && hdr.checksum != 0 && !verify_transport_checksum(src_ip, dst_ip, IP_PROTO_UDP, seg) {
 		return {}, nil, false
 	}
 	return hdr, seg[UDP_HDR_LEN:], true
 }
 
-parse_tcp :: proc(src_ip, dst_ip: [4]u8, data: []u8) -> (hdr: TCP_Header, payload: []u8, ok: bool) {
+parse_tcp :: proc(src_ip, dst_ip: [4]u8, data: []u8, skip_csum := false) -> (hdr: TCP_Header, payload: []u8, ok: bool) {
 	if len(data) < TCP_MIN_HDR_LEN {
 		return {}, nil, false
 	}
@@ -260,7 +288,7 @@ parse_tcp :: proc(src_ip, dst_ip: [4]u8, data: []u8) -> (hdr: TCP_Header, payloa
 	if doff < TCP_MIN_HDR_LEN || doff > len(data) {
 		return {}, nil, false
 	}
-	if !verify_transport_checksum(src_ip, dst_ip, IP_PROTO_TCP, data) {
+	if !skip_csum && !verify_transport_checksum(src_ip, dst_ip, IP_PROTO_TCP, data) {
 		return {}, nil, false
 	}
 	hdr.src_port, _ = endian.get_u16(data[0:2], .Big)
@@ -436,6 +464,7 @@ build_tcp_frame :: proc(
 	payload: []u8,
 	ip_id: u16,
 	send_wscale := false,
+	skip_csum := false,
 ) -> int {
 	opt_len := (4 if mss != 0 else 0) + (4 if send_wscale else 0)
 	hdr_len := TCP_MIN_HDR_LEN + opt_len
@@ -467,14 +496,54 @@ build_tcp_frame :: proc(
 		opt_pos += 4
 	}
 	if send_wscale {
-		// RFC 7323 Window Scale option (NOP + Kind=3, Len=3, Shift=0) enables guest RX window scaling.
+		// RFC 7323 Window Scale option (NOP + Kind=3, Len=3, Shift=TCP_RCV_WSCALE) enables bidirectional window scaling.
 		t[opt_pos] = 1
 		t[opt_pos + 1] = 3
 		t[opt_pos + 2] = 3
-		t[opt_pos + 3] = 0
+		t[opt_pos + 3] = TCP_RCV_WSCALE
 	}
 	copy(t[hdr_len:], payload)
-	csum := transport_checksum(src_ip, dst_ip, IP_PROTO_TCP, t)
+	if !skip_csum {
+		csum := transport_checksum(src_ip, dst_ip, IP_PROTO_TCP, t)
+		endian.put_u16(t[16:18], .Big, csum)
+	}
+	return total
+}
+
+// Writes Ethernet + IPv4 + minimal 20-byte TCP headers in-place ahead of payload_len bytes
+// already stored at buf[TCP_GSO_HDR_LEN : TCP_GSO_HDR_LEN + payload_len] (zero payload copy).
+// When is_gso is true, writes the partial pseudo-header sum required by VIRTIO_NET_HDR_F_NEEDS_CSUM.
+build_tcp_hdr_inplace :: proc(
+	buf: []u8,
+	dst_mac, src_mac: [6]u8,
+	src_ip, dst_ip: [4]u8,
+	src_port, dst_port: u16,
+	seq, ack: u32,
+	flags: u8,
+	window: u16,
+	payload_len: int,
+	ip_id: u16,
+	is_gso: bool,
+) -> int {
+	tcp_len := TCP_MIN_HDR_LEN + payload_len
+	total := TCP_GSO_HDR_LEN + payload_len
+	if len(buf) < total || tcp_len > 0xFFFF - IPV4_MIN_HDR_LEN {
+		return 0
+	}
+	write_eth_hdr(buf[0:ETH_HDR_LEN], dst_mac, src_mac, ETH_TYPE_IPV4)
+	write_ipv4_hdr(buf[ETH_HDR_LEN : ETH_HDR_LEN + IPV4_MIN_HDR_LEN], src_ip, dst_ip, IP_PROTO_TCP, u16(tcp_len), ip_id)
+
+	t := buf[ETH_HDR_LEN + IPV4_MIN_HDR_LEN : TCP_GSO_HDR_LEN]
+	endian.put_u16(t[0:2], .Big, src_port)
+	endian.put_u16(t[2:4], .Big, dst_port)
+	endian.put_u32(t[4:8], .Big, seq)
+	endian.put_u32(t[8:12], .Big, ack)
+	t[12] = u8(TCP_MIN_HDR_LEN / 4) << 4
+	t[13] = flags
+	endian.put_u16(t[14:16], .Big, window)
+	csum: u16 = pseudo_header_partial_sum(src_ip, dst_ip, IP_PROTO_TCP, 0) if is_gso else 0
 	endian.put_u16(t[16:18], .Big, csum)
+	t[18] = 0
+	t[19] = 0
 	return total
 }
