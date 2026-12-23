@@ -449,7 +449,7 @@ func (a *App) viewImageInspectorIsland(c *ui.Context) {
 				if len(img.UsedBy) > 0 {
 					msg = fmt.Sprintf("Image %s is referenced by %d container(s). Remove it from local cache?", img.DisplayRef, len(img.UsedBy))
 				}
-				ui.Box(c.Key("img-delete-confirm")).FillWidth().BorderWidth(0, 0, 1, 0).BorderColor(colDangerLine).Children(func() {
+				ui.Column(c.Key("img-delete-confirm")).FillWidth().Shrink(0).BorderWidth(0, 0, 1, 0).BorderColor(colDangerLine).Children(func() {
 					confirmStrip(c, msg, "Cancel", "Remove Image", a.isBusy(), func() {
 						a.confirmDeleteImageID = ""
 					}, func() {

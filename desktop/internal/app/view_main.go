@@ -472,6 +472,7 @@ func viewIslandErrorBanner(c *ui.Context, msg string, onDismiss func()) {
 	}
 	ui.Row(c).
 		FillWidth().
+		Shrink(0).
 		Padding(8, 16).
 		Gap(10).
 		AlignItems(ui.Center).

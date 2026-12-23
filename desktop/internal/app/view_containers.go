@@ -535,7 +535,7 @@ func (a *App) viewContainerInspectorIsland(c *ui.Context) {
 					msg = fmt.Sprintf("Stop and remove running container %q? Its writable rootfs layer will be permanently deleted.", rec.Name)
 					confirmLbl = "Stop & Remove"
 				}
-				ui.Box(c).FillWidth().BorderWidth(0, 0, 1, 0).BorderColor(colDangerLine).Children(func() {
+				ui.Column(c.Key("c-delete-confirm-" + rec.ID)).FillWidth().Shrink(0).BorderWidth(0, 0, 1, 0).BorderColor(colDangerLine).Children(func() {
 					confirmStrip(
 						c.Key("confirm-del-ct-"+rec.ID),
 						msg,

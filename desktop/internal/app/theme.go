@@ -508,6 +508,7 @@ func confirmStrip(c *ui.Context, msg, cancelLabel, confirmLabel string, busy boo
 	}
 	ui.Column(c).
 		FillWidth().
+		Shrink(0).
 		Padding(12, 16).
 		Gap(10).
 		Background(colDangerSurface).
