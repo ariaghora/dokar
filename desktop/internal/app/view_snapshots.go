@@ -47,13 +47,13 @@ func (a *App) viewSnapshotsListIsland(c *ui.Context) {
 					ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
 						if a.sidebarCollapsed {
 							ui.Box(c).Width(64).Height(12)
-							if iconButton(c.Key("expand-sidebar-snap"), iconPanelLeft, 16, colIconMuted, "Show Sidebar").Clicked() {
+							if iconButtonSized(c.Key("expand-sidebar-snap"), iconPanelLeft, iconBtnMd, colMuted, "Show Sidebar", false, 0).Clicked() {
 								a.sidebarCollapsed = false
 							}
 						}
 						ui.Column(c).Gap(0).Children(func() {
-							ui.Text(c, "Snapshots").FontSize(13).FontWeight(600).TextColor(colText).SingleLine()
-							inlineTokenRow(c, 11, colMuted,
+							ui.Text(c, "Snapshots").FontSize(textBody).FontWeight(600).TextColor(colText).SingleLine()
+							inlineTokenRow(c, textCaption, colMuted,
 								fmt.Sprintf("%d saved", len(a.snapshots)),
 								dokar.FormatStorageBytes(totalBytes))
 						})
@@ -64,7 +64,7 @@ func (a *App) viewSnapshotsListIsland(c *ui.Context) {
 						if a.filterOpen {
 							searchCol = colText
 						}
-						if iconButton(c.Key("snapshots-search"), iconSearch, 16, searchCol, "Filter Snapshots (⌘F)").Clicked() {
+						if iconButtonSized(c.Key("snapshots-search"), iconSearch, iconBtnMd, searchCol, "Filter Snapshots (⌘F)", false, 0).Clicked() {
 							a.filterOpen = !a.filterOpen
 							if a.filterOpen {
 								a.filterHandle.Focus()
@@ -72,7 +72,7 @@ func (a *App) viewSnapshotsListIsland(c *ui.Context) {
 								a.filterQuery = ""
 							}
 						}
-						if iconButton(c.Key("snapshots-new"), iconPlus, 16, colSecondary, "Create Snapshot (⌘N)").Clicked() {
+						if iconButtonSized(c.Key("snapshots-new"), iconPlus, iconBtnMd, colSecondary, "Create Snapshot (⌘N)", false, 0).Clicked() {
 							a.openSnapshotSheet("")
 						}
 					})
@@ -85,27 +85,11 @@ func (a *App) viewSnapshotsListIsland(c *ui.Context) {
 			if len(visible) == 0 {
 				ui.Column(c).Grow(1).Center().Padding(24).Gap(6).Children(func() {
 					if q != "" {
-						ui.Text(c, "No matching snapshots").FontSize(13).TextColor(colMuted)
+						ui.Text(c, "No matching snapshots").FontSize(textBody).TextColor(colMuted)
 					} else {
-						ui.Text(c, "No VM snapshots").FontSize(13).FontWeight(500).TextColor(colMuted)
-						hint := ui.ButtonBase(c).Padding(4, 10).Radius(radiusSm).Cursor(ui.CursorPointer).Label("Create snapshot")
-						hintBg := ui.Transparent
-						hintFg := colDim
-						if hint.Hovered() {
-							hintBg = colRowHover
-							hintFg = colSecondary
-						}
-						if hint.Pressed() {
-							hintBg = colRowActive
-							hintFg = colText
-						}
-						hint.Background(hint.AnimateColor("bg", hintBg, buttonColorAnim(hint)))
-						fgCol := hint.AnimateColor("fg", hintFg, hoverColorAnim)
-						applyButtonPress(c, hint, pressChip, false)
-						hint.Children(func() {
-							ui.Text(c, "+ Create snapshot…").FontSize(12).TextColor(fgCol)
-						})
-						if hint.Clicked() {
+						ui.Text(c, "No VM snapshots").FontSize(textBody).FontWeight(500).TextColor(colMuted)
+						if ghostButtonSized(c.Key("empty-snapshot-hint"), "+ Create snapshot…", colDim, controlSm, false).
+							Label("Create snapshot").Clicked() {
 							a.openSnapshotSheet("")
 						}
 					}
@@ -165,22 +149,21 @@ func (a *App) viewSnapshotRow(c *ui.Context, r *rowGlideSet, snap dokar.Snapshot
 			if selected {
 				fw = 600
 			}
-			nameEl := ui.Text(c, snap.Info.Name).FontSize(13).FontWeight(fw).TextColor(colText).SingleLine()
+			nameEl := ui.Text(c, snap.Info.Name).FontSize(textBody).FontWeight(fw).TextColor(colText).SingleLine()
 			if nameEl.Truncated() {
 				nameEl.Tooltip(snap.Info.Name)
 			}
 			ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, snap.EffectiveSource()).Shrink(1).MinWidth(0).FontSize(11).FontWeight(400).TextColor(colMuted).SingleLine()
+				ui.Text(c, snap.EffectiveSource()).Shrink(1).MinWidth(0).FontSize(textCaption).FontWeight(400).TextColor(colMuted).SingleLine()
 				inlineDivider(c)
-				ui.Text(c, dokar.FormatMemLimitMiB(snap.EffectiveMemMiB())).FontSize(11).FontWeight(400).TextColor(colDim).FontFeatures("tnum").SingleLine().Shrink(0)
+				ui.Text(c, dokar.FormatMemLimitMiB(snap.EffectiveMemMiB())).FontSize(textCaption).FontWeight(400).TextColor(colDim).FontFeatures("tnum").SingleLine().Shrink(0)
 				inlineDivider(c)
-				ui.Textf(c, "%d vCPU", snap.EffectiveVCPUs()).FontSize(11).FontWeight(400).TextColor(colDim).FontFeatures("tnum").SingleLine().Shrink(0)
+				ui.Textf(c, "%d vCPU", snap.EffectiveVCPUs()).FontSize(textCaption).FontWeight(400).TextColor(colDim).FontFeatures("tnum").SingleLine().Shrink(0)
 			})
 		})
 
 		ui.Text(c, dokar.FormatStorageBytes(snap.DiskBytes)).
-			Font(monoFont).
-			FontSize(11).
+			FontSize(textCaption).
 			FontWeight(400).
 			TextColor(sizeCol).
 			FontFeatures("tnum").
@@ -212,11 +195,14 @@ func (a *App) viewSnapshotInspectorIsland(c *ui.Context) {
 
 			snap := a.selectedSnapshot()
 			if snap == nil {
+				if a.errorBanner != "" {
+					a.viewErrorBanner(c)
+				}
 				ui.Column(c).Grow(1).Center().Gap(8).Padding(32).Children(func() {
-					ui.Text(c, "No snapshot selected").FontSize(14).FontWeight(500).TextColor(colMuted)
-					ui.Text(c, "Capture a running container or warm image snapshot with ⌘N.").FontSize(12.5).TextColor(colDim)
+					ui.Text(c, "No snapshot selected").FontSize(textBody).FontWeight(500).TextColor(colMuted)
+					ui.Text(c, "Capture a running container or warm image snapshot with ⌘N.").FontSize(textSmall).TextColor(colDim)
 					ui.Box(c).Height(6)
-					if primaryCTA(c, "Create Snapshot").Clicked() {
+					if primaryButton(c, "Create Snapshot", controlLg, false).Clicked() {
 						a.openSnapshotSheet("")
 					}
 				})
@@ -229,7 +215,7 @@ func (a *App) viewSnapshotInspectorIsland(c *ui.Context) {
 			ui.Row(c).
 				FillWidth().
 				Height(48).
-				Padding(0, 16).
+				Padding(0, inspectorToolbarPadX).
 				Gap(12).
 				Justify(ui.SpaceBetween).
 				AlignItems(ui.Center).
@@ -238,8 +224,11 @@ func (a *App) viewSnapshotInspectorIsland(c *ui.Context) {
 				DragWindow().
 				Children(func() {
 					ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Gap(0).Children(func() {
-						ui.Text(c, snap.Info.Name).FontSize(13).FontWeight(600).TextColor(colText).SingleLine()
-						inlineTokenRow(c, 11, colMuted,
+						nameEl := ui.Text(c, snap.Info.Name).FontSize(textBody).FontWeight(600).TextColor(colText).SingleLine()
+						if nameEl.Truncated() {
+							nameEl.Tooltip(snap.Info.Name)
+						}
+						inlineTokenRow(c, textCaption, colMuted,
 							snap.EffectiveSource(),
 							dokar.FormatStorageBytes(snap.DiskBytes)+" on disk")
 					})
@@ -247,11 +236,11 @@ func (a *App) viewSnapshotInspectorIsland(c *ui.Context) {
 					ui.Row(c).Gap(8).AlignItems(ui.Center).Shrink(0).Children(func() {
 						if a.busyAction != "" {
 							ui.Row(c).Gap(6).AlignItems(ui.Center).Shrink(0).Children(func() {
-								liveSpinner(c.Key("snap-busy-spin"), 12, 1.4, colMuted)
-								ui.Text(c, a.busyAction).FontSize(11.5).TextColor(colMuted).SingleLine()
+								liveSpinner(c.Key("snap-busy-spin"), 12, 1.4, colProgress)
+								ui.Text(c, a.busyAction).FontSize(textCaption).TextColor(colMuted).SingleLine()
 							})
 						}
-						if iconChipButton(c.Key("snap-toolbar-launch"), iconPlay, "Launch").Disabled(busy).Clicked() {
+						if primaryButton(c.Key("snap-toolbar-launch"), "Launch", controlMd, busy).Clicked() {
 							a.openRunFromSnapshotSheet(*snap)
 						}
 					})
@@ -277,20 +266,23 @@ func (a *App) viewSnapshotInspectorIsland(c *ui.Context) {
 					}
 					groupCustomRow(c, "Resources", true, func() {
 						ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-							ui.Textf(c, "%d vCPU", snap.EffectiveVCPUs()).FontSize(13).FontWeight(400).TextColor(colText).FontFeatures("tnum").SingleLine()
+							ui.Textf(c, "%d vCPU", snap.EffectiveVCPUs()).FontSize(textBody).FontWeight(400).TextColor(colText).FontFeatures("tnum").SingleLine()
 							inlineDivider(c)
-							ui.Text(c, dokar.FormatMemLimitMiB(snap.EffectiveMemMiB())).FontSize(13).FontWeight(400).TextColor(colText).FontFeatures("tnum").SingleLine()
+							ui.Text(c, dokar.FormatMemLimitMiB(snap.EffectiveMemMiB())).FontSize(textBody).FontWeight(400).TextColor(colText).FontFeatures("tnum").SingleLine()
 						})
 					})
-					groupKVRow(c, "Disk Size", dokar.FormatStorageBytes(snap.DiskBytes), true, true)
-					createdStr := "—"
+					groupCustomRow(c, "Disk Size", true, func() {
+						ui.Text(c, dokar.FormatStorageBytes(snap.DiskBytes)).
+							FontSize(textBody).FontWeight(400).TextColor(colText).FontFeatures("tnum").SingleLine().Selectable()
+					})
+					createdStr := "Unknown"
 					if snap.Info.CreatedUnix > 0 {
 						createdStr = time.Unix(snap.Info.CreatedUnix, 0).Format("Jan 2, 2006 15:04")
 					}
 					groupKVRow(c, "Created", createdStr, false, true)
 					groupCustomRow(c, "Path", true, func() {
 						ui.Row(c).Grow(1).Shrink(1).MinWidth(0).Gap(8).Justify(ui.End).AlignItems(ui.Center).Children(func() {
-							pathEl := ui.Text(c, snap.Path).Shrink(1).MinWidth(0).Font(monoFont).FontSize(12).TextColor(colText).SingleLine().Selectable()
+							pathEl := ui.Text(c, snap.Path).Shrink(1).MinWidth(0).Font(monoFont).FontSize(textSmall).TextColor(colText).SingleLine().Selectable()
 							if pathEl.Truncated() {
 								pathEl.Tooltip(snap.Path)
 							}
@@ -302,10 +294,10 @@ func (a *App) viewSnapshotInspectorIsland(c *ui.Context) {
 								icCol = colText
 								tip = "Copied"
 							}
-							if iconButton(c.Key("snap-copy-path-"+snap.Info.Name), ic, 14, icCol, tip).Clicked() {
+							if iconButtonSized(c.Key("snap-copy-path-"+snap.Info.Name), ic, iconBtnSm, icCol, tip, false, 0).Clicked() {
 								a.copyWithFeedback("snap-path-"+snap.Info.Name, snap.Path)
 							}
-							if quietButton(c.Key("snap-reveal-"+snap.Info.Name), "Reveal in Finder").Height(26).Padding(0, 10).Clicked() {
+							if neutralButton(c.Key("snap-reveal-"+snap.Info.Name), nil, "Reveal in Finder", controlSm, false).Clicked() {
 								a.revealInFinder(snap.Path)
 							}
 						})
@@ -315,35 +307,21 @@ func (a *App) viewSnapshotInspectorIsland(c *ui.Context) {
 				// 2. Actions Card
 				groupSection(c, "Actions", func() {
 					ui.Row(c).FillWidth().Padding(14, 16).Gap(8).Wrap().AlignItems(ui.Center).Children(func() {
-						if primaryCTA(c.Key("snap-launch-cta"), "Launch from Snapshot").Height(28).Padding(0, 14).Disabled(busy).Clicked() {
-							a.openRunFromSnapshotSheet(*snap)
-						}
-						if dangerChipButton(c.Key("snap-delete-btn"), iconTrash, "Delete Snapshot").Disabled(busy).Clicked() {
+						if dangerChipButtonSized(c.Key("snap-delete-btn"), iconTrash, "Delete Snapshot", controlMd, busy).Clicked() {
 							a.snapshotDeleteConfirm = true
 						}
 					})
 
 					if a.snapshotDeleteConfirm {
-						ui.Column(c.Key("snap-del-confirm-strip")).
-							FillWidth().
-							Padding(12, 16).
-							Gap(10).
-							Background(ui.Hex("#20181A")).
-							BorderWidth(1, 0, 0, 0).
-							BorderColor(ui.Hex("#3F282E")).
-							Transition(confirmStripTransition(c)).
-							Children(func() {
-								ui.Textf(c, "Permanently delete snapshot '%s' (%s)? Saved memory and rootfs files will be removed.", snap.Info.Name, dokar.FormatStorageBytes(snap.DiskBytes)).
-									FontSize(12).TextColor(colSecondary)
-								ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-									if quietButton(c.Key("snap-del-cancel"), "Cancel").Disabled(busy).Clicked() {
-										a.snapshotDeleteConfirm = false
-									}
-									if primaryCTA(c.Key("snap-del-confirm"), "Delete Snapshot").Height(28).Disabled(busy).Clicked() {
-										a.removeSnapshot(snap.Info.Name)
-									}
-								})
-							})
+						confirmStrip(
+							c.Key("snap-del-confirm-strip"),
+							fmt.Sprintf("Permanently delete snapshot '%s' (%s)? Saved memory and rootfs files will be removed.", snap.Info.Name, dokar.FormatStorageBytes(snap.DiskBytes)),
+							"Cancel",
+							"Delete Snapshot",
+							busy,
+							func() { a.snapshotDeleteConfirm = false },
+							func() { a.removeSnapshot(snap.Info.Name) },
+						)
 					}
 				})
 			})
@@ -354,15 +332,14 @@ func (a *App) viewSnapshotInspectorIsland(c *ui.Context) {
 func (a *App) viewSnapshotSheet(c *ui.Context) {
 	ui.DialogBase(c, &a.snapshotSheetOpen, func(backdrop, panel ui.Element) {
 		applyModalSheetMotion(c, backdrop, panel)
-		panel.
-			Width(520).
+		shadowSheet.apply(panel.
+			Width(sheetSmallWidth).
 			Padding(0).
 			Gap(0).
 			Radius(radiusPane).
 			Background(colPane).
 			Border(1, colPaneLine).
-			Clip().
-			Shadow(0, 20, 56, 0, ui.RGBA(0, 0, 0, 0.58))
+			Clip())
 
 		ui.Row(c).
 			FillWidth().
@@ -373,8 +350,8 @@ func (a *App) viewSnapshotSheet(c *ui.Context) {
 			BorderWidth(0, 0, 1, 0).
 			BorderColor(colHairline).
 			Children(func() {
-				ui.Text(c, "Create Snapshot").FontSize(15).FontWeight(600).TextColor(colText)
-				if iconButton(c.Key("snap-sheet-close"), iconClose, 16, colMuted, "Close").Clicked() {
+				ui.Text(c, "Create Snapshot").FontSize(textSheetTitle).FontWeight(600).TextColor(colText)
+				if iconButtonSized(c.Key("snap-sheet-close"), iconClose, iconBtnMd, colMuted, "Close", false, 0).Clicked() {
 					a.snapshotSheetOpen = false
 				}
 			})
@@ -396,51 +373,22 @@ func (a *App) viewSnapshotSheet(c *ui.Context) {
 				if len(running) > 0 {
 					ui.Row(c).
 						FillWidth().
-						Padding(0, 16, 10, 124).
+						Padding(0, 16, 10, 16+sheetLabelWidth+12).
 						Gap(6).
 						Wrap().
 						Children(func() {
 							for _, rec := range running {
 								r := rec
 								active := trimmedTarget == r.Name || trimmedTarget == r.ID
-								chip := ui.ButtonBase(c.Key("snap-pick-" + r.ID)).
-									Height(24).
-									Padding(0, 8).
-									Radius(6).
-									Cursor(ui.CursorPointer).
-									Label("Select " + r.Name)
-								cBg := colPane
-								cBorder := colChipLine
-								cFg := colMuted
-								if active {
-									cBg = colRowActive
-									cBorder = colFocusRing
-									cFg = colText
-								} else if chip.Pressed() {
-									cBg = colRowActive
-									cBorder = colFocusRing
-									cFg = colText
-								} else if chip.Hovered() {
-									cBg = colRowHover
-									cBorder = colFocusRing
-									cFg = colText
-								}
-								chip.Background(chip.AnimateColor("bg", cBg, buttonColorAnim(chip))).
-									Border(1, chip.AnimateColor("border", cBorder, hoverColorAnim))
-								tc := chip.AnimateColor("fg", cFg, hoverColorAnim)
-								applyButtonPress(c, chip, pressSmall, false)
-								chip.Children(func() {
-									ui.Text(c, r.Name).Font(monoFont).FontSize(11).TextColor(tc).SingleLine()
-								})
-								if chip.Clicked() {
+								pickChip(c.Key("snap-pick-"+r.ID), r.Name, true, active, func() {
 									a.snapshotSheetTarget = r.Name
-								}
+								}).Label("Select " + r.Name)
 							}
 						})
 				} else {
-					ui.Row(c).FillWidth().Padding(0, 16, 10, 124).Children(func() {
+					ui.Row(c).FillWidth().Padding(0, 16, 10, 16+sheetLabelWidth+12).Children(func() {
 						ui.Text(c, "No running containers. Start one to capture live state, or enter an OCI image (e.g. alpine).").
-							FontSize(11.5).TextColor(colDim)
+							FontSize(textCaption).TextColor(colDim)
 					})
 				}
 
@@ -469,12 +417,10 @@ func (a *App) viewSnapshotSheet(c *ui.Context) {
 				Background(colTerminal).
 				Border(1, colGroupLine).
 				Children(func() {
-					ui.Text(c, preview).Grow(1).Font(monoFont).FontSize(11).TextColor(colMuted).SingleLine()
+					ui.Text(c, preview).Grow(1).Font(monoFont).FontSize(textCaption).TextColor(colMuted).SingleLine()
 				})
 
-			if a.snapshotSheetError != "" {
-				ui.Text(c, a.snapshotSheetError).FontSize(12).TextColor(colDanger)
-			}
+			sheetErrorBanner(c, a.snapshotSheetError)
 		})
 
 		ui.Row(c).
@@ -487,14 +433,14 @@ func (a *App) viewSnapshotSheet(c *ui.Context) {
 			BorderWidth(1, 0, 0, 0).
 			BorderColor(colHairline).
 			Children(func() {
-				if quietButton(c.Key("snap-sheet-cancel"), "Cancel").Height(32).Padding(0, 16).Clicked() {
+				if neutralButton(c.Key("snap-sheet-cancel"), nil, "Cancel", controlLg, false).Clicked() {
 					a.snapshotSheetOpen = false
 				}
 				lbl := "Create"
 				if a.snapshotSheetSubmitting {
 					lbl = "Capturing…"
 				}
-				if primaryCTA(c.Key("snap-sheet-submit"), lbl).Disabled(a.snapshotSheetSubmitting || trimmedTarget == "" || trimmedName == "").Clicked() {
+				if primaryButton(c.Key("snap-sheet-submit"), lbl, controlLg, a.snapshotSheetSubmitting || trimmedTarget == "" || trimmedName == "").Clicked() {
 					a.submitSnapshotSheet()
 				}
 			})
