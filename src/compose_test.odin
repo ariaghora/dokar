@@ -2051,3 +2051,44 @@ test_compose_config_invalid_flag_exit_and_stderr :: proc(t: ^testing.T) {
 	testing.expect(t, !g_bad_ok, "unknown global compose flag rejected")
 	testing.expect_value(t, g_bad.err_msg, "--format")
 }
+
+@(test)
+test_compose_build_and_exec_invalid_first_flag_no_double_free :: proc(t: ^testing.T) {
+	// Regression test for exit 134 malloc double-free when an unknown first flag is passed
+	// to `dokar compose build` (and the same pattern in `dokar compose exec`).
+	bad_build_cases := [?][]string{
+		{"--bogus"},
+		{"--foo"},
+		{"-z"},
+		{"--unknown"},
+		{"--no-cache", "--bogus"},
+		{"--progress"},
+		{"--progress=json"},
+		{"--build-arg"},
+	}
+	for args in bad_build_cases {
+		opts, ok := parse_compose_build_args(args, context.allocator)
+		defer {
+			delete(opts.build_args)
+			delete(opts.services)
+		}
+		testing.expect(t, !ok, "invalid compose build args must return ok=false")
+		testing.expect(t, opts.build_args == nil && opts.services == nil, "failed parse must nil freed arrays to prevent double-free")
+	}
+
+	bad_exec_cases := [?][]string{
+		{"--bogus", "svc", "sh"},
+		{"-z"},
+		{"--user"},
+		{"svc"},
+	}
+	for args in bad_exec_cases {
+		opts, ok := parse_compose_exec_args(args, context.allocator)
+		defer {
+			delete(opts.envs)
+			delete(opts.env_files)
+		}
+		testing.expect(t, !ok, "invalid compose exec args must return ok=false")
+		testing.expect(t, opts.envs == nil && opts.env_files == nil, "failed exec parse must nil freed arrays to prevent double-free")
+	}
+}

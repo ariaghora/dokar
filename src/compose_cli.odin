@@ -543,14 +543,17 @@ parse_compose_logs_args :: proc(args: []string, allocator := context.allocator) 
 parse_compose_exec_args :: proc(args: []string, allocator := context.allocator) -> (opts: Compose_Exec_Options, ok: bool) {
 	opts.envs = make([dynamic]string, 0, 4, allocator)
 	opts.env_files = make([dynamic]string, 0, 2, allocator)
+	clear_exec_allocs :: proc(o: ^Compose_Exec_Options) {
+		delete(o.envs)
+		delete(o.env_files)
+		o.envs = nil
+		o.env_files = nil
+	}
 	i := 0
 	for i < len(args) {
 		arg := args[i]
 		if arg == "-h" || arg == "--help" {
-			delete(opts.envs)
-			delete(opts.env_files)
-			opts.envs = nil
-			opts.env_files = nil
+			clear_exec_allocs(&opts)
 			opts.show_help = true
 			return opts, true
 		}
@@ -580,8 +583,7 @@ parse_compose_exec_args :: proc(args: []string, allocator := context.allocator) 
 			val := inline_val
 			if !has_eq {
 				if i + 1 >= len(args) {
-					delete(opts.envs)
-					delete(opts.env_files)
+					clear_exec_allocs(&opts)
 					opts.err_msg = "--user (-u) requires a value"
 					return opts, false
 				}
@@ -593,8 +595,7 @@ parse_compose_exec_args :: proc(args: []string, allocator := context.allocator) 
 			val := inline_val
 			if !has_eq {
 				if i + 1 >= len(args) {
-					delete(opts.envs)
-					delete(opts.env_files)
+					clear_exec_allocs(&opts)
 					opts.err_msg = "--workdir (-w) requires a directory"
 					return opts, false
 				}
@@ -606,8 +607,7 @@ parse_compose_exec_args :: proc(args: []string, allocator := context.allocator) 
 			val := inline_val
 			if !has_eq {
 				if i + 1 >= len(args) {
-					delete(opts.envs)
-					delete(opts.env_files)
+					clear_exec_allocs(&opts)
 					opts.err_msg = "--env (-e) requires KEY=VAL or KEY"
 					return opts, false
 				}
@@ -619,8 +619,7 @@ parse_compose_exec_args :: proc(args: []string, allocator := context.allocator) 
 			val := inline_val
 			if !has_eq {
 				if i + 1 >= len(args) {
-					delete(opts.envs)
-					delete(opts.env_files)
+					clear_exec_allocs(&opts)
 					opts.err_msg = "--env-file requires a path"
 					return opts, false
 				}
@@ -631,16 +630,14 @@ parse_compose_exec_args :: proc(args: []string, allocator := context.allocator) 
 		case "--index":
 			if !has_eq {
 				if i + 1 >= len(args) {
-					delete(opts.envs)
-					delete(opts.env_files)
+					clear_exec_allocs(&opts)
 					opts.err_msg = "--index requires an integer"
 					return opts, false
 				}
 				i += 1
 			}
 		case:
-			delete(opts.envs)
-			delete(opts.env_files)
+			clear_exec_allocs(&opts)
 			opts.err_msg = arg
 			return opts, false
 		}
@@ -648,8 +645,7 @@ parse_compose_exec_args :: proc(args: []string, allocator := context.allocator) 
 	}
 
 	if i >= len(args) {
-		delete(opts.envs)
-		delete(opts.env_files)
+		clear_exec_allocs(&opts)
 		opts.err_msg = "compose exec requires <service> and <command>"
 		return opts, false
 	}
@@ -659,8 +655,7 @@ parse_compose_exec_args :: proc(args: []string, allocator := context.allocator) 
 		rest = rest[1:]
 	}
 	if len(rest) == 0 {
-		delete(opts.envs)
-		delete(opts.env_files)
+		clear_exec_allocs(&opts)
 		opts.err_msg = "compose exec requires a command to execute"
 		return opts, false
 	}
@@ -743,13 +738,16 @@ parse_compose_lifecycle_args :: proc(
 parse_compose_build_args :: proc(args: []string, allocator := context.allocator) -> (opts: Compose_Build_Options, ok: bool) {
 	opts.build_args = make([dynamic]string, 0, 4, allocator)
 	opts.services = make([dynamic]string, 0, len(args), allocator)
+	clear_build_allocs :: proc(o: ^Compose_Build_Options) {
+		delete(o.build_args)
+		delete(o.services)
+		o.build_args = nil
+		o.services = nil
+	}
 	for i := 0; i < len(args); i += 1 {
 		arg := args[i]
 		if arg == "-h" || arg == "--help" {
-			delete(opts.build_args)
-			delete(opts.services)
-			opts.build_args = nil
-			opts.services = nil
+			clear_build_allocs(&opts)
 			opts.show_help = true
 			return opts, true
 		}
@@ -766,8 +764,7 @@ parse_compose_build_args :: proc(args: []string, allocator := context.allocator)
 				val := inline_val
 				if !has_eq {
 					if i + 1 >= len(args) {
-						delete(opts.build_args)
-						delete(opts.services)
+						clear_build_allocs(&opts)
 						opts.err_msg = "--progress requires auto, plain, or quiet"
 						return opts, false
 					}
@@ -776,8 +773,7 @@ parse_compose_build_args :: proc(args: []string, allocator := context.allocator)
 				}
 				pm, pok := parse_progress_mode(val)
 				if !pok || pm == .JSON {
-					delete(opts.build_args)
-					delete(opts.services)
+					clear_build_allocs(&opts)
 					opts.err_msg = "--progress must be auto, plain, or quiet"
 					return opts, false
 				}
@@ -787,8 +783,7 @@ parse_compose_build_args :: proc(args: []string, allocator := context.allocator)
 				val := inline_val
 				if !has_eq {
 					if i + 1 >= len(args) {
-						delete(opts.build_args)
-						delete(opts.services)
+						clear_build_allocs(&opts)
 						opts.err_msg = "--build-arg requires KEY=VAL"
 						return opts, false
 					}
@@ -797,8 +792,7 @@ parse_compose_build_args :: proc(args: []string, allocator := context.allocator)
 				}
 				append(&opts.build_args, val)
 			case:
-				delete(opts.build_args)
-				delete(opts.services)
+				clear_build_allocs(&opts)
 				opts.err_msg = arg
 				return opts, false
 			}
