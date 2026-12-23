@@ -1359,7 +1359,7 @@ resolve_tracked_services_for_project :: proc(
 }
 
 @(private = "file")
-ensure_compose_network :: proc(exe_path: string, net_name: string, driver: string) -> bool {
+ensure_compose_network :: proc(exe_path: string, net_name: string, driver: string, to_stderr := false) -> bool {
 	args := make([dynamic]string, 0, 4)
 	defer delete(args)
 	append(&args, "create")
@@ -1374,7 +1374,11 @@ ensure_compose_network :: proc(exe_path: string, net_name: string, driver: strin
 		return false
 	}
 	if code == 0 {
-		fmt.printf("Network %s  Created\n", net_name)
+		if to_stderr {
+			fmt.eprintf("Network %s  Created\n", net_name)
+		} else {
+			fmt.printf("Network %s  Created\n", net_name)
+		}
 		return true
 	}
 	// Idempotent: ignore "already exists" errors
@@ -4918,7 +4922,7 @@ cmd_compose_run :: proc(gopts: Compose_Global_Options, cwd: string) -> int {
 	for ndef in proj.networks {
 		if ndef.key == "default" do saw_default = true
 		if !ndef.external && caps.network_cli {
-			_ = ensure_compose_network(exe_path, ndef.resolved_name, ndef.driver)
+			_ = ensure_compose_network(exe_path, ndef.resolved_name, ndef.driver, true)
 		}
 		append(&tracked_nets, Compose_Tracked_Resource{
 			key      = strings.clone(ndef.key),
@@ -4928,7 +4932,7 @@ cmd_compose_run :: proc(gopts: Compose_Global_Options, cwd: string) -> int {
 	}
 	if proj.uses_default_network && !saw_default {
 		if !proj.default_network_external && caps.network_cli {
-			_ = ensure_compose_network(exe_path, proj.default_network_name, "bridge")
+			_ = ensure_compose_network(exe_path, proj.default_network_name, "bridge", true)
 		}
 		append(&tracked_nets, Compose_Tracked_Resource{
 			key      = strings.clone("default"),
@@ -5020,16 +5024,16 @@ cmd_compose_run :: proc(gopts: Compose_Global_Options, cwd: string) -> int {
 			final_id := ""
 			if existing_found {
 				if existing_running {
-					fmt.printf("Container %s  Running\n", dep_cname)
+					fmt.eprintf("Container %s  Running\n", dep_cname)
 					final_id = strings.clone(existing_id)
 				} else {
-					fmt.printf("Container %s  Starting\n", dep_cname)
+					fmt.eprintf("Container %s  Starting\n", dep_cname)
 					scode := cmd_start([]string{dep_cname})
 					if scode != 0 {
 						fmt.eprintf("error: failed to start dependency service '%s' (container '%s', exit %d)\n", dep_svc.name, dep_cname, scode)
 						return 1
 					}
-					fmt.printf("Container %s  Started\n", dep_cname)
+					fmt.eprintf("Container %s  Started\n", dep_cname)
 					final_id = strings.clone(existing_id)
 				}
 			} else {
@@ -5040,7 +5044,7 @@ cmd_compose_run :: proc(gopts: Compose_Global_Options, cwd: string) -> int {
 					fmt.eprintf("error: %s\n", drerr)
 					return 1
 				}
-				fmt.printf("Container %s  Starting\n", dep_cname)
+				fmt.eprintf("Container %s  Starting\n", dep_cname)
 				rcode, out_s, err_s, exec_ok := run_dokar_captured(exe_path, "run", dep_run_args[:], context.allocator)
 				defer delete(out_s)
 				defer delete(err_s)
@@ -5056,7 +5060,7 @@ cmd_compose_run :: proc(gopts: Compose_Global_Options, cwd: string) -> int {
 					cid = strings.trim_space(cid[nl + 1:])
 				}
 				final_id = strings.clone(cid)
-				fmt.printf("Container %s  Started\n", dep_cname)
+				fmt.eprintf("Container %s  Started\n", dep_cname)
 			}
 
 			append(&started_deps, Compose_Tracked_Service{
@@ -5076,7 +5080,7 @@ cmd_compose_run :: proc(gopts: Compose_Global_Options, cwd: string) -> int {
 					destroy_signal_outcomes(stop_o, context.allocator)
 					rm_o, _ := rm_containers_in_dir(cdir, []string{ps.container_name}, true, context.allocator)
 					destroy_signal_outcomes(rm_o, context.allocator)
-					fmt.printf("Container %s  Removed (orphan)\n", ps.container_name)
+					fmt.eprintf("Container %s  Removed (orphan)\n", ps.container_name)
 				}
 			}
 		}
