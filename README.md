@@ -1,11 +1,14 @@
 <div align="center">
-  <img src="assets/icon.png" width="112" height="112" alt="dokar" />
+  <img src="assets/icon.png" width="68" height="68" alt="dokar" />
   <h1>dokar</h1>
   <p>Fast, lightweight Linux containers for Apple Silicon Macs, without a background daemon.</p>
   <p>
     <img src="https://img.shields.io/badge/macOS-Apple%20Silicon-26262E?style=flat-square&logo=apple&logoColor=white" alt="macOS Apple Silicon" />
     <img src="https://img.shields.io/badge/written%20in-Odin-26262E?style=flat-square" alt="Written in Odin" />
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-CE1B50?style=flat-square" alt="MIT License" /></a>
+  </p>
+  <p>
+    <img src="assets/screenshot.jpg" width="100%" alt="Dokar.app showing a running Compose stack with live CPU and memory telemetry" />
   </p>
 </div>
 
@@ -146,7 +149,7 @@ The host runtime and freestanding Linux guest `/init` are written in Odin; `Doka
 ├── desktop/      # Native macOS app (Dokar.app, Go + MyGo UI)
 ├── scripts/      # Out-of-tree installer, custom kernel builder, and notarized DMG release pipeline
 ├── packaging/    # macOS Hypervisor.framework entitlements
-├── assets/       # Project assets (Dokar.app icon)
+├── assets/       # Project assets (Dokar.app icon and screenshot)
 ├── Makefile      # Build, test, kernel, and install targets
 └── LICENSE       # MIT License
 ```
