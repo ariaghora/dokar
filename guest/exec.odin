@@ -23,6 +23,8 @@ EXEC_MSG_DOCKER_OPEN  :: u8(11)
 EXEC_MSG_DOCKER_DATA  :: u8(12)
 EXEC_MSG_DOCKER_EOF   :: u8(13)
 EXEC_MSG_DOCKER_CLOSE :: u8(14)
+EXEC_MSG_PIDS_REQ     :: u8(15)
+EXEC_MSG_PIDS_RESP    :: u8(16)
 
 EXEC_FLAG_TTY        :: u8(1 << 0)
 EXEC_FLAG_STDIN_OPEN :: u8(1 << 1)
@@ -83,6 +85,11 @@ exec_put_u32le :: proc "contextless" (p: []u8, v: u32) {
 	p[1] = u8((v >> 8) & 0xFF)
 	p[2] = u8((v >> 16) & 0xFF)
 	p[3] = u8((v >> 24) & 0xFF)
+}
+
+exec_put_u64le :: proc "contextless" (p: []u8, v: u64) {
+	exec_put_u32le(p[0:4], u32(v & 0xFFFF_FFFF))
+	exec_put_u32le(p[4:8], u32(v >> 32))
 }
 
 exec_write_all_uart :: proc "contextless" (fd: i32, data: []u8) {
@@ -745,6 +752,173 @@ exec_handle_start :: proc "contextless" (
 	}
 }
 
+exec_is_all_digits :: proc "contextless" (s: []u8) -> bool {
+	if len(s) == 0 {
+		return false
+	}
+	for i := 0; i < len(s); i += 1 {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// Inspects /proc/<pid>/stat to exclude Linux kernel threads (PF_KTHREAD = 0x00200000)
+// and already-vanished processes so container PIDS matches userspace tasks only.
+exec_proc_should_skip_pid :: proc "contextless" (pid_bytes: []u8) -> bool {
+	PF_KTHREAD :: u64(0x0020_0000)
+
+	path_buf: [64]u8
+	p := append_str(path_buf[:], 0, "/proc/")
+	p = append_bytes(path_buf[:], p, pid_bytes)
+	p = append_str(path_buf[:], p, "/stat")
+	if p >= len(path_buf) {
+		return false
+	}
+	path_buf[p] = 0
+
+	fd := sys_open(cstring(&path_buf[0]), O_RDONLY | O_CLOEXEC)
+	if fd < 0 {
+		return (-fd == ENOENT || -fd == ESRCH)
+	}
+	stat_buf: [256]u8
+	n := sys_read(fd, &stat_buf[0], len(stat_buf))
+	_ = sys_close(fd)
+	if n <= 0 {
+		return false
+	}
+
+	// Find the last ')' terminating the (comm) field, then read field 9 (flags) = 7th token after ')'.
+	rparen := -1
+	for i := n - 1; i >= 0; i -= 1 {
+		if stat_buf[i] == ')' {
+			rparen = i
+			break
+		}
+	}
+	if rparen < 0 {
+		return false
+	}
+	pos := rparen + 1
+	field_idx := 0
+	for pos < n {
+		for pos < n && (stat_buf[pos] == ' ' || stat_buf[pos] == '\t') {
+			pos += 1
+		}
+		if pos >= n do break
+		start := pos
+		for pos < n && stat_buf[pos] != ' ' && stat_buf[pos] != '\t' && stat_buf[pos] != '\n' {
+			pos += 1
+		}
+		// Fields after ')': 0=state, 1=ppid, 2=pgrp, 3=session, 4=tty_nr, 5=tpgid, 6=flags.
+		if field_idx == 6 {
+			flags: u64 = 0
+			valid := pos > start
+			for j := start; j < pos; j += 1 {
+				c := stat_buf[j]
+				if c < '0' || c > '9' {
+					valid = false
+					break
+				}
+				flags = flags * 10 + u64(c - '0')
+			}
+			if valid && (flags & PF_KTHREAD) != 0 {
+				return true
+			}
+			return false
+		}
+		field_idx += 1
+	}
+	return false
+}
+
+exec_count_pid_tasks :: proc "contextless" (pid_bytes: []u8) -> u64 {
+	path_buf: [64]u8
+	p := append_str(path_buf[:], 0, "/proc/")
+	p = append_bytes(path_buf[:], p, pid_bytes)
+	p = append_str(path_buf[:], p, "/task")
+	if p >= len(path_buf) {
+		return 1
+	}
+	path_buf[p] = 0
+
+	fd := sys_open(cstring(&path_buf[0]), O_RDONLY | O_CLOEXEC)
+	if fd < 0 {
+		if -fd == ENOENT || -fd == ESRCH {
+			return 0
+		}
+		return 1
+	}
+	defer _ = sys_close(fd)
+
+	tbuf: [1024]u8
+	tasks: u64 = 0
+	for {
+		n := sys_getdents64(fd, &tbuf[0], len(tbuf))
+		if n < 0 {
+			return tasks if tasks > 0 else 1
+		}
+		if n == 0 {
+			break
+		}
+		pos := 0
+		for pos + 19 <= n {
+			reclen := int(u16(tbuf[pos + 16]) | (u16(tbuf[pos + 17]) << 8))
+			if reclen <= 0 || pos + reclen > n {
+				break
+			}
+			nb := cstr_bytes(cstring(&tbuf[pos + 19]))
+			if exec_is_all_digits(nb) {
+				tasks += 1
+			}
+			pos += reclen
+		}
+	}
+	return tasks
+}
+
+// Counts container userspace tasks in /proc/<pid>/task (excluding PID 1 /init and kernel threads)
+// using fixed stack buffers and zero heap allocations.
+exec_count_container_pids :: proc "contextless" () -> u64 {
+	fd := sys_open("/proc", O_RDONLY | O_CLOEXEC)
+	if fd < 0 {
+		return 0
+	}
+	defer _ = sys_close(fd)
+
+	dbuf: [2048]u8
+	total: u64 = 0
+	for {
+		n := sys_getdents64(fd, &dbuf[0], len(dbuf))
+		if n <= 0 {
+			break
+		}
+		pos := 0
+		for pos + 19 <= n {
+			reclen := int(u16(dbuf[pos + 16]) | (u16(dbuf[pos + 17]) << 8))
+			if reclen <= 0 || pos + reclen > n {
+				break
+			}
+			nb := cstr_bytes(cstring(&dbuf[pos + 19]))
+			if exec_is_all_digits(nb) && !(len(nb) == 1 && nb[0] == '1') {
+				if !exec_proc_should_skip_pid(nb) {
+					total += exec_count_pid_tasks(nb)
+				}
+			}
+			pos += reclen
+		}
+	}
+	return total
+}
+
+exec_handle_pids_req :: proc "contextless" (exec_fd: i32, session_id: u32) {
+	count := exec_count_container_pids()
+	body: [8]u8
+	exec_put_u64le(body[:], count)
+	exec_send_frame(exec_fd, session_id, EXEC_MSG_PIDS_RESP, body[:])
+}
+
 exec_dispatch_frame :: proc "contextless" (
 	tbl: ^Exec_Session_Table,
 	exec_fd: i32,
@@ -805,6 +979,8 @@ exec_dispatch_frame :: proc "contextless" (
 		}
 	case EXEC_MSG_DOCKER_DATA, EXEC_MSG_DOCKER_EOF, EXEC_MSG_DOCKER_CLOSE:
 		docker_sock_handle_frame(&g_docker_sock_table, exec_fd, session_id, msg_type, pl)
+	case EXEC_MSG_PIDS_REQ:
+		exec_handle_pids_req(exec_fd, session_id)
 	}
 }
 

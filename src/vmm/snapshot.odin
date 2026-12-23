@@ -585,7 +585,7 @@ direct_exec_pump_proc :: proc(t: ^thread.Thread) {
 							smp_request_shutdown(r.rt, max(u32), .System_Off, "")
 						}
 						return
-					case .None, .Start, .Stdin, .Stdin_EOF, .Winch, .Signal, .Set_Time, .Snapshot_Create, .Snapshot_Result:
+					case .None, .Start, .Stdin, .Stdin_EOF, .Winch, .Signal, .Set_Time, .Docker_Open, .Docker_Data, .Docker_EOF, .Docker_Close, .Pids_Req, .Pids_Resp, .Snapshot_Create, .Snapshot_Result:
 					}
 				}
 			}

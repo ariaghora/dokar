@@ -459,7 +459,7 @@ exec_bridge_proc :: proc(t: ^thread.Thread) {
 					continue
 				}
 				// Active client slot: route frame to its dedicated outbound ring.
-				if frame.msg_type == .Exit {
+				if frame.msg_type == .Exit || frame.msg_type == .Pids_Resp {
 					rt.slots[slot_idx].guest_exited = true
 				}
 				pushed := exec_ring_push_frame(
@@ -887,4 +887,133 @@ exec_bridge_stop :: proc(b: ^Exec_Bridge) {
 	b.tx_head = 0
 	b.tx_count = 0
 	b.started = false
+}
+
+// On-demand client helper: queries current container PID/task count over exec.sock
+// with a bounded non-blocking timeout (zero background polling or idle vCPU wakes).
+exec_ipc_query_pids :: proc(
+	sock_path: string,
+	timeout_ms: int = 180,
+	allocator := context.allocator,
+) -> (pids: u64, ok: bool) {
+	if len(sock_path) == 0 || timeout_ms <= 0 {
+		return 0, false
+	}
+
+	addr: posix.sockaddr_un
+	if len(sock_path) >= len(addr.sun_path) {
+		return 0, false
+	}
+
+	fd := posix.socket(.UNIX, .STREAM)
+	if fd < 0 {
+		return 0, false
+	}
+	defer posix.close(fd)
+	set_fd_nonblock(fd)
+
+	addr.sun_family = .UNIX
+	when ODIN_OS == .Darwin || ODIN_OS == .FreeBSD || ODIN_OS == .NetBSD || ODIN_OS == .OpenBSD {
+		addr.sun_len = c.uchar(size_of(posix.sockaddr_un))
+	}
+	for i in 0 ..< len(sock_path) {
+		addr.sun_path[i] = c.char(sock_path[i])
+	}
+	addr.sun_path[len(sock_path)] = 0
+
+	start_tick := time.tick_now()
+	rem_timeout_ms :: proc(start: time.Tick, limit_ms: int) -> c.int {
+		elapsed := int(time.duration_milliseconds(time.tick_since(start)))
+		rem := limit_ms - elapsed
+		return c.int(rem) if rem > 0 else 0
+	}
+
+	if posix.connect(fd, (^posix.sockaddr)(&addr), posix.socklen_t(size_of(addr))) != .OK {
+		err := posix.errno()
+		if err != .EINPROGRESS && err != .EAGAIN {
+			return 0, false
+		}
+		rem := rem_timeout_ms(start_tick, timeout_ms)
+		if rem <= 0 {
+			return 0, false
+		}
+		pfd := posix.pollfd{fd = fd, events = {.OUT}}
+		if posix.poll(&pfd, 1, rem) <= 0 || (.ERR in pfd.revents) || (.HUP in pfd.revents) || (.NVAL in pfd.revents) {
+			return 0, false
+		}
+	}
+
+	req_hdr: [EXEC_HEADER_SIZE]u8
+	if !exec_encode_header(&req_hdr, .Pids_Req, 0, 1) {
+		return 0, false
+	}
+	off := 0
+	for off < len(req_hdr) {
+		n := posix.write(fd, &req_hdr[off], c.size_t(len(req_hdr) - off))
+		if n > 0 {
+			off += int(n)
+			continue
+		}
+		err := posix.errno()
+		if err == .EINTR {
+			continue
+		}
+		if err == .EAGAIN || err == .EWOULDBLOCK {
+			rem := rem_timeout_ms(start_tick, timeout_ms)
+			if rem <= 0 {
+				return 0, false
+			}
+			pfd := posix.pollfd{fd = fd, events = {.OUT}}
+			if posix.poll(&pfd, 1, rem) <= 0 {
+				return 0, false
+			}
+			continue
+		}
+		return 0, false
+	}
+
+	parser: Exec_Frame_Parser
+	exec_parser_init(&parser, allocator)
+	defer exec_parser_destroy(&parser)
+
+	rbuf: [128]u8
+	for {
+		rem := rem_timeout_ms(start_tick, timeout_ms)
+		if rem <= 0 {
+			return 0, false
+		}
+		pfd := posix.pollfd{fd = fd, events = {.IN}}
+		pr := posix.poll(&pfd, 1, rem)
+		if pr < 0 {
+			if posix.errno() == .EINTR do continue
+			return 0, false
+		}
+		if pr == 0 {
+			return 0, false
+		}
+		n := posix.read(fd, &rbuf[0], len(rbuf))
+		if n < 0 {
+			err := posix.errno()
+			if err == .EINTR || err == .EAGAIN || err == .EWOULDBLOCK do continue
+			return 0, false
+		}
+		if n == 0 {
+			return 0, false
+		}
+		for pos := 0; pos < int(n); {
+			cons, frame, st := exec_parser_feed(&parser, rbuf[pos:int(n)])
+			if cons <= 0 || st == .Protocol_Error {
+				return 0, false
+			}
+			pos += cons
+			if st == .Frame_Ready {
+				if frame.msg_type == .Pids_Resp {
+					return exec_decode_pids_resp(frame.payload)
+				}
+				if frame.msg_type == .Error || frame.msg_type == .Exit {
+					return 0, false
+				}
+			}
+		}
+	}
 }

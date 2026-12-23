@@ -11,6 +11,8 @@ EXEC_MAX_PAYLOAD  :: 65536
 EXEC_MAX_SESSIONS :: 16
 EXEC_SET_TIME_PAYLOAD_SIZE :: 16
 EXEC_SET_TIME_FRAME_SIZE   :: EXEC_HEADER_SIZE + EXEC_SET_TIME_PAYLOAD_SIZE
+EXEC_PIDS_RESP_PAYLOAD_SIZE :: 8
+EXEC_PIDS_RESP_FRAME_SIZE   :: EXEC_HEADER_SIZE + EXEC_PIDS_RESP_PAYLOAD_SIZE
 
 EXEC_FLAG_TTY        :: u8(1 << 0)
 EXEC_FLAG_STDIN_OPEN :: u8(1 << 1)
@@ -35,6 +37,8 @@ Exec_Msg_Type :: enum u8 {
 	Docker_Data     = 12,
 	Docker_EOF      = 13,
 	Docker_Close    = 14,
+	Pids_Req        = 15,
+	Pids_Resp       = 16,
 	Snapshot_Create = 0x80,
 	Snapshot_Result = 0x81,
 }
@@ -455,6 +459,24 @@ exec_decode_set_time :: proc(payload: []u8) -> (sec, nsec: i64, ok: bool) {
 	return si, nsi, true
 }
 
+exec_encode_pids_req :: proc(buf: ^[dynamic]u8, session_id: u32 = 0) -> bool {
+	return exec_encode_frame(buf, .Pids_Req, nil, 0, session_id)
+}
+
+exec_encode_pids_resp :: proc(buf: ^[dynamic]u8, pids: u64, session_id: u32 = 0) -> bool {
+	payload: [EXEC_PIDS_RESP_PAYLOAD_SIZE]u8
+	endian.put_u64(payload[0:8], .Little, pids)
+	return exec_encode_frame(buf, .Pids_Resp, payload[:], 0, session_id)
+}
+
+exec_decode_pids_resp :: proc(payload: []u8) -> (pids: u64, ok: bool) {
+	if len(payload) != EXEC_PIDS_RESP_PAYLOAD_SIZE {
+		return 0, false
+	}
+	v, _ := endian.get_u64(payload[0:8], .Little)
+	return v, true
+}
+
 exec_parser_feed :: proc(p: ^Exec_Frame_Parser, data: []u8) -> (consumed: int, frame: Exec_Frame, status: Exec_Parse_Result) {
 	if len(data) == 0 {
 		return 0, {}, .Need_More
@@ -474,7 +496,7 @@ exec_parser_feed :: proc(p: ^Exec_Frame_Parser, data: []u8) -> (consumed: int, f
 			return pos, {}, .Protocol_Error
 		}
 		mtype := Exec_Msg_Type(p.hdr[2])
-		valid_mtype := (u8(mtype) >= u8(Exec_Msg_Type.Start) && u8(mtype) <= u8(Exec_Msg_Type.Docker_Close)) ||
+		valid_mtype := (u8(mtype) >= u8(Exec_Msg_Type.Start) && u8(mtype) <= u8(Exec_Msg_Type.Pids_Resp)) ||
 			mtype == .Snapshot_Create || mtype == .Snapshot_Result
 		if !valid_mtype {
 			exec_parser_reset(p)
@@ -536,7 +558,7 @@ exec_fixed_parser_feed :: proc(p: ^Exec_Fixed_Parser, data: []u8) -> (consumed: 
 			return pos, {}, .Protocol_Error
 		}
 		mtype := Exec_Msg_Type(p.hdr[2])
-		valid_mtype := (u8(mtype) >= u8(Exec_Msg_Type.Start) && u8(mtype) <= u8(Exec_Msg_Type.Docker_Close)) ||
+		valid_mtype := (u8(mtype) >= u8(Exec_Msg_Type.Start) && u8(mtype) <= u8(Exec_Msg_Type.Pids_Resp)) ||
 			mtype == .Snapshot_Create || mtype == .Snapshot_Result
 		if !valid_mtype {
 			exec_fixed_parser_reset(p)

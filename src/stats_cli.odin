@@ -14,6 +14,7 @@ import "vmm"
 
 STATS_NO_STREAM_SAMPLE_MS :: 250
 STATS_STREAM_INTERVAL_MS  :: 1000
+STATS_PIDS_TIMEOUT_MS     :: 180
 
 when ODIN_OS == .Darwin {
 	foreign import libsystem_stats "system:System.framework"
@@ -68,6 +69,14 @@ Proc_Rusage_Sample :: struct {
 }
 
 Rusage_Fn :: #type proc(pid: i32) -> Proc_Rusage_Sample
+Pids_Fn   :: #type proc(sock_path: string) -> (pids: u64, ok: bool)
+
+sample_container_pids :: proc(sock_path: string) -> (pids: u64, ok: bool) {
+	if len(sock_path) == 0 {
+		return 0, false
+	}
+	return vmm.exec_ipc_query_pids(sock_path, STATS_PIDS_TIMEOUT_MS)
+}
 
 // Reads host VMM process CPU time (user + system converted from Mach ticks to ns)
 // and physical memory footprint (ri_phys_footprint, matching macOS Activity Monitor
@@ -548,9 +557,12 @@ collect_stats_rows :: proc(
 	now_tick: time.Tick,
 	rusage_fn: Rusage_Fn,
 	allocator := context.allocator,
+	exec_dir: string = "",
+	pids_fn: Pids_Fn = nil,
 ) -> []Stats_Row {
 	rows := make([]Stats_Row, len(targets), allocator)
 	sample_fn: Rusage_Fn = rusage_fn if rusage_fn != nil else sample_proc_rusage
+	query_pids: Pids_Fn = pids_fn if pids_fn != nil else sample_container_pids
 
 	for t, i in targets {
 		r := t.rec
@@ -601,6 +613,24 @@ collect_stats_rows :: proc(
 					row.blk_write = snap.blk_write_bytes
 				}
 				delete(stp, allocator)
+			}
+
+			// Query guest PIDS strictly on-demand AFTER sampling CPU rusage so the
+			// measurement window is uncontaminated and idle containers stay at 0.00% CPU.
+			sock_path := r.exec_sock_path
+			owns_sock_path := false
+			if len(sock_path) == 0 && len(exec_dir) > 0 {
+				sock_path = container_exec_sock_path(exec_dir, r.id, allocator)
+				owns_sock_path = true
+			}
+			if len(sock_path) > 0 {
+				if pids, pok := query_pids(sock_path); pok {
+					row.has_pids = true
+					row.pids = pids
+				}
+			}
+			if owns_sock_path {
+				delete(sock_path, allocator)
 			}
 		}
 		rows[i] = row
@@ -685,6 +715,8 @@ cmd_stats :: proc(args: []string) -> int {
 	defer delete(cdir)
 	sdir := resolve_stats_dir(env, context.allocator)
 	defer delete(sdir)
+	edir := resolve_exec_dir(env, context.allocator)
+	defer delete(edir)
 
 	_ = prune_stale_stats_files(sdir, context.allocator)
 
@@ -720,7 +752,7 @@ cmd_stats :: proc(args: []string) -> int {
 			time.sleep(STATS_NO_STREAM_SAMPLE_MS * time.Millisecond)
 		}
 		now_tick := time.tick_now()
-		rows := collect_stats_rows(targets0, sdir, opts.no_trunc, &prev_map, now_tick, sample_proc_rusage, context.allocator)
+		rows := collect_stats_rows(targets0, sdir, opts.no_trunc, &prev_map, now_tick, sample_proc_rusage, context.allocator, edir, sample_container_pids)
 		defer delete(rows)
 		out, ferr, fok := format_stats_output_checked(rows, opts, context.allocator)
 		if !fok {
@@ -759,7 +791,7 @@ cmd_stats :: proc(args: []string) -> int {
 		}
 
 		now_tick := time.tick_now()
-		rows := collect_stats_rows(targets, sdir, opts.no_trunc, &prev_map, now_tick, sample_proc_rusage, context.allocator)
+		rows := collect_stats_rows(targets, sdir, opts.no_trunc, &prev_map, now_tick, sample_proc_rusage, context.allocator, edir, sample_container_pids)
 		out, ferr, fok := format_stats_output_checked(rows, opts, context.allocator)
 		delete(rows)
 		destroy_stats_targets(targets, context.allocator)
