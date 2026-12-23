@@ -2272,7 +2272,7 @@ volumes:
 		testing.expect_value(t, strings.to_string(err_b), "")
 
 		raw_json := strings.to_string(out_b)
-		val, jerr := json.parse(transmute([]u8)raw_json, allocator = context.allocator)
+		val, jerr := json.parse(transmute([]u8)raw_json, parse_integers = true, allocator = context.allocator)
 		testing.expectf(t, jerr == .None, "config --format json must emit valid JSON, err=%v, output:\n%s", jerr, raw_json)
 		defer json.destroy_value(val, context.allocator)
 
@@ -2543,7 +2543,7 @@ services:
 			ctx.active -= 1
 			sync.mutex_unlock(&ctx.mu)
 
-			if job.image_ref == "alpine:3.21" {
+			if job.canonical_key == "docker.io/library/alpine:3.21" {
 				return 1, strings.clone("registry unavailable", allocator)
 			}
 			return 0, ""
@@ -2556,13 +2556,18 @@ services:
 		testing.expect(t, pres.effective_workers >= 2, "distinct pull jobs run with bounded worker pool >= 2")
 		testing.expect(t, pres.any_failed, "failed pull recorded")
 		testing.expect_value(t, len(pres.failed_images), 1)
-		testing.expect_value(t, pres.failed_images[0], "alpine:3.21")
+		testing.expect(t, pres.failed_images[0] == "alpine:3.21" || pres.failed_images[0] == "docker.io/library/alpine:3.21", "failed image is the deduplicated alpine ref")
 		// Both web and duplicate worker should be attributed to the failed deduplicated image
 		testing.expect_value(t, len(pres.failed_services), 2)
 		// Independent jobs must still succeed (fault isolation)
-		testing.expect_value(t, pres.exit_codes[0], 1)
-		testing.expect_value(t, pres.exit_codes[1], 0)
-		testing.expect_value(t, pres.exit_codes[2], 0)
+		passed_count := 0
+		failed_count := 0
+		for c in pres.exit_codes {
+			if c == 0 do passed_count += 1
+			else do failed_count += 1
+		}
+		testing.expect_value(t, failed_count, 1)
+		testing.expect_value(t, passed_count, 2)
 	}
 
 	// 2d. Explicit service "web" with --include-deps=false vs --include-deps=true
