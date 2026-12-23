@@ -2847,7 +2847,7 @@ func TestDesignSystemInlineConfirmAndSettingsErrorBanner(t *testing.T) {
 	if err := tt.Click("Remove"); err != nil {
 		t.Fatalf("click container Remove: %v", err)
 	}
-	tt.Frame()
+	tt.Advance(200 * time.Millisecond)
 	if a.confirmDeleteContainerID != "c-api" {
 		t.Fatalf("expected confirmDeleteContainerID=%q after toolbar Remove, got %q", "c-api", a.confirmDeleteContainerID)
 	}
@@ -2893,7 +2893,7 @@ func TestDesignSystemInlineConfirmAndSettingsErrorBanner(t *testing.T) {
 	if err := tt.Click("Delete image"); err != nil {
 		t.Fatalf("click Delete image: %v", err)
 	}
-	tt.Frame()
+	tt.Advance(200 * time.Millisecond)
 	if a.confirmDeleteImageID != wantImg {
 		t.Fatalf("expected confirmDeleteImageID=%q after toolbar Delete image, got %q", wantImg, a.confirmDeleteImageID)
 	}
@@ -2955,7 +2955,7 @@ func TestDesignSystemInlineConfirmAndSettingsErrorBanner(t *testing.T) {
 		Volumes: dokar.StorageCategory{Bytes: 4096},
 	}
 	a.storageConfirm = storageCleanupVolumes
-	tt.Frame()
+	tt.Advance(200 * time.Millisecond)
 	if !tt.HasText("shim symlink permission denied") || !tt.HasText("Dismiss") || !tt.HasText("Checked CLI, guest assets, and storage usage.") {
 		t.Fatalf("expected both settingsError banner and settingsNotice in Settings; texts: %v", tt.Texts())
 	}
