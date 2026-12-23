@@ -54,19 +54,20 @@ Usage:
   dokar exec [-i] [-t] [-d] [-e K[=V]] [--env-file <path>] [-w <dir>] [-u <u[:g]>] <container> [--] <cmd> [args...]
   dokar cp [-a|--archive] [-L|--follow-link] [-q|--quiet] <CONTAINER:SRC|SRC|-> <DEST|-|CONTAINER:DEST>
   dokar logs [-f|--follow] [--tail <N|all>] [-n <N>] <container>
+  dokar port <container> [private_port[/proto]]
   dokar wait <container...>
   dokar rm [-f|--force] <container...>
   dokar stop [-t|--time <seconds>] <container...>
   dokar kill [-s|--signal <sig>] <container...>
   dokar stats [-a|--all] [--no-stream] [--no-trunc] [--format <tpl>] [container...]
   dokar inspect [--type <container|image|volume|network>] [-f|--format <tpl>] <target...>
-  dokar container <ls|ps|start|restart|exec|cp|logs|wait|rm|stop|kill|stats|inspect|prune> [options]
+  dokar container <ls|ps|start|restart|exec|cp|logs|port|wait|rm|stop|kill|stats|inspect|prune> [options]
   dokar volume <create|ls|inspect|rm|prune> [options]
   dokar network <create|ls|inspect|rm|prune> [options]
   dokar compose [options] <up|down|run|ps|logs|exec|stop|start|restart|rm|build|config|ls|version> [args...]
   dokar snapshot <create|ls|rm> [options]
   dokar system <df|info|prune> [options]
-  dokar version | -v | --version
+  dokar version [-f|--format <tpl>] | -v | --version
   dokar info
   dokar boot [options]
   dokar mkrootfs --tar <rootfs.tar.gz> --out <image.img> [--size <MiB>]
@@ -2990,6 +2991,8 @@ main :: proc() {
 		code = cmd_cp(args[2:])
 	case "logs":
 		code = cmd_logs(args[2:])
+	case "port":
+		code = cmd_port(args[2:])
 	case "wait":
 		code = cmd_wait(args[2:])
 	case "rm":

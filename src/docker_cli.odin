@@ -14,6 +14,8 @@ import "core:time"
 import "oci"
 
 DOKAR_VERSION :: "0.2.0"
+DOKAR_API_VERSION :: "1.44"
+DOKAR_MIN_API_VERSION :: "1.24"
 
 PS_CLI_Options :: struct {
 	all:       bool,
@@ -87,6 +89,27 @@ Info_CLI_Options :: struct {
 	format:    string,
 	show_help: bool,
 	err_msg:   string,
+}
+
+Version_CLI_Options :: struct {
+	format:    string,
+	show_help: bool,
+	err_msg:   string,
+}
+
+Port_CLI_Options :: struct {
+	target:       string,
+	private_port: string,
+	show_help:    bool,
+	err_msg:      string,
+}
+
+Parsed_Port_Mapping :: struct {
+	bind_ip:       string,
+	host_port:     u16,
+	has_host_port: bool,
+	guest_port:    u16,
+	proto:         string, // "tcp" or "udp"
 }
 
 Wait_Target_Outcome :: struct {
@@ -277,6 +300,241 @@ parse_info_args :: proc(args: []string) -> (opts: Info_CLI_Options, ok: bool) {
 		return opts, false
 	}
 	return opts, true
+}
+
+parse_version_args :: proc(args: []string) -> (opts: Version_CLI_Options, ok: bool) {
+	for i := 0; i < len(args); i += 1 {
+		arg := args[i]
+		if arg == "-h" || arg == "--help" {
+			opts.show_help = true
+			return opts, true
+		}
+		if strings.has_prefix(arg, "-") {
+			flag, inline_val, has_eq := split_flag_eq(arg)
+			switch flag {
+			case "-f", "--format":
+				val := inline_val
+				if !has_eq {
+					if i + 1 >= len(args) {
+						opts.err_msg = "--format (-f) requires a format string"
+						return opts, false
+					}
+					i += 1
+					val = args[i]
+				}
+				opts.format = val
+			case:
+				opts.err_msg = arg
+				return opts, false
+			}
+			continue
+		}
+		opts.err_msg = "version accepts no positional arguments"
+		return opts, false
+	}
+	return opts, true
+}
+
+parse_port_args :: proc(args: []string) -> (opts: Port_CLI_Options, ok: bool) {
+	positional := 0
+	for i := 0; i < len(args); i += 1 {
+		arg := args[i]
+		if arg == "-h" || arg == "--help" {
+			opts.show_help = true
+			return opts, true
+		}
+		if strings.has_prefix(arg, "-") {
+			opts.err_msg = arg
+			return opts, false
+		}
+		if positional == 0 {
+			opts.target = arg
+		} else if positional == 1 {
+			opts.private_port = arg
+		} else {
+			opts.err_msg = "port accepts at most 2 arguments: <container> [private_port[/proto]]"
+			return opts, false
+		}
+		positional += 1
+	}
+	if positional == 0 {
+		opts.err_msg = "port requires at least 1 argument: <container> [private_port[/proto]]"
+		return opts, false
+	}
+	return opts, true
+}
+
+@(private)
+normalize_port_proto :: proc(raw: string) -> (proto: string, ok: bool) {
+	if len(raw) == 0 {
+		return "tcp", true
+	}
+	if strings.equal_fold(raw, "tcp") {
+		return "tcp", true
+	}
+	if strings.equal_fold(raw, "udp") {
+		return "udp", true
+	}
+	return "", false
+}
+
+// Parses `<port>[/<proto>]` for `dokar port <container> [private_port[/proto]]`.
+parse_port_query :: proc(spec: string) -> (port: u16, proto: string, ok: bool) {
+	if len(spec) == 0 {
+		return 0, "", false
+	}
+	port_s := spec
+	proto_s := ""
+	if slash := strings.index_byte(spec, '/'); slash >= 0 {
+		if strings.index_byte(spec[slash + 1:], '/') >= 0 {
+			return 0, "", false
+		}
+		port_s = spec[:slash]
+		proto_s = spec[slash + 1:]
+		if len(proto_s) == 0 {
+			return 0, "", false
+		}
+	}
+	p, pok := parse_port_u16(port_s, false)
+	if !pok {
+		return 0, "", false
+	}
+	pr, prok := normalize_port_proto(proto_s)
+	if !prok {
+		return 0, "", false
+	}
+	return p, pr, true
+}
+
+// Parses a Container_Record.ports entry such as "0.0.0.0:8080->80/tcp",
+// "127.0.0.1:9000->53/udp", ":8080->80/tcp", "8080->80", "0.0.0.0:8080:80/tcp", or "80/tcp".
+parse_container_port_entry :: proc(raw: string) -> (m: Parsed_Port_Mapping, ok: bool) {
+	s := strings.trim_space(raw)
+	if len(s) == 0 {
+		return {}, false
+	}
+	if arrow := strings.index(s, "->"); arrow >= 0 {
+		left := s[:arrow]
+		right := s[arrow + 2:]
+		gp, pr, gok := parse_port_query(right)
+		if !gok {
+			return {}, false
+		}
+		bind_ip := "0.0.0.0"
+		host_s := left
+		if colon := strings.last_index_byte(left, ':'); colon >= 0 {
+			ip_part := left[:colon]
+			if len(ip_part) > 0 {
+				bind_ip = ip_part
+			}
+			host_s = left[colon + 1:]
+		}
+		hp, hok := parse_port_u16(host_s, false)
+		if !hok {
+			return {}, false
+		}
+		return Parsed_Port_Mapping{
+			bind_ip       = bind_ip,
+			host_port     = hp,
+			has_host_port = true,
+			guest_port    = gp,
+			proto         = pr,
+		}, true
+	}
+	// Fallback: "ip:host:guest[/proto]" or "host:guest[/proto]"
+	if colon := strings.last_index_byte(s, ':'); colon >= 0 {
+		gp, pr, gok := parse_port_query(s[colon + 1:])
+		if !gok {
+			return {}, false
+		}
+		left := s[:colon]
+		bind_ip := "0.0.0.0"
+		host_s := left
+		if ip_colon := strings.last_index_byte(left, ':'); ip_colon >= 0 {
+			ip_part := left[:ip_colon]
+			if len(ip_part) > 0 {
+				bind_ip = ip_part
+			}
+			host_s = left[ip_colon + 1:]
+		}
+		hp, hok := parse_port_u16(host_s, false)
+		if !hok {
+			return {}, false
+		}
+		return Parsed_Port_Mapping{
+			bind_ip       = bind_ip,
+			host_port     = hp,
+			has_host_port = true,
+			guest_port    = gp,
+			proto         = pr,
+		}, true
+	}
+	// Exposed-only entry: "80/tcp" or "80"
+	gp, pr, gok := parse_port_query(s)
+	if !gok {
+		return {}, false
+	}
+	return Parsed_Port_Mapping{
+		bind_ip       = "0.0.0.0",
+		has_host_port = false,
+		guest_port    = gp,
+		proto         = pr,
+	}, true
+}
+
+format_container_ports_in_dir :: proc(
+	containers_dir: string,
+	target: string,
+	private_port: string = "",
+	alive_fn: PID_Alive_Fn = is_pid_alive,
+	allocator := context.allocator,
+) -> (out: string, err_msg: string, ok: bool) {
+	recs := list_all_containers_with(containers_dir, alive_fn, allocator)
+	defer destroy_container_records(recs, allocator)
+
+	idx, status := resolve_container_target(recs, target)
+	if status != .Found {
+		if status == .Ambiguous {
+			return "", fmt.aprintf("multiple containers match prefix '%s'", target, allocator = allocator), false
+		}
+		return "", fmt.aprintf("No such container: %s", target, allocator = allocator), false
+	}
+
+	rec := recs[idx]
+	if container_effective_status(rec) != "running" {
+		return "", fmt.aprintf("container '%s' is not running", target, allocator = allocator), false
+	}
+
+	sb := strings.builder_make(allocator)
+	if len(private_port) == 0 {
+		for entry in rec.ports {
+			if m, mok := parse_container_port_entry(entry); mok && m.has_host_port {
+				fmt.sbprintf(&sb, "%d/%s -> %s:%d\n", m.guest_port, m.proto, m.bind_ip, m.host_port)
+			}
+		}
+		return strings.to_string(sb), "", true
+	}
+
+	q_port, q_proto, qok := parse_port_query(private_port)
+	if !qok {
+		strings.builder_destroy(&sb)
+		return "", fmt.aprintf("invalid port specification '%s' (expected <port>[/tcp|/udp])", private_port, allocator = allocator), false
+	}
+
+	matched := 0
+	for entry in rec.ports {
+		if m, mok := parse_container_port_entry(entry); mok && m.has_host_port {
+			if m.guest_port == q_port && m.proto == q_proto {
+				fmt.sbprintf(&sb, "%s:%d\n", m.bind_ip, m.host_port)
+				matched += 1
+			}
+		}
+	}
+	if matched == 0 {
+		strings.builder_destroy(&sb)
+		return "", fmt.aprintf("No public port '%d/%s' published for %s", q_port, q_proto, target, allocator = allocator), false
+	}
+	return strings.to_string(sb), "", true
 }
 
 slice_tail_lines :: proc(data: []u8, n: int) -> []u8 {
@@ -2149,6 +2407,63 @@ format_version_output :: proc(allocator := context.allocator) -> string {
 	)
 }
 
+@(private)
+build_version_json_value :: proc(arena_alloc: mem.Allocator) -> json.Value {
+	client_plat := make(json.Object, 1, arena_alloc)
+	client_plat["Name"] = json.String("dokar")
+
+	client_obj := make(json.Object, 6, arena_alloc)
+	client_obj["Version"] = json.String(DOKAR_VERSION)
+	client_obj["ApiVersion"] = json.String(DOKAR_API_VERSION)
+	client_obj["Os"] = json.String("darwin")
+	client_obj["Arch"] = json.String("arm64")
+	client_obj["Platform"] = client_plat
+
+	server_plat := make(json.Object, 1, arena_alloc)
+	server_plat["Name"] = json.String("Apple Hypervisor.framework (daemonless)")
+
+	server_obj := make(json.Object, 8, arena_alloc)
+	server_obj["Version"] = json.String(DOKAR_VERSION)
+	server_obj["ApiVersion"] = json.String(DOKAR_API_VERSION)
+	server_obj["MinAPIVersion"] = json.String(DOKAR_MIN_API_VERSION)
+	server_obj["Os"] = json.String("linux")
+	server_obj["Arch"] = json.String("arm64")
+	server_obj["KernelVersion"] = json.String("linux-arm64")
+	server_obj["Platform"] = server_plat
+
+	root := make(json.Object, 2, arena_alloc)
+	root["Client"] = client_obj
+	root["Server"] = server_obj
+	return root
+}
+
+format_version_output_checked :: proc(
+	format_str := "",
+	allocator := context.allocator,
+) -> (out: string, err_msg: string, ok: bool) {
+	if len(format_str) == 0 {
+		return format_version_output(allocator), "", true
+	}
+	tmpl, perr, pok := template_parse(format_str, allocator)
+	if !pok {
+		return "", perr, false
+	}
+	defer template_destroy(&tmpl)
+
+	if verr, vok := template_validate(&tmpl, nil, false, allocator); !vok {
+		return "", verr, false
+	}
+
+	arena: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&arena, allocator)
+	defer mem.dynamic_arena_destroy(&arena)
+	a := mem.dynamic_arena_allocator(&arena)
+
+	ver_val := build_version_json_value(a)
+	items := [1]json.Value{ver_val}
+	return template_render_items(&tmpl, items[:], nil, false, allocator)
+}
+
 format_info_output :: proc(env: Env_Paths, allocator := context.allocator) -> string {
 	data_dir := resolve_data_dir_from_env(env, allocator)
 	defer delete(data_dir, allocator)
@@ -2667,9 +2982,42 @@ cmd_rm :: proc(args: []string) -> int {
 	return code
 }
 
+cmd_port :: proc(args: []string) -> int {
+	opts, ok := parse_port_args(args)
+	if !ok {
+		if strings.has_prefix(opts.err_msg, "-") && !strings.contains(opts.err_msg, " ") {
+			fmt.eprintf("error: unknown port option '%s'\n", opts.err_msg)
+		} else {
+			fmt.eprintf("error: %s\n", opts.err_msg)
+		}
+		fmt.eprintln("Usage: dokar port <container> [private_port[/proto]]")
+		return 2
+	}
+	if opts.show_help {
+		fmt.println("Usage: dokar port <container> [private_port[/proto]]")
+		fmt.println("List port mappings or a specific mapping for a running container.")
+		return 0
+	}
+
+	env := read_env_paths(context.allocator)
+	defer destroy_env_paths(env, context.allocator)
+	cdir := resolve_containers_dir(env, context.allocator)
+	defer delete(cdir)
+
+	out, emsg, pok := format_container_ports_in_dir(cdir, opts.target, opts.private_port, is_pid_alive, context.allocator)
+	defer delete(out)
+	defer delete(emsg)
+	if !pok {
+		fmt.eprintf("error: %s\n", emsg)
+		return 1
+	}
+	fmt.print(out)
+	return 0
+}
+
 cmd_container :: proc(args: []string) -> int {
 	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" {
-		fmt.println("Usage: dokar container <ls|ps|start|restart|exec|cp|logs|wait|rm|stop|kill|stats|inspect|prune> [options]")
+		fmt.println("Usage: dokar container <ls|ps|start|restart|exec|cp|logs|port|wait|rm|stop|kill|stats|inspect|prune> [options]")
 		fmt.println("  dokar container ls [-a|--all] [-q|--quiet] [--no-trunc] [-f|--filter <k=v>] [--format <tpl>]")
 		fmt.println("  dokar container ps [-a|--all] [-q|--quiet] [--no-trunc] [-f|--filter <k=v>] [--format <tpl>]")
 		fmt.println("  dokar container start [-a|--attach] [-i|--interactive] <container...>")
@@ -2677,6 +3025,7 @@ cmd_container :: proc(args: []string) -> int {
 		fmt.println("  dokar container exec [options] <container> <command> [args...]")
 		fmt.println("  dokar container cp [-a|--archive] [-L|--follow-link] [-q|--quiet] <CONTAINER:SRC|SRC|-> <DEST|-|CONTAINER:DEST>")
 		fmt.println("  dokar container logs [-f|--follow] [--tail <N|all>] <container>")
+		fmt.println("  dokar container port <container> [private_port[/proto]]")
 		fmt.println("  dokar container wait <container...>")
 		fmt.println("  dokar container rm [-f|--force] <container...>")
 		fmt.println("  dokar container stop [-t|--time <seconds>] <container...>")
@@ -2699,6 +3048,8 @@ cmd_container :: proc(args: []string) -> int {
 		return cmd_cp(args[1:])
 	case "logs":
 		return cmd_logs(args[1:])
+	case "port":
+		return cmd_port(args[1:])
 	case "wait":
 		return cmd_wait(args[1:])
 	case "rm", "remove":
@@ -2714,18 +3065,34 @@ cmd_container :: proc(args: []string) -> int {
 	case "prune":
 		return cmd_container_prune(args[1:])
 	case:
-		fmt.eprintf("error: unknown container subcommand '%s' (supported: ls, ps, start, restart, exec, cp, logs, wait, rm, stop, kill, stats, inspect, prune)\n", args[0])
+		fmt.eprintf("error: unknown container subcommand '%s' (supported: ls, ps, start, restart, exec, cp, logs, port, wait, rm, stop, kill, stats, inspect, prune)\n", args[0])
 		return 2
 	}
 }
 
 cmd_version :: proc(args: []string) -> int {
-	if len(args) > 0 && (args[0] == "-h" || args[0] == "--help") {
-		fmt.println("Usage: dokar version")
+	opts, ok := parse_version_args(args)
+	if !ok {
+		if strings.has_prefix(opts.err_msg, "-") && !strings.contains(opts.err_msg, " ") {
+			fmt.eprintf("error: unknown version option '%s'\n", opts.err_msg)
+		} else {
+			fmt.eprintf("error: %s\n", opts.err_msg)
+		}
+		fmt.eprintln("Usage: dokar version [-f|--format TEMPLATE]")
+		return 2
+	}
+	if opts.show_help {
+		fmt.println("Usage: dokar version [-f|--format TEMPLATE]")
+		fmt.println("Show the dokar client and runtime version information.")
 		return 0
 	}
-	out := format_version_output(context.allocator)
+	out, emsg, fok := format_version_output_checked(opts.format, context.allocator)
 	defer delete(out)
+	defer delete(emsg)
+	if !fok {
+		fmt.eprintf("error: %s\n", emsg)
+		return 1
+	}
 	fmt.print(out)
 	return 0
 }
