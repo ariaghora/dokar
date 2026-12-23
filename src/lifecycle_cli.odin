@@ -443,7 +443,14 @@ run_saved_container :: proc(
 	eff_vcpus := rec.vcpus if rec.vcpus > 0 else resolve_default_run_cpus()
 	enable_net := ep.network_name != "none"
 	no_tty := !attached || (!rec.tty && !interactive)
-	vmm_net_cfg := build_vmm_net_config(ep, rec.id, rec.name, rec.network_aliases, i32(posix.getpid()))
+	saved_dns := make([dynamic][4]u8, 0, len(rec.dns_servers), context.allocator)
+	defer delete(saved_dns)
+	for ds in rec.dns_servers {
+		if ip, dok := parse_dns_ipv4(ds); dok {
+			append(&saved_dns, ip)
+		}
+	}
+	vmm_net_cfg := build_vmm_net_config(ep, rec.id, rec.name, rec.network_aliases, i32(posix.getpid()), saved_dns[:])
 
 	docker_api_srv: docker_api.Server
 	has_docker_sock, docker_sock_ro := find_docker_sock_mount(canonical_mounts)

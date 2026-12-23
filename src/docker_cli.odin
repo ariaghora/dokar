@@ -2554,6 +2554,8 @@ append_container_inspect_json :: proc(sb: ^strings.Builder, rec: Container_Recor
 	fmt.sbprintf(sb, ",\n        \"MaximumRetryCount\": %d\n", rec.restart_policy.max_retry_count)
 	strings.write_string(sb, "      },\n      \"ExtraHosts\": ")
 	write_json_string_array(sb, rec.extra_hosts)
+	strings.write_string(sb, ",\n      \"Dns\": ")
+	write_json_string_array(sb, rec.dns_servers)
 	if len(rec.tmpfs_specs) == 0 {
 		strings.write_string(sb, ",\n      \"Tmpfs\": {}\n    },\n")
 	} else {

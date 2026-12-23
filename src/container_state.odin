@@ -78,6 +78,7 @@ Container_Replay_Config :: struct {
 	port_specs:       []string,
 	restart_policy:   Restart_Policy,
 	extra_hosts:      []string,
+	dns_servers:      []string,
 	tmpfs_specs:      []string,
 	network_id:       string,
 	network_ip:       string,
@@ -132,6 +133,7 @@ Container_Record :: struct {
 	restart_count:    int,
 	manually_stopped: bool,
 	extra_hosts:      []string,
+	dns_servers:      []string,
 	tmpfs_specs:      []string,
 	network_id:       string,
 	network_ip:       string,
@@ -345,6 +347,8 @@ destroy_container_record :: proc(rec: ^Container_Record, allocator := context.al
 	delete(rec.port_specs, allocator)
 	for eh in rec.extra_hosts do delete(eh, allocator)
 	delete(rec.extra_hosts, allocator)
+	for ds in rec.dns_servers do delete(ds, allocator)
+	delete(rec.dns_servers, allocator)
 	for ts in rec.tmpfs_specs do delete(ts, allocator)
 	delete(rec.tmpfs_specs, allocator)
 	delete(rec.network_id, allocator)
@@ -847,6 +851,14 @@ marshal_container_record_json :: proc(rec: Container_Record, allocator := contex
 		}
 		strings.write_byte(&sb, ']')
 	}
+	if len(rec.dns_servers) > 0 {
+		strings.write_string(&sb, ",\n  \"dns_servers\": [")
+		for ds, i in rec.dns_servers {
+			if i > 0 do strings.write_string(&sb, ", ")
+			write_json_escaped_string(&sb, ds)
+		}
+		strings.write_byte(&sb, ']')
+	}
 	if len(rec.tmpfs_specs) > 0 {
 		strings.write_string(&sb, ",\n  \"tmpfs_specs\": [")
 		for ts, i in rec.tmpfs_specs {
@@ -1162,6 +1174,18 @@ load_container_record :: proc(path: string, allocator := context.allocator) -> (
 				}
 			}
 			rec.extra_hosts = elist[:]
+		}
+	}
+
+	if dns_val, has_dns := obj["dns_servers"]; has_dns {
+		if darr, is_arr := dns_val.(json.Array); is_arr && len(darr) > 0 {
+			dlist := make([dynamic]string, 0, len(darr), allocator)
+			for elem in darr {
+				if s, is_s := elem.(json.String); is_s {
+					append(&dlist, strings.clone(s, allocator))
+				}
+			}
+			rec.dns_servers = dlist[:]
 		}
 	}
 
@@ -1818,6 +1842,7 @@ register_container_state :: proc(
 		port_specs       = replay.port_specs,
 		restart_policy   = replay.restart_policy,
 		extra_hosts      = replay.extra_hosts,
+		dns_servers      = replay.dns_servers,
 		tmpfs_specs      = replay.tmpfs_specs,
 		network_id       = replay.network_id,
 		network_ip       = replay.network_ip,

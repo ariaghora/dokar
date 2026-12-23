@@ -1050,6 +1050,7 @@ build_vmm_net_config :: proc(
 	container_name: string,
 	aliases: []string,
 	pid: i32,
+	dns_servers: [][4]u8 = nil,
 ) -> net.Stack_Config {
 	if ep.network_name == "none" {
 		return {}
@@ -1061,6 +1062,14 @@ build_vmm_net_config :: proc(
 		netmask     = ep.netmask,
 		gateway_mac = ep.gateway_mac,
 		guest_mac   = ep.guest_mac,
+	}
+	if len(dns_servers) > 0 {
+		limit := min(len(dns_servers), net.MAX_UPSTREAM_DNS)
+		for idx in 0 ..< limit {
+			cfg.upstream_dns_servers[idx] = dns_servers[idx]
+		}
+		cfg.upstream_dns_server_count = limit
+		cfg.upstream_dns_ip = dns_servers[0]
 	}
 	if ep.is_named {
 		cfg.switch_cfg = net.Switch_Config{

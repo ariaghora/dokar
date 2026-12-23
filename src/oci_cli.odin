@@ -89,6 +89,7 @@ OCI_Run_Target :: struct {
 	rootfs_hit:      bool,
 	resolved_exec:   oci.Resolved_Exec,
 	image_labels:    []Container_Label,
+	exposed_ports:   []string,
 	healthcheck:     oci.Healthcheck_Config,
 	has_healthcheck: bool,
 	user_spec:       string,
@@ -115,6 +116,8 @@ destroy_oci_run_target :: proc(target: ^OCI_Run_Target, allocator := context.all
 	delete(target.rootfs_path, allocator)
 	oci.resolved_exec_destroy(&target.resolved_exec, allocator)
 	destroy_container_labels(target.image_labels, allocator)
+	for ep in target.exposed_ports do delete(ep, allocator)
+	delete(target.exposed_ports, allocator)
 	for s in target.healthcheck.test do delete(s, allocator)
 	delete(target.healthcheck.test, allocator)
 	delete(target.user_spec, allocator)
@@ -1278,6 +1281,13 @@ resolve_oci_run_target :: proc(
 			}
 		}
 		target.image_labels = ilabels
+	}
+	if len(img.config.exposed_ports) > 0 {
+		eports := make([]string, len(img.config.exposed_ports), allocator)
+		for ep, i in img.config.exposed_ports {
+			eports[i] = strings.clone(ep, allocator)
+		}
+		target.exposed_ports = eports
 	}
 	if img.config.has_healthcheck && len(img.config.healthcheck.test) > 0 {
 		t := make([]string, len(img.config.healthcheck.test), allocator)

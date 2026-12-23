@@ -11,6 +11,7 @@ import "core:time"
 import "cpio"
 import "ext2"
 import "snapshot"
+import "net"
 import "docker_api"
 import "vmm"
 
@@ -111,10 +112,12 @@ Run options:
   --entrypoint <prog> Override container entrypoint ("" clears entrypoint)
   --hostname <name>   Set container hostname (also sets default HOSTNAME env)
   -u, --user <u[:g]>  Run as user/uid or user:group/uid:gid (resolves /etc/passwd & /etc/group)
-  -p, --publish <spec> Publish container port: [[ip:][host]:]<guest>[/tcp|/udp] (default 0.0.0.0)
+  -p, --publish <spec> Publish port or range: [[ip:][host[-end]]:]<guest[-end]>[/tcp|/udp] (default 0.0.0.0)
+  -P, --publish-all   Publish all image ExposedPorts to random ephemeral host ports
   --network, --net <n> Network: named network, bridge/default/user (default), or none
   --network-alias <a>  Add network-scoped DNS alias for container (repeatable)
   --restart <policy>  Restart policy: no (default), always, on-failure[:max-retries], unless-stopped
+  --dns <ipv4>        Set custom upstream IPv4 DNS server (repeatable; overrides host discovery)
   --add-host <h:ip>   Add custom host-to-IP mapping (repeatable; supports 'host-gateway')
   --tmpfs <path[:o]>  Mount a Linux tmpfs filesystem in guest (repeatable; rw,ro,noexec,nosuid,nodev,size=,mode=)
   --health-cmd <cmd>  Command to run to check container health (CMD-SHELL)
@@ -613,9 +616,11 @@ Run_CLI_Options :: struct {
 	enable_net:          bool,
 	network:             string,
 	network_aliases:     [dynamic]string,
+	publish_all:         bool,
 	port_forwards:       [dynamic]vmm.Port_Forward,
 	mounts:              [dynamic]vmm.Bind_Mount,
 	extra_hosts:         [dynamic]vmm.Extra_Host,
+	dns_servers:         [dynamic][4]u8,
 	tmpfs_mounts:        [dynamic]vmm.Tmpfs_Mount,
 	restart_policy:      Restart_Policy,
 	healthcheck:         Healthcheck_CLI_Flags,
@@ -659,6 +664,8 @@ destroy_run_cli_options :: proc(opts: ^Run_CLI_Options, allocator := context.all
 	destroy_extra_hosts(opts.extra_hosts[:], allocator)
 	delete(opts.extra_hosts)
 	opts.extra_hosts = nil
+	delete(opts.dns_servers)
+	opts.dns_servers = nil
 	destroy_tmpfs_mounts(opts.tmpfs_mounts[:], allocator)
 	delete(opts.tmpfs_mounts)
 	opts.tmpfs_mounts = nil
@@ -1090,9 +1097,30 @@ finalize_run_opts :: proc(
 		opts.err_msg = "--publish (-p) cannot be combined with --network=none"
 		return false
 	}
+	if !opts.enable_net && opts.publish_all {
+		destroy_run_cli_options(opts, allocator)
+		opts.err_msg = "--publish-all (-P) cannot be combined with --network=none"
+		return false
+	}
+	if len(opts.port_forwards) > net.MAX_PORT_FORWARDS {
+		cnt := len(opts.port_forwards)
+		destroy_run_cli_options(opts, allocator)
+		opts.err_msg = fmt.aprintf("too many published ports (%d specified, maximum is %d)", cnt, net.MAX_PORT_FORWARDS, allocator = allocator)
+		opts.err_msg_owned = true
+		opts.err_exit_code = 125
+		return false
+	}
 	if !opts.enable_net && len(opts.network_aliases) > 0 {
 		destroy_run_cli_options(opts, allocator)
 		opts.err_msg = "--network-alias cannot be combined with --network=none"
+		opts.err_exit_code = 125
+		return false
+	}
+	if len(opts.dns_servers) > net.MAX_UPSTREAM_DNS {
+		cnt := len(opts.dns_servers)
+		destroy_run_cli_options(opts, allocator)
+		opts.err_msg = fmt.aprintf("too many --dns servers (%d specified, maximum is %d)", cnt, net.MAX_UPSTREAM_DNS, allocator = allocator)
+		opts.err_msg_owned = true
 		opts.err_exit_code = 125
 		return false
 	}
@@ -1681,13 +1709,32 @@ parse_run_args_with_context_impl :: proc(
 				i += 1
 				val = args[i]
 			}
-			pf, pf_ok := parse_port_forward(val)
+			pf_err, pf_ok := parse_port_forward_spec(val, &opts.port_forwards, net.MAX_PORT_FORWARDS)
 			if !pf_ok {
 				destroy_run_cli_options(&opts, allocator)
-				opts.err_msg = "invalid --publish (-p) port spec (expected [[ip:][host_port]:]<guest_port>[/tcp|/udp] with guest port 1..65535)"
+				opts.err_msg = pf_err
 				return opts, false
 			}
-			append(&opts.port_forwards, pf)
+		case "-P", "--publish-all":
+			if has_eq {
+				if flag == "-P" {
+					destroy_run_cli_options(&opts, allocator)
+					opts.err_msg = arg
+					return opts, false
+				}
+				switch inline_val {
+				case "true", "1":
+					opts.publish_all = true
+				case "false", "0":
+					opts.publish_all = false
+				case:
+					destroy_run_cli_options(&opts, allocator)
+					opts.err_msg = "invalid --publish-all boolean value (expected true or false)"
+					return opts, false
+				}
+			} else {
+				opts.publish_all = true
+			}
 		case "--network", "--net":
 			val := inline_val
 			if !has_eq {
@@ -1746,6 +1793,26 @@ parse_run_args_with_context_impl :: proc(
 				return opts, false
 			}
 			opts.restart_policy = rp
+		case "--dns":
+			val := inline_val
+			if !has_eq {
+				if i + 1 >= len(args) {
+					destroy_run_cli_options(&opts, allocator)
+					opts.err_msg = "--dns requires an IPv4 address (e.g. 1.1.1.1)"
+					opts.err_exit_code = 125
+					return opts, false
+				}
+				i += 1
+				val = args[i]
+			}
+			dns_ip, dns_ok := parse_dns_ipv4(val)
+			if !dns_ok {
+				destroy_run_cli_options(&opts, allocator)
+				opts.err_msg = "invalid --dns IPv4 address (expected dotted IPv4 such as 1.1.1.1)"
+				opts.err_exit_code = 125
+				return opts, false
+			}
+			append(&opts.dns_servers, dns_ip)
 		case "--add-host":
 			val := inline_val
 			if !has_eq {
@@ -2012,12 +2079,13 @@ parse_run_args_with_context_impl :: proc(
 			opts.show_help = true
 			return opts, true
 		case:
-			// Accept combined Docker short boolean flags made of {i, t, d} (e.g. -i, -t, -it, -di, -dit, -td).
+			// Accept combined Docker short boolean flags made of {i, t, d, P} (e.g. -i, -t, -it, -di, -dit, -td, -dP, -itP).
 			if !has_eq && len(flag) >= 2 && flag[0] == '-' && flag[1] != '-' {
 				all_short := true
 				has_d := false
 				has_i := false
 				has_t := false
+				has_P := false
 				for k := 1; k < len(flag); k += 1 {
 					switch flag[k] {
 					case 'i':
@@ -2026,6 +2094,8 @@ parse_run_args_with_context_impl :: proc(
 						has_t = true
 					case 'd':
 						has_d = true
+					case 'P':
+						has_P = true
 					case:
 						all_short = false
 					}
@@ -2034,6 +2104,7 @@ parse_run_args_with_context_impl :: proc(
 					if has_d do opts.detach = true
 					if has_i do opts.interactive = true
 					if has_t do opts.tty = true
+					if has_P do opts.publish_all = true
 					break
 				}
 			}
@@ -2526,6 +2597,12 @@ cmd_run_internal :: proc(args: []string, detached_ctx: Detached_Run_Ctx) -> int 
 	display_image := opts.image_ref if opts.has_image_ref else resolved_rootfs
 	cmd_display := format_command_for_state(cfg_has_entrypoint, cfg_entrypoint, cfg_command, context.allocator)
 	defer delete(cmd_display)
+	if opts.publish_all && has_oci_target && !oci_target.used_local_fast && len(oci_target.exposed_ports) > 0 {
+		if pa_err, pa_ok := merge_exposed_ports_for_publish_all(&opts.port_forwards, oci_target.exposed_ports, net.MAX_PORT_FORWARDS); !pa_ok {
+			fmt.eprintf("error: %s\n", pa_err)
+			return 125
+		}
+	}
 	port_strs := format_port_forwards_for_state(opts.port_forwards[:], context.allocator)
 	defer {
 		for ps in port_strs do delete(ps)
@@ -2540,6 +2617,14 @@ cmd_run_internal :: proc(args: []string, detached_ctx: Detached_Run_Ctx) -> int 
 	defer {
 		for eh in extra_host_strs do delete(eh)
 		delete(extra_host_strs)
+	}
+	dns_strs := make([]string, len(opts.dns_servers), context.allocator)
+	for ip, idx in opts.dns_servers {
+		dns_strs[idx] = format_ipv4(ip, context.allocator)
+	}
+	defer {
+		for ds in dns_strs do delete(ds)
+		delete(dns_strs)
 	}
 	tmpfs_spec_strs := format_tmpfs_specs_for_state(opts.tmpfs_mounts[:], context.allocator)
 	defer {
@@ -2625,6 +2710,7 @@ cmd_run_internal :: proc(args: []string, detached_ctx: Detached_Run_Ctx) -> int 
 		port_specs       = port_spec_strs,
 		restart_policy   = opts.restart_policy,
 		extra_hosts      = extra_host_strs,
+		dns_servers      = dns_strs,
 		tmpfs_specs      = tmpfs_spec_strs,
 		network_id       = ep.network_id,
 		network_ip       = net_ip_str,
@@ -2691,7 +2777,7 @@ cmd_run_internal :: proc(args: []string, detached_ctx: Detached_Run_Ctx) -> int 
 		detached       = detached_ctx.active,
 	}
 
-	vmm_net_cfg := build_vmm_net_config(ep, container_handle.id, container_handle.name, opts.network_aliases[:], i32(posix.getpid()))
+	vmm_net_cfg := build_vmm_net_config(ep, container_handle.id, container_handle.name, opts.network_aliases[:], i32(posix.getpid()), opts.dns_servers[:])
 
 	docker_api_srv: docker_api.Server
 	has_docker_sock, docker_sock_ro := find_docker_sock_mount(canonical_mounts)
@@ -3103,6 +3189,46 @@ parse_bind_ipv4 :: proc(s: string) -> (ip: [4]u8, ok: bool) {
 	return ip, true
 }
 
+// Strict IPv4 parser for --dns (rejects hostnames such as "localhost" and unspecified 0.0.0.0).
+parse_dns_ipv4 :: proc(s: string) -> (ip: [4]u8, ok: bool) {
+	if len(s) == 0 || s == "localhost" {
+		return {}, false
+	}
+	ip, ok = parse_bind_ipv4(s)
+	if !ok || ip == {0, 0, 0, 0} {
+		return {}, false
+	}
+	return ip, true
+}
+
+@(private)
+parse_port_range_u16 :: proc(s: string, allow_zero_single: bool) -> (start_port: u16, end_port: u16, is_range: bool, ok: bool) {
+	if len(s) == 0 {
+		return 0, 0, false, false
+	}
+	dash := strings.index_byte(s, '-')
+	if dash < 0 {
+		p, pok := parse_port_u16(s, allow_zero_single)
+		if !pok {
+			return 0, 0, false, false
+		}
+		return p, p, false, true
+	}
+	// Reject multiple dashes or empty endpoints.
+	if strings.index_byte(s[dash + 1:], '-') >= 0 {
+		return 0, 0, false, false
+	}
+	sp, sok := parse_port_u16(s[:dash], false)
+	if !sok {
+		return 0, 0, false, false
+	}
+	ep, eok := parse_port_u16(s[dash + 1:], false)
+	if !eok || ep < sp {
+		return 0, 0, false, false
+	}
+	return sp, ep, true, true
+}
+
 parse_port_forward :: proc(spec: string) -> (pf: vmm.Port_Forward, ok: bool) {
 	if len(spec) == 0 {
 		return {}, false
@@ -3175,6 +3301,143 @@ parse_port_forward :: proc(spec: string) -> (pf: vmm.Port_Forward, ok: bool) {
 		guest_port  = gp,
 		proto       = proto,
 	}, true
+}
+
+// Parses a single port or port-range -p / --publish spec and appends all expanded
+// forwards to `out`, validating matching range lengths and respecting `max_total`.
+parse_port_forward_spec :: proc(
+	spec: string,
+	out: ^[dynamic]vmm.Port_Forward,
+	max_total := net.MAX_PORT_FORWARDS,
+) -> (err_msg: string, ok: bool) {
+	if len(spec) == 0 {
+		return "invalid --publish (-p) port spec (expected [[ip:][host_port[-end]]:]<guest_port[-end]>[/tcp|/udp] with guest port 1..65535)", false
+	}
+	base := spec
+	proto := vmm.Port_Proto.TCP
+	if slash := strings.index_byte(base, '/'); slash >= 0 {
+		switch base[slash + 1:] {
+		case "tcp":
+			proto = .TCP
+		case "udp":
+			proto = .UDP
+		case:
+			return "invalid --publish (-p) protocol (expected /tcp or /udp)", false
+		}
+		base = base[:slash]
+	}
+	if len(base) == 0 {
+		return "invalid --publish (-p) port spec (expected [[ip:][host_port[-end]]:]<guest_port[-end]>[/tcp|/udp] with guest port 1..65535)", false
+	}
+
+	bind_ip := [4]u8{0, 0, 0, 0}
+	has_bind_ip := false
+	host_str := ""
+	guest_str := ""
+
+	c1 := strings.index_byte(base, ':')
+	if c1 < 0 {
+		guest_str = base
+	} else {
+		rest := base[c1 + 1:]
+		c2 := strings.index_byte(rest, ':')
+		if c2 < 0 {
+			host_str = base[:c1]
+			guest_str = rest
+		} else {
+			ip_ok: bool
+			bind_ip, ip_ok = parse_bind_ipv4(base[:c1])
+			if !ip_ok {
+				return "invalid --publish (-p) bind IPv4 address", false
+			}
+			has_bind_ip = true
+			host_str = rest[:c2]
+			guest_str = rest[c2 + 1:]
+			if strings.index_byte(guest_str, ':') >= 0 {
+				return "invalid --publish (-p) port spec (expected [[ip:][host_port[-end]]:]<guest_port[-end]>[/tcp|/udp] with guest port 1..65535)", false
+			}
+		}
+	}
+
+	g_start, g_end, g_is_range, gok := parse_port_range_u16(guest_str, false)
+	if !gok {
+		return "invalid --publish (-p) port spec (expected [[ip:][host_port[-end]]:]<guest_port[-end]>[/tcp|/udp] with guest port 1..65535)", false
+	}
+	count := int(g_end) - int(g_start) + 1
+
+	h_start: u16 = 0
+	use_ephemeral_host := len(host_str) == 0
+	if !use_ephemeral_host {
+		h_end: u16
+		hok: bool
+		h_start, h_end, _, hok = parse_port_range_u16(host_str, !g_is_range)
+		if !hok {
+			return "invalid --publish (-p) host port or port range (expected 1..65535 or 0 for single ephemeral port)", false
+		}
+		h_count := int(h_end) - int(h_start) + 1
+		if h_count != count {
+			return "invalid --publish (-p) port range (host and container port ranges must have equal length)", false
+		}
+	}
+
+	if len(out^) + count > max_total {
+		return "too many published ports (exceeds maximum of 32 port forwards per container)", false
+	}
+
+	for offset in 0 ..< count {
+		hp: u16 = 0 if use_ephemeral_host else (h_start + u16(offset))
+		append(out, vmm.Port_Forward{
+			bind_ip     = bind_ip,
+			has_bind_ip = has_bind_ip,
+			host_port   = hp,
+			guest_port  = g_start + u16(offset),
+			proto       = proto,
+		})
+	}
+	return "", true
+}
+
+// Expands OCI image ExposedPorts (e.g. "80/tcp", "53/udp", "8080") into ephemeral
+// host port forwards (0.0.0.0:0 -> <guest>/<proto>) for `-P` / `--publish-all`,
+// skipping any (guest_port, proto) already explicitly published via `-p`.
+merge_exposed_ports_for_publish_all :: proc(
+	dst: ^[dynamic]vmm.Port_Forward,
+	exposed_ports: []string,
+	max_total := net.MAX_PORT_FORWARDS,
+) -> (err_msg: string, ok: bool) {
+	tmp := make([dynamic]vmm.Port_Forward, 0, len(exposed_ports), context.temp_allocator)
+	defer delete(tmp)
+	for spec in exposed_ports {
+		clear(&tmp)
+		if _, pok := parse_port_forward_spec(spec, &tmp, max_total); !pok {
+			continue
+		}
+		for pf in tmp {
+			// Force ephemeral 0.0.0.0:0 host binding for image ExposedPorts.
+			cand := vmm.Port_Forward{
+				bind_ip     = {0, 0, 0, 0},
+				has_bind_ip = false,
+				host_port   = 0,
+				guest_port  = pf.guest_port,
+				proto       = pf.proto,
+			}
+			already := false
+			for existing in dst^ {
+				if existing.guest_port == cand.guest_port && existing.proto == cand.proto {
+					already = true
+					break
+				}
+			}
+			if already {
+				continue
+			}
+			if len(dst^) >= max_total {
+				return "too many published ports from --publish-all (-P) (exceeds maximum of 32 port forwards per container)", false
+			}
+			append(dst, cand)
+		}
+	}
+	return "", true
 }
 
 parse_network_mode :: proc(mode: string) -> (enable_net: bool, ok: bool) {

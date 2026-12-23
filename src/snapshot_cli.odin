@@ -940,6 +940,15 @@ run_from_snapshot_internal :: proc(
 	eff_healthcheck := resolve_effective_healthcheck(false, {}, opts.healthcheck, context.allocator)
 	defer destroy_healthcheck_config(&eff_healthcheck, context.allocator)
 
+	dns_strs := make([]string, len(opts.dns_servers), context.allocator)
+	for ip, idx in opts.dns_servers {
+		dns_strs[idx] = format_ipv4(ip, context.allocator)
+	}
+	defer {
+		for ds in dns_strs do delete(ds)
+		delete(dns_strs)
+	}
+
 	final_exit_code := 1
 	container_handle, reg_err, reg_msg := register_container_state(
 		containers_dir,
@@ -965,6 +974,7 @@ run_from_snapshot_internal :: proc(
 		Container_Replay_Config{
 			rootfs_path  = effective_rootfs,
 			rootfs_owned = rootfs_owned,
+			dns_servers  = dns_strs,
 			healthcheck  = eff_healthcheck,
 		},
 	)
@@ -982,7 +992,7 @@ run_from_snapshot_internal :: proc(
 		detached       = detached_ctx.active,
 	}
 
-	vmm_net_cfg := build_vmm_net_config(ep, container_handle.id, container_handle.name, opts.network_aliases[:], i32(posix.getpid()))
+	vmm_net_cfg := build_vmm_net_config(ep, container_handle.id, container_handle.name, opts.network_aliases[:], i32(posix.getpid()), opts.dns_servers[:])
 	if snap_has_net && dm.net_mac != {} {
 		vmm_net_cfg.guest_mac = dm.net_mac
 	}
