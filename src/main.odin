@@ -63,7 +63,7 @@ Usage:
   dokar container <ls|ps|start|restart|exec|cp|logs|wait|rm|stop|kill|stats|inspect|prune> [options]
   dokar volume <create|ls|inspect|rm|prune> [options]
   dokar network <create|ls|inspect|rm|prune> [options]
-  dokar compose [options] <up|down|ps|logs|exec|stop|start|restart|rm|build|config|ls> [args...]
+  dokar compose [options] <up|down|run|ps|logs|exec|stop|start|restart|rm|build|config|ls|version> [args...]
   dokar snapshot <create|ls|rm> [options]
   dokar system <df|info|prune> [options]
   dokar version | -v | --version

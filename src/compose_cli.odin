@@ -63,6 +63,7 @@ Global options:
 Commands:
   up [-d] [--wait] [--wait-timeout N] [--build] [--force-recreate] [--no-deps] [--remove-orphans] [services...]
   down [-v|--volumes] [--remove-orphans] [-t|--timeout N]
+  run [--rm] [--build] [-d] [-e K=V] [-v SPEC] [-w dir] [-u user] [--entrypoint cmd] [-p port] [--service-ports] [--use-aliases] [--no-deps] [-T] [-i] [-t] [--name name] [-l K=V] <service> [cmd...]
   ps [-q|--quiet] [-a|--all] [services...]
   logs [-f|--follow] [--tail N|all] [-n N] [--no-color] [services...]
   exec [-T] [-i] [-t] [-d] [-u user] [-w dir] [-e K=V] [--env-file path] <service> <cmd...>
@@ -72,7 +73,8 @@ Commands:
   rm [-f|--force] [-s|--stop] [-v|--volumes] [services...]
   build [--no-cache] [--parallel|--no-parallel] [--progress <auto|plain|quiet>] [--build-arg K=V] [services...]
   config [--services] [--volumes] [--profiles]
-  ls [-q|--quiet]`)
+  ls [-q|--quiet]
+  version [--short] [-f|--format <pretty|json>]`)
 }
 
 compose_up_usage_text :: proc() -> string {
@@ -3982,6 +3984,1192 @@ cmd_compose_ls :: proc(gopts: Compose_Global_Options) -> int {
 	return 0
 }
 
+// =============================================================================
+// `dokar compose version`
+// =============================================================================
+
+Compose_Version_Options :: struct {
+	short:     bool,
+	format:    string, // "" | "pretty" | "json"
+	show_help: bool,
+	err_msg:   string,
+}
+
+@(private = "file")
+parse_compose_bool_flag :: proc(inline_val: string, has_eq: bool) -> (val: bool, ok: bool) {
+	if !has_eq {
+		return true, true
+	}
+	switch inline_val {
+	case "true", "1", "TRUE", "True":
+		return true, true
+	case "false", "0", "FALSE", "False":
+		return false, true
+	case:
+		return false, false
+	}
+}
+
+parse_compose_version_args :: proc(args: []string) -> (opts: Compose_Version_Options, ok: bool) {
+	for i := 0; i < len(args); i += 1 {
+		arg := args[i]
+		if arg == "-h" || arg == "--help" {
+			opts.show_help = true
+			return opts, true
+		}
+		flag, inline_val, has_eq := split_flag_eq(arg)
+		switch flag {
+		case "--short":
+			bval, bok := parse_compose_bool_flag(inline_val, has_eq)
+			if !bok {
+				opts.err_msg = arg
+				return opts, false
+			}
+			opts.short = bval
+		case "-f", "--format":
+			val := inline_val
+			if !has_eq {
+				if i + 1 >= len(args) {
+					opts.err_msg = "--format (-f) requires 'pretty' or 'json'"
+					return opts, false
+				}
+				i += 1
+				val = args[i]
+			}
+			if val != "pretty" && val != "json" {
+				opts.err_msg = "--format (-f) must be 'pretty' or 'json'"
+				return opts, false
+			}
+			opts.format = val
+		case:
+			opts.err_msg = arg
+			return opts, false
+		}
+	}
+	return opts, true
+}
+
+format_compose_version_output :: proc(opts: Compose_Version_Options, allocator := context.allocator) -> string {
+	if opts.short {
+		return fmt.aprintf("%s\n", DOKAR_VERSION, allocator = allocator)
+	}
+	if opts.format == "json" {
+		return fmt.aprintf("{{\"version\":\"v%s\"}}\n", DOKAR_VERSION, allocator = allocator)
+	}
+	return fmt.aprintf("Dokar Compose version v%s\n", DOKAR_VERSION, allocator = allocator)
+}
+
+@(private = "file")
+print_compose_version_usage :: proc() {
+	fmt.println(`Usage: dokar compose version [options]
+
+Show the Dokar Compose version information.
+
+Options:
+  -f, --format <pretty|json>  Format the output (pretty, json)
+      --short                 Show only Compose's version number
+  -h, --help                  Show this help message`)
+}
+
+@(private = "file")
+cmd_compose_version :: proc(gopts: Compose_Global_Options) -> int {
+	opts, ok := parse_compose_version_args(gopts.sub_args)
+	if !ok {
+		fmt.eprintf("error: invalid compose version option '%s'\n", opts.err_msg)
+		fmt.eprintln("Usage: dokar compose version [--short] [-f|--format <pretty|json>]")
+		return 2
+	}
+	if opts.show_help {
+		print_compose_version_usage()
+		return 0
+	}
+	out := format_compose_version_output(opts, context.allocator)
+	defer delete(out)
+	fmt.print(out)
+	return 0
+}
+
+// =============================================================================
+// `dokar compose run`
+// =============================================================================
+
+Compose_Run_Options :: struct {
+	rm:              bool,
+	build:           bool,
+	detach:          bool,
+	envs:            [dynamic]string,
+	volumes:         [dynamic]string,
+	workdir:         string,
+	user:            string,
+	entrypoint:      string,
+	has_entrypoint:  bool,
+	ports:           [dynamic]string,
+	service_ports:   bool,
+	use_aliases:     bool,
+	no_deps:         bool,
+	no_tty:          bool,
+	interactive:     bool,
+	has_interactive: bool,
+	tty:             bool,
+	has_tty:         bool,
+	name:            string,
+	labels:          [dynamic]string,
+	quiet_pull:      bool,
+	remove_orphans:  bool,
+	pull_policy:     string,
+	service:         string,
+	command:         []string,
+	show_help:       bool,
+	err_msg:         string,
+}
+
+destroy_compose_run_options :: proc(opts: ^Compose_Run_Options) {
+	delete(opts.envs)
+	delete(opts.volumes)
+	delete(opts.ports)
+	delete(opts.labels)
+	opts.envs = nil
+	opts.volumes = nil
+	opts.ports = nil
+	opts.labels = nil
+}
+
+parse_compose_run_args :: proc(args: []string, allocator := context.allocator) -> (opts: Compose_Run_Options, ok: bool) {
+	opts.envs = make([dynamic]string, 0, 4, allocator)
+	opts.volumes = make([dynamic]string, 0, 4, allocator)
+	opts.ports = make([dynamic]string, 0, 2, allocator)
+	opts.labels = make([dynamic]string, 0, 2, allocator)
+
+	i := 0
+	for i < len(args) {
+		arg := args[i]
+		if arg == "-h" || arg == "--help" {
+			destroy_compose_run_options(&opts)
+			opts.show_help = true
+			return opts, true
+		}
+		if arg == "--" {
+			i += 1
+			break
+		}
+		if !strings.has_prefix(arg, "-") {
+			break
+		}
+		flag, inline_val, has_eq := split_flag_eq(arg)
+		switch flag {
+		case "--rm":
+			bval, bok := parse_compose_bool_flag(inline_val, has_eq)
+			if !bok {
+				destroy_compose_run_options(&opts)
+				opts.err_msg = arg
+				return opts, false
+			}
+			opts.rm = bval
+		case "--build":
+			bval, bok := parse_compose_bool_flag(inline_val, has_eq)
+			if !bok {
+				destroy_compose_run_options(&opts)
+				opts.err_msg = arg
+				return opts, false
+			}
+			opts.build = bval
+		case "-d", "--detach":
+			bval, bok := parse_compose_bool_flag(inline_val, has_eq)
+			if !bok {
+				destroy_compose_run_options(&opts)
+				opts.err_msg = arg
+				return opts, false
+			}
+			opts.detach = bval
+		case "--service-ports":
+			bval, bok := parse_compose_bool_flag(inline_val, has_eq)
+			if !bok {
+				destroy_compose_run_options(&opts)
+				opts.err_msg = arg
+				return opts, false
+			}
+			opts.service_ports = bval
+		case "--use-aliases":
+			bval, bok := parse_compose_bool_flag(inline_val, has_eq)
+			if !bok {
+				destroy_compose_run_options(&opts)
+				opts.err_msg = arg
+				return opts, false
+			}
+			opts.use_aliases = bval
+		case "--no-deps":
+			bval, bok := parse_compose_bool_flag(inline_val, has_eq)
+			if !bok {
+				destroy_compose_run_options(&opts)
+				opts.err_msg = arg
+				return opts, false
+			}
+			opts.no_deps = bval
+		case "-T", "--no-TTY", "--no-tty":
+			bval, bok := parse_compose_bool_flag(inline_val, has_eq)
+			if !bok {
+				destroy_compose_run_options(&opts)
+				opts.err_msg = arg
+				return opts, false
+			}
+			opts.no_tty = bval
+		case "-i", "--interactive":
+			bval, bok := parse_compose_bool_flag(inline_val, has_eq)
+			if !bok {
+				destroy_compose_run_options(&opts)
+				opts.err_msg = arg
+				return opts, false
+			}
+			opts.has_interactive = true
+			opts.interactive = bval
+		case "-t", "--tty":
+			bval, bok := parse_compose_bool_flag(inline_val, has_eq)
+			if !bok {
+				destroy_compose_run_options(&opts)
+				opts.err_msg = arg
+				return opts, false
+			}
+			opts.has_tty = true
+			opts.tty = bval
+		case "--quiet-pull":
+			bval, bok := parse_compose_bool_flag(inline_val, has_eq)
+			if !bok {
+				destroy_compose_run_options(&opts)
+				opts.err_msg = arg
+				return opts, false
+			}
+			opts.quiet_pull = bval
+		case "--remove-orphans":
+			bval, bok := parse_compose_bool_flag(inline_val, has_eq)
+			if !bok {
+				destroy_compose_run_options(&opts)
+				opts.err_msg = arg
+				return opts, false
+			}
+			opts.remove_orphans = bval
+		case "-e", "--env":
+			val := inline_val
+			if !has_eq {
+				if i + 1 >= len(args) {
+					destroy_compose_run_options(&opts)
+					opts.err_msg = "--env (-e) requires KEY=VAL or KEY"
+					return opts, false
+				}
+				i += 1
+				val = args[i]
+			}
+			if len(val) == 0 {
+				destroy_compose_run_options(&opts)
+				opts.err_msg = "--env (-e) requires KEY=VAL or KEY"
+				return opts, false
+			}
+			append(&opts.envs, val)
+		case "-v", "--volume":
+			val := inline_val
+			if !has_eq {
+				if i + 1 >= len(args) {
+					destroy_compose_run_options(&opts)
+					opts.err_msg = "--volume (-v) requires a volume spec"
+					return opts, false
+				}
+				i += 1
+				val = args[i]
+			}
+			if len(val) == 0 {
+				destroy_compose_run_options(&opts)
+				opts.err_msg = "--volume (-v) requires a non-empty volume spec"
+				return opts, false
+			}
+			append(&opts.volumes, val)
+		case "-w", "--workdir":
+			val := inline_val
+			if !has_eq {
+				if i + 1 >= len(args) {
+					destroy_compose_run_options(&opts)
+					opts.err_msg = "--workdir (-w) requires a directory"
+					return opts, false
+				}
+				i += 1
+				val = args[i]
+			}
+			if len(val) == 0 {
+				destroy_compose_run_options(&opts)
+				opts.err_msg = "--workdir (-w) requires a non-empty directory"
+				return opts, false
+			}
+			opts.workdir = val
+		case "-u", "--user":
+			val := inline_val
+			if !has_eq {
+				if i + 1 >= len(args) {
+					destroy_compose_run_options(&opts)
+					opts.err_msg = "--user (-u) requires a value"
+					return opts, false
+				}
+				i += 1
+				val = args[i]
+			}
+			if len(val) == 0 {
+				destroy_compose_run_options(&opts)
+				opts.err_msg = "--user (-u) requires a non-empty value"
+				return opts, false
+			}
+			opts.user = val
+		case "--entrypoint":
+			val := inline_val
+			if !has_eq {
+				if i + 1 >= len(args) {
+					destroy_compose_run_options(&opts)
+					opts.err_msg = "--entrypoint requires a command (use \"\" to clear)"
+					return opts, false
+				}
+				i += 1
+				val = args[i]
+			}
+			opts.has_entrypoint = true
+			opts.entrypoint = val
+		case "-p", "--publish":
+			val := inline_val
+			if !has_eq {
+				if i + 1 >= len(args) {
+					destroy_compose_run_options(&opts)
+					opts.err_msg = "--publish (-p) requires a port spec"
+					return opts, false
+				}
+				i += 1
+				val = args[i]
+			}
+			if len(val) == 0 {
+				destroy_compose_run_options(&opts)
+				opts.err_msg = "--publish (-p) requires a non-empty port spec"
+				return opts, false
+			}
+			append(&opts.ports, val)
+		case "--name":
+			val := inline_val
+			if !has_eq {
+				if i + 1 >= len(args) {
+					destroy_compose_run_options(&opts)
+					opts.err_msg = "--name requires a container name"
+					return opts, false
+				}
+				i += 1
+				val = args[i]
+			}
+			if len(val) == 0 {
+				destroy_compose_run_options(&opts)
+				opts.err_msg = "--name requires a non-empty container name"
+				return opts, false
+			}
+			opts.name = val
+		case "-l", "--label":
+			val := inline_val
+			if !has_eq {
+				if i + 1 >= len(args) {
+					destroy_compose_run_options(&opts)
+					opts.err_msg = "--label (-l) requires KEY=VAL or KEY"
+					return opts, false
+				}
+				i += 1
+				val = args[i]
+			}
+			if len(val) == 0 {
+				destroy_compose_run_options(&opts)
+				opts.err_msg = "--label (-l) requires KEY=VAL or KEY"
+				return opts, false
+			}
+			append(&opts.labels, val)
+		case "--pull":
+			val := inline_val
+			if !has_eq {
+				if i + 1 >= len(args) {
+					destroy_compose_run_options(&opts)
+					opts.err_msg = "--pull requires a policy (always, missing, never, policy, or build)"
+					return opts, false
+				}
+				i += 1
+				val = args[i]
+			}
+			switch val {
+			case "always", "missing", "never", "policy":
+				opts.pull_policy = val
+			case "build":
+				opts.pull_policy = val
+				opts.build = true
+			case:
+				destroy_compose_run_options(&opts)
+				opts.err_msg = "invalid --pull policy (expected always, missing, never, policy, or build)"
+				return opts, false
+			}
+		case:
+			// Accept combined short boolean flags made of {i, t, d, T} (e.g. -it, -ti, -di, -dit, -iT).
+			if !has_eq && len(flag) >= 2 && flag[0] == '-' && flag[1] != '-' {
+				all_short := true
+				for k := 1; k < len(flag); k += 1 {
+					switch flag[k] {
+					case 'i', 't', 'd', 'T':
+					case:
+						all_short = false
+					}
+				}
+				if all_short {
+					for k := 1; k < len(flag); k += 1 {
+						switch flag[k] {
+						case 'i':
+							opts.has_interactive = true
+							opts.interactive = true
+						case 't':
+							opts.has_tty = true
+							opts.tty = true
+						case 'd':
+							opts.detach = true
+						case 'T':
+							opts.no_tty = true
+						}
+					}
+					i += 1
+					continue
+				}
+			}
+			destroy_compose_run_options(&opts)
+			opts.err_msg = arg
+			return opts, false
+		}
+		i += 1
+	}
+
+	if i >= len(args) {
+		destroy_compose_run_options(&opts)
+		opts.err_msg = "compose run requires <service>"
+		return opts, false
+	}
+	opts.service = args[i]
+	rest := args[i + 1:]
+	if len(rest) > 0 && rest[0] == "--" {
+		rest = rest[1:]
+	}
+	opts.command = rest
+	return opts, true
+}
+
+@(private = "file")
+print_compose_run_usage :: proc() {
+	fmt.println(`Usage: dokar compose run [options] <service> [command] [args...]
+
+Run a one-off command on a Compose service.
+
+Options:
+      --build                  Build image before starting container
+  -d, --detach                 Run container in background and print container ID
+      --entrypoint <cmd>       Override the entrypoint of the image
+  -e, --env <KEY=VAL>          Set environment variables (repeatable)
+  -i, --interactive            Keep STDIN open even if not attached
+  -l, --label <KEY=VAL>        Add or override a label (repeatable)
+      --name <name>            Assign a custom name to the container
+      --no-deps                Don't start linked/depends_on services
+  -p, --publish <port>         Publish a container's port(s) to the host (repeatable)
+      --pull <policy>          Pull image before running (always|missing|never|policy|build)
+      --quiet-pull             Pull without printing progress information
+      --remove-orphans         Remove containers for services not defined in the Compose file
+      --rm                     Automatically remove the container when it exits
+      --service-ports          Run command with all service's ports enabled and mapped to the host
+  -T, --no-TTY                 Disable pseudo-TTY allocation
+  -t, --tty                    Allocate a pseudo-TTY
+      --use-aliases            Use the service's network aliases in the network(s) it connects to
+  -u, --user <user>            Run as specified username or uid
+  -v, --volume <spec>          Bind mount a volume (repeatable)
+  -w, --workdir <dir>          Working directory inside the container
+  -h, --help                   Show this help message`)
+}
+
+compose_oneoff_container_name :: proc(
+	proj: ^Compose_Project,
+	svc: ^Compose_Service,
+	custom_name: string,
+	allocator := context.allocator,
+) -> string {
+	if len(custom_name) > 0 {
+		return strings.clone(custom_name, allocator)
+	}
+	hex := generate_container_id(allocator)
+	defer delete(hex, allocator)
+	return fmt.aprintf("%s-%s-run-%s", proj.name, svc.name, hex, allocator = allocator)
+}
+
+@(private = "file")
+compose_run_env_overridden :: proc(key: string, cli_envs: []string) -> bool {
+	for e in cli_envs {
+		if eq := strings.index_byte(e, '='); eq > 0 && e[:eq] == key {
+			return true
+		}
+	}
+	return false
+}
+
+// Translates a Compose service + `compose run` CLI overrides into `dokar run` arguments
+// (excluding the leading "run"). Caller frees with `destroy_compose_string_list`.
+build_service_oneoff_run_args :: proc(
+	proj: ^Compose_Project,
+	svc: ^Compose_Service,
+	opts: ^Compose_Run_Options,
+	container_name: string,
+	stdio_is_tty: bool,
+	caps := COMPOSE_FULL_CAPABILITIES,
+	warnings: ^[dynamic]string = nil,
+	allocator := context.allocator,
+) -> (
+	argv: [dynamic]string,
+	err_msg: string,
+	ok: bool,
+) {
+	image := compose_service_image_name(proj, svc, allocator)
+	if len(image) == 0 {
+		delete(image, allocator)
+		return nil, fmt.aprintf("service '%s' has neither 'image' nor 'build' specified", svc.name, allocator = allocator), false
+	}
+	defer delete(image, allocator)
+
+	argv = make([dynamic]string, 0, 28, allocator)
+	if opts.rm {
+		append(&argv, strings.clone("--rm", allocator))
+	}
+	if opts.detach {
+		append(&argv, strings.clone("-d", allocator))
+		if opts.interactive || (!opts.has_interactive && svc.stdin_open) {
+			append(&argv, strings.clone("-i", allocator))
+		}
+		if !opts.no_tty && (opts.tty || (!opts.has_tty && svc.tty)) {
+			append(&argv, strings.clone("-t", allocator))
+		}
+	} else {
+		if !opts.has_interactive || opts.interactive {
+			append(&argv, strings.clone("-i", allocator))
+		}
+		want_tty := !opts.no_tty && stdio_is_tty && (!opts.has_tty || opts.tty)
+		if want_tty {
+			append(&argv, strings.clone("-t", allocator))
+		} else {
+			append(&argv, strings.clone("--no-tty", allocator))
+		}
+	}
+
+	append(&argv, strings.clone("--name", allocator), strings.clone(container_name, allocator))
+
+	if len(svc.cpus) > 0 {
+		append(&argv, strings.clone("--cpus", allocator), strings.clone(svc.cpus, allocator))
+	}
+	if len(svc.mem_limit) > 0 {
+		append(&argv, strings.clone("--memory", allocator), strings.clone(svc.mem_limit, allocator))
+	}
+	if len(svc.hostname) > 0 {
+		append(&argv, strings.clone("--hostname", allocator), strings.clone(svc.hostname, allocator))
+	}
+
+	eff_workdir := opts.workdir if len(opts.workdir) > 0 else svc.working_dir
+	if len(eff_workdir) > 0 {
+		append(&argv, strings.clone("-w", allocator), strings.clone(eff_workdir, allocator))
+	}
+	eff_user := opts.user if len(opts.user) > 0 else svc.user
+	if len(eff_user) > 0 {
+		append(&argv, strings.clone("-u", allocator), strings.clone(eff_user, allocator))
+	}
+	if svc.read_only {
+		append(&argv, strings.clone("--read-only", allocator))
+	}
+	if svc.init {
+		append(&argv, strings.clone("--init", allocator))
+	}
+	if len(svc.platform) > 0 {
+		append(&argv, strings.clone("--platform", allocator), strings.clone(svc.platform, allocator))
+	}
+
+	eff_pull := ""
+	if opts.pull_policy == "missing" || opts.pull_policy == "always" || opts.pull_policy == "never" {
+		eff_pull = opts.pull_policy
+	} else if svc.pull_policy == "missing" || svc.pull_policy == "always" || svc.pull_policy == "never" {
+		eff_pull = svc.pull_policy
+	}
+	if len(eff_pull) > 0 {
+		append(&argv, strings.clone("--pull", allocator), strings.clone(eff_pull, allocator))
+	}
+	if opts.quiet_pull {
+		append(&argv, strings.clone("--progress", allocator), strings.clone("quiet", allocator))
+	}
+
+	for eh in svc.extra_hosts {
+		if caps.add_host_flag {
+			append(&argv, strings.clone("--add-host", allocator), strings.clone(eh, allocator))
+		} else if warnings != nil {
+			append(warnings, fmt.aprintf("service '%s': --add-host not yet supported by runtime; ignoring extra_hosts=%s", svc.name, eh, allocator = allocator))
+		}
+	}
+	for tm in svc.tmpfs {
+		if caps.tmpfs_flag {
+			append(&argv, strings.clone("--tmpfs", allocator), strings.clone(tm, allocator))
+		} else if warnings != nil {
+			append(warnings, fmt.aprintf("service '%s': --tmpfs not yet supported by runtime; ignoring tmpfs=%s", svc.name, tm, allocator = allocator))
+		}
+	}
+	for ef in svc.env_files {
+		append(&argv, strings.clone("--env-file", allocator), strings.clone(ef, allocator))
+	}
+	for kv in svc.environment {
+		if compose_run_env_overridden(kv.key, opts.envs[:]) {
+			continue
+		}
+		if kv.has_value {
+			append(&argv, strings.clone("-e", allocator), fmt.aprintf("%s=%s", kv.key, kv.value, allocator = allocator))
+		} else {
+			append(&argv, strings.clone("-e", allocator), strings.clone(kv.key, allocator))
+		}
+	}
+	for ce in opts.envs {
+		append(&argv, strings.clone("-e", allocator), strings.clone(ce, allocator))
+	}
+
+	// Standard Compose one-off labels + service labels + CLI labels
+	append(&argv, strings.clone("-l", allocator), fmt.aprintf("com.docker.compose.project=%s", proj.name, allocator = allocator))
+	append(&argv, strings.clone("-l", allocator), fmt.aprintf("com.docker.compose.service=%s", svc.name, allocator = allocator))
+	append(&argv, strings.clone("-l", allocator), strings.clone("com.docker.compose.oneoff=True", allocator))
+	if len(proj.project_dir) > 0 {
+		append(&argv, strings.clone("-l", allocator), fmt.aprintf("com.docker.compose.project.working_dir=%s", proj.project_dir, allocator = allocator))
+	}
+	for kv in svc.labels {
+		if kv.has_value {
+			append(&argv, strings.clone("-l", allocator), fmt.aprintf("%s=%s", kv.key, kv.value, allocator = allocator))
+		} else {
+			append(&argv, strings.clone("-l", allocator), strings.clone(kv.key, allocator))
+		}
+	}
+	for cl in opts.labels {
+		append(&argv, strings.clone("-l", allocator), strings.clone(cl, allocator))
+	}
+
+	// Ports: omit service ports by default unless --service-ports is specified.
+	if opts.service_ports {
+		for p in svc.ports {
+			append(&argv, strings.clone("-p", allocator), format_compose_port_spec(p, allocator))
+		}
+	}
+	for cp in opts.ports {
+		append(&argv, strings.clone("-p", allocator), strings.clone(cp, allocator))
+	}
+
+	// Volumes: service mounts + CLI mounts.
+	for v in svc.volumes {
+		spec: string
+		switch v.mount_type {
+		case .Volume:
+			if v.is_anonymous {
+				spec = strings.clone(v.target, allocator)
+			} else if v.read_only {
+				spec = fmt.aprintf("%s:%s:ro", v.source, v.target, allocator = allocator)
+			} else {
+				spec = fmt.aprintf("%s:%s", v.source, v.target, allocator = allocator)
+			}
+		case .Bind:
+			if v.read_only {
+				spec = fmt.aprintf("%s:%s:ro", v.source, v.target, allocator = allocator)
+			} else {
+				spec = fmt.aprintf("%s:%s", v.source, v.target, allocator = allocator)
+			}
+		case .Tmpfs:
+			continue
+		}
+		append(&argv, strings.clone("-v", allocator), spec)
+	}
+	for cv in opts.volumes {
+		append(&argv, strings.clone("-v", allocator), strings.clone(cv, allocator))
+	}
+
+	// Network attachment (aliases registered only when --use-aliases is passed).
+	if len(svc.network_mode) > 0 {
+		if svc.network_mode == "none" || svc.network_mode == "bridge" || svc.network_mode == "default" || svc.network_mode == "user" {
+			append(&argv, strings.clone("--network", allocator), strings.clone(svc.network_mode, allocator))
+		} else if caps.custom_network {
+			append(&argv, strings.clone("--network", allocator), strings.clone(svc.network_mode, allocator))
+		} else if warnings != nil {
+			append(warnings, fmt.aprintf("service '%s': custom network_mode '%s' not yet supported; using default network", svc.name, svc.network_mode, allocator = allocator))
+		}
+	} else if len(svc.networks) > 0 {
+		primary_net := svc.networks[0]
+		if caps.custom_network {
+			append(&argv, strings.clone("--network", allocator), strings.clone(primary_net.resolved_name, allocator))
+			if opts.use_aliases && caps.network_alias_flag {
+				append(&argv, strings.clone("--network-alias", allocator), strings.clone(svc.name, allocator))
+				for alias in primary_net.aliases {
+					if alias != svc.name {
+						append(&argv, strings.clone("--network-alias", allocator), strings.clone(alias, allocator))
+					}
+				}
+			}
+		} else if warnings != nil {
+			append(warnings, fmt.aprintf("service '%s': custom network '%s' not yet supported by runtime; using default NAT network", svc.name, primary_net.resolved_name, allocator = allocator))
+		}
+	}
+
+	// Entrypoint & Command
+	if opts.has_entrypoint {
+		ep_words := split_compose_shell_words(opts.entrypoint, allocator)
+		defer destroy_compose_string_list(&ep_words, allocator)
+		if len(ep_words) == 0 {
+			append(&argv, strings.clone("--entrypoint", allocator), strings.clone("", allocator))
+		} else {
+			append(&argv, strings.clone("--entrypoint", allocator), strings.clone(ep_words[0], allocator))
+		}
+		append(&argv, strings.clone(image, allocator))
+		extra_ep := ep_words[1:] if len(ep_words) > 1 else nil
+		if len(extra_ep) > 0 || len(opts.command) > 0 {
+			append(&argv, strings.clone("--", allocator))
+			for a in extra_ep {
+				append(&argv, strings.clone(a, allocator))
+			}
+			for a in opts.command {
+				append(&argv, strings.clone(a, allocator))
+			}
+		}
+	} else {
+		if svc.has_entrypoint {
+			if len(svc.entrypoint) == 0 {
+				append(&argv, strings.clone("--entrypoint", allocator), strings.clone("", allocator))
+			} else {
+				append(&argv, strings.clone("--entrypoint", allocator), strings.clone(svc.entrypoint[0], allocator))
+			}
+		}
+		append(&argv, strings.clone(image, allocator))
+		extra_ep := svc.entrypoint[1:] if (svc.has_entrypoint && len(svc.entrypoint) > 1) else nil
+		eff_cmd := opts.command if len(opts.command) > 0 else (svc.command[:] if svc.has_command else nil)
+		if len(extra_ep) > 0 || len(eff_cmd) > 0 {
+			append(&argv, strings.clone("--", allocator))
+			for a in extra_ep {
+				append(&argv, strings.clone(a, allocator))
+			}
+			for a in eff_cmd {
+				append(&argv, strings.clone(a, allocator))
+			}
+		}
+	}
+
+	return argv, "", true
+}
+
+@(private = "file")
+compose_wait_for_service_deps :: proc(
+	proj: ^Compose_Project,
+	svc: ^Compose_Service,
+	cdir: string,
+) -> (
+	ok: bool,
+	interrupted: bool,
+) {
+	need_wait := false
+	for dep in svc.depends_on {
+		if dep.condition == "service_healthy" || dep.condition == "service_completed_successfully" {
+			need_wait = true
+			break
+		}
+	}
+	if !need_wait {
+		return true, false
+	}
+
+	sync.atomic_store(&g_compose_signal_stop, false)
+	posix.signal(.SIGINT, on_compose_signal)
+	posix.signal(.SIGTERM, on_compose_signal)
+	defer {
+		posix.signal(.SIGINT, cast(proc "c" (posix.Signal))posix.SIG_DFL)
+		posix.signal(.SIGTERM, cast(proc "c" (posix.Signal))posix.SIG_DFL)
+	}
+
+	for dep in svc.depends_on {
+		if dep.condition == "service_healthy" {
+			dep_svc, has_dep := compose_find_service(proj, dep.service)
+			if !has_dep {
+				continue
+			}
+			dep_cname := compose_service_container_name(proj, dep_svc, context.allocator)
+			defer delete(dep_cname)
+			wres := compose_wait_for_service_healthy_in_dir(cdir, dep.service, dep_cname, is_pid_alive, &g_compose_signal_stop, 100 * time.Millisecond, true, context.allocator)
+			defer destroy_compose_dep_wait_result(&wres, context.allocator)
+			if wres.status != .Ready {
+				fmt.eprintf("error: %s\n", wres.err_msg)
+				return false, wres.status == .Interrupted
+			}
+		} else if dep.condition == "service_completed_successfully" {
+			dep_svc, has_dep := compose_find_service(proj, dep.service)
+			if !has_dep {
+				continue
+			}
+			dep_cname := compose_service_container_name(proj, dep_svc, context.allocator)
+			defer delete(dep_cname)
+			wres := compose_wait_for_service_completed_in_dir(cdir, dep.service, dep_cname, is_pid_alive, &g_compose_signal_stop, 100 * time.Millisecond, true, context.allocator)
+			defer destroy_compose_dep_wait_result(&wres, context.allocator)
+			if wres.status != .Ready {
+				fmt.eprintf("error: %s\n", wres.err_msg)
+				return false, wres.status == .Interrupted
+			}
+		}
+	}
+	return true, false
+}
+
+@(private = "file")
+cmd_compose_run :: proc(gopts: Compose_Global_Options, cwd: string) -> int {
+	opts, ok := parse_compose_run_args(gopts.sub_args, context.allocator)
+	defer destroy_compose_run_options(&opts)
+	if !ok {
+		fmt.eprintf("error: %s\n", opts.err_msg)
+		fmt.eprintln("Usage: dokar compose run [options] <service> [command] [args...]")
+		return 2
+	}
+	if opts.show_help {
+		print_compose_run_usage()
+		return 0
+	}
+
+	proj, perr, pok := load_compose_project(
+		gopts.files[:],
+		gopts.env_files[:],
+		gopts.project_name,
+		gopts.project_dir,
+		cwd,
+		os.lookup_env,
+		context.allocator,
+	)
+	defer destroy_compose_project(&proj, context.allocator)
+	defer delete(perr)
+	if !pok {
+		fmt.eprintf("error: %s\n", perr)
+		return 1
+	}
+
+	active_profiles := collect_active_profiles(gopts.profiles[:], context.allocator)
+	defer destroy_compose_string_list(&active_profiles, context.allocator)
+
+	order, oerr, ook := compose_resolve_service_order(&proj, []string{opts.service}, active_profiles[:], opts.no_deps, context.allocator)
+	defer delete(order)
+	defer delete(oerr)
+	if !ook {
+		fmt.eprintf("error: %s\n", oerr)
+		return 1
+	}
+	target_idx := -1
+	for s, si in proj.services {
+		if s.name == opts.service {
+			target_idx = si
+			break
+		}
+	}
+	if target_idx < 0 {
+		fmt.eprintf("error: no such service: '%s'\n", opts.service)
+		return 1
+	}
+	target_svc := &proj.services[target_idx]
+
+	env := read_env_paths(context.allocator)
+	defer destroy_env_paths(env, context.allocator)
+	cdir := resolve_containers_dir(env, context.allocator)
+	defer delete(cdir)
+	vdir := resolve_volumes_dir(env, context.allocator)
+	defer delete(vdir)
+	compose_dir := resolve_compose_dir(env, context.allocator)
+	defer delete(compose_dir)
+	exe_path := resolve_self_exe_path(context.allocator)
+	defer delete(exe_path)
+
+	caps := probe_compose_runtime_capabilities(exe_path)
+
+	// 1. Ensure declared non-external volumes exist.
+	tracked_vols := make([dynamic]Compose_Tracked_Resource, 0, len(proj.volumes))
+	defer {
+		for v in tracked_vols {
+			delete(v.key)
+			delete(v.name)
+		}
+		delete(tracked_vols)
+	}
+	for vdef in proj.volumes {
+		if !vdef.external {
+			mp, verr, vok := ensure_named_volume(vdir, vdef.resolved_name, context.allocator)
+			delete(mp)
+			if !vok {
+				fmt.eprintf("error: %s\n", verr)
+				delete(verr)
+				return 1
+			}
+		}
+		append(&tracked_vols, Compose_Tracked_Resource{
+			key      = strings.clone(vdef.key),
+			name     = strings.clone(vdef.resolved_name),
+			external = vdef.external,
+		})
+	}
+
+	// 2. Ensure declared non-external networks exist (including project default network).
+	tracked_nets := make([dynamic]Compose_Tracked_Resource, 0, len(proj.networks) + 1)
+	defer {
+		for n in tracked_nets {
+			delete(n.key)
+			delete(n.name)
+		}
+		delete(tracked_nets)
+	}
+	saw_default := false
+	for ndef in proj.networks {
+		if ndef.key == "default" do saw_default = true
+		if !ndef.external && caps.network_cli {
+			_ = ensure_compose_network(exe_path, ndef.resolved_name, ndef.driver)
+		}
+		append(&tracked_nets, Compose_Tracked_Resource{
+			key      = strings.clone(ndef.key),
+			name     = strings.clone(ndef.resolved_name),
+			external = ndef.external,
+		})
+	}
+	if proj.uses_default_network && !saw_default {
+		if !proj.default_network_external && caps.network_cli {
+			_ = ensure_compose_network(exe_path, proj.default_network_name, "bridge")
+		}
+		append(&tracked_nets, Compose_Tracked_Resource{
+			key      = strings.clone("default"),
+			name     = strings.clone(proj.default_network_name),
+			external = proj.default_network_external,
+		})
+	}
+
+	// 3. Build target service image (if --build or missing) and any missing dependency images.
+	build_idxs := make([dynamic]int, 0, len(order))
+	defer delete(build_idxs)
+	for idx in order {
+		s := &proj.services[idx]
+		if !s.build.has_build {
+			continue
+		}
+		if idx == target_idx && opts.build {
+			append(&build_idxs, idx)
+			continue
+		}
+		img := compose_service_image_name(&proj, s, context.allocator)
+		exists := compose_image_exists_locally(env, img)
+		delete(img)
+		if !exists {
+			append(&build_idxs, idx)
+		}
+	}
+	if len(build_idxs) > 0 {
+		build_jobs := plan_compose_build_jobs(&proj, build_idxs[:], false, nil, nil, context.allocator)
+		defer destroy_compose_build_jobs(&build_jobs, context.allocator)
+		if len(build_jobs) > 0 {
+			bres := compose_build_services_parallel(exe_path, caps, &proj, build_jobs[:], false, nil, true, .Auto, false, context.allocator)
+			defer destroy_compose_parallel_build_result(&bres, context.allocator)
+			if bres.interrupted {
+				return 130
+			}
+			if bres.any_failed {
+				for fs in bres.failed_services {
+					fmt.eprintf("error: failed to build service '%s'\n", fs)
+				}
+				return 1
+			}
+		}
+	}
+
+	warnings := make([dynamic]string, 0, 4)
+	defer {
+		for w in warnings do delete(w)
+		delete(warnings)
+	}
+
+	// 4. Start depends_on services in topological order unless --no-deps.
+	prev_state, has_prev := load_compose_project_state(compose_dir, proj.name, context.allocator)
+	defer if has_prev do destroy_compose_project_state(&prev_state, context.allocator)
+
+	started_deps := make([dynamic]Compose_Tracked_Service, 0, len(order))
+	defer {
+		for &s in started_deps do destroy_compose_tracked_service(&s, context.allocator)
+		delete(started_deps)
+	}
+
+	if !opts.no_deps {
+		for idx in order {
+			if idx == target_idx {
+				continue
+			}
+			dep_svc := &proj.services[idx]
+			wait_ok, wait_int := compose_wait_for_service_deps(&proj, dep_svc, cdir)
+			if wait_int {
+				return 130
+			}
+			if !wait_ok {
+				return 1
+			}
+
+			dep_img := compose_service_image_name(&proj, dep_svc, context.allocator)
+			defer delete(dep_img)
+			dep_cname := compose_service_container_name(&proj, dep_svc, context.allocator)
+			defer delete(dep_cname)
+
+			recs := list_all_containers(cdir, context.allocator)
+			existing_idx, existing_st := resolve_container_target(recs, dep_cname)
+			existing_found := existing_st == .Found && recs[existing_idx].name == dep_cname
+			existing_running := existing_found && recs[existing_idx].status != "exited" && is_pid_alive(recs[existing_idx].pid)
+			existing_id := strings.clone(recs[existing_idx].id) if existing_found else strings.clone("")
+			destroy_container_records(recs, context.allocator)
+			defer delete(existing_id)
+
+			final_id := ""
+			if existing_found {
+				if existing_running {
+					fmt.printf("Container %s  Running\n", dep_cname)
+					final_id = strings.clone(existing_id)
+				} else {
+					fmt.printf("Container %s  Starting\n", dep_cname)
+					scode := cmd_start([]string{dep_cname})
+					if scode != 0 {
+						fmt.eprintf("error: failed to start dependency service '%s' (container '%s', exit %d)\n", dep_svc.name, dep_cname, scode)
+						return 1
+					}
+					fmt.printf("Container %s  Started\n", dep_cname)
+					final_id = strings.clone(existing_id)
+				}
+			} else {
+				dep_run_args, drerr, drok := build_service_run_args(&proj, dep_svc, caps, &warnings, context.allocator)
+				defer destroy_compose_string_list(&dep_run_args, context.allocator)
+				defer delete(drerr)
+				if !drok {
+					fmt.eprintf("error: %s\n", drerr)
+					return 1
+				}
+				fmt.printf("Container %s  Starting\n", dep_cname)
+				rcode, out_s, err_s, exec_ok := run_dokar_captured(exe_path, "run", dep_run_args[:], context.allocator)
+				defer delete(out_s)
+				defer delete(err_s)
+				if !exec_ok || rcode != 0 {
+					if len(err_s) > 0 {
+						_, _ = os.write(os.stderr, transmute([]u8)err_s)
+					}
+					fmt.eprintf("error: failed to start dependency service '%s' (container '%s', exit %d)\n", dep_svc.name, dep_cname, rcode)
+					return 1
+				}
+				cid := strings.trim_space(out_s)
+				if nl := strings.last_index_byte(cid, '\n'); nl >= 0 {
+					cid = strings.trim_space(cid[nl + 1:])
+				}
+				final_id = strings.clone(cid)
+				fmt.printf("Container %s  Started\n", dep_cname)
+			}
+
+			append(&started_deps, Compose_Tracked_Service{
+				service        = strings.clone(dep_svc.name),
+				container_name = strings.clone(dep_cname),
+				container_id   = final_id,
+				image          = strings.clone(dep_img),
+				labels         = build_compose_service_labels(&proj, dep_svc, context.allocator),
+			})
+		}
+
+		// Handle --remove-orphans if requested.
+		if opts.remove_orphans && has_prev {
+			for ps in prev_state.services {
+				if _, still_exists := compose_find_service(&proj, ps.service); !still_exists {
+					stop_o, _ := stop_containers_in_dir(cdir, []string{ps.container_name}, 10, context.allocator)
+					destroy_signal_outcomes(stop_o, context.allocator)
+					rm_o, _ := rm_containers_in_dir(cdir, []string{ps.container_name}, true, context.allocator)
+					destroy_signal_outcomes(rm_o, context.allocator)
+					fmt.printf("Container %s  Removed (orphan)\n", ps.container_name)
+				}
+			}
+		}
+
+		// Persist project state if dependencies, networks, or volumes were created/started.
+		if len(started_deps) > 0 || !has_prev || opts.remove_orphans {
+			all_tracked := make([dynamic]Compose_Tracked_Service, 0, len(started_deps) + (len(prev_state.services) if has_prev else 0))
+			defer {
+				for &s in all_tracked do destroy_compose_tracked_service(&s, context.allocator)
+				delete(all_tracked)
+			}
+			for ss in started_deps {
+				lcopy := make([]string, len(ss.labels))
+				for l, j in ss.labels do lcopy[j] = strings.clone(l)
+				append(&all_tracked, Compose_Tracked_Service{
+					service        = strings.clone(ss.service),
+					container_name = strings.clone(ss.container_name),
+					container_id   = strings.clone(ss.container_id),
+					image          = strings.clone(ss.image),
+					labels         = lcopy,
+				})
+			}
+			if has_prev {
+				for ps in prev_state.services {
+					if opts.remove_orphans {
+						if _, still_exists := compose_find_service(&proj, ps.service); !still_exists {
+							continue
+						}
+					}
+					already := false
+					for cur in all_tracked {
+						if cur.service == ps.service {
+							already = true
+							break
+						}
+					}
+					if !already {
+						lcopy := make([]string, len(ps.labels))
+						for l, j in ps.labels do lcopy[j] = strings.clone(l)
+						append(&all_tracked, Compose_Tracked_Service{
+							service        = strings.clone(ps.service),
+							container_name = strings.clone(ps.container_name),
+							container_id   = strings.clone(ps.container_id),
+							image          = strings.clone(ps.image),
+							labels         = lcopy,
+						})
+					}
+				}
+			}
+			state := Compose_Project_State{
+				name          = proj.name,
+				project_dir   = proj.project_dir,
+				compose_files = proj.compose_files[:],
+				updated_unix  = time.now()._nsec / 1_000_000_000,
+				networks      = tracked_nets[:],
+				volumes       = tracked_vols[:],
+				services      = all_tracked[:],
+			}
+			if serr, sok := save_compose_project_state(compose_dir, state, context.allocator); !sok {
+				fmt.eprintf("warning: %s\n", serr)
+				delete(serr)
+			}
+		}
+
+		// Wait on target service's own depends_on conditions before launching the one-off container.
+		wait_ok, wait_int := compose_wait_for_service_deps(&proj, target_svc, cdir)
+		if wait_int {
+			return 130
+		}
+		if !wait_ok {
+			return 1
+		}
+	}
+
+	// 5. Build one-off container run args and execute directly, propagating exact exit code.
+	oneoff_name := compose_oneoff_container_name(&proj, target_svc, opts.name, context.allocator)
+	defer delete(oneoff_name)
+
+	stdio_is_tty := bool(posix.isatty(posix.STDIN_FILENO)) && bool(posix.isatty(posix.STDOUT_FILENO))
+	run_args, rerr, rok := build_service_oneoff_run_args(&proj, target_svc, &opts, oneoff_name, stdio_is_tty, caps, &warnings, context.allocator)
+	defer destroy_compose_string_list(&run_args, context.allocator)
+	defer delete(rerr)
+	for w in warnings {
+		fmt.eprintf("warning: %s\n", w)
+	}
+	if !rok {
+		fmt.eprintf("error: %s\n", rerr)
+		return 1
+	}
+
+	return cmd_run(run_args[:])
+}
+
 cmd_compose :: proc(args: []string) -> int {
 	gopts, ok := parse_compose_global_args(args, context.allocator)
 	defer destroy_compose_global_options(&gopts)
@@ -4004,6 +5192,8 @@ cmd_compose :: proc(args: []string) -> int {
 		return cmd_compose_up(gopts, eff_cwd)
 	case "down":
 		return cmd_compose_down(gopts, eff_cwd)
+	case "run":
+		return cmd_compose_run(gopts, eff_cwd)
 	case "ps":
 		return cmd_compose_ps(gopts, eff_cwd)
 	case "logs":
@@ -4024,6 +5214,8 @@ cmd_compose :: proc(args: []string) -> int {
 		return cmd_compose_config(gopts, eff_cwd)
 	case "ls":
 		return cmd_compose_ls(gopts)
+	case "version":
+		return cmd_compose_version(gopts)
 	case "help":
 		print_compose_usage()
 		return 0
