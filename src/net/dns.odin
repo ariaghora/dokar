@@ -36,11 +36,16 @@ DNS_TYPE_ANY       :: u16(255)
 DNS_CLASS_IN       :: u16(1)
 DNS_CLASS_ANY      :: u16(255)
 DNS_LOCAL_TTL      :: u32(60)
+DNS_DISCOVERY_TTL_NS :: i64(30 * 1_000_000_000) // Lazy monotonic TTL for scutil --dns refresh
 
 MAX_UPSTREAM_DNS   :: 8
 MAX_DNS_ROUTES     :: 16
 MAX_DNS_DOMAIN_LEN :: 128
 MAX_EXTRA_HOSTS    :: 32
+
+// Injectable hooks for deterministic unit testing of lazy DNS TTL refresh (nil -> production monotonic_ns / detect_upstream_dns_config).
+DNS_Clock_Fn    :: #type proc(ctx: rawptr) -> i64
+DNS_Discover_Fn :: #type proc(ctx: rawptr) -> DNS_Upstream_Config
 
 DNS_Host_Entry :: struct {
 	name:     [MAX_DNS_DOMAIN_LEN]u8,
@@ -410,19 +415,34 @@ handle_local_dns :: proc(s: ^Stack, ip_hdr: IPv4_Header, udp_hdr: UDP_Header, pa
 
 // Selects the upstream IPv4 resolver for a forwarded DNS query, honoring any
 // split-DNS domain routes discovered from macOS scutil --dns (longest suffix match).
-// Zero heap allocations.
+// Explicit --dns overrides bypass host discovery completely. Host discovery is
+// performed lazily and refreshed after dns_refresh_ttl_ns (default 30s) using a
+// monotonic clock (zero background threads, zero idle CPU, zero heap allocations).
 @(private)
 dns_select_upstream_ip :: proc(s: ^Stack, payload: []u8) -> [4]u8 {
-	if !s.upstream_dns_resolved {
-		dns_cfg := detect_upstream_dns_config()
-		s.upstream_dns_ip = dns_cfg.servers[0]
-		s.upstream_dns_ips = dns_cfg.servers
-		s.upstream_dns_count = dns_cfg.server_count
-		s.dns_routes = dns_cfg.routes
-		s.dns_route_count = dns_cfg.route_count
-		s.upstream_dns_resolved = true
+	if !s.upstream_dns_explicit {
+		now_ns := s.dns_clock_fn(s.dns_hook_ctx) if s.dns_clock_fn != nil else monotonic_ns()
+		ttl_ns := s.dns_refresh_ttl_ns if s.dns_refresh_ttl_ns > 0 else DNS_DISCOVERY_TTL_NS
+		if !s.upstream_dns_resolved || (now_ns - s.upstream_dns_last_refresh_ns >= ttl_ns) {
+			dns_cfg := s.dns_discover_fn(s.dns_hook_ctx) if s.dns_discover_fn != nil else detect_upstream_dns_config()
+			if dns_cfg.server_count > 0 {
+				s.upstream_dns_ip = dns_cfg.servers[0]
+				s.upstream_dns_ips = dns_cfg.servers
+				s.upstream_dns_count = dns_cfg.server_count
+				s.dns_routes = dns_cfg.routes
+				s.dns_route_count = dns_cfg.route_count
+			} else if !s.upstream_dns_resolved {
+				s.upstream_dns_ip = {1, 1, 1, 1}
+				s.upstream_dns_ips = {}
+				s.upstream_dns_ips[0] = {1, 1, 1, 1}
+				s.upstream_dns_count = 1
+				s.dns_route_count = 0
+			}
+			s.upstream_dns_resolved = true
+			s.upstream_dns_last_refresh_ns = now_ns
+		}
 	}
-	if s.dns_route_count <= 0 || len(payload) < DNS_HDR_LEN + 1 {
+	if s.upstream_dns_explicit || s.dns_route_count <= 0 || len(payload) < DNS_HDR_LEN + 1 {
 		return s.upstream_dns_ip
 	}
 	name_buf: [256]u8

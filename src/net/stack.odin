@@ -53,15 +53,18 @@ Poll_Meta :: struct {
 }
 
 Stack_Config :: struct {
-	gateway_ip:        [4]u8,
-	guest_ip:          [4]u8,
-	dns_ip:            [4]u8,
-	netmask:           [4]u8,
-	gateway_mac:       [6]u8,
-	guest_mac:         [6]u8,
-	upstream_dns_ip:   [4]u8,
-	upstream_dns_port: u16,
-	switch_cfg:        Switch_Config,
+	gateway_ip:                [4]u8,
+	guest_ip:                  [4]u8,
+	dns_ip:                    [4]u8,
+	netmask:                   [4]u8,
+	gateway_mac:               [6]u8,
+	guest_mac:                 [6]u8,
+	upstream_dns_ip:           [4]u8,
+	upstream_dns_servers:      [MAX_UPSTREAM_DNS][4]u8,
+	upstream_dns_server_count: int,
+	upstream_dns_port:         u16,
+	dns_refresh_ttl_ns:        i64,
+	switch_cfg:                Switch_Config,
 }
 
 Stack_Stats :: struct {
@@ -93,14 +96,20 @@ Stack :: struct {
 	netmask:           [4]u8,
 	gateway_mac:       [6]u8,
 	guest_mac:         [6]u8,
-	upstream_dns_ip:   [4]u8,
-	upstream_dns_ips:  [MAX_UPSTREAM_DNS][4]u8,
-	upstream_dns_count: int,
-	upstream_dns_resolved: bool,
-	dns_routes:        [MAX_DNS_ROUTES]DNS_Domain_Route,
-	dns_route_count:   int,
-	extra_hosts:       [MAX_EXTRA_HOSTS]DNS_Host_Entry,
-	extra_host_count:  int,
+	upstream_dns_ip:              [4]u8,
+	upstream_dns_ips:             [MAX_UPSTREAM_DNS][4]u8,
+	upstream_dns_count:           int,
+	upstream_dns_resolved:        bool,
+	upstream_dns_explicit:        bool,
+	upstream_dns_last_refresh_ns: i64,
+	dns_refresh_ttl_ns:           i64,
+	dns_clock_fn:                 DNS_Clock_Fn,
+	dns_discover_fn:              DNS_Discover_Fn,
+	dns_hook_ctx:                 rawptr,
+	dns_routes:                   [MAX_DNS_ROUTES]DNS_Domain_Route,
+	dns_route_count:              int,
+	extra_hosts:                  [MAX_EXTRA_HOSTS]DNS_Host_Entry,
+	extra_host_count:             int,
 	upstream_dns_port: u16,
 	ip_id_counter:     u16,
 	tcp_isn_counter:   u32,
@@ -284,12 +293,31 @@ stack_init :: proc(s: ^Stack, cfg: Stack_Config = {}) {
 	s.dns_route_count = 0
 	s.extra_host_count = 0
 	s.ip_id_counter = 0
-	if cfg.upstream_dns_ip != {} {
+	s.upstream_dns_explicit = false
+	s.upstream_dns_last_refresh_ns = 0
+	s.dns_refresh_ttl_ns = cfg.dns_refresh_ttl_ns if cfg.dns_refresh_ttl_ns > 0 else DNS_DISCOVERY_TTL_NS
+	s.dns_clock_fn = nil
+	s.dns_discover_fn = nil
+	s.dns_hook_ctx = nil
+
+	if cfg.upstream_dns_server_count > 0 {
+		limit := min(cfg.upstream_dns_server_count, MAX_UPSTREAM_DNS)
+		for idx in 0 ..< limit {
+			dns_append_unique_ip(&s.upstream_dns_ips, &s.upstream_dns_count, cfg.upstream_dns_servers[idx])
+		}
+		if s.upstream_dns_count > 0 {
+			s.upstream_dns_ip = s.upstream_dns_ips[0]
+			s.upstream_dns_resolved = true
+			s.upstream_dns_explicit = true
+		}
+	} else if cfg.upstream_dns_ip != {} {
 		s.upstream_dns_ip = cfg.upstream_dns_ip
 		s.upstream_dns_ips[0] = cfg.upstream_dns_ip
 		s.upstream_dns_count = 1
 		s.upstream_dns_resolved = true
-	} else {
+		s.upstream_dns_explicit = true
+	}
+	if !s.upstream_dns_explicit {
 		// Defer host DNS discovery (macOS scutil --dns / /etc/resolv.conf) until
 		// the first forwarded DNS query so cold boots pay zero subprocess overhead.
 		s.upstream_dns_ip = {1, 1, 1, 1}
