@@ -2026,3 +2026,334 @@ test_dns_lazy_ttl_refresh_and_explicit_override :: proc(t: ^testing.T) {
 	testing.expect_value(t, dns_select_upstream_ip(s2, q_pub[:q_pub_len]), [4]u8{9, 9, 9, 9})
 	testing.expect_value(t, env2.discover_calls, 0)
 }
+
+@(test)
+test_dns_upstream_failover_refusal_timeout_multihop_and_retries :: proc(t: ^testing.T) {
+	Mock_Clock :: struct {
+		now_ns: i64,
+	}
+	clock_fn :: proc(ctx: rawptr) -> i64 {
+		return (^Mock_Clock)(ctx).now_ns
+	}
+
+	alloc_closed_port :: proc() -> (u16, bool) {
+		fd, port, ok := test_bind_udp_loopback()
+		if !ok {
+			return 0, false
+		}
+		posix.close(fd)
+		return port, true
+	}
+
+	drain_and_reply :: proc(fd: posix.FD, tag: u8) -> int {
+		count := 0
+		buf: [512]u8
+		for {
+			peer: posix.sockaddr_in
+			plen := posix.socklen_t(size_of(peer))
+			rn := posix.recvfrom(fd, &buf[0], len(buf), {}, (^posix.sockaddr)(&peer), &plen)
+			if rn <= 0 {
+				break
+			}
+			count += 1
+			// Echo query TXID + marker byte as reply payload.
+			resp: [16]u8
+			if rn >= 2 {
+				resp[0] = buf[0]
+				resp[1] = buf[1]
+			}
+			resp[2] = 0x81
+			resp[3] = 0x80
+			resp[12] = tag
+			_ = posix.sendto(fd, &resp[0], len(resp), {}, (^posix.sockaddr)(&peer), plen)
+		}
+		return count
+	}
+
+	drain_silent :: proc(fd: posix.FD) -> int {
+		count := 0
+		buf: [512]u8
+		for {
+			peer: posix.sockaddr_in
+			plen := posix.socklen_t(size_of(peer))
+			rn := posix.recvfrom(fd, &buf[0], len(buf), {}, (^posix.sockaddr)(&peer), &plen)
+			if rn <= 0 {
+				break
+			}
+			count += 1
+		}
+		return count
+	}
+
+	pop_dns_reply :: proc(s: ^Stack) -> (txid: u16, tag: u8, ok: bool) {
+		rx: [FRAME_BUF_SIZE]u8
+		rl, has := stack_pop_rx_frame(s, rx[:])
+		if !has {
+			return 0, 0, false
+		}
+		_, epay, eok := parse_eth(rx[:rl])
+		if !eok do return 0, 0, false
+		ip, ipay, iok := parse_ipv4(epay)
+		if !iok do return 0, 0, false
+		udp, upay, uok := parse_udp(ip.src_ip, ip.dst_ip, ipay)
+		if !uok || ip.src_ip != DEFAULT_DNS_IP || udp.src_port != 53 || len(upay) < 13 {
+			return 0, 0, false
+		}
+		id := (u16(upay[0]) << 8) | u16(upay[1])
+		return id, upay[12], true
+	}
+
+	tx: [FRAME_BUF_SIZE]u8
+	qbuf: [256]u8
+
+	// 1. Immediate refusal failover: [closed 127.0.0.1 port, working mock responder]
+	// Use a long 10 s failover timeout to prove failover is driven by immediate ECONNREFUSED, not timeout.
+	closed_p1, cok1 := alloc_closed_port()
+	good1_fd, good1_port, gok1 := test_bind_udp_loopback()
+	testing.expect(t, cok1 && gok1, "bind test sockets for immediate refusal")
+	if !cok1 || !gok1 {
+		if gok1 do posix.close(good1_fd)
+		return
+	}
+	defer posix.close(good1_fd)
+
+	s1 := new(Stack)
+	defer free(s1)
+	stack_init(s1, Stack_Config{
+		upstream_dns_servers      = {0 = {127, 0, 0, 1}, 1 = {127, 0, 0, 1}},
+		upstream_dns_ports        = {0 = closed_p1, 1 = good1_port},
+		upstream_dns_server_count = 2,
+		dns_failover_timeout_ns   = 10 * 1_000_000_000,
+	})
+	defer stack_destroy(s1)
+
+	t_start := time.tick_now()
+	qlen := test_build_dns_query(qbuf[:], 0xA001, "example.com", DNS_TYPE_A)
+	fn := build_udp_frame(tx[:], DEFAULT_GATEWAY_MAC, DEFAULT_GUEST_MAC, DEFAULT_GUEST_IP, DEFAULT_DNS_IP, 56001, 53, qbuf[:qlen], 1)
+	stack_push_tx_frame(s1, tx[:fn])
+
+	got_id: u16 = 0
+	got_tag: u8 = 0
+	got_ok := false
+	for _ in 0 ..< 40 {
+		_ = stack_poll(s1, 10)
+		_ = drain_and_reply(good1_fd, 0x11)
+		if id, tag, ok := pop_dns_reply(s1); ok {
+			got_id = id
+			got_tag = tag
+			got_ok = true
+			break
+		}
+	}
+	elapsed_ms := time.duration_milliseconds(time.tick_since(t_start))
+	testing.expect(t, got_ok, "immediate refusal must fail over to second upstream server")
+	testing.expect_value(t, got_id, u16(0xA001))
+	testing.expect_value(t, got_tag, u8(0x11))
+	testing.expect(t, elapsed_ms < 2000.0, "refusal failover must resolve immediately without waiting for timeout")
+	testing.expect_value(t, s1.dns_pending_count, 0)
+
+	// 2. Parallel dual A + AAAA queries on the same guest_port (glibc/musl getaddrinfo pattern)
+	qa_len := test_build_dns_query(qbuf[:], 0xB001, "example.com", DNS_TYPE_A)
+	fn = build_udp_frame(tx[:], DEFAULT_GATEWAY_MAC, DEFAULT_GUEST_MAC, DEFAULT_GUEST_IP, DEFAULT_DNS_IP, 56010, 53, qbuf[:qa_len], 2)
+	stack_push_tx_frame(s1, tx[:fn])
+	qaaaa_len := test_build_dns_query(qbuf[:], 0xB002, "example.com", DNS_TYPE_AAAA)
+	fn = build_udp_frame(tx[:], DEFAULT_GATEWAY_MAC, DEFAULT_GUEST_MAC, DEFAULT_GUEST_IP, DEFAULT_DNS_IP, 56010, 53, qbuf[:qaaaa_len], 3)
+	stack_push_tx_frame(s1, tx[:fn])
+
+	saw_a := false
+	saw_aaaa := false
+	for _ in 0 ..< 40 {
+		_ = stack_poll(s1, 10)
+		_ = drain_and_reply(good1_fd, 0x22)
+		for {
+			id, tag, ok := pop_dns_reply(s1)
+			if !ok do break
+			if id == 0xB001 && tag == 0x22 do saw_a = true
+			if id == 0xB002 && tag == 0x22 do saw_aaaa = true
+		}
+		if saw_a && saw_aaaa do break
+	}
+	testing.expect(t, saw_a && saw_aaaa, "parallel A and AAAA queries sharing guest_port must both fail over cleanly")
+	testing.expect_value(t, s1.dns_pending_count, 0)
+
+	// 3. Silent blackhole / timeout failover + guest retry preservation
+	bh_fd, bh_port, bok := test_bind_udp_loopback()
+	good2_fd, good2_port, gok2 := test_bind_udp_loopback()
+	testing.expect(t, bok && gok2, "bind blackhole and responder sockets")
+	if !bok || !gok2 {
+		if bok do posix.close(bh_fd)
+		if gok2 do posix.close(good2_fd)
+		return
+	}
+	defer posix.close(bh_fd)
+	defer posix.close(good2_fd)
+
+	clk := Mock_Clock{now_ns = 10_000_000_000}
+	s2 := new(Stack)
+	defer free(s2)
+	stack_init(s2, Stack_Config{
+		upstream_dns_servers      = {0 = {127, 0, 0, 1}, 1 = {127, 0, 0, 1}},
+		upstream_dns_ports        = {0 = bh_port, 1 = good2_port},
+		upstream_dns_server_count = 2,
+		dns_failover_timeout_ns   = 1_000 * 1_000_000,
+	})
+	defer stack_destroy(s2)
+	s2.dns_clock_fn = clock_fn
+	s2.dns_hook_ctx = &clk
+
+	qlen = test_build_dns_query(qbuf[:], 0xA002, "example.com", DNS_TYPE_A)
+	fn = build_udp_frame(tx[:], DEFAULT_GATEWAY_MAC, DEFAULT_GUEST_MAC, DEFAULT_GUEST_IP, DEFAULT_DNS_IP, 56002, 53, qbuf[:qlen], 4)
+	stack_push_tx_frame(s2, tx[:fn])
+
+	testing.expect_value(t, s2.dns_pending_count, 1)
+	testing.expect_value(t, stack_next_poll_timeout_ms(s2), i32(1000))
+	time.sleep(2 * time.Millisecond)
+	testing.expect(t, drain_silent(bh_fd) == 1, "first attempt hits blackhole server 0")
+	testing.expect_value(t, drain_silent(good2_fd), 0)
+
+	// Guest retries identical query at +600 ms -> stays on candidate 0 and does NOT reset attempt_sent_ns.
+	clk.now_ns = 10_600_000_000
+	testing.expect_value(t, stack_next_poll_timeout_ms(s2), i32(400))
+	stack_push_tx_frame(s2, tx[:fn])
+	testing.expect_value(t, stack_next_poll_timeout_ms(s2), i32(400))
+	time.sleep(2 * time.Millisecond)
+	testing.expect(t, drain_silent(bh_fd) == 1, "guest retry before timeout resends to current candidate")
+	testing.expect_value(t, drain_silent(good2_fd), 0)
+
+	// Advance clock to failover deadline (+1000 ms) -> stack_poll advances to candidate 1.
+	clk.now_ns = 11_000_000_000
+	_ = stack_poll(s2, 5)
+
+	// Guest retries identical query while candidate 1 is in flight -> must NOT reset back to server 0!
+	clk.now_ns = 11_100_000_000
+	stack_push_tx_frame(s2, tx[:fn])
+	time.sleep(2 * time.Millisecond)
+	testing.expect_value(t, drain_silent(bh_fd), 0)
+	replied_cnt := 0
+	got_ok = false
+	for _ in 0 ..< 20 {
+		replied_cnt += drain_and_reply(good2_fd, 0x33)
+		_ = stack_poll(s2, 10)
+		if id, tag, ok := pop_dns_reply(s2); ok {
+			got_id = id
+			got_tag = tag
+			got_ok = true
+			break
+		}
+	}
+	testing.expect(t, replied_cnt >= 1 && got_ok, "blackhole timeout must fail over to server 1 and return reply")
+	testing.expect_value(t, got_id, u16(0xA002))
+	testing.expect_value(t, got_tag, u8(0x33))
+	testing.expect_value(t, s2.dns_pending_count, 0)
+
+	// 4. Multi-hop 3-server failover: [closed_port, blackhole_fd, good2_fd]
+	closed_p2, cok2 := alloc_closed_port()
+	testing.expect(t, cok2, "alloc second closed port")
+	if !cok2 do return
+
+	clk3 := Mock_Clock{now_ns = 20_000_000_000}
+	s3 := new(Stack)
+	defer free(s3)
+	stack_init(s3, Stack_Config{
+		upstream_dns_servers      = {0 = {127, 0, 0, 1}, 1 = {127, 0, 0, 1}, 2 = {127, 0, 0, 1}},
+		upstream_dns_ports        = {0 = closed_p2, 1 = bh_port, 2 = good2_port},
+		upstream_dns_server_count = 3,
+		dns_failover_timeout_ns   = 1_000 * 1_000_000,
+	})
+	defer stack_destroy(s3)
+	s3.dns_clock_fn = clock_fn
+	s3.dns_hook_ctx = &clk3
+
+	qlen = test_build_dns_query(qbuf[:], 0xA003, "example.com", DNS_TYPE_A)
+	fn = build_udp_frame(tx[:], DEFAULT_GATEWAY_MAC, DEFAULT_GUEST_MAC, DEFAULT_GUEST_IP, DEFAULT_DNS_IP, 56003, 53, qbuf[:qlen], 5)
+	stack_push_tx_frame(s3, tx[:fn])
+
+	// Hop 0 -> 1 via immediate refusal.
+	hit_bh := false
+	for _ in 0 ..< 30 {
+		_ = stack_poll(s3, 5)
+		if drain_silent(bh_fd) > 0 {
+			hit_bh = true
+			break
+		}
+	}
+	testing.expect(t, hit_bh, "hop 0 refusal must advance immediately to server 1")
+
+	// Hop 1 -> 2 via blackhole timeout.
+	clk3.now_ns = 21_000_000_000
+	got_ok = false
+	for _ in 0 ..< 20 {
+		_ = stack_poll(s3, 10)
+		_ = drain_and_reply(good2_fd, 0x44)
+		if id, tag, ok := pop_dns_reply(s3); ok {
+			got_id = id
+			got_tag = tag
+			got_ok = true
+			break
+		}
+	}
+	testing.expect(t, got_ok, "hop 1 timeout must advance to server 2 and deliver reply")
+	testing.expect_value(t, got_id, u16(0xA003))
+	testing.expect_value(t, got_tag, u8(0x44))
+	testing.expect_value(t, s3.dns_pending_count, 0)
+
+	// 5. Primary-first behavior: when server 0 answers, server 1 is never queried.
+	s4 := new(Stack)
+	defer free(s4)
+	stack_init(s4, Stack_Config{
+		upstream_dns_servers      = {0 = {127, 0, 0, 1}, 1 = {127, 0, 0, 1}},
+		upstream_dns_ports        = {0 = good1_port, 1 = good2_port},
+		upstream_dns_server_count = 2,
+	})
+	defer stack_destroy(s4)
+
+	_ = drain_silent(good1_fd)
+	_ = drain_silent(good2_fd)
+	qlen = test_build_dns_query(qbuf[:], 0xA004, "example.com", DNS_TYPE_A)
+	fn = build_udp_frame(tx[:], DEFAULT_GATEWAY_MAC, DEFAULT_GUEST_MAC, DEFAULT_GUEST_IP, DEFAULT_DNS_IP, 56004, 53, qbuf[:qlen], 6)
+	stack_push_tx_frame(s4, tx[:fn])
+
+	got_ok = false
+	for _ in 0 ..< 20 {
+		_ = drain_and_reply(good1_fd, 0x55)
+		_ = stack_poll(s4, 10)
+		if id, tag, ok := pop_dns_reply(s4); ok {
+			got_id = id
+			got_tag = tag
+			got_ok = true
+			break
+		}
+	}
+	testing.expect(t, got_ok, "primary server 0 must answer directly")
+	testing.expect_value(t, got_id, u16(0xA004))
+	testing.expect_value(t, got_tag, u8(0x55))
+	testing.expect_value(t, drain_silent(good2_fd), 0)
+	testing.expect_value(t, s4.dns_pending_count, 0)
+
+	// 6. Split-DNS route fallback ordering: matched route server first, followed by general upstreams deduplicated.
+	s5 := new(Stack)
+	defer free(s5)
+	stack_init(s5, Stack_Config{
+		upstream_dns_servers      = {0 = {192, 168, 1, 1}, 1 = {1, 1, 1, 1}},
+		upstream_dns_server_count = 2,
+	})
+	defer stack_destroy(s5)
+	dns_cfg := parse_scutil_dns(transmute([]u8)string(
+		"DNS configuration\n" +
+		"resolver #1\n" +
+		"  domain : corp.internal\n" +
+		"  nameserver[0] : 10.50.0.53\n" +
+		"  reach : 0x00000002 (Reachable)\n",
+	))
+	s5.dns_routes = dns_cfg.routes
+	s5.dns_route_count = dns_cfg.route_count
+
+	qcorp_len := test_build_dns_query(qbuf[:], 0xA006, "db.corp.internal", DNS_TYPE_A)
+	cips: [MAX_DNS_CANDIDATES][4]u8
+	cports: [MAX_DNS_CANDIDATES]u16
+	cn := dns_select_upstream_candidates(s5, qbuf[:qcorp_len], &cips, &cports)
+	testing.expect_value(t, cn, 3)
+	testing.expect_value(t, cips[0], [4]u8{10, 50, 0, 53})
+	testing.expect_value(t, cips[1], [4]u8{192, 168, 1, 1})
+	testing.expect_value(t, cips[2], [4]u8{1, 1, 1, 1})
+}
