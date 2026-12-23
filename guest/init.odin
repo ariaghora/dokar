@@ -66,6 +66,95 @@ report_exit_and_poweroff :: proc "contextless" (ctrl_fd: i32, exit_code: i32) ->
 	poweroff_now()
 }
 
+parse_ctrl_time_line :: proc "contextless" (line: []u8) -> (sec, nsec: i64, ok: bool) {
+	end := len(line)
+	for end > 0 && (line[end - 1] == '\r' || line[end - 1] == '\n') {
+		end -= 1
+	}
+	s := line[:end]
+	prefix :: "DOKAR_TIME:"
+	if !has_prefix(s, prefix) {
+		return 0, 0, false
+	}
+	rest := s[len(prefix):]
+	colon := find_byte(rest, ':')
+	if colon <= 0 || colon + 1 >= len(rest) {
+		return 0, 0, false
+	}
+	sec_val, ok_sec := parse_i64(rest[:colon])
+	nsec_val, ok_nsec := parse_i64(rest[colon + 1:])
+	if !ok_sec || !ok_nsec || sec_val <= 0 || nsec_val < 0 || nsec_val >= 1_000_000_000 {
+		return 0, 0, false
+	}
+	return sec_val, nsec_val, true
+}
+
+// Queries current host UTC wall-clock time synchronously over /dev/ttyAMA1 (UART1)
+// and adjusts for half round-trip time using CLOCK_MONOTONIC. Bounded to 50 ms so
+// older hosts that ignore DOKAR_TIME_REQ fall back cleanly to /dokar.cfg TIME_*.
+sync_wall_clock_from_host :: proc "contextless" (ctrl_fd: i32) -> bool {
+	if ctrl_fd < 0 {
+		return false
+	}
+	TIMEOUT_NS :: i64(50_000_000)
+
+	t0: Timespec
+	_ = sys_clock_gettime(CLOCK_MONOTONIC, &t0)
+	write_all_str(ctrl_fd, "\nDOKAR_TIME_REQ\n")
+
+	line_buf: [64]u8
+	line_len := 0
+	chunk: [64]u8
+	for {
+		now: Timespec
+		_ = sys_clock_gettime(CLOCK_MONOTONIC, &now)
+		elapsed_ns := (now.tv_sec - t0.tv_sec) * 1_000_000_000 + (now.tv_nsec - t0.tv_nsec)
+		if elapsed_ns >= TIMEOUT_NS {
+			return false
+		}
+		rem_ms := i32((TIMEOUT_NS - elapsed_ns + 999_999) / 1_000_000)
+		if rem_ms < 1 do rem_ms = 1
+		if rem_ms > 50 do rem_ms = 50
+
+		pfd := Pollfd{fd = ctrl_fd, events = POLLIN}
+		pr := sys_poll(&pfd, 1, rem_ms)
+		if pr < 0 {
+			if -pr == EINTR do continue
+			return false
+		}
+		if pr == 0 || (pfd.revents & POLLIN) == 0 {
+			return false
+		}
+
+		n := sys_read(ctrl_fd, &chunk[0], len(chunk))
+		if n <= 0 {
+			if n < 0 && -n == EINTR do continue
+			return false
+		}
+		for i := 0; i < n; i += 1 {
+			ch := chunk[i]
+			if ch == '\n' {
+				t1: Timespec
+				_ = sys_clock_gettime(CLOCK_MONOTONIC, &t1)
+				if host_sec, host_nsec, ok := parse_ctrl_time_line(line_buf[:line_len]); ok {
+					rtt_ns := (t1.tv_sec - t0.tv_sec) * 1_000_000_000 + (t1.tv_nsec - t0.tv_nsec)
+					if rtt_ns < 0 do rtt_ns = 0
+					adj_nsec := host_nsec + rtt_ns / 2
+					adj_sec := host_sec + adj_nsec / 1_000_000_000
+					adj_nsec = adj_nsec % 1_000_000_000
+					ts := Timespec{tv_sec = adj_sec, tv_nsec = adj_nsec}
+					_ = sys_clock_settime(CLOCK_REALTIME, &ts)
+					return true
+				}
+				line_len = 0
+			} else if ch != '\r' && line_len < len(line_buf) {
+				line_buf[line_len] = ch
+				line_len += 1
+			}
+		}
+	}
+}
+
 load_module_if_present :: proc "contextless" (path: cstring) {
 	fd := sys_open(path, O_RDONLY | O_CLOEXEC)
 	if fd < 0 {
@@ -512,6 +601,7 @@ run_container :: proc "contextless" () -> ! {
 	ctrl_fd := sys_open("/dev/ttyAMA1", O_RDWR | O_NOCTTY | O_CLOEXEC)
 	if ctrl_fd >= 0 {
 		set_fd_raw(ctrl_fd)
+		_ = sync_wall_clock_from_host(ctrl_fd)
 	}
 
 	exec_fd := sys_open("/dev/ttyAMA2", O_RDWR | O_NOCTTY | O_CLOEXEC)
@@ -1016,12 +1106,6 @@ run_container :: proc "contextless" () -> ! {
 		}
 	}
 
-	// Notify VMM that ttyAMA0/ttyAMA1 are open and ready for host stdin/EOF.
-	if ctrl_fd >= 0 {
-		write_all_str(ctrl_fd, "\nDOKAR_READY\n")
-		tcdrain(ctrl_fd)
-	}
-
 	if g_overlay_upper_mounted {
 		g_initramfs_root_fd = sys_open("/", O_RDONLY | O_CLOEXEC)
 	}
@@ -1197,6 +1281,15 @@ run_container :: proc "contextless" () -> ! {
 			}
 			report_exit_and_poweroff(ctrl_fd, 125)
 		}
+	}
+
+	// Re-sync wall clock immediately before spawning the container entrypoint (after rootfs,
+	// overlay, bind mounts, and network setup) so inter-container clock skew stays < 1 ms,
+	// then signal DOKAR_READY so stdin_pump / exec_bridge can begin pushing UART traffic.
+	if ctrl_fd >= 0 {
+		_ = sync_wall_clock_from_host(ctrl_fd)
+		write_all_str(ctrl_fd, "\nDOKAR_READY\n")
+		tcdrain(ctrl_fd)
 	}
 
 	pid: i32 = -1

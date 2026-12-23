@@ -788,23 +788,32 @@ direct_exec_runner_start :: proc(
 	r.tx_ring = make([]u8, DIRECT_EXEC_TX_RING_CAP)
 	r.rx_buf = make([]u8, DIRECT_EXEC_RX_RING_CAP)
 
-	// Queue EXEC_MSG_SET_TIME before EXEC_MSG_START so guest PID 1 refreshes CLOCK_REALTIME
-	// to current host UTC before spawning the restored command (zero extra round-trips).
-	if sec, nsec := host_wall_clock_utc(); sec > 0 {
-		time_pl: [EXEC_SET_TIME_PAYLOAD_SIZE]u8
-		endian.put_u64(time_pl[0:8], .Little, u64(sec))
-		endian.put_u64(time_pl[8:16], .Little, u64(nsec))
-		_ = exec_ring_push_frame(r.rx_buf, &r.rx_head, &r.rx_count, .Set_Time, time_pl[:], 0)
-	}
-
-	// Encode EXEC_MSG_START frame and immediately pre-load UART2 RX FIFO before vCPU resumes!
+	// Encode EXEC_MSG_START payload and create pump thread BEFORE sampling host UTC so the
+	// pre-loaded EXEC_MSG_SET_TIME frame has near-zero staleness when the vCPU resumes.
 	start_pl := make([dynamic]u8, 0, 512)
 	defer delete(start_pl)
 	if !exec_encode_start_payload(&start_pl, req) {
 		direct_exec_runner_stop(r)
 		return false
 	}
+
+	r.th = thread.create(direct_exec_pump_proc)
+	if r.th == nil {
+		direct_exec_runner_stop(r)
+		return false
+	}
+	r.th.data = r
+
+	// Queue EXEC_MSG_SET_TIME immediately before EXEC_MSG_START right before pre-loading UART2.
+	if sec, nsec := host_wall_clock_utc(); sec > 0 {
+		time_pl: [EXEC_SET_TIME_PAYLOAD_SIZE]u8
+		endian.put_u64(time_pl[0:8], .Little, u64(sec))
+		endian.put_u64(time_pl[8:16], .Little, u64(nsec))
+		_ = exec_ring_push_frame(r.rx_buf, &r.rx_head, &r.rx_count, .Set_Time, time_pl[:], 0)
+	}
 	if !exec_ring_push_frame(r.rx_buf, &r.rx_head, &r.rx_count, .Start, start_pl[:], r.session_id) {
+		thread.destroy(r.th)
+		r.th = nil
 		direct_exec_runner_stop(r)
 		return false
 	}
@@ -829,12 +838,6 @@ direct_exec_runner_start :: proc(
 	}
 	sync.mutex_unlock(r.uart_mu)
 
-	r.th = thread.create(direct_exec_pump_proc)
-	if r.th == nil {
-		direct_exec_runner_stop(r)
-		return false
-	}
-	r.th.data = r
 	r.started = true
 	thread.start(r.th)
 	return true
@@ -1249,6 +1252,7 @@ restore_from_snapshot :: proc(cfg: Restore_Config) -> (res: Boot_Result) {
 	exec_bridge: Exec_Bridge
 	direct_exec: Direct_Exec_Runner
 
+	ctrl_tracker.uart = &uarts[1]
 	device.pl011_init(&uarts[0], serial_on_tx, &serial_tracker, uart_on_irq, &uart_irq_ctxs[0])
 	device.pl011_init(&uarts[1], ctrl_on_tx, &ctrl_tracker, uart_on_irq, &uart_irq_ctxs[1])
 	if cfg.run_exec_cmd {
@@ -1339,6 +1343,9 @@ restore_from_snapshot :: proc(cfg: Restore_Config) -> (res: Boot_Result) {
 
 	stdin_pump: Stdin_Pump
 	if cfg.run_exec_cmd {
+		if cfg.on_ports_bound != nil {
+			cfg.on_ports_bound(cfg.on_ports_bound_data, cfg.port_forwards)
+		}
 		exec_req := Exec_Start_Request{
 			use_tty    = use_tty,
 			stdin_open = !cfg.disable_stdin,
@@ -1373,11 +1380,6 @@ restore_from_snapshot :: proc(cfg: Restore_Config) -> (res: Boot_Result) {
 			return
 		}
 	} else {
-		if has_uart2 {
-			// Pre-load host UTC wall-clock refresh on UART2 before exec_bridge or vCPU resumes
-			// so restored live containers immediately update CLOCK_REALTIME.
-			_ = push_set_time_to_uart2(&uarts[2], &uart_mu)
-		}
 		if rt.run_mode && !cfg.disable_stdin {
 			_ = stdin_pump_start(&stdin_pump, &uarts[0], &uarts[1], &uart_mu, vcpu, &wake_requested, &guest_ready, use_tty)
 		}
@@ -1387,14 +1389,13 @@ restore_from_snapshot :: proc(cfg: Restore_Config) -> (res: Boot_Result) {
 				exec_bridge.snapshot_ctx = rt
 			}
 		}
+		if cfg.on_ports_bound != nil {
+			cfg.on_ports_bound(cfg.on_ports_bound_data, cfg.port_forwards)
+		}
 	}
 	defer direct_exec_runner_stop(&direct_exec)
 	defer stdin_pump_stop(&stdin_pump)
 	defer exec_bridge_stop(&exec_bridge)
-
-	if cfg.on_ports_bound != nil {
-		cfg.on_ports_bound(cfg.on_ports_bound_data, cfg.port_forwards)
-	}
 
 	res.timings.restore_vcpu_dev = time.tick_since(t_dev_start)
 	res.timings.vm_setup = time.tick_since(t_total_start)
@@ -1404,6 +1405,12 @@ restore_from_snapshot :: proc(cfg: Restore_Config) -> (res: Boot_Result) {
 	// =========================================================================
 	t_vcpu_start := time.tick_now()
 	serial_tracker.vcpu_start = t_vcpu_start
+
+	if !cfg.run_exec_cmd && has_uart2 {
+		// Sample host UTC right before resuming the vCPU so restored live containers
+		// align CLOCK_REALTIME within < 1 ms without any pre-resume setup staleness.
+		_ = push_set_time_to_uart2(&uarts[2], &uart_mu)
+	}
 
 	if vcpu_count > 1 {
 		smp_release_restored_secondaries(rt)

@@ -286,15 +286,80 @@ Serial_Tracker :: struct {
 
 @(private)
 Ctrl_Tracker :: struct {
-	verbose_boot:  bool,
-	exit_code:     int,
-	has_exit_code: bool,
-	guest_ready:   ^bool,
+	verbose_boot:    bool,
+	exit_code:       int,
+	has_exit_code:   bool,
+	guest_ready:     ^bool,
 	snap_ready_flag: ^bool,
-	line_buf:      [256]u8,
-	line_len:      int,
-	tx_buf:        [256]u8,
-	tx_len:        int,
+	uart:            ^device.PL011,
+	clock_fn:        proc() -> (sec: i64, nsec: i64),
+	line_buf:        [256]u8,
+	line_len:        int,
+	tx_buf:          [256]u8,
+	tx_len:          int,
+}
+
+@(private)
+ctrl_append_u64_dec :: proc(dst: []u8, pos: int, v: u64) -> int {
+	p := pos
+	if v == 0 {
+		if p < len(dst) {
+			dst[p] = '0'
+			p += 1
+		}
+		return p
+	}
+	tmp: [24]u8
+	n := 0
+	val := v
+	for val > 0 {
+		tmp[n] = u8('0' + (val % 10))
+		n += 1
+		val /= 10
+	}
+	for i := 0; i < n && p < len(dst); i += 1 {
+		dst[p] = tmp[n - 1 - i]
+		p += 1
+	}
+	return p
+}
+
+@(private)
+format_ctrl_time_reply :: proc(dst: []u8, sec, nsec: i64) -> []u8 {
+	prefix :: "DOKAR_TIME:"
+	if sec <= 0 || nsec < 0 || nsec >= 1_000_000_000 || len(dst) < len(prefix) + 32 {
+		return nil
+	}
+	p := copy(dst, prefix)
+	p = ctrl_append_u64_dec(dst, p, u64(sec))
+	if p >= len(dst) do return nil
+	dst[p] = ':'
+	p += 1
+	p = ctrl_append_u64_dec(dst, p, u64(nsec))
+	if p >= len(dst) do return nil
+	dst[p] = '\n'
+	p += 1
+	return dst[:p]
+}
+
+@(private)
+parse_ctrl_time_reply :: proc(line: string) -> (sec, nsec: i64, ok: bool) {
+	s := strings.trim_right(line, "\r\n")
+	prefix :: "DOKAR_TIME:"
+	if !strings.has_prefix(s, prefix) {
+		return 0, 0, false
+	}
+	rest := s[len(prefix):]
+	colon := strings.index_byte(rest, ':')
+	if colon <= 0 || colon + 1 >= len(rest) {
+		return 0, 0, false
+	}
+	sec_val, ok_sec := strconv.parse_i64(rest[:colon])
+	nsec_val, ok_nsec := strconv.parse_i64(rest[colon + 1:])
+	if !ok_sec || !ok_nsec || sec_val <= 0 || nsec_val < 0 || nsec_val >= 1_000_000_000 {
+		return 0, 0, false
+	}
+	return sec_val, nsec_val, true
 }
 
 @(private)
@@ -312,6 +377,23 @@ ctrl_on_tx :: proc(ctx: rawptr, ch: u8) {
 	ct := (^Ctrl_Tracker)(ctx)
 	if ch == '\n' || ch == '\r' {
 		line := string(ct.line_buf[:ct.line_len])
+		if line == "DOKAR_TIME_REQ" {
+			if ct.uart != nil {
+				clock_fn := ct.clock_fn if ct.clock_fn != nil else host_wall_clock_utc
+				sec, nsec := clock_fn()
+				if sec > 0 && nsec >= 0 && nsec < 1_000_000_000 {
+					// Sample and reply inline inside the UART1 MMIO write exit handler while
+					// uart_mu is already held (zero heap alloc, zero cross-thread wakeup latency).
+					reply_buf: [64]u8
+					reply := format_ctrl_time_reply(reply_buf[:], sec, nsec)
+					if len(reply) > 0 && device.pl011_rx_space(ct.uart) >= len(reply) {
+						_ = device.pl011_push_rx_slice(ct.uart, reply)
+					}
+				}
+			}
+			ct.line_len = 0
+			return
+		}
 		if line == "DOKAR_READY" {
 			if ct.guest_ready != nil {
 				sync.atomic_store(ct.guest_ready, true)
@@ -1639,6 +1721,7 @@ boot :: proc(cfg: Boot_Config) -> (res: Boot_Result) {
 	}
 	uarts: [3]device.PL011
 	exec_bridge: Exec_Bridge
+	ctrl_tracker.uart = &uarts[1]
 	device.pl011_init(&uarts[0], serial_on_tx, &serial_tracker, uart_on_irq, &uart_irq_ctxs[0])
 	device.pl011_init(&uarts[1], ctrl_on_tx, &ctrl_tracker, uart_on_irq, &uart_irq_ctxs[1])
 	device.pl011_init(&uarts[2], exec_uart_on_tx, &exec_bridge, uart_on_irq, &uart_irq_ctxs[2])
