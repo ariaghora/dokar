@@ -47,8 +47,8 @@ destroy_compose_global_options :: proc(opts: ^Compose_Global_Options) {
 	opts^ = {}
 }
 
-print_compose_usage :: proc() {
-	fmt.println(`Usage: dokar compose [options] <command> [args...]
+compose_usage_text :: proc() -> string {
+	return `Usage: dokar compose [options] <command> [args...]
 
 Manage multi-service container stacks defined in Compose YAML files.
 
@@ -74,7 +74,11 @@ Commands:
   build [--no-cache] [--parallel|--no-parallel] [--progress <auto|plain|quiet>] [--build-arg K=V] [services...]
   config [--services] [--volumes] [--profiles]
   ls [-q|--quiet]
-  version [--short] [-f|--format <pretty|json>]`)
+  version [--short] [-f|--format <pretty|json>]`
+}
+
+print_compose_usage :: proc() {
+	fmt.println(compose_usage_text())
 }
 
 compose_up_usage_text :: proc() -> string {
@@ -941,23 +945,36 @@ compose_image_exists_locally :: proc(env: Env_Paths, image_ref: string) -> bool 
 }
 
 @(private = "file")
-collect_active_profiles :: proc(cli_profiles: []string, allocator := context.allocator) -> [dynamic]string {
-	return collect_active_profiles_with_lookup(cli_profiles, os.lookup_env, allocator)
+collect_active_profiles :: proc(
+	cli_profiles: []string,
+	dotenv_profiles: string = "",
+	allocator := context.allocator,
+) -> [dynamic]string {
+	return collect_active_profiles_with_lookup(cli_profiles, os.lookup_env, dotenv_profiles, allocator)
 }
 
 collect_active_profiles_with_lookup :: proc(
 	cli_profiles: []string,
 	env_lookup: proc(key: string, allocator := context.allocator) -> (string, bool),
+	dotenv_profiles: string = "",
 	allocator := context.allocator,
 ) -> [dynamic]string {
 	out := make([dynamic]string, 0, len(cli_profiles) + 2, allocator)
 	for p in cli_profiles {
 		append(&out, strings.clone(p, allocator))
 	}
+	env_src := dotenv_profiles
+	owns_env := false
 	if env_lookup != nil {
 		if env_p, ok := env_lookup("COMPOSE_PROFILES", allocator); ok {
-		defer delete(env_p, allocator)
-		rem := env_p
+			env_src = env_p
+			owns_env = true
+		}
+	}
+	defer if owns_env do delete(env_src, allocator)
+
+	if len(env_src) > 0 {
+		rem := env_src
 		for {
 			comma := strings.index_byte(rem, ',')
 			tok := strings.trim_space(rem if comma < 0 else rem[:comma])
@@ -966,7 +983,6 @@ collect_active_profiles_with_lookup :: proc(
 			}
 			if comma < 0 do break
 			rem = rem[comma + 1:]
-		}
 		}
 	}
 	return out
@@ -2559,7 +2575,7 @@ cmd_compose_up :: proc(gopts: Compose_Global_Options, cwd: string) -> int {
 	defer delete(opts.services)
 	if !ok {
 		fmt.eprintf("error: invalid compose up option '%s'\n", opts.err_msg)
-		print_compose_up_usage()
+		fmt.eprintln(compose_up_usage_text())
 		return 2
 	}
 	if opts.show_help {
@@ -2583,7 +2599,7 @@ cmd_compose_up :: proc(gopts: Compose_Global_Options, cwd: string) -> int {
 		return 1
 	}
 
-	active_profiles := collect_active_profiles(gopts.profiles[:], context.allocator)
+	active_profiles := collect_active_profiles(gopts.profiles[:], proj.dotenv_compose_profiles, context.allocator)
 	defer destroy_compose_string_list(&active_profiles, context.allocator)
 
 	order, oerr, ook := compose_resolve_service_order(&proj, opts.services[:], active_profiles[:], opts.no_deps, context.allocator)
@@ -3831,7 +3847,7 @@ cmd_compose_build :: proc(gopts: Compose_Global_Options, cwd: string) -> int {
 		return 1
 	}
 
-	active_profiles := collect_active_profiles(gopts.profiles[:], context.allocator)
+	active_profiles := collect_active_profiles(gopts.profiles[:], proj.dotenv_compose_profiles, context.allocator)
 	defer destroy_compose_string_list(&active_profiles, context.allocator)
 
 	order, oerr, ook := compose_resolve_service_order(&proj, opts.services[:], active_profiles[:], true, context.allocator)
@@ -3880,55 +3896,83 @@ cmd_compose_build :: proc(gopts: Compose_Global_Options, cwd: string) -> int {
 
 @(private = "file")
 cmd_compose_config :: proc(gopts: Compose_Global_Options, cwd: string) -> int {
+	stdout_buf := strings.builder_make(context.allocator)
+	defer strings.builder_destroy(&stdout_buf)
+	stderr_buf := strings.builder_make(context.allocator)
+	defer strings.builder_destroy(&stderr_buf)
+
+	code := run_compose_config_with_lookup(gopts, cwd, os.lookup_env, &stdout_buf, &stderr_buf, context.allocator)
+	if strings.builder_len(stdout_buf) > 0 {
+		fmt.print(strings.to_string(stdout_buf))
+	}
+	if strings.builder_len(stderr_buf) > 0 {
+		fmt.eprint(strings.to_string(stderr_buf))
+	}
+	return code
+}
+
+run_compose_config_with_lookup :: proc(
+	gopts: Compose_Global_Options,
+	cwd: string,
+	env_lookup: proc(key: string, allocator := context.allocator) -> (string, bool),
+	stdout_buf: ^strings.Builder,
+	stderr_buf: ^strings.Builder,
+	allocator := context.allocator,
+) -> int {
 	opts, ok := parse_compose_config_args(gopts.sub_args)
 	if !ok {
-		fmt.eprintf("error: invalid compose config option '%s'\n", opts.err_msg)
-		print_compose_config_usage()
+		fmt.sbprintf(stderr_buf, "error: invalid compose config option '%s'\n", opts.err_msg)
+		strings.write_string(stderr_buf, compose_config_usage_text())
+		strings.write_byte(stderr_buf, '\n')
 		return 2
 	}
 	if opts.show_help {
-		print_compose_config_usage()
+		strings.write_string(stdout_buf, compose_config_usage_text())
+		strings.write_byte(stdout_buf, '\n')
 		return 0
 	}
 
-	proj, perr, pok := load_compose_project(gopts.files[:], gopts.env_files[:], gopts.project_name, gopts.project_dir, cwd, os.lookup_env, context.allocator)
-	defer destroy_compose_project(&proj, context.allocator)
-	defer delete(perr)
+	proj, perr, pok := load_compose_project(gopts.files[:], gopts.env_files[:], gopts.project_name, gopts.project_dir, cwd, env_lookup, allocator)
+	defer destroy_compose_project(&proj, allocator)
+	defer delete(perr, allocator)
 	if !pok {
-		fmt.eprintf("error: %s\n", perr)
+		fmt.sbprintf(stderr_buf, "error: %s\n", perr)
 		return 1
 	}
 
 	if opts.profiles_only {
-		profiles := compose_collect_defined_profiles(&proj, context.allocator)
-		defer destroy_compose_string_list(&profiles, context.allocator)
+		profiles := compose_collect_defined_profiles(&proj, allocator)
+		defer destroy_compose_string_list(&profiles, allocator)
 		for p in profiles {
-			fmt.println(p)
+			strings.write_string(stdout_buf, p)
+			strings.write_byte(stdout_buf, '\n')
 		}
 		return 0
 	}
 
-	active_profiles := collect_active_profiles(gopts.profiles[:], context.allocator)
-	defer destroy_compose_string_list(&active_profiles, context.allocator)
+	active_profiles := collect_active_profiles_with_lookup(gopts.profiles[:], env_lookup, proj.dotenv_compose_profiles, allocator)
+	defer destroy_compose_string_list(&active_profiles, allocator)
 
 	if opts.services_only {
-		svcs := compose_list_services_for_profiles(&proj, active_profiles[:], context.allocator)
-		defer destroy_compose_string_list(&svcs, context.allocator)
+		svcs := compose_list_services_for_profiles(&proj, active_profiles[:], allocator)
+		defer destroy_compose_string_list(&svcs, allocator)
 		for name in svcs {
-			fmt.println(name)
+			strings.write_string(stdout_buf, name)
+			strings.write_byte(stdout_buf, '\n')
 		}
 		return 0
 	}
 	if opts.volumes_only {
 		for v in proj.volumes {
-			fmt.println(v.key)
+			strings.write_string(stdout_buf, v.key)
+			strings.write_byte(stdout_buf, '\n')
 		}
 		return 0
 	}
 
-	rendered := render_compose_config_yaml_for_profiles(&proj, active_profiles[:], context.allocator)
-	defer delete(rendered)
-	fmt.print(rendered)
+	rendered := render_compose_config_yaml_for_profiles(&proj, active_profiles[:], allocator)
+	defer delete(rendered, allocator)
+	strings.write_string(stdout_buf, rendered)
 	return 0
 }
 
@@ -4847,7 +4891,7 @@ cmd_compose_run :: proc(gopts: Compose_Global_Options, cwd: string) -> int {
 		return 1
 	}
 
-	active_profiles := collect_active_profiles(gopts.profiles[:], context.allocator)
+	active_profiles := collect_active_profiles(gopts.profiles[:], proj.dotenv_compose_profiles, context.allocator)
 	defer destroy_compose_string_list(&active_profiles, context.allocator)
 
 	order, oerr, ook := compose_resolve_service_order(&proj, []string{opts.service}, active_profiles[:], opts.no_deps, context.allocator)
@@ -5179,7 +5223,7 @@ cmd_compose :: proc(args: []string) -> int {
 	defer destroy_compose_global_options(&gopts)
 	if !ok {
 		fmt.eprintf("error: invalid compose option '%s'\n", gopts.err_msg)
-		print_compose_usage()
+		fmt.eprintln(compose_usage_text())
 		return 2
 	}
 	if gopts.show_help || len(gopts.subcommand) == 0 {
@@ -5225,7 +5269,7 @@ cmd_compose :: proc(args: []string) -> int {
 		return 0
 	case:
 		fmt.eprintf("error: unknown compose command '%s'\n\n", gopts.subcommand)
-		print_compose_usage()
+		fmt.eprintln(compose_usage_text())
 		return 2
 	}
 }

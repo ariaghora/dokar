@@ -1264,7 +1264,7 @@ services:
 		}
 		return "", false
 	}
-	active_from_env := collect_active_profiles_with_lookup(nil, env_profiles_lookup, context.allocator)
+	active_from_env := collect_active_profiles_with_lookup(nil, env_profiles_lookup, "", context.allocator)
 	defer destroy_compose_string_list(&active_from_env, context.allocator)
 	svcs_env := compose_list_services_for_profiles(&proj, active_from_env[:], context.allocator)
 	defer destroy_compose_string_list(&svcs_env, context.allocator)
@@ -1844,4 +1844,210 @@ test_compose_config_yaml_name_scalar_quoting :: proc(t: ^testing.T) {
 		name_n, has_name := yaml_map_get(&reparsed, "name")
 		testing.expectf(t, has_name && name_n.kind == .Scalar && name_n.scalar == tc.name, "reparsed quoted name mismatch for %q", tc.name)
 	}
+}
+
+@(test)
+test_compose_dotenv_profiles_and_precedence :: proc(t: ^testing.T) {
+	tmp_dir := fmt.aprintf("/tmp/dokar-compose-dotenv-profiles-test-%d", os.get_pid(), allocator = context.allocator)
+	defer delete(tmp_dir)
+	_ = os.remove_all(tmp_dir)
+	defer _ = os.remove_all(tmp_dir)
+	testing.expect(t, os.make_directory_all(tmp_dir) == nil, "mkdir tmp")
+
+	compose_yaml := `
+services:
+  postgres:
+    image: postgres:16
+  backend:
+    image: alpine:3.21
+  traefik:
+    image: traefik:v3
+    profiles:
+      - traefik
+  debugger:
+    image: alpine:3.21
+    profiles:
+      - debug
+  runner:
+    image: alpine:3.21
+    profiles:
+      - test
+`
+	compose_path := join_dir_file(tmp_dir, "compose.yml", context.allocator)
+	defer delete(compose_path)
+	testing.expect(t, os.write_entire_file(compose_path, transmute([]u8)compose_yaml) == nil, "write compose.yml")
+
+	dotenv_path := join_dir_file(tmp_dir, ".env", context.allocator)
+	defer delete(dotenv_path)
+	testing.expect(
+		t,
+		os.write_entire_file(dotenv_path, transmute([]u8)string("COMPOSE_PROJECT_NAME=alabs-local\nCOMPOSE_PROFILES=traefik\n")) == nil,
+		"write .env",
+	)
+
+	multi_env_path := join_dir_file(tmp_dir, "multi.env", context.allocator)
+	defer delete(multi_env_path)
+	testing.expect(
+		t,
+		os.write_entire_file(multi_env_path, transmute([]u8)string("COMPOSE_PROJECT_NAME=alabs-local\nCOMPOSE_PROFILES=traefik, debug\n")) == nil,
+		"write multi.env",
+	)
+
+	no_env_lookup :: proc(key: string, allocator := context.allocator) -> (string, bool) {
+		return "", false
+	}
+	host_test_lookup :: proc(key: string, allocator := context.allocator) -> (string, bool) {
+		if key == "COMPOSE_PROFILES" {
+			return strings.clone("test", allocator), true
+		}
+		return "", false
+	}
+	host_empty_lookup :: proc(key: string, allocator := context.allocator) -> (string, bool) {
+		if key == "COMPOSE_PROFILES" {
+			return strings.clone("", allocator), true
+		}
+		return "", false
+	}
+
+	run_cfg :: proc(
+		args: []string,
+		cwd: string,
+		lookup: proc(key: string, allocator := context.allocator) -> (string, bool),
+	) -> (
+		code: int,
+		stdout_s: string,
+		stderr_s: string,
+	) {
+		gopts, gok := parse_compose_global_args(args, context.allocator)
+		defer destroy_compose_global_options(&gopts)
+		if !gok {
+			return -1, "", ""
+		}
+		out_b := strings.builder_make(context.allocator)
+		err_b := strings.builder_make(context.allocator)
+		defer strings.builder_destroy(&out_b)
+		defer strings.builder_destroy(&err_b)
+		c := run_compose_config_with_lookup(gopts, cwd, lookup, &out_b, &err_b, context.allocator)
+		return c, strings.clone(strings.to_string(out_b), context.allocator), strings.clone(strings.to_string(err_b), context.allocator)
+	}
+
+	// 1. Single profile from .env applies to `compose config --services` and `compose config`
+	code1, out1, err1 := run_cfg([]string{"config", "--services"}, tmp_dir, no_env_lookup)
+	defer delete(out1)
+	defer delete(err1)
+	testing.expect_value(t, code1, 0)
+	testing.expect_value(t, err1, "")
+	testing.expect_value(t, out1, "postgres\nbackend\ntraefik\n")
+
+	code1y, out1y, err1y := run_cfg([]string{"config"}, tmp_dir, no_env_lookup)
+	defer delete(out1y)
+	defer delete(err1y)
+	testing.expect_value(t, code1y, 0)
+	testing.expect_value(t, err1y, "")
+	testing.expect(t, strings.contains(out1y, "name: alabs-local\n"), ".env COMPOSE_PROJECT_NAME applied")
+	testing.expect(t, strings.contains(out1y, "  traefik:\n"), ".env COMPOSE_PROFILES includes traefik in YAML")
+	testing.expect(t, !strings.contains(out1y, "  debugger:\n"), ".env COMPOSE_PROFILES omits debugger in YAML")
+
+	// 2. Comma-separated profiles from --env-file apply to `compose config --services`
+	code2, out2, err2 := run_cfg([]string{"--env-file", "multi.env", "config", "--services"}, tmp_dir, no_env_lookup)
+	defer delete(out2)
+	defer delete(err2)
+	testing.expect_value(t, code2, 0)
+	testing.expect_value(t, err2, "")
+	testing.expect_value(t, out2, "postgres\nbackend\ntraefik\ndebugger\n")
+
+	// 3. Host COMPOSE_PROFILES overrides .env COMPOSE_PROFILES
+	code3, out3, err3 := run_cfg([]string{"config", "--services"}, tmp_dir, host_test_lookup)
+	defer delete(out3)
+	defer delete(err3)
+	testing.expect_value(t, code3, 0)
+	testing.expect_value(t, err3, "")
+	testing.expect_value(t, out3, "postgres\nbackend\nrunner\n")
+
+	// 4. Explicitly empty host COMPOSE_PROFILES="" overrides .env COMPOSE_PROFILES
+	code4, out4, err4 := run_cfg([]string{"config", "--services"}, tmp_dir, host_empty_lookup)
+	defer delete(out4)
+	defer delete(err4)
+	testing.expect_value(t, code4, 0)
+	testing.expect_value(t, err4, "")
+	testing.expect_value(t, out4, "postgres\nbackend\n")
+
+	// 5. CLI --profile combines additively with .env COMPOSE_PROFILES
+	code5, out5, err5 := run_cfg([]string{"--profile", "debug", "config", "--services"}, tmp_dir, no_env_lookup)
+	defer delete(out5)
+	defer delete(err5)
+	testing.expect_value(t, code5, 0)
+	testing.expect_value(t, err5, "")
+	testing.expect_value(t, out5, "postgres\nbackend\ntraefik\ndebugger\n")
+
+	// 6. CLI --profile combines additively with host COMPOSE_PROFILES (still overriding .env)
+	code6, out6, err6 := run_cfg([]string{"--profile", "debug", "config", "--services"}, tmp_dir, host_test_lookup)
+	defer delete(out6)
+	defer delete(err6)
+	testing.expect_value(t, code6, 0)
+	testing.expect_value(t, err6, "")
+	testing.expect_value(t, out6, "postgres\nbackend\ndebugger\nrunner\n")
+}
+
+@(test)
+test_compose_config_invalid_flag_exit_and_stderr :: proc(t: ^testing.T) {
+	no_env_lookup :: proc(key: string, allocator := context.allocator) -> (string, bool) {
+		return "", false
+	}
+
+	Invalid_Case :: struct {
+		args:         []string,
+		expected_opt: string,
+	}
+	cases := []Invalid_Case{
+		{args = []string{"config", "--format", "json"}, expected_opt = "--format"},
+		{args = []string{"config", "--format=json"}, expected_opt = "--format=json"},
+		{args = []string{"config", "--services", "--format", "json"}, expected_opt = "--format"},
+		{args = []string{"config", "--format", "json", "--help"}, expected_opt = "--format"},
+		{args = []string{"-p", "demo", "--profile", "test", "config", "--format", "json"}, expected_opt = "--format"},
+	}
+	for tc in cases {
+		gopts, gok := parse_compose_global_args(tc.args, context.allocator)
+		defer destroy_compose_global_options(&gopts)
+		testing.expect(t, gok, "global args parse")
+		testing.expect_value(t, gopts.subcommand, "config")
+
+		out_b := strings.builder_make(context.allocator)
+		err_b := strings.builder_make(context.allocator)
+		defer strings.builder_destroy(&out_b)
+		defer strings.builder_destroy(&err_b)
+
+		code := run_compose_config_with_lookup(gopts, ".", no_env_lookup, &out_b, &err_b, context.allocator)
+		testing.expect_value(t, code, 2)
+		testing.expect_value(t, strings.to_string(out_b), "")
+
+		expected_err := fmt.aprintf("error: invalid compose config option '%s'\n", tc.expected_opt, allocator = context.allocator)
+		defer delete(expected_err)
+		err_s := strings.to_string(err_b)
+		testing.expectf(t, strings.contains(err_s, expected_err), "stderr should contain %q, got %q", expected_err, err_s)
+		testing.expectf(t, strings.contains(err_s, "Usage: dokar compose config"), "stderr should contain usage, got %q", err_s)
+	}
+
+	// -h / --help keeps usage on stdout with exit 0 and empty stderr
+	for help_flag in ([]string{"-h", "--help"}) {
+		gopts, gok := parse_compose_global_args([]string{"config", help_flag}, context.allocator)
+		defer destroy_compose_global_options(&gopts)
+		testing.expect(t, gok, "global help args parse")
+
+		out_b := strings.builder_make(context.allocator)
+		err_b := strings.builder_make(context.allocator)
+		defer strings.builder_destroy(&out_b)
+		defer strings.builder_destroy(&err_b)
+
+		code := run_compose_config_with_lookup(gopts, ".", no_env_lookup, &out_b, &err_b, context.allocator)
+		testing.expect_value(t, code, 0)
+		testing.expect(t, strings.contains(strings.to_string(out_b), "Usage: dokar compose config"), "help usage written to stdout")
+		testing.expect_value(t, strings.to_string(err_b), "")
+	}
+
+	// Unknown global flag before config is also rejected
+	g_bad, g_bad_ok := parse_compose_global_args([]string{"--format", "json", "config"}, context.allocator)
+	defer destroy_compose_global_options(&g_bad)
+	testing.expect(t, !g_bad_ok, "unknown global compose flag rejected")
+	testing.expect_value(t, g_bad.err_msg, "--format")
 }

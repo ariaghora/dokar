@@ -132,6 +132,7 @@ Compose_Service :: struct {
 Compose_Project :: struct {
 	name:                     string,
 	project_dir:              string,
+	dotenv_compose_profiles:  string,
 	compose_files:            [dynamic]string,
 	services:                 [dynamic]Compose_Service,
 	networks:                 [dynamic]Compose_Network_Def,
@@ -237,6 +238,7 @@ destroy_compose_service :: proc(svc: ^Compose_Service, allocator := context.allo
 destroy_compose_project :: proc(proj: ^Compose_Project, allocator := context.allocator) {
 	delete(proj.name, allocator)
 	delete(proj.project_dir, allocator)
+	delete(proj.dotenv_compose_profiles, allocator)
 	destroy_compose_string_list(&proj.compose_files, allocator)
 	for &s in proj.services {
 		destroy_compose_service(&s, allocator)
@@ -1456,6 +1458,9 @@ parse_compose_documents :: proc(
 	proj.name = sanitize_compose_project_name(raw_proj_name, allocator)
 	if owns_raw_proj {
 		delete(raw_proj_name, allocator)
+	}
+	if dp, has_dp := dotenv["COMPOSE_PROFILES"]; has_dp && len(dp) > 0 {
+		proj.dotenv_compose_profiles = strings.clone(dp, allocator)
 	}
 
 	if ferr, fok := finalize_compose_project(&proj, allocator); !fok {
