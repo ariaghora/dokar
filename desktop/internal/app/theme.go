@@ -1,12 +1,7 @@
 package app
 
 import (
-	"bytes"
-	"image"
-	"image/color"
-	"image/draw"
-	"image/png"
-	"strings"
+						"strings"
 
 	"github.com/egoist/mygo/ui"
 )
@@ -893,33 +888,6 @@ func inlineTokenRow(c *ui.Context, fontSize float32, color ui.Color, tokens ...s
 			emitted++
 		}
 	})
-}
-
-// trayIconPNG generates a minimal 32x32 monochrome template PNG (a crisp container box glyph)
-// for the macOS menu bar status item.
-func trayIconPNG() []byte {
-	const size = 32
-	img := image.NewNRGBA(image.Rect(0, 0, size, size))
-	ink := color.NRGBA{R: 0, G: 0, B: 0, A: 255}
-
-	fillRect := func(x0, y0, x1, y1 int) {
-		draw.Draw(img, image.Rect(x0, y0, x1, y1), image.NewUniform(ink), image.Point{}, draw.Src)
-	}
-
-	// Minimal geometric shipping-container / VM cube silhouette (clean template glyph).
-	// Outer frame with rounded look (inset corners)
-	fillRect(5, 6, 27, 9)   // top edge
-	fillRect(5, 23, 27, 26) // bottom edge
-	fillRect(4, 8, 7, 24)   // left edge
-	fillRect(25, 8, 28, 24) // right edge
-	// Three crisp vertical ribs inside
-	fillRect(10, 11, 12, 21)
-	fillRect(15, 11, 17, 21)
-	fillRect(20, 11, 22, 21)
-
-	var buf bytes.Buffer
-	_ = png.Encode(&buf, img)
-	return buf.Bytes()
 }
 
 

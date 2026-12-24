@@ -261,6 +261,129 @@ func renderAppIconImage(srcMask *image.Gray, size int) *image.NRGBA {
 	return img
 }
 
+// Menu bar template icon canvas. MyGo's darwin tray (internal/darwin/menu.go,
+// tray.SetImage) sizes the NSImage to 18pt tall and keeps the PNG's aspect
+// ratio (width*18/height), so a 36px-tall PNG maps 1:1 onto Retina pixels and
+// exactly 2:1 onto a 1x display. 46x36px is a 23x18pt status item image.
+const (
+	trayIconWidthPx  = 46
+	trayIconHeightPx = 36
+)
+
+// trayIconPNG draws the macOS menu bar template icon: the dokar carriage on
+// its own, reduced to the four masses that survive at 18pt — the domed canopy
+// with upturned eave finials, two canopy posts, the tub body arched over the
+// wheel, and one large six-spoke wheel — plus the shaft pointing forward to
+// where the horse would be. Ink is pure black with coverage in alpha only, so
+// AppKit can tint it for light, dark and dimmed menu bars.
+func trayIconPNG() []byte {
+	var buf bytes.Buffer
+	_ = png.Encode(&buf, renderTrayIconImage())
+	return buf.Bytes()
+}
+
+func renderTrayIconImage() *image.NRGBA {
+	const ss = 8 // 8x8 box supersampling per pixel
+	img := image.NewNRGBA(image.Rect(0, 0, trayIconWidthPx, trayIconHeightPx))
+	for y := 0; y < trayIconHeightPx; y++ {
+		for x := 0; x < trayIconWidthPx; x++ {
+			hits := 0
+			for sy := 0; sy < ss; sy++ {
+				py := float64(y) + (float64(sy)+0.5)/ss
+				for sx := 0; sx < ss; sx++ {
+					px := float64(x) + (float64(sx)+0.5)/ss
+					if trayGlyphInk(px, py) {
+						hits++
+					}
+				}
+			}
+			if hits > 0 {
+				img.SetNRGBA(x, y, color.NRGBA{A: uint8((hits*255 + ss*ss/2) / (ss * ss))})
+			}
+		}
+	}
+	return img
+}
+
+// trayGlyphInk reports whether the point (x, y), in pixels of the 46x36
+// canvas, is inside the carriage glyph. Edges that run along an axis sit on
+// whole pixels, so they stay sharp at 2x.
+func trayGlyphInk(x, y float64) bool {
+	const (
+		cx = 27.0 // vertical axis of canopy, body and wheel
+
+		wheelY     = 25.0
+		wheelR     = 8.5
+		wheelRim   = 2.0
+		wheelHub   = 2.0
+		spokeHalf  = 1.0
+		wheelClear = 10.0 // radius kept free of body ink around the wheel
+
+		roofPeakY = 2.0
+		roofBaseY = 7.0
+		roofHalfW = 14.0
+	)
+
+	// Wheel, with a clear ring that separates it from the body.
+	dx, dy := x-cx, y-wheelY
+	if d := math.Hypot(dx, dy); d <= wheelClear {
+		if d > wheelR {
+			return false
+		}
+		if d >= wheelR-wheelRim || d <= wheelHub {
+			return true
+		}
+		for k := 0; k < 3; k++ {
+			a := math.Pi/2 + float64(k)*math.Pi/3
+			if math.Abs(dy*math.Cos(a)-dx*math.Sin(a)) <= spokeHalf {
+				return true
+			}
+		}
+		return false
+	}
+
+	// Canopy: a shallow dome on an eave band, with a finial at each end.
+	roofR := (roofHalfW*roofHalfW + (roofBaseY-roofPeakY)*(roofBaseY-roofPeakY)) / (2 * (roofBaseY - roofPeakY))
+	if y <= roofBaseY && math.Hypot(x-cx, y-(roofPeakY+roofR)) <= roofR {
+		return true
+	}
+	if trayInRoundRect(x, y, cx-14.5, 6, cx+14.5, 8, 1) {
+		return true
+	}
+	ax := math.Abs(x - cx)
+	if trayInCapsule(ax, y, 14, 6.8, 16, 4.4, 0.9) {
+		return true
+	}
+
+	// Canopy posts.
+	if ax >= 11 && ax <= 13 && y >= 8 && y <= 13 {
+		return true
+	}
+
+	// Tub body; the wheel's clear ring has already carved its arch.
+	if trayInRoundRect(x, y, cx-14, 13, cx+14, 23, 2.5) {
+		return true
+	}
+
+	// Shaft, rising forward from the body.
+	return trayInCapsule(x, y, cx-13, 19, 3.8, 16.5, 1.0)
+}
+
+func trayInRoundRect(x, y, x0, y0, x1, y1, r float64) bool {
+	if x < x0 || x > x1 || y < y0 || y > y1 {
+		return false
+	}
+	qx := math.Max(math.Max(x0+r-x, x-(x1-r)), 0)
+	qy := math.Max(math.Max(y0+r-y, y-(y1-r)), 0)
+	return qx*qx+qy*qy <= r*r
+}
+
+func trayInCapsule(x, y, ax, ay, bx, by, r float64) bool {
+	vx, vy := bx-ax, by-ay
+	t := iconClamp01(((x-ax)*vx + (y-ay)*vy) / (vx*vx + vy*vy))
+	return math.Hypot(x-(ax+t*vx), y-(ay+t*vy)) <= r
+}
+
 // macOSSquircleSDF returns an approximate Euclidean signed distance (negative inside)
 // to a continuous-curvature Apple-style squircle (superellipse exponent n=5.0).
 func macOSSquircleSDF(px, py, cx, cy, half float64) float64 {

@@ -5,8 +5,130 @@ import (
 	"image"
 	"image/color"
 	"image/png"
+	"math"
 	"testing"
 )
+
+func TestTrayIconPNGIsRetinaTemplateCarriage(t *testing.T) {
+	raw := trayIconPNG()
+	decoded, err := png.Decode(bytes.NewReader(raw))
+	if err != nil {
+		t.Fatalf("png.Decode: %v", err)
+	}
+	im, ok := decoded.(*image.NRGBA)
+	if !ok {
+		t.Fatalf("expected *image.NRGBA, got %T", decoded)
+	}
+
+	// MyGo scales the status item image to 18pt tall and keeps its aspect
+	// ratio, so 46x36px is 23x18pt at exactly 2 pixels per point.
+	if im.Bounds() != image.Rect(0, 0, 46, 36) {
+		t.Fatalf("expected 46x36 canvas, got %v", im.Bounds())
+	}
+	if !bytes.Equal(raw, trayIconPNG()) {
+		t.Fatalf("trayIconPNG is not deterministic")
+	}
+
+	// Template invariant: black ink only, shape carried by alpha, with solid
+	// cores and anti-aliased edges.
+	var inked, solid, soft int
+	for y := 0; y < 36; y++ {
+		for x := 0; x < 46; x++ {
+			c := im.NRGBAAt(x, y)
+			if c.R != 0 || c.G != 0 || c.B != 0 {
+				t.Fatalf("pixel (%d,%d) is not pure black ink: %v", x, y, c)
+			}
+			switch {
+			case c.A == 255:
+				solid++
+				inked++
+			case c.A > 0:
+				soft++
+				inked++
+			}
+			if c.A != 0 && (x < 2 || x >= 44 || y < 2 || y >= 34) {
+				t.Fatalf("ink at (%d,%d) reaches the 1pt outer margin", x, y)
+			}
+		}
+	}
+	if solid < 300 || soft < 80 {
+		t.Fatalf("expected solid masses with anti-aliased edges, got solid=%d soft=%d", solid, soft)
+	}
+	if ratio := float64(inked) / (46 * 36); ratio < 0.22 || ratio > 0.45 {
+		t.Fatalf("expected a glyph with open negative space, ink covers %.0f%%", ratio*100)
+	}
+
+	// The glyph fills the 18pt height like a system status icon: 1pt of air
+	// above the canopy and about 1pt below the wheel.
+	minY, maxY := 36, -1
+	for y := 0; y < 36; y++ {
+		for x := 0; x < 46; x++ {
+			if im.NRGBAAt(x, y).A >= 128 {
+				minY = min(minY, y)
+				maxY = max(maxY, y)
+			}
+		}
+	}
+	if minY != 2 || maxY < 32 {
+		t.Fatalf("expected ink from row 2 to row 32 or 33, got %d..%d", minY, maxY)
+	}
+
+	// Carriage structure.
+	for _, p := range []struct {
+		name string
+		x, y int
+	}{
+		{"canopy dome", 27, 4},
+		{"front canopy post", 14, 10},
+		{"rear canopy post", 39, 10},
+		{"body rail over the wheel", 27, 14},
+		{"front body panel", 15, 20},
+		{"wheel rim", 27, 17},
+		{"wheel hub", 27, 24},
+		{"shaft", 5, 16},
+	} {
+		if a := im.NRGBAAt(p.x, p.y).A; a != 255 {
+			t.Errorf("%s at (%d,%d): expected solid ink, alpha=%d", p.name, p.x, p.y, a)
+		}
+	}
+	for _, p := range []struct {
+		name string
+		x, y int
+	}{
+		{"open cabin under the canopy", 27, 10},
+		{"clear ring between body and wheel", 27, 15},
+		{"gap between spokes", 31, 24},
+		{"space behind the carriage", 43, 20},
+	} {
+		if a := im.NRGBAAt(p.x, p.y).A; a != 0 {
+			t.Errorf("%s at (%d,%d): expected no ink, alpha=%d", p.name, p.x, p.y, a)
+		}
+	}
+
+	// Canopy and posts are mirror-symmetric about the wheel axis (x = 27).
+	for y := 0; y < 13; y++ {
+		for x := 8; x < 27; x++ {
+			if l, r := im.NRGBAAt(x, y).A, im.NRGBAAt(53-x, y).A; l != r {
+				t.Fatalf("canopy asymmetric at row %d: alpha %d at x=%d, %d at x=%d", y, l, x, r, 53-x)
+			}
+		}
+	}
+
+	// Six separate spokes between hub and rim.
+	spokes := 0
+	prev := trayGlyphInk(27+4.5*math.Cos(-0.01), 25+4.5*math.Sin(-0.01))
+	for i := 0; i < 720; i++ {
+		a := float64(i) * math.Pi / 360
+		cur := trayGlyphInk(27+4.5*math.Cos(a), 25+4.5*math.Sin(a))
+		if cur && !prev {
+			spokes++
+		}
+		prev = cur
+	}
+	if spokes != 6 {
+		t.Fatalf("expected 6 separate wheel spokes, counted %d", spokes)
+	}
+}
 
 func TestRenderAppIconPNGGeometryAndCraft(t *testing.T) {
 	// Verify deterministic rendering across macOS iconset sizes.
