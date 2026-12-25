@@ -671,7 +671,7 @@ test_security_m4_credential_helper_hardening_and_registry_normalization :: proc(
 	defer { delete(big_bin); delete(hang_bin) }
 	_ = os.write_entire_file(big_bin, transmute([]u8)string("#!/bin/sh\ndd if=/dev/zero bs=1024 count=128 2>/dev/null\n"))
 	_ = os.chmod(big_bin, {.Read_User, .Write_User, .Execute_User})
-	_ = os.write_entire_file(hang_bin, transmute([]u8)string("#!/bin/sh\nsleep 10\n"))
+	_ = os.write_entire_file(hang_bin, transmute([]u8)string("#!/bin/sh\nexec sleep 10\n"))
 	_ = os.chmod(hang_bin, {.Read_User, .Write_User, .Execute_User})
 
 	{
