@@ -1768,7 +1768,12 @@ func (a *App) ensureEmbeddedTerminal(rec dokar.ContainerRecord) {
 		return
 	}
 
-	cid := rec.ID
+	cid, err := dokar.ValidateCLIArg("container ID", rec.ID)
+	if err != nil {
+		a.termStarting = false
+		a.termErr = err.Error()
+		return
+	}
 	var envVars []string
 	if dokar.NeedsDokarHomeEnv(a.env, a.dataDir) {
 		envVars = append(envVars, "DOKAR_HOME="+a.dataDir)
@@ -1781,7 +1786,7 @@ func (a *App) ensureEmbeddedTerminal(rec dokar.ContainerRecord) {
 		termTheme.Selection = ui.RGBA(206, 27, 80, 0.35)
 
 		t, err := terminal.New(terminal.Options{
-			Command:  []string{bin, "exec", "-it", cid, "/bin/sh"},
+			Command:  []string{bin, "exec", "-it", "--", cid, "/bin/sh"},
 			Env:      envVars,
 			Font:     terminal.Font{Family: monoFont, Size: 12.5},
 			Padding:  terminal.Padding{X: 12, Y: 10},

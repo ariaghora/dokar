@@ -5,10 +5,10 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"syscall"
@@ -103,6 +103,9 @@ func (c *Client) runSimple(ctx context.Context, args ...string) (string, error) 
 
 // RunDetached starts a detached container and returns its container ID.
 func (c *Client) RunDetached(ctx context.Context, spec RunSpec) (string, error) {
+	if err := ValidateRunSpec(spec); err != nil {
+		return "", err
+	}
 	spec.Detached = true
 	args := BuildRunArgs(spec)
 	out, err := c.runSimple(ctx, args...)
@@ -120,6 +123,9 @@ func (c *Client) RunDetached(ctx context.Context, spec RunSpec) (string, error) 
 // progress streaming on stderr while keeping stdout strictly clean for the
 // returned container ID.
 func (c *Client) RunDetachedWithProgress(ctx context.Context, spec RunSpec, onEvent func(PullEvent)) (string, error) {
+	if err := ValidateRunSpec(spec); err != nil {
+		return "", err
+	}
 	if err := c.ensureBinary(); err != nil {
 		return "", err
 	}
@@ -186,67 +192,87 @@ func (c *Client) RunDetachedWithProgress(ctx context.Context, spec RunSpec, onEv
 
 // Stop gracefully stops a running container (`dokar stop <id>`).
 func (c *Client) Stop(ctx context.Context, target string) error {
-	_, err := c.runSimple(ctx, "stop", target)
+	target, err := ValidateCLIArg("container target", target)
+	if err != nil {
+		return err
+	}
+	_, err = c.runSimple(ctx, "stop", target)
 	return err
 }
 
 // Kill forcefully kills a running container (`dokar kill <id>`).
 func (c *Client) Kill(ctx context.Context, target string) error {
-	_, err := c.runSimple(ctx, "kill", target)
+	target, err := ValidateCLIArg("container target", target)
+	if err != nil {
+		return err
+	}
+	_, err = c.runSimple(ctx, "kill", target)
 	return err
 }
 
 // Remove deletes a container (`dokar rm [-f] <id>`).
 func (c *Client) Remove(ctx context.Context, target string, force bool) error {
-	if force {
-		_, err := c.runSimple(ctx, "rm", "-f", target)
+	target, err := ValidateCLIArg("container target", target)
+	if err != nil {
 		return err
 	}
-	_, err := c.runSimple(ctx, "rm", target)
+	if force {
+		_, err = c.runSimple(ctx, "rm", "-f", target)
+		return err
+	}
+	_, err = c.runSimple(ctx, "rm", target)
 	return err
 }
 
 // Start starts a stopped container in place (`dokar start <id>`), preserving its
 // container ID, name, APFS CoW rootfs, mounts, and appended logs.
 func (c *Client) Start(ctx context.Context, target string) error {
-	_, err := c.runSimple(ctx, "start", target)
+	target, err := ValidateCLIArg("container target", target)
+	if err != nil {
+		return err
+	}
+	_, err = c.runSimple(ctx, "start", target)
 	return err
 }
 
 // Restart restarts a container in place (`dokar restart <id>`), preserving its
 // container ID, name, APFS CoW rootfs, mounts, and appended logs.
 func (c *Client) Restart(ctx context.Context, target string) error {
-	_, err := c.runSimple(ctx, "restart", target)
+	target, err := ValidateCLIArg("container target", target)
+	if err != nil {
+		return err
+	}
+	_, err = c.runSimple(ctx, "restart", target)
 	return err
 }
 
 // ComposeStart starts existing stopped containers belonging to a Compose project (`dokar compose -p <project> start`).
 func (c *Client) ComposeStart(ctx context.Context, project string) error {
-	project = strings.TrimSpace(project)
-	if project == "" {
-		return errors.New("compose project name is required")
+	project, err := ValidateCLIArg("compose project name", project)
+	if err != nil {
+		return err
 	}
-	_, err := c.runSimple(ctx, "compose", "-p", project, "start")
+	_, err = c.runSimple(ctx, "compose", "-p", project, "start")
 	return err
 }
 
 // ComposeStop stops running containers belonging to a Compose project (`dokar compose -p <project> stop`).
 func (c *Client) ComposeStop(ctx context.Context, project string) error {
-	project = strings.TrimSpace(project)
-	if project == "" {
-		return errors.New("compose project name is required")
+	project, err := ValidateCLIArg("compose project name", project)
+	if err != nil {
+		return err
 	}
-	_, err := c.runSimple(ctx, "compose", "-p", project, "stop")
+	_, err = c.runSimple(ctx, "compose", "-p", project, "stop")
 	return err
 }
 
 // ComposeRestart restarts containers belonging to a Compose project (`dokar compose -p <project> restart`).
 func (c *Client) ComposeRestart(ctx context.Context, project string) error {
-	project = strings.TrimSpace(project)
-	if project == "" {
-		return errors.New("compose project name is required")
+	project, err := ValidateCLIArg("compose project name", project)
+	if err != nil {
+		return err
 	}
-	_, err := c.runSimple(ctx, "compose", "-p", project, "restart")
+	_, err = c.runSimple(ctx, "compose", "-p", project, "restart")
 	return err
 }
 
@@ -257,11 +283,15 @@ func (c *Client) RemoveImage(ctx context.Context, ref string) error {
 
 // RemoveImageWithForce deletes a cached OCI image (`dokar rmi [-f] <ref>`).
 func (c *Client) RemoveImageWithForce(ctx context.Context, ref string, force bool) error {
-	if force {
-		_, err := c.runSimple(ctx, "rmi", "-f", ref)
+	ref, err := ValidateCLIArg("image reference", ref)
+	if err != nil {
 		return err
 	}
-	_, err := c.runSimple(ctx, "rmi", ref)
+	if force {
+		_, err = c.runSimple(ctx, "rmi", "-f", ref)
+		return err
+	}
+	_, err = c.runSimple(ctx, "rmi", ref)
 	return err
 }
 
@@ -306,12 +336,12 @@ func (c *Client) PruneUnusedImages(ctx context.Context, summary ImageStoreSummar
 
 // Pull streams `dokar pull <ref>` progress lines to onLine.
 func (c *Client) Pull(ctx context.Context, ref string, onLine func(string)) error {
-	if err := c.ensureBinary(); err != nil {
+	ref, err := ValidateCLIArg("image reference", ref)
+	if err != nil {
 		return err
 	}
-	ref = strings.TrimSpace(ref)
-	if ref == "" {
-		return errors.New("image reference is required")
+	if err := c.ensureBinary(); err != nil {
+		return err
 	}
 	cmd := c.command(ctx, "pull", ref)
 	pr, pw := io.Pipe()
@@ -358,12 +388,12 @@ func (c *Client) Pull(ctx context.Context, ref string, onLine func(string)) erro
 // PullJSON invokes `dokar pull --progress=json <ref>` and streams structured
 // NDJSON progress events from stdout to onEvent while capturing stderr errors.
 func (c *Client) PullJSON(ctx context.Context, ref string, onEvent func(PullEvent)) error {
-	if err := c.ensureBinary(); err != nil {
+	ref, err := ValidateCLIArg("image reference", ref)
+	if err != nil {
 		return err
 	}
-	ref = strings.TrimSpace(ref)
-	if ref == "" {
-		return errors.New("image reference is required")
+	if err := c.ensureBinary(); err != nil {
+		return err
 	}
 	cmd := c.command(ctx, "pull", "--progress=json", ref)
 	cmd.Env = append(cmd.Env, "DOKAR_PROGRESS=json")
@@ -418,52 +448,92 @@ func (c *Client) PullJSON(ctx context.Context, ref string, onEvent func(PullEven
 
 // ExecShellCommand returns the human-readable shell command to attach to a container.
 func ExecShellCommand(containerRef string) string {
-	return "dokar exec -it " + ShellQuote(containerRef) + " /bin/sh"
+	return "dokar exec -it -- " + ShellQuote(containerRef) + " /bin/sh"
 }
 
-// OpenExternalTerminal launches the user's preferred macOS terminal app
-// running `dokar exec -it <containerRef> /bin/sh`.
-func OpenExternalTerminal(terminalApp, binPath, containerRef, dataDir string) error {
-	if binPath == "" {
-		return errors.New("dokar binary not found")
+const (
+	itermOpenScript = `on run argv
+	tell application "iTerm"
+		activate
+		create window with default profile command (item 1 of argv)
+	end tell
+end run`
+
+	terminalOpenScript = `on run argv
+	tell application "Terminal"
+		activate
+		do script (item 1 of argv)
+	end tell
+end run`
+)
+
+// verifiedTerminalBundleBinary checks standard macOS application bundle locations
+// (/Applications and ~/Applications) for an executable without relying on PATH.
+func verifiedTerminalBundleBinary(appBundle, relExec string, env EnvPaths, isExec func(string) bool) string {
+	candidates := []string{
+		filepath.Join("/Applications", appBundle, "Contents", "MacOS", relExec),
 	}
+	if home := trimTrailingSlashes(env.Home); home != "" && filepath.IsAbs(home) {
+		candidates = append(candidates, filepath.Join(home, "Applications", appBundle, "Contents", "MacOS", relExec))
+	}
+	for _, cand := range candidates {
+		if isExec(cand) {
+			return cand
+		}
+	}
+	return ""
+}
+
+func buildExternalTerminalCommandWith(terminalApp, binPath, containerRef, dataDir string, env EnvPaths, isExec func(string) bool) (string, []string, error) {
+	if binPath == "" {
+		return "", nil, errors.New("dokar binary not found")
+	}
+	if strings.ContainsAny(binPath, "\x00\r\n") {
+		return "", nil, errors.New("invalid dokar binary path: must not contain NUL, CR, or LF characters")
+	}
+	if strings.ContainsAny(dataDir, "\x00\r\n") {
+		return "", nil, errors.New("invalid data directory: must not contain NUL, CR, or LF characters")
+	}
+	validRef, err := ValidateCLIArg("container reference", containerRef)
+	if err != nil {
+		return "", nil, err
+	}
+
 	shellLine := ""
 	if dataDir != "" {
 		shellLine = "DOKAR_HOME=" + ShellQuote(dataDir) + " "
 	}
-	shellLine += ShellQuote(binPath) + " exec -it " + ShellQuote(containerRef) + " /bin/sh"
+	shellLine += ShellQuote(binPath) + " exec -it -- " + ShellQuote(validRef) + " /bin/sh"
 
 	switch terminalApp {
 	case "Ghostty":
-		if gpath, err := exec.LookPath("ghostty"); err == nil {
-			cmd := exec.Command(gpath, "-e", "/bin/sh", "-c", shellLine)
-			return cmd.Start()
+		if gpath := verifiedTerminalBundleBinary("Ghostty.app", "ghostty", env, isExec); gpath != "" {
+			return gpath, []string{"-e", "/bin/sh", "-c", shellLine}, nil
 		}
-		return exec.Command("open", "-na", "Ghostty", "--args", "-e", "/bin/sh", "-c", shellLine).Start()
+		return "/usr/bin/open", []string{"-na", "Ghostty", "--args", "-e", "/bin/sh", "-c", shellLine}, nil
 
 	case "WezTerm":
-		if wpath, err := exec.LookPath("wezterm"); err == nil {
-			cmd := exec.Command(wpath, "start", "--", "/bin/sh", "-c", shellLine)
-			return cmd.Start()
+		if wpath := verifiedTerminalBundleBinary("WezTerm.app", "wezterm", env, isExec); wpath != "" {
+			return wpath, []string{"start", "--", "/bin/sh", "-c", shellLine}, nil
 		}
-		return exec.Command("open", "-na", "WezTerm", "--args", "start", "--", "/bin/sh", "-c", shellLine).Start()
+		return "/usr/bin/open", []string{"-na", "WezTerm", "--args", "start", "--", "/bin/sh", "-c", shellLine}, nil
 
 	case "iTerm2":
-		script := fmt.Sprintf(`tell application "iTerm"
-	activate
-	create window with default profile command %q
-end tell`, "/bin/sh -c "+ShellQuote(shellLine))
-		return exec.Command("osascript", "-e", script).Start()
+		return "/usr/bin/osascript", []string{"-e", itermOpenScript, "--", "/bin/sh -c " + ShellQuote(shellLine)}, nil
 
 	default:
-		escaped := strings.ReplaceAll(shellLine, `\`, `\\`)
-		escaped = strings.ReplaceAll(escaped, `"`, `\"`)
-		script := fmt.Sprintf(`tell application "Terminal"
-	activate
-	do script "%s"
-end tell`, escaped)
-		return exec.Command("osascript", "-e", script).Start()
+		return "/usr/bin/osascript", []string{"-e", terminalOpenScript, "--", shellLine}, nil
 	}
+}
+
+// OpenExternalTerminal launches the user's preferred macOS terminal app
+// running `dokar exec -it -- <containerRef> /bin/sh`.
+func OpenExternalTerminal(terminalApp, binPath, containerRef, dataDir string) error {
+	prog, args, err := buildExternalTerminalCommandWith(terminalApp, binPath, containerRef, dataDir, CurrentEnv(), isExecutableFile)
+	if err != nil {
+		return err
+	}
+	return exec.Command(prog, args...).Start()
 }
 
 // EnsureCLIInBinDir safely links ${binDir}/dokar -> bundled dokar binary without

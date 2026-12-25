@@ -253,8 +253,7 @@ const (
 var ErrCLIConflict = errors.New("existing dokar binary is not linked to Dokar.app")
 
 func isBundledCLISymlinkTarget(target string) bool {
-	parent := filepath.Base(filepath.Dir(target))
-	return filepath.Base(target) == "dokar" && (parent == "Helpers" || parent == "MacOS")
+	return isDokarAppBundleBinary(target)
 }
 
 // HasGuestAsset reports whether a guest asset exists in dataDir or bundledGuestDir.
@@ -332,12 +331,7 @@ func LinkBundledCLI(binDir, bundledBin string, force bool) error {
 	if err := os.MkdirAll(cleanBinDir, 0o755); err != nil {
 		return err
 	}
-	tmp := filepath.Join(cleanBinDir, ".dokar.link.tmp")
-	_ = os.Remove(tmp)
-	if err := os.Symlink(bundledBin, tmp); err != nil {
-		return err
-	}
-	return os.Rename(tmp, dst)
+	return atomicSymlink(cleanBinDir, ".dokar-link-*.tmp", bundledBin, dst)
 }
 
 // CheckEnvironment inspects the host dokar installation without modifying anything.
