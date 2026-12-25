@@ -1,8 +1,12 @@
 package dokar
 
+import "core:fmt"
 import "core:mem"
+import "core:os"
 import "core:strings"
+import "core:sys/posix"
 import "core:testing"
+import "core:time"
 
 import "build"
 import "vmm"
@@ -430,4 +434,62 @@ test_build_progress_concurrent_multistage_tty_and_plain :: proc(t: ^testing.T) {
 	pout := string(plain_sink.buf[:])
 	testing.expect(t, strings.contains(pout, "[fe] | front-end\n"), "fe line assembled intact without mid-line interleaving")
 	testing.expect(t, strings.contains(pout, "[be] | back-end\n"), "be line assembled intact without mid-line interleaving")
+}
+
+@(test)
+test_m2_build_run_subproc_spec_permissions_and_excl :: proc(t: ^testing.T) {
+	base_dir := fmt.aprintf("/tmp/dokar-build-cli-sec-%d-%x", os.get_pid(), u64(time.now()._nsec))
+	defer {
+		_ = os.remove_all(base_dir)
+		delete(base_dir)
+	}
+	testing.expect(t, os.make_directory_all(base_dir) == nil, "mkdir base_dir")
+
+	run_dir, dir_fd, spec_name, spec_path, res_path, ok := prepare_build_run_subproc_dir(base_dir, 42, context.allocator)
+	testing.expect(t, ok, "prepare_build_run_subproc_dir succeeds")
+	testing.expect(t, dir_fd >= 0, "dir_fd valid")
+	defer {
+		if dir_fd >= 0 {
+			posix.close(dir_fd)
+		}
+		delete(run_dir)
+		delete(spec_name)
+		delete(spec_path)
+		delete(res_path)
+	}
+
+	// 1. Parent directory must have strict 0700 permissions.
+	dir_st: posix.stat_t
+	testing.expect(t, posix.lstat(strings.clone_to_cstring(run_dir, context.temp_allocator), &dir_st) == .OK, "lstat run_dir")
+	testing.expect(t, posix.S_ISDIR(dir_st.st_mode), "run_dir is a directory")
+	testing.expect_value(t, u16(transmute(u16)dir_st.st_mode) & 0o7777, u16(0o0700))
+
+	// 2. Spec file must be created with 0600 permissions inside the 0700 dir.
+	payload := transmute([]u8)string(`{"env":["SECRET_TOKEN=topsecret"],"argv":["/bin/sh","-c","true"]}`)
+	testing.expect(t, write_private_run_spec_file(dir_fd, spec_name, payload), "write_private_run_spec_file succeeds")
+
+	file_st: posix.stat_t
+	testing.expect(t, posix.lstat(strings.clone_to_cstring(spec_path, context.temp_allocator), &file_st) == .OK, "lstat spec_path")
+	testing.expect(t, posix.S_ISREG(file_st.st_mode), "spec_path is regular file")
+	testing.expect_value(t, u16(transmute(u16)file_st.st_mode) & 0o7777, u16(0o0600))
+
+	raw, rerr := os.read_entire_file(spec_path, context.allocator)
+	testing.expect(t, rerr == nil, "read back spec file")
+	defer delete(raw)
+	testing.expect_value(t, string(raw), string(payload))
+
+	// 3. O_CREAT | O_EXCL | O_NOFOLLOW must refuse overwriting existing file or following symlinks.
+	testing.expect(t, !write_private_run_spec_file(dir_fd, spec_name, payload), "O_EXCL rejects pre-existing spec file")
+
+	outside_target := fmt.aprintf("%s/outside.json", base_dir); defer delete(outside_target)
+	sym_path := fmt.aprintf("%s/evil-spec.json", run_dir); defer delete(sym_path)
+	testing.expect(t, posix.symlink(strings.clone_to_cstring(outside_target, context.temp_allocator), strings.clone_to_cstring(sym_path, context.temp_allocator)) == .OK, "create symlink")
+	testing.expect(t, !write_private_run_spec_file(dir_fd, "evil-spec.json", payload), "O_EXCL|O_NOFOLLOW rejects symlink target")
+	testing.expect(t, !os.exists(outside_target), "symlink target must never be created")
+
+	// 4. Pre-existing directory/symlink at run_dir path must be rejected by prepare_build_run_subproc_dir.
+	dup_dir, dup_fd, dup_sn, dup_sp, dup_rp, dup_ok := prepare_build_run_subproc_dir(base_dir, 42, context.allocator)
+	testing.expect(t, !dup_ok, "duplicate run_dir must fail closed")
+	if dup_fd >= 0 do posix.close(dup_fd)
+	delete(dup_dir); delete(dup_sn); delete(dup_sp); delete(dup_rp)
 }
