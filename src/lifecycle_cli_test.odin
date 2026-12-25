@@ -100,10 +100,10 @@ test_container_record_replay_config_roundtrip_and_backward_compat :: proc(t: ^te
 	}
 
 	// 2. Backward-compatibility: load legacy pre-Track-4 JSON lacking all replay fields.
-	legacy_path := fmt.aprintf("%s/legacy123456.json", cdir)
+	legacy_path := fmt.aprintf("%s/deadbeef1234.json", cdir)
 	defer delete(legacy_path)
 	legacy_json := `{
-  "id": "legacy123456",
+  "id": "deadbeef1234",
   "name": "old-box",
   "pid": 0,
   "image": "alpine",
