@@ -116,6 +116,7 @@ Run options:
   --restart <policy>  Restart policy: no (default), always, on-failure[:max-retries], unless-stopped
   --dns <ipv4>        Set custom upstream IPv4 DNS server (repeatable; overrides host discovery)
   --add-host <h:ip>   Add custom host-to-IP mapping (repeatable; supports 'host-gateway')
+  --no-host-gateway   Disable host.docker.internal / gateway -> host loopback NAT
   --tmpfs <path[:o]>  Mount a Linux tmpfs filesystem in guest (repeatable; rw,ro,noexec,nosuid,nodev,size=,mode=)
   --health-cmd <cmd>  Command to run to check container health (CMD-SHELL)
   --health-interval <d> Time between running the check (ms|s|m|h) (default: 30s)
@@ -640,6 +641,7 @@ Run_CLI_Options :: struct {
 	use_init:            bool,
 	verbose_boot:        bool,
 	enable_net:          bool,
+	no_host_gateway:     bool,
 	network:             string,
 	network_aliases:     [dynamic]string,
 	publish_all:         bool,
@@ -2098,6 +2100,13 @@ parse_run_args_with_context_impl :: proc(
 				return opts, false
 			}
 			opts.no_tty = true
+		case "--no-host-gateway":
+			if has_eq {
+				destroy_run_cli_options(&opts, allocator)
+				opts.err_msg = arg
+				return opts, false
+			}
+			opts.no_host_gateway = true
 		case "--verbose-boot":
 			if has_eq {
 				destroy_run_cli_options(&opts, allocator)
@@ -2844,6 +2853,7 @@ cmd_run_internal :: proc(args: []string, detached_ctx: Detached_Run_Ctx) -> int 
 	}
 
 	vmm_net_cfg := build_vmm_net_config(ep, container_handle.id, container_handle.name, opts.network_aliases[:], i32(posix.getpid()), opts.dns_servers[:])
+	vmm_net_cfg.block_host_loopback = opts.no_host_gateway
 
 	docker_api_srv: docker_api.Server
 	has_docker_sock, docker_sock_ro := find_docker_sock_mount(canonical_mounts)

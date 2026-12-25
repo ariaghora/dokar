@@ -1010,6 +1010,7 @@ run_from_snapshot_internal :: proc(
 	}
 
 	vmm_net_cfg := build_vmm_net_config(ep, container_handle.id, container_handle.name, opts.network_aliases[:], i32(posix.getpid()), opts.dns_servers[:])
+	vmm_net_cfg.block_host_loopback = opts.no_host_gateway
 	if snap_has_net && dm.net_mac != {} {
 		vmm_net_cfg.guest_mac = dm.net_mac
 	}

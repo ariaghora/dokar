@@ -780,6 +780,10 @@ create_network_in_dir :: proc(
 		delete(id, allocator)
 		return {}, fmt.aprintf("failed to create network directory '%s': %v", pdir, mk_err, allocator = allocator), false
 	}
+	if pdir_cstr, cerr := strings.clone_to_cstring(pdir, allocator); cerr == nil {
+		_ = posix.chmod(pdir_cstr, {.IRUSR, .IWUSR, .IXUSR})
+		delete(pdir_cstr, allocator)
+	}
 
 	now_unix := time.now()._nsec / 1_000_000_000
 	created_at := format_unix_rfc3339(now_unix, allocator)
@@ -863,6 +867,45 @@ create_network_in_dir :: proc(
 	}, "", true
 }
 
+@(private = "file")
+read_peer_file_safe :: proc(path: string, allocator := context.allocator) -> (data: []u8, ok: bool) {
+	cpath, cerr := strings.clone_to_cstring(path, allocator)
+	if cerr != nil {
+		return nil, false
+	}
+	defer delete(cpath, allocator)
+
+	fd := posix.open(cpath, {.CLOEXEC, .NOFOLLOW})
+	if fd < 0 {
+		return nil, false
+	}
+	defer posix.close(fd)
+
+	fst: posix.stat_t
+	if posix.fstat(fd, &fst) != .OK || !posix.S_ISREG(fst.st_mode) || fst.st_uid != posix.getuid() {
+		return nil, false
+	}
+	buf: [2048]u8
+	total := 0
+	for total < len(buf) {
+		rn := posix.read(fd, &buf[total], uint(len(buf) - total))
+		if rn > 0 {
+			total += int(rn)
+			continue
+		}
+		if rn < 0 && posix.errno() == .EINTR {
+			continue
+		}
+		break
+	}
+	if total <= 0 {
+		return nil, false
+	}
+	out := make([]u8, total, allocator)
+	copy(out, buf[:total])
+	return out, true
+}
+
 // Collects currently live peer IPv4 addresses from <peers_dir>/*.peer (pruning dead PIDs).
 collect_live_peer_ips :: proc(
 	peers_dir: string,
@@ -885,8 +928,8 @@ collect_live_peer_ips :: proc(
 			continue
 		}
 		fpath := join_dir_file(peers_dir, fi.name, allocator)
-		data, rerr := os.read_entire_file(fpath, allocator)
-		if rerr != nil {
+		data, rok := read_peer_file_safe(fpath, allocator)
+		if !rok {
 			delete(fpath, allocator)
 			continue
 		}
@@ -930,7 +973,7 @@ collect_live_peer_ips :: proc(
 		}
 		if !is_alive {
 			_ = os.remove(fpath)
-			if len(sock_path) > 0 {
+			if len(sock_path) > 0 && net.switch_is_valid_sock_path(transmute([]u8)sock_path, transmute([]u8)peers_dir) {
 				_ = os.remove(sock_path)
 			}
 		} else if has_ip && (len(exclude_id) == 0 || peer_id != exclude_id) {
@@ -1161,7 +1204,7 @@ append_network_inspect_json :: proc(
 					continue
 				}
 				fp := join_dir_file(peers_dir, fi.name, allocator)
-				if data, rerr := os.read_entire_file(fp, allocator); rerr == nil {
+				if data, rok := read_peer_file_safe(fp, allocator); rok {
 					pid_s := ""
 					ip_s := ""
 					mac_s := ""

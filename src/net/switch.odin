@@ -45,7 +45,11 @@ when ODIN_OS == .Darwin {
 	@(default_calling_convention = "c")
 	foreign libsystem_netsw {
 		proc_pidinfo :: proc(pid: c.int, flavor: c.int, arg: u64, buffer: rawptr, buffersize: c.int) -> c.int ---
+		confstr      :: proc(name: c.int, buf: [^]u8, len: c.size_t) -> c.size_t ---
 	}
+
+	@(private = "file")
+	SW_CS_DARWIN_USER_TEMP_DIR :: c.int(65537)
 }
 
 Switch_Config :: struct {
@@ -84,6 +88,8 @@ Peer_Switch :: struct {
 	self_id_len:         u8,
 	peers_dir:           [MAX_SWITCH_PATH_LEN]u8,
 	peers_dir_len:       u16,
+	fallback_dir:        [MAX_SWITCH_PATH_LEN]u8,
+	fallback_dir_len:    u16,
 	self_peer_path:      [MAX_SWITCH_PATH_LEN]u8,
 	self_peer_path_len:  u16,
 	self_sock_path:      [MAX_SWITCH_PATH_LEN]u8,
@@ -94,6 +100,203 @@ Peer_Switch :: struct {
 	has_mtime:           bool,
 	peer_count:          int,
 	peers:               #soa[MAX_SWITCH_PEERS]Switch_Peer,
+}
+
+@(private)
+switch_has_ctrl_or_nl :: proc(s: string) -> bool {
+	for i in 0 ..< len(s) {
+		ch := s[i]
+		if ch == '\r' || ch == '\n' || ch == 0 {
+			return true
+		}
+	}
+	return false
+}
+
+@(private)
+switch_is_valid_id :: proc(id: string) -> bool {
+	if len(id) == 0 || len(id) > 64 {
+		return false
+	}
+	if id == "." || id == ".." {
+		return false
+	}
+	for i in 0 ..< len(id) {
+		ch := id[i]
+		if ch == '/' || ch == '\\' || ch == '\r' || ch == '\n' || ch == 0 {
+			return false
+		}
+		if ch == '.' && i + 1 < len(id) && id[i + 1] == '.' {
+			return false
+		}
+	}
+	return true
+}
+
+// Verifies with lstat() that a socket/peer directory is a real directory (not a symlink),
+// owned by the current UID, with strict 0700 permissions (no group/other access bits).
+// Zero heap allocations.
+switch_verify_secure_dir :: proc(dir_cstr: cstring) -> bool {
+	if dir_cstr == nil {
+		return false
+	}
+	st: posix.stat_t
+	if posix.lstat(dir_cstr, &st) != .OK {
+		return false
+	}
+	if !posix.S_ISDIR(st.st_mode) {
+		return false
+	}
+	if st.st_uid != posix.getuid() {
+		return false
+	}
+	if (st.st_mode & {.IRGRP, .IWGRP, .IXGRP, .IROTH, .IWOTH, .IXOTH}) != {} {
+		return false
+	}
+	return true
+}
+
+// Builds a per-UID 0700 fallback directory path for Unix sockets when peers_dir exceeds sun_path.
+// Prefers macOS confstr(_CS_DARWIN_USER_TEMP_DIR)/dk-<tag>, falling back to /tmp/dk-<uid>-<tag>.
+@(private)
+switch_format_fallback_dir :: proc(out: []u8, network_id: string, use_tmp_fallback := false) -> (dir_len: int, ok: bool) {
+	tag_buf: [16]u8
+	tag_len := 0
+	src_tag := network_id if len(network_id) > 0 else "net"
+	for i := 0; i < len(src_tag) && tag_len < 12; i += 1 {
+		ch := src_tag[i]
+		if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == '-' {
+			tag_buf[tag_len] = ch
+			tag_len += 1
+		}
+	}
+	if tag_len == 0 {
+		copy(tag_buf[:3], transmute([]u8)string("net"))
+		tag_len = 3
+	}
+	tag := string(tag_buf[:tag_len])
+
+	when ODIN_OS == .Darwin {
+		if !use_tmp_fallback {
+			user_tmp: [192]u8
+			n := confstr(SW_CS_DARWIN_USER_TEMP_DIR, &user_tmp[0], len(user_tmp))
+			if n > 1 && int(n) <= len(user_tmp) {
+				tlen := int(n) - 1
+				for tlen > 1 && user_tmp[tlen - 1] == '/' {
+					tlen -= 1
+				}
+				s := fmt.bprintf(out[:len(out) - 1], "%s/dk-%s", string(user_tmp[:tlen]), tag)
+				if len(s) > 0 && len(s) < len(out) {
+					out[len(s)] = 0
+					return len(s), true
+				}
+			}
+		}
+	}
+
+	uid := u32(posix.getuid())
+	s := fmt.bprintf(out[:len(out) - 1], "/tmp/dk-%d-%s", uid, tag)
+	if len(s) == 0 || len(s) >= len(out) {
+		return 0, false
+	}
+	out[len(s)] = 0
+	return len(s), true
+}
+
+// Validates a peer `sock=` path before unlink/os.remove/sendto:
+// - No control/newline/NUL bytes and no `..` traversal
+// - Ends with `.sock` with a non-empty basename
+// - Parent directory is either the verified peers_dir, the verified fallback_dir,
+//   or a verified per-UID 0700 dk-* socket directory.
+switch_is_valid_sock_path :: proc(sock_path: []u8, peers_dir: []u8, fallback_dir: []u8 = nil) -> bool {
+	if len(sock_path) < 7 || len(sock_path) >= MAX_SWITCH_PATH_LEN {
+		return false
+	}
+	for i in 0 ..< len(sock_path) {
+		ch := sock_path[i]
+		if ch == '\r' || ch == '\n' || ch == 0 {
+			return false
+		}
+		if ch == '.' && i + 1 < len(sock_path) && sock_path[i + 1] == '.' {
+			return false
+		}
+	}
+	if !bytes_equal_fold(sock_path[len(sock_path) - 5:], ".sock") {
+		return false
+	}
+	last_slash := -1
+	for i := len(sock_path) - 1; i >= 0; i -= 1 {
+		if sock_path[i] == '/' {
+			last_slash = i
+			break
+		}
+	}
+	if last_slash <= 0 {
+		return false
+	}
+	base := sock_path[last_slash + 1:]
+	if len(base) <= 5 { // must have at least 1 char before ".sock"
+		return false
+	}
+	parent := sock_path[:last_slash]
+	pclean := peers_dir
+	for len(pclean) > 1 && pclean[len(pclean) - 1] == '/' {
+		pclean = pclean[:len(pclean) - 1]
+	}
+	parent_cstr_buf: [MAX_SWITCH_PATH_LEN]u8
+	if len(parent) >= len(parent_cstr_buf) {
+		return false
+	}
+	copy(parent_cstr_buf[:len(parent)], parent)
+	parent_cstr_buf[len(parent)] = 0
+	if !switch_verify_secure_dir(cstring(&parent_cstr_buf[0])) {
+		return false
+	}
+	if len(pclean) > 0 && len(parent) == len(pclean) && bytes_has_prefix(parent, string(pclean)) {
+		return true
+	}
+	if len(fallback_dir) > 0 {
+		fclean := fallback_dir
+		for len(fclean) > 1 && fclean[len(fclean) - 1] == '/' {
+			fclean = fclean[:len(fclean) - 1]
+		}
+		if len(parent) == len(fclean) && bytes_has_prefix(parent, string(fclean)) {
+			return true
+		}
+	}
+	// Also accept verified per-UID 0700 fallback dirs under DARWIN_USER_TEMP_DIR or /tmp/dk-<uid>-*.
+	uid_prefix_buf: [32]u8
+	uid_prefix := fmt.bprintf(uid_prefix_buf[:], "/tmp/dk-%d-", u32(posix.getuid()))
+	if bytes_has_prefix(parent, uid_prefix) && len(parent) > len(uid_prefix) {
+		// Ensure no extra subdirectory beneath /tmp/dk-<uid>-<tag>
+		for k in len(uid_prefix) ..< len(parent) {
+			if parent[k] == '/' {
+				return false
+			}
+		}
+		return true
+	}
+	when ODIN_OS == .Darwin {
+		user_tmp: [192]u8
+		n := confstr(SW_CS_DARWIN_USER_TEMP_DIR, &user_tmp[0], len(user_tmp))
+		if n > 1 && int(n) <= len(user_tmp) {
+			tlen := int(n) - 1
+			for tlen > 1 && user_tmp[tlen - 1] == '/' {
+				tlen -= 1
+			}
+			dk_prefix_buf: [224]u8
+			dk_prefix := fmt.bprintf(dk_prefix_buf[:], "%s/dk-", string(user_tmp[:tlen]))
+			if bytes_has_prefix(parent, dk_prefix) && len(parent) > len(dk_prefix) {
+				for k in len(dk_prefix) ..< len(parent) {
+					if parent[k] == '/' {
+						return false
+					}
+				}
+				return true
+			}
+		}
+	}
+	return false
 }
 
 @(private)
@@ -293,6 +496,14 @@ switch_write_peer_file :: proc(
 	guest_ip: [4]u8,
 	guest_mac: [6]u8,
 ) -> bool {
+	if !switch_is_valid_id(cfg.container_id) {
+		return false
+	}
+	sock_str := string(sw.self_sock_path[:sw.self_sock_path_len])
+	if len(sock_str) == 0 || switch_has_ctrl_or_nl(sock_str) {
+		return false
+	}
+
 	content: [1024]u8
 	pos := 0
 
@@ -302,6 +513,18 @@ switch_write_peer_file :: proc(
 			copy(buf[pos : pos + n], transmute([]u8)s[:n])
 		}
 		return pos + n
+	}
+	sanitize_field :: proc(dst: []u8, s: string) -> string {
+		n := 0
+		for i := 0; i < len(s) && n < len(dst); i += 1 {
+			ch := s[i]
+			if ch == '\r' || ch == '\n' || ch == 0 {
+				continue
+			}
+			dst[n] = ch
+			n += 1
+		}
+		return string(dst[:n])
 	}
 
 	line_buf: [256]u8
@@ -317,10 +540,13 @@ switch_write_peer_file :: proc(
 			guest_mac[0], guest_mac[1], guest_mac[2], guest_mac[3], guest_mac[4], guest_mac[5],
 		),
 	)
+	clean_buf: [MAX_PEER_NAME_LEN]u8
 	if len(cfg.container_name) > 0 {
-		pos = append_str(content[:], pos, fmt.bprintf(line_buf[:], "name=%s\n", cfg.container_name))
+		cname := sanitize_field(clean_buf[:], cfg.container_name)
+		if len(cname) > 0 {
+			pos = append_str(content[:], pos, fmt.bprintf(line_buf[:], "name=%s\n", cname))
+		}
 	}
-	sock_str := string(sw.self_sock_path[:sw.self_sock_path_len])
 	pos = append_str(content[:], pos, fmt.bprintf(line_buf[:], "sock=%s\n", sock_str))
 
 	alias_written := 0
@@ -328,24 +554,30 @@ switch_write_peer_file :: proc(
 		if len(a) == 0 || alias_written >= MAX_PEER_ALIASES {
 			continue
 		}
-		pos = append_str(content[:], pos, fmt.bprintf(line_buf[:], "alias=%s\n", a))
+		clean_a := sanitize_field(clean_buf[:], a)
+		if len(clean_a) == 0 {
+			continue
+		}
+		pos = append_str(content[:], pos, fmt.bprintf(line_buf[:], "alias=%s\n", clean_a))
 		alias_written += 1
 	}
 
 	tmp_path: [MAX_SWITCH_PATH_LEN]u8
 	tmp_str := fmt.bprintf(
 		tmp_path[:len(tmp_path) - 1],
-		"%s/.tmp-%s-%d.peer",
+		"%s/.tmp-%s-%d-%x.peer",
 		string(sw.peers_dir[:sw.peers_dir_len]),
 		cfg.container_id,
 		sw.self_pid,
+		seed_net_rand_u32(),
 	)
 	tmp_path[len(tmp_str)] = 0
 
-	fd := posix.open(cstring(&tmp_path[0]), {.WRONLY, .CREAT, .TRUNC, .CLOEXEC}, {.IRUSR, .IWUSR, .IRGRP, .IROTH})
+	fd := posix.open(cstring(&tmp_path[0]), {.WRONLY, .CREAT, .EXCL, .NOFOLLOW, .CLOEXEC}, {.IRUSR, .IWUSR})
 	if fd < 0 {
 		return false
 	}
+	_ = posix.fchmod(fd, {.IRUSR, .IWUSR})
 	written := 0
 	for written < pos {
 		n := posix.write(fd, &content[written], c.size_t(pos - written))
@@ -371,14 +603,8 @@ switch_write_peer_file :: proc(
 switch_init :: proc(sw: ^Peer_Switch, cfg: Switch_Config, guest_ip: [4]u8, guest_mac: [6]u8) -> bool {
 	sw^ = {}
 	sw.sock_fd = -1
-	if !cfg.enabled || len(cfg.peers_dir) == 0 || len(cfg.container_id) == 0 {
+	if !cfg.enabled || len(cfg.peers_dir) == 0 || !switch_is_valid_id(cfg.container_id) {
 		return false
-	}
-
-	if !os.is_dir(cfg.peers_dir) {
-		if err := os.make_directory_all(cfg.peers_dir); err != nil && !os.is_dir(cfg.peers_dir) {
-			return false
-		}
 	}
 
 	dir_clean := cfg.peers_dir
@@ -390,6 +616,17 @@ switch_init :: proc(sw: ^Peer_Switch, cfg: Switch_Config, guest_ip: [4]u8, guest
 		return false
 	}
 	sw.peers_dir_len = u16(dlen)
+
+	st_check: posix.stat_t
+	if posix.lstat(cstring(&sw.peers_dir[0]), &st_check) != .OK {
+		if err := os.make_directory_all(dir_clean); err != nil && !os.is_dir(dir_clean) {
+			return false
+		}
+		_ = posix.chmod(cstring(&sw.peers_dir[0]), {.IRUSR, .IWUSR, .IXUSR})
+	}
+	if !switch_verify_secure_dir(cstring(&sw.peers_dir[0])) {
+		return false
+	}
 
 	id_n := min(len(cfg.container_id), len(sw.self_id))
 	copy(sw.self_id[:id_n], transmute([]u8)cfg.container_id[:id_n])
@@ -403,21 +640,37 @@ switch_init :: proc(sw: ^Peer_Switch, cfg: Switch_Config, guest_ip: [4]u8, guest
 	sw.self_peer_path[len(peer_str)] = 0
 	sw.self_peer_path_len = u16(len(peer_str))
 
-	// Prefer <peers_dir>/<id>.sock; fall back to /tmp/dk-<net_id>/<id>.sock only if macOS sun_path (104B) would overflow.
+	// Prefer <peers_dir>/<id>.sock; fall back to a per-UID 0700 directory
+	// (macOS _CS_DARWIN_USER_TEMP_DIR/dk-<tag> or /tmp/dk-<uid>-<tag>) if sun_path (104B) would overflow.
 	sample_addr: posix.sockaddr_un
 	max_sun := len(sample_addr.sun_path) - 1
 	sock_str := fmt.bprintf(sw.self_sock_path[:len(sw.self_sock_path) - 1], "%s/%s.sock", dir_clean, cfg.container_id)
 	if len(sock_str) > max_sun {
-		net_tag := cfg.network_id if len(cfg.network_id) > 0 else "net"
-		if len(net_tag) > 12 {
-			net_tag = net_tag[:12]
+		fb_len, fb_ok := switch_format_fallback_dir(sw.fallback_dir[:], cfg.network_id, false)
+		if fb_ok {
+			candidate := fmt.bprintf(sw.self_sock_path[:len(sw.self_sock_path) - 1], "%s/%s.sock", string(sw.fallback_dir[:fb_len]), cfg.container_id)
+			if len(candidate) > max_sun {
+				fb_len, fb_ok = switch_format_fallback_dir(sw.fallback_dir[:], cfg.network_id, true)
+			}
 		}
-		fb_dir_buf: [64]u8
-		fb_dir := fmt.bprintf(fb_dir_buf[:], "/tmp/dk-%s", net_tag)
-		if !os.is_dir(fb_dir) {
-			_ = os.make_directory_all(fb_dir)
+		if !fb_ok {
+			return false
 		}
-		sock_str = fmt.bprintf(sw.self_sock_path[:len(sw.self_sock_path) - 1], "%s/%s.sock", fb_dir, cfg.container_id)
+		sw.fallback_dir_len = u16(fb_len)
+		fb_cstr := cstring(&sw.fallback_dir[0])
+		fb_st: posix.stat_t
+		if posix.lstat(fb_cstr, &fb_st) != .OK {
+			if posix.mkdir(fb_cstr, {.IRUSR, .IWUSR, .IXUSR}) != .OK {
+				if err := os.make_directory_all(string(sw.fallback_dir[:fb_len])); err != nil {
+					return false
+				}
+			}
+			_ = posix.chmod(fb_cstr, {.IRUSR, .IWUSR, .IXUSR})
+		}
+		if !switch_verify_secure_dir(fb_cstr) {
+			return false
+		}
+		sock_str = fmt.bprintf(sw.self_sock_path[:len(sw.self_sock_path) - 1], "%s/%s.sock", string(sw.fallback_dir[:fb_len]), cfg.container_id)
 	}
 	if len(sock_str) == 0 || len(sock_str) > max_sun {
 		return false
@@ -443,6 +696,7 @@ switch_init :: proc(sw: ^Peer_Switch, cfg: Switch_Config, guest_ip: [4]u8, guest
 		_ = posix.unlink(cstring(&sw.self_sock_path[0]))
 		return false
 	}
+	_ = posix.chmod(cstring(&sw.self_sock_path[0]), {.IRUSR, .IWUSR})
 
 	sw.sock_fd = fd
 	if !switch_write_peer_file(sw, cfg, guest_ip, guest_mac) {
@@ -481,6 +735,9 @@ switch_destroy :: proc(sw: ^Peer_Switch) {
 // Zero Odin heap allocations.
 switch_refresh_peers :: proc(sw: ^Peer_Switch) {
 	if !sw.enabled || sw.peers_dir_len == 0 {
+		return
+	}
+	if !switch_verify_secure_dir(cstring(&sw.peers_dir[0])) {
 		return
 	}
 
@@ -536,11 +793,23 @@ switch_refresh_peers :: proc(sw: ^Peer_Switch) {
 		}
 		full_path[len(fp_str)] = 0
 
-		fd := posix.open(cstring(&full_path[0]), {.CLOEXEC})
+		fd := posix.open(cstring(&full_path[0]), {.CLOEXEC, .NOFOLLOW})
 		if fd < 0 {
 			continue
 		}
-		rn := posix.read(fd, &file_buf[0], len(file_buf))
+		fst: posix.stat_t
+		if posix.fstat(fd, &fst) != .OK || !posix.S_ISREG(fst.st_mode) || fst.st_uid != posix.getuid() {
+			posix.close(fd)
+			continue
+		}
+		rn: int
+		for {
+			rn = int(posix.read(fd, &file_buf[0], len(file_buf)))
+			if rn < 0 && posix.errno() == .EINTR {
+				continue
+			}
+			break
+		}
 		posix.close(fd)
 		if rn <= 0 {
 			continue
@@ -552,6 +821,8 @@ switch_refresh_peers :: proc(sw: ^Peer_Switch) {
 			continue
 		}
 
+		peers_dir_bytes := sw.peers_dir[:sw.peers_dir_len]
+		fb_dir_bytes := sw.fallback_dir[:sw.fallback_dir_len]
 		is_self := int(peer.id_len) == int(sw.self_id_len) &&
 			bytes_equal_fold(peer.id[:peer.id_len], string(sw.self_id[:sw.self_id_len]))
 
@@ -560,13 +831,17 @@ switch_refresh_peers :: proc(sw: ^Peer_Switch) {
 				// Prune crashed/stale peer metadata and socket file automatically.
 				_ = posix.unlink(cstring(&full_path[0]))
 				if slen > 0 {
-					_ = posix.unlink(cstring(&sock_buf[0]))
-				} else {
+					if switch_is_valid_sock_path(sock_buf[:slen], peers_dir_bytes, fb_dir_bytes) {
+						_ = posix.unlink(cstring(&sock_buf[0]))
+					}
+				} else if switch_is_valid_id(string(peer.id[:peer.id_len])) {
 					stale_sock: [MAX_SWITCH_PATH_LEN]u8
 					ss := fmt.bprintf(stale_sock[:len(stale_sock) - 1], "%s/%s.sock", dir_slice, string(peer.id[:peer.id_len]))
 					if len(ss) > 0 && len(ss) < len(stale_sock) {
 						stale_sock[len(ss)] = 0
-						_ = posix.unlink(cstring(&stale_sock[0]))
+						if switch_is_valid_sock_path(stale_sock[:len(ss)], peers_dir_bytes, fb_dir_bytes) {
+							_ = posix.unlink(cstring(&stale_sock[0]))
+						}
 					}
 				}
 				continue
@@ -577,14 +852,14 @@ switch_refresh_peers :: proc(sw: ^Peer_Switch) {
 			continue
 		}
 
-		if slen == 0 {
+		if slen == 0 && switch_is_valid_id(string(peer.id[:peer.id_len])) {
 			ss := fmt.bprintf(sock_buf[:len(sock_buf) - 1], "%s/%s.sock", dir_slice, string(peer.id[:peer.id_len]))
 			if len(ss) > 0 && len(ss) < len(sock_buf) {
 				sock_buf[len(ss)] = 0
 				slen = len(ss)
 			}
 		}
-		if slen > 0 {
+		if slen > 0 && switch_is_valid_sock_path(sock_buf[:slen], peers_dir_bytes, fb_dir_bytes) {
 			if sa, salen, aok := switch_make_sockaddr_un(sock_buf[:slen]); aok {
 				peer.sock_addr = sa
 				peer.sock_addr_len = salen
@@ -667,6 +942,39 @@ switch_find_peer_by_ip :: proc(sw: ^Peer_Switch, ip: [4]u8) -> int {
 }
 
 @(private)
+switch_find_peer_by_sockaddr :: proc(sw: ^Peer_Switch, addr: ^posix.sockaddr_un, addr_len: posix.socklen_t) -> int {
+	if addr == nil || addr.sun_family != .UNIX {
+		return -1
+	}
+	path_off := int(offset_of(posix.sockaddr_un, sun_path))
+	if int(addr_len) <= path_off {
+		return -1
+	}
+	max_path := min(int(addr_len) - path_off, len(addr.sun_path))
+	slen := 0
+	for slen < max_path && addr.sun_path[slen] != 0 {
+		slen += 1
+	}
+	if slen == 0 {
+		return -1
+	}
+	sender_bytes := ([^]u8)(&addr.sun_path[0])[:slen]
+	for i in 0 ..< sw.peer_count {
+		if !sw.peers.active[i] || sw.peers.is_self[i] || !sw.peers.has_sock[i] {
+			continue
+		}
+		plen := 0
+		for plen < len(sw.peers.sock_addr[i].sun_path) && sw.peers.sock_addr[i].sun_path[plen] != 0 {
+			plen += 1
+		}
+		if plen == slen && bytes_has_prefix(([^]u8)(&sw.peers.sock_addr[i].sun_path[0])[:plen], string(sender_bytes)) {
+			return i
+		}
+	}
+	return -1
+}
+
+@(private)
 switch_send_to_peer :: proc(s: ^Stack, peer_idx: int, frame: []u8) {
 	sw := &s.peer_switch
 	if peer_idx < 0 || peer_idx >= sw.peer_count || !sw.peers.active[peer_idx] || !sw.peers.has_sock[peer_idx] {
@@ -715,11 +1023,22 @@ switch_tx_frame :: proc(s: ^Stack, eth: Eth_Header, eth_frame: []u8) -> bool {
 		return false
 	}
 
+	// Egress anti-spoofing: guest Ethernet source MAC must match assigned endpoint MAC.
+	if eth.src_mac != s.guest_mac {
+		s.stats.switch_drops += 1
+		return true
+	}
+
 	// 1. ARP: gateway/DNS ARP stays local; peer ARP goes through the virtual switch.
 	if eth.ethertype == ETH_TYPE_ARP {
 		arp, ok := parse_arp(eth_frame[ETH_HDR_LEN:])
 		if !ok {
 			return false
+		}
+		// Egress anti-spoofing: enforce ARP sender hardware & protocol addresses.
+		if arp.sha != s.guest_mac || arp.spa != s.guest_ip {
+			s.stats.switch_drops += 1
+			return true
 		}
 		if arp.oper == ARP_OP_REQUEST {
 			if arp.tpa == s.gateway_ip || arp.tpa == s.dns_ip {
@@ -766,8 +1085,9 @@ switch_tx_frame :: proc(s: ^Stack, eth: Eth_Header, eth_frame: []u8) -> bool {
 	// 3. IPv4 frames addressed to peer MACs or L2 broadcast/multicast.
 	if eth.ethertype == ETH_TYPE_IPV4 {
 		// Keep DHCP client broadcasts (UDP port 67) strictly local to this VM's gateway.
+		ip_hdr, ip_pay, iok := parse_ipv4(eth_frame[ETH_HDR_LEN:])
 		if eth.dst_mac == BROADCAST_MAC && len(eth_frame) >= ETH_HDR_LEN + IPV4_MIN_HDR_LEN + UDP_HDR_LEN {
-			if ip_hdr, ip_pay, iok := parse_ipv4(eth_frame[ETH_HDR_LEN:]); iok && ip_hdr.proto == IP_PROTO_UDP {
+			if iok && ip_hdr.proto == IP_PROTO_UDP {
 				if len(ip_pay) >= UDP_HDR_LEN {
 					dst_port := (u16(ip_pay[2]) << 8) | u16(ip_pay[3])
 					if dst_port == DHCP_SERVER_PORT {
@@ -775,6 +1095,12 @@ switch_tx_frame :: proc(s: ^Stack, eth: Eth_Header, eth_frame: []u8) -> bool {
 					}
 				}
 			}
+		}
+
+		// Egress anti-spoofing: switched IPv4 packets must carry the assigned guest IP.
+		if !iok || ip_hdr.src_ip != s.guest_ip {
+			s.stats.switch_drops += 1
+			return true
 		}
 
 		// Broadcast or multicast -> flood to all active non-self peers.
@@ -790,7 +1116,7 @@ switch_tx_frame :: proc(s: ^Stack, eth: Eth_Header, eth_frame: []u8) -> bool {
 			idx = switch_find_peer_by_mac(sw, eth.dst_mac)
 		}
 		if idx < 0 {
-			if ip_hdr, _, iok := parse_ipv4(eth_frame[ETH_HDR_LEN:]); iok && ip_in_subnet(ip_hdr.dst_ip, s.guest_ip, s.netmask) {
+			if ip_in_subnet(ip_hdr.dst_ip, s.guest_ip, s.netmask) {
 				idx = switch_find_peer_by_ip(sw, ip_hdr.dst_ip)
 			}
 		}
@@ -823,7 +1149,9 @@ switch_poll_rx :: proc(s: ^Stack) -> int {
 			s.stats.rx_dropped += 1
 			break
 		}
-		rn := posix.recvfrom(sw.sock_fd, &slot_buf[0], c.size_t(len(slot_buf)), {}, nil, nil)
+		sender: posix.sockaddr_un
+		sender_len := posix.socklen_t(size_of(sender))
+		rn := posix.recvfrom(sw.sock_fd, &slot_buf[0], c.size_t(len(slot_buf)), {}, (^posix.sockaddr)(&sender), &sender_len)
 		if rn <= 0 {
 			break
 		}
@@ -831,10 +1159,24 @@ switch_poll_rx :: proc(s: ^Stack) -> int {
 			s.stats.malformed_dropped += 1
 			continue
 		}
+		// Verify sender sockaddr_un belongs to a known active peer on this switch.
+		peer_idx := switch_find_peer_by_sockaddr(sw, &sender, sender_len)
+		if peer_idx < 0 {
+			switch_refresh_if_changed(sw)
+			peer_idx = switch_find_peer_by_sockaddr(sw, &sender, sender_len)
+		}
+		if peer_idx < 0 {
+			s.stats.switch_drops += 1
+			continue
+		}
 		dst_mac: [6]u8
 		src_mac: [6]u8
 		copy(dst_mac[:], slot_buf[0:6])
 		copy(src_mac[:], slot_buf[6:12])
+		if src_mac != sw.peers.mac[peer_idx] {
+			s.stats.switch_drops += 1
+			continue
+		}
 		if src_mac == s.guest_mac {
 			continue
 		}
