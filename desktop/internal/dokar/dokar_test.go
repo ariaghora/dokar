@@ -316,6 +316,7 @@ func TestBuildRunArgsAndFormatPreview(t *testing.T) {
 		"-e", "FOO=bar",
 		"-e", "BAR=baz qux",
 		"alpine:3.21",
+		"--",
 		"sh", "-c", `echo "hello world"; sleep 60`,
 	}
 	if !reflect.DeepEqual(got, want) {
