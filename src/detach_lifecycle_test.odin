@@ -400,8 +400,14 @@ test_logs_tail_wait_and_rm_behaviors :: proc(t: ^testing.T) {
 	testing.expect(t, os.is_file(run_path), "state file must stay intact when rm lacks -f")
 	testing.expect(t, os.is_file(run_log), "log file must stay intact when rm lacks -f")
 
+	verify_sleep_rm_pid :: proc(rec: Container_Record) -> bool {
+		path, pok := get_pid_executable_path(rec.pid, context.temp_allocator)
+		defer delete(path, context.temp_allocator)
+		return pok && strings.has_suffix(path, "/sleep")
+	}
+
 	// rm -f stops process and removes both state + log
-	rm_force, rm_force_code := rm_containers_in_dir(cdir, []string{"running-sleeper"}, true)
+	rm_force, rm_force_code := rm_containers_in_dir(cdir, []string{"running-sleeper"}, true, context.allocator, verify_sleep_rm_pid)
 	defer destroy_signal_outcomes(rm_force)
 	testing.expect_value(t, rm_force_code, 0)
 	testing.expect(t, !is_pid_alive(i32(proc_h.pid)), "sleep process terminated by rm -f")

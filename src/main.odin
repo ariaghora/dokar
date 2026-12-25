@@ -2256,10 +2256,14 @@ launch_detached_container :: proc(
 	name: string,
 	auto_rm: bool,
 ) -> int {
+	run_dir := resolve_ephemeral_run_dir(env, context.allocator)
+	defer delete(run_dir)
+	_ = ensure_private_dir(run_dir, context.allocator)
+
 	logs_dir := resolve_logs_dir(env, context.allocator)
 	defer delete(logs_dir)
-	if mk_err := os.make_directory_all(logs_dir); mk_err != nil && !os.is_dir(logs_dir) {
-		fmt.eprintf("error: failed to create logs directory '%s': %v\n", logs_dir, mk_err)
+	if !ensure_private_dir(logs_dir, context.allocator) {
+		fmt.eprintf("error: failed to create logs directory '%s'\n", logs_dir)
 		return 1
 	}
 
@@ -2272,9 +2276,6 @@ launch_detached_container :: proc(
 		return 1
 	}
 
-	run_dir := resolve_ephemeral_run_dir(env, context.allocator)
-	defer delete(run_dir)
-	_ = os.make_directory_all(run_dir)
 	ready_name := fmt.aprintf(".ready-%s", id)
 	ready_path := join_dir_file(run_dir, ready_name)
 	delete(ready_name)
@@ -2353,6 +2354,34 @@ cmd_run_detached :: proc(args: []string) -> int {
 	// Expected: <id> <name> <log_path> <ready_path> <auto_rm:0|1> -- <orig_run_args...>
 	if len(args) < 6 || args[5] != "--" {
 		fmt.eprintln("error: invalid internal detached invocation")
+		return 2
+	}
+	id := args[0]
+	name := args[1]
+	log_path := args[2]
+	ready_path := args[3]
+	if !is_valid_container_id(id) {
+		fmt.eprintln("error: invalid container ID in internal detached invocation")
+		return 2
+	}
+	if len(name) > 0 && !is_valid_container_name(name) {
+		fmt.eprintln("error: invalid container name in internal detached invocation")
+		return 2
+	}
+	env := read_env_paths(context.allocator)
+	defer destroy_env_paths(env, context.allocator)
+	run_dir := resolve_ephemeral_run_dir(env, context.allocator)
+	defer delete(run_dir)
+	real_run, rok := canonicalize_state_dir(run_dir, context.allocator)
+	defer delete(real_run)
+	if !rok {
+		fmt.eprintln("error: runtime directory does not exist for internal detached invocation")
+		return 2
+	}
+	allowed := [1]string{real_run}
+	if !is_path_parent_within_canonical_roots(log_path, allowed[:], context.allocator) ||
+	   !is_path_parent_within_canonical_roots(ready_path, allowed[:], context.allocator) {
+		fmt.eprintln("error: detached log/ready path must reside inside $DOKAR_HOME/run")
 		return 2
 	}
 	_ = posix.setsid()

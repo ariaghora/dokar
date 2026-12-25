@@ -16,11 +16,19 @@ when ODIN_OS == .Darwin {
 	foreign import libsystem_cstate "system:System.framework"
 
 	@(private = "file")
+	PROC_PIDTBSDINFO :: c.int(3)
+	@(private = "file")
 	PROC_PIDT_SHORTBSDINFO :: c.int(13)
+	@(private = "file")
+	PROC_PIDPATHINFO_MAXSIZE :: 4096
 	@(private = "file")
 	DARWIN_SZOMB :: u32(5)
 	@(private = "file")
 	DARWIN_PROC_FLAG_INEXIT :: u32(4)
+	@(private = "file")
+	FLOCK_EX :: c.int(2)
+	@(private = "file")
+	FLOCK_UN :: c.int(8)
 
 	@(private = "file")
 	Proc_BSD_Short_Info :: struct {
@@ -39,10 +47,26 @@ when ODIN_OS == .Darwin {
 		pbsi_rfu:    u32,
 	}
 
+	@(private = "file")
+	Proc_BSD_Info :: struct {
+		pbi_flags:        u32,
+		pbi_status:       u32,
+		pbi_xstatus:      u32,
+		pbi_pid:          u32,
+		_pad:             [104]u8,
+		pbi_start_tvsec:  u64,
+		pbi_start_tvusec: u64,
+	}
+	#assert(size_of(Proc_BSD_Info) == 136)
+	#assert(offset_of(Proc_BSD_Info, pbi_start_tvsec) == 120)
+	#assert(offset_of(Proc_BSD_Info, pbi_start_tvusec) == 128)
+
 	@(default_calling_convention = "c")
 	foreign libsystem_cstate {
 		arc4random   :: proc() -> u32 ---
 		proc_pidinfo :: proc(pid: c.int, flavor: c.int, arg: u64, buffer: rawptr, buffersize: c.int) -> c.int ---
+		proc_pidpath :: proc(pid: c.int, buffer: rawptr, buffersize: u32) -> c.int ---
+		flock        :: proc(fd: c.int, operation: c.int) -> c.int ---
 	}
 }
 
@@ -90,10 +114,11 @@ Container_Replay_Config :: struct {
 }
 
 Container_Record :: struct {
-	id:           string,
-	name:         string,
-	pid:          i32,
-	image:        string,
+	id:             string,
+	name:           string,
+	pid:            i32,
+	pid_start_usec: u64,
+	image:          string,
 	command:      string,
 	created_unix: i64,
 	finished_unix: i64,
@@ -171,6 +196,7 @@ Container_Register_Error :: enum {
 }
 
 PID_Alive_Fn :: #type proc(pid: i32) -> bool
+PID_Verify_Fn :: #type proc(rec: Container_Record) -> bool
 
 destroy_container_labels :: proc(labels: []Container_Label, allocator := context.allocator) {
 	for l in labels {
@@ -421,42 +447,356 @@ container_storage_dir_from_containers_dir :: proc(containers_dir: string, id: st
 	return join_dir_file(storage_root, id, allocator)
 }
 
+// Validates container IDs strictly: 12..64 lowercase hexadecimal characters.
+is_valid_container_id :: proc(id: string) -> bool {
+	if len(id) < 12 || len(id) > 64 {
+		return false
+	}
+	for i := 0; i < len(id); i += 1 {
+		ch := id[i]
+		if !((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+// Ensures a directory exists and has restrictive 0700 permissions.
+@(private)
+ensure_private_dir :: proc(dir_path: string, allocator := context.allocator) -> bool {
+	if len(dir_path) == 0 || strings.index_byte(dir_path, 0) >= 0 {
+		return false
+	}
+	if !os.is_dir(dir_path) {
+		if mk_err := os.make_directory_all(dir_path); mk_err != nil && !os.is_dir(dir_path) {
+			return false
+		}
+	}
+	cpath := strings.clone_to_cstring(dir_path, allocator)
+	defer delete(cpath, allocator)
+	_ = posix.chmod(cpath, {.IRUSR, .IWUSR, .IXUSR})
+	return true
+}
+
+// Atomically writes a file with mode 0600 (never group/world readable).
+@(private)
+write_private_file_atomic :: proc(
+	tmp_path: string,
+	final_path: string,
+	data: []u8,
+	allocator := context.allocator,
+) -> bool {
+	ctmp := strings.clone_to_cstring(tmp_path, allocator)
+	defer delete(ctmp, allocator)
+
+	fd := posix.open(ctmp, {.WRONLY, .CREAT, .TRUNC, .CLOEXEC}, {.IRUSR, .IWUSR})
+	if fd < 0 {
+		return false
+	}
+	_ = posix.chmod(ctmp, {.IRUSR, .IWUSR})
+
+	off := 0
+	for off < len(data) {
+		rem := len(data) - off
+		n := posix.write(fd, raw_data(data[off:]), uint(rem))
+		if n < 0 {
+			if posix.errno() == .EINTR {
+				continue
+			}
+			_ = posix.close(fd)
+			_ = os.remove(tmp_path)
+			return false
+		}
+		if n == 0 {
+			_ = posix.close(fd)
+			_ = os.remove(tmp_path)
+			return false
+		}
+		off += int(n)
+	}
+	if posix.close(fd) != .OK {
+		_ = os.remove(tmp_path)
+		return false
+	}
+	if rerr := os.rename(tmp_path, final_path); rerr != nil {
+		_ = os.remove(tmp_path)
+		return false
+	}
+	return true
+}
+
+@(private)
+canonicalize_state_dir :: proc(path: string, allocator := context.allocator) -> (resolved: string, ok: bool) {
+	if len(path) == 0 || strings.index_byte(path, 0) >= 0 {
+		return "", false
+	}
+	cpath := strings.clone_to_cstring(path, allocator)
+	defer delete(cpath, allocator)
+	buf: [4096]u8
+	res := posix.realpath(cpath, &buf[0])
+	if res == nil {
+		return "", false
+	}
+	return strings.clone(string(res), allocator), true
+}
+
+@(private)
+is_canonical_path_within_root :: proc(real_path: string, real_root: string) -> bool {
+	if len(real_root) == 0 || len(real_path) < len(real_root) {
+		return false
+	}
+	if real_path == real_root {
+		return true
+	}
+	if strings.has_prefix(real_path, real_root) {
+		if real_root == "/" {
+			return true
+		}
+		return real_path[len(real_root)] == '/'
+	}
+	return false
+}
+
+// Validates that `path`'s parent directory resolves inside one of `real_roots`,
+// that its basename is safe (not empty/./..), and that `path` itself (if present) is not a symlink.
+is_path_parent_within_canonical_roots :: proc(
+	path: string,
+	real_roots: []string,
+	allocator := context.allocator,
+) -> bool {
+	if len(path) == 0 || strings.index_byte(path, 0) >= 0 {
+		return false
+	}
+	trimmed := trim_trailing_slashes(path)
+	slash := strings.last_index_byte(trimmed, '/')
+	if slash <= 0 || slash + 1 >= len(trimmed) {
+		return false
+	}
+	parent := trimmed[:slash]
+	base := trimmed[slash + 1:]
+	if len(base) == 0 || base == "." || base == ".." {
+		return false
+	}
+	real_parent, pok := canonicalize_state_dir(parent, allocator)
+	if !pok {
+		return false
+	}
+	defer delete(real_parent, allocator)
+
+	allowed := false
+	for r in real_roots {
+		if len(r) > 0 && is_canonical_path_within_root(real_parent, r) {
+			allowed = true
+			break
+		}
+	}
+	if !allowed {
+		return false
+	}
+	// Never follow symlinks on the target path itself.
+	cpath := strings.clone_to_cstring(trimmed, allocator)
+	defer delete(cpath, allocator)
+	st: posix.stat_t
+	if posix.lstat(cpath, &st) == .OK && posix.S_ISLNK(st.st_mode) {
+		return false
+	}
+	return true
+}
+
+@(private)
+safe_remove_file_under_roots :: proc(path: string, real_roots: []string, allocator := context.allocator) {
+	if !is_path_parent_within_canonical_roots(path, real_roots, allocator) {
+		return
+	}
+	trimmed := trim_trailing_slashes(path)
+	cpath := strings.clone_to_cstring(trimmed, allocator)
+	defer delete(cpath, allocator)
+	st: posix.stat_t
+	if posix.lstat(cpath, &st) != .OK {
+		return
+	}
+	if posix.S_ISLNK(st.st_mode) || posix.S_ISDIR(st.st_mode) {
+		return
+	}
+	_ = posix.unlink(cpath)
+}
+
+@(private)
+safe_remove_dir_tree_under_root :: proc(
+	dir_path: string,
+	real_root: string,
+	depth: int = 0,
+	allocator := context.allocator,
+) {
+	if depth > 32 || len(dir_path) == 0 || len(real_root) == 0 || strings.index_byte(dir_path, 0) >= 0 {
+		return
+	}
+	trimmed := trim_trailing_slashes(dir_path)
+	cdir := strings.clone_to_cstring(trimmed, allocator)
+	defer delete(cdir, allocator)
+	st: posix.stat_t
+	if posix.lstat(cdir, &st) != .OK {
+		return
+	}
+	if posix.S_ISLNK(st.st_mode) || !posix.S_ISDIR(st.st_mode) {
+		return
+	}
+	real_dir, rok := canonicalize_state_dir(trimmed, allocator)
+	if !rok {
+		return
+	}
+	defer delete(real_dir, allocator)
+	// Must be strictly beneath real_root (never delete real_root itself).
+	if len(real_dir) <= len(real_root) || !is_canonical_path_within_root(real_dir, real_root) {
+		return
+	}
+
+	entries, derr := os.read_all_directory_by_path(trimmed, allocator)
+	if derr == nil {
+		defer os.file_info_slice_delete(entries, allocator)
+		for fi in entries {
+			if fi.name == "." || fi.name == ".." {
+				continue
+			}
+			child := join_dir_file(trimmed, fi.name, allocator)
+			defer delete(child, allocator)
+			cchild := strings.clone_to_cstring(child, allocator)
+			defer delete(cchild, allocator)
+			cst: posix.stat_t
+			if posix.lstat(cchild, &cst) != .OK {
+				continue
+			}
+			if posix.S_ISLNK(cst.st_mode) {
+				// Remove the symlink entry itself without ever following it.
+				_ = posix.unlink(cchild)
+			} else if posix.S_ISDIR(cst.st_mode) {
+				safe_remove_dir_tree_under_root(child, real_root, depth + 1, allocator)
+			} else {
+				_ = posix.unlink(cchild)
+			}
+		}
+	}
+	_ = posix.rmdir(cdir)
+}
+
 // Removes container log, exec socket, and owned persistent CoW rootfs storage directory.
+// Strictly validates container ID and canonicalizes parents beneath $DOKAR_HOME/{run,containers}
+// without following symlinks.
 cleanup_container_storage :: proc(containers_dir: string, rec: Container_Record, allocator := context.allocator) {
+	if len(containers_dir) == 0 || !is_valid_container_id(rec.id) {
+		return
+	}
+
+	trimmed_cdir := trim_trailing_slashes(containers_dir)
+	run_root := ""
+	storage_root := ""
+	if strings.has_suffix(trimmed_cdir, "/run/containers") {
+		data_dir := trimmed_cdir[:len(trimmed_cdir) - len("/run/containers")]
+		run_root = join_dir_file(data_dir, "run", allocator)
+		storage_root = join_dir_file(data_dir, "containers", allocator)
+	} else {
+		slash := strings.last_index_byte(trimmed_cdir, '/')
+		run_root = strings.clone(trimmed_cdir[:slash] if slash > 0 else trimmed_cdir, allocator)
+	}
+	defer delete(run_root, allocator)
+	defer delete(storage_root, allocator)
+
+	real_run, _ := canonicalize_state_dir(run_root, allocator)
+	defer delete(real_run, allocator)
+	real_storage, _ := canonicalize_state_dir(storage_root, allocator)
+	defer delete(real_storage, allocator)
+
+	allowed_roots := [2]string{real_run, real_storage}
+
 	if len(rec.log_path) > 0 {
-		_ = os.remove(rec.log_path)
+		safe_remove_file_under_roots(rec.log_path, allowed_roots[:], allocator)
 		ts_path := container_log_ts_path(rec.log_path, allocator)
-		_ = os.remove(ts_path)
+		safe_remove_file_under_roots(ts_path, allowed_roots[:], allocator)
 		delete(ts_path, allocator)
 	}
 	if len(rec.exec_sock_path) > 0 {
-		_ = os.remove(rec.exec_sock_path)
-	} else if len(containers_dir) > 0 && len(rec.id) > 0 {
+		safe_remove_file_under_roots(rec.exec_sock_path, allowed_roots[:], allocator)
+	} else {
 		sp := exec_sock_path_from_containers_dir(containers_dir, rec.id, allocator)
-		_ = os.remove(sp)
+		safe_remove_file_under_roots(sp, allowed_roots[:], allocator)
 		delete(sp, allocator)
 	}
-	if len(containers_dir) > 0 && len(rec.id) > 0 {
+	{
 		stp := stats_path_from_containers_dir(containers_dir, rec.id, allocator)
-		_ = os.remove(stp)
+		safe_remove_file_under_roots(stp, allowed_roots[:], allocator)
 		delete(stp, allocator)
 	}
 	if rec.rootfs_owned && len(rec.rootfs_path) > 0 {
-		_ = os.remove(rec.rootfs_path)
+		safe_remove_file_under_roots(rec.rootfs_path, allowed_roots[:], allocator)
 		if strings.has_suffix(rec.rootfs_path, "/rootfs.img") {
 			parent := rec.rootfs_path[:len(rec.rootfs_path) - len("/rootfs.img")]
-			if len(rec.id) > 0 && strings.has_suffix(parent, rec.id) {
-				_ = os.remove_all(parent)
+			if strings.has_suffix(parent, rec.id) {
+				target_root := real_storage if len(real_storage) > 0 else real_run
+				safe_remove_dir_tree_under_root(parent, target_root, 0, allocator)
 			}
 		}
 	}
 	sdir := container_storage_dir_from_containers_dir(containers_dir, rec.id, allocator)
 	if len(sdir) > 0 {
-		if os.is_dir(sdir) {
-			_ = os.remove_all(sdir)
+		if len(real_storage) > 0 {
+			safe_remove_dir_tree_under_root(sdir, real_storage, 0, allocator)
 		}
 		delete(sdir, allocator)
 	}
+}
+
+// Cross-process advisory flock(LOCK_EX) on <containers_dir>/.lock.
+@(private)
+acquire_container_state_flock :: proc(
+	containers_dir: string,
+	allocator := context.allocator,
+) -> (fd: posix.FD, ok: bool) {
+	if len(containers_dir) == 0 {
+		return -1, false
+	}
+	trimmed := trim_trailing_slashes(containers_dir)
+	if strings.has_suffix(trimmed, "/run/containers") {
+		run_dir := trimmed[:len(trimmed) - len("/containers")]
+		_ = ensure_private_dir(run_dir, allocator)
+	}
+	if !ensure_private_dir(containers_dir, allocator) {
+		return -1, false
+	}
+	lock_path := join_dir_file(containers_dir, ".lock", allocator)
+	defer delete(lock_path, allocator)
+	clock := strings.clone_to_cstring(lock_path, allocator)
+	defer delete(clock, allocator)
+
+	fd = posix.open(clock, {.RDWR, .CREAT, .CLOEXEC}, {.IRUSR, .IWUSR})
+	if fd < 0 {
+		return -1, false
+	}
+	_ = posix.chmod(clock, {.IRUSR, .IWUSR})
+	when ODIN_OS == .Darwin {
+		for {
+			if flock(c.int(fd), FLOCK_EX) == 0 {
+				return fd, true
+			}
+			if posix.errno() == .EINTR {
+				continue
+			}
+			_ = posix.close(fd)
+			return -1, false
+		}
+	} else {
+		return fd, true
+	}
+}
+
+@(private)
+release_container_state_flock :: proc(fd: posix.FD) {
+	if fd < 0 {
+		return
+	}
+	when ODIN_OS == .Darwin {
+		_ = flock(c.int(fd), FLOCK_UN)
+	}
+	_ = posix.close(fd)
 }
 
 // Returns <data_dir>/run/logs without creating any directories.
@@ -587,6 +927,74 @@ is_pid_alive :: proc(pid: i32) -> bool {
 	return true
 }
 
+// Returns the process start timestamp in microseconds since Unix epoch (macOS PROC_PIDTBSDINFO).
+get_pid_start_usec :: proc(pid: i32) -> (usec: u64, ok: bool) {
+	if pid <= 0 {
+		return 0, false
+	}
+	when ODIN_OS == .Darwin {
+		info: Proc_BSD_Info
+		n := proc_pidinfo(c.int(pid), PROC_PIDTBSDINFO, 0, &info, c.int(size_of(info)))
+		if n != c.int(size_of(info)) {
+			return 0, false
+		}
+		if info.pbi_status == DARWIN_SZOMB || (info.pbi_flags & DARWIN_PROC_FLAG_INEXIT) != 0 {
+			return 0, false
+		}
+		return info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec, true
+	} else {
+		return 0, false
+	}
+}
+
+// Returns the resolved executable path of a live process via macOS proc_pidpath.
+get_pid_executable_path :: proc(pid: i32, allocator := context.allocator) -> (path: string, ok: bool) {
+	if pid <= 0 {
+		return "", false
+	}
+	when ODIN_OS == .Darwin {
+		buf: [PROC_PIDPATHINFO_MAXSIZE]u8
+		n := proc_pidpath(c.int(pid), &buf[0], u32(len(buf)))
+		if n <= 0 {
+			return "", false
+		}
+		return strings.clone(string(buf[:n]), allocator), true
+	} else {
+		return "", false
+	}
+}
+
+is_dokar_executable_path :: proc(path: string) -> bool {
+	if len(path) == 0 {
+		return false
+	}
+	trimmed := trim_trailing_slashes(path)
+	slash := strings.last_index_byte(trimmed, '/')
+	base := trimmed[slash + 1:] if slash >= 0 else trimmed
+	return base == "dokar"
+}
+
+// Verifies before sending SIGTERM/SIGKILL that the live PID still matches both
+// the recorded process start timestamp (guarding against PID reuse) and a `dokar` executable.
+verify_container_pid_for_signal :: proc(rec: Container_Record) -> bool {
+	if rec.pid <= 0 {
+		return false
+	}
+	exe_path, has_exe := get_pid_executable_path(rec.pid, context.temp_allocator)
+	defer delete(exe_path, context.temp_allocator)
+	if !has_exe || !is_dokar_executable_path(exe_path) {
+		return false
+	}
+	cur_start, has_start := get_pid_start_usec(rec.pid)
+	if !has_start {
+		return false
+	}
+	if rec.pid_start_usec > 0 && cur_start != rec.pid_start_usec {
+		return false
+	}
+	return true
+}
+
 format_port_forwards_for_state :: proc(pfs: []vmm.Port_Forward, allocator := context.allocator) -> []string {
 	if len(pfs) == 0 {
 		return nil
@@ -693,7 +1101,11 @@ marshal_container_record_json :: proc(rec: Container_Record, allocator := contex
 	write_json_escaped_string(&sb, rec.id)
 	strings.write_string(&sb, ",\n  \"name\": ")
 	write_json_escaped_string(&sb, rec.name)
-	fmt.sbprintf(&sb, ",\n  \"pid\": %d,\n  \"image\": ", rec.pid)
+	fmt.sbprintf(&sb, ",\n  \"pid\": %d", rec.pid)
+	if rec.pid_start_usec > 0 {
+		fmt.sbprintf(&sb, ",\n  \"pid_start_usec\": %d", rec.pid_start_usec)
+	}
+	strings.write_string(&sb, ",\n  \"image\": ")
 	write_json_escaped_string(&sb, rec.image)
 	strings.write_string(&sb, ",\n  \"command\": ")
 	write_json_escaped_string(&sb, rec.command)
@@ -1007,13 +1419,32 @@ save_container_record :: proc(
 	rec: Container_Record,
 	allocator := context.allocator,
 ) -> (path: string, ok: bool) {
-	if len(containers_dir) == 0 || len(rec.id) == 0 {
+	if len(containers_dir) == 0 || !is_valid_container_id(rec.id) {
 		return "", false
 	}
-	if !os.is_dir(containers_dir) {
-		if mk_err := os.make_directory_all(containers_dir); mk_err != nil && !os.is_dir(containers_dir) {
-			return "", false
-		}
+	sync.mutex_lock(&g_container_state_mu)
+	defer sync.mutex_unlock(&g_container_state_mu)
+	lock_fd, _ := acquire_container_state_flock(containers_dir, allocator)
+	defer release_container_state_flock(lock_fd)
+	return save_container_record_unlocked(containers_dir, rec, allocator)
+}
+
+@(private)
+save_container_record_unlocked :: proc(
+	containers_dir: string,
+	rec: Container_Record,
+	allocator := context.allocator,
+) -> (path: string, ok: bool) {
+	if len(containers_dir) == 0 || !is_valid_container_id(rec.id) {
+		return "", false
+	}
+	trimmed := trim_trailing_slashes(containers_dir)
+	if strings.has_suffix(trimmed, "/run/containers") {
+		run_dir := trimmed[:len(trimmed) - len("/containers")]
+		_ = ensure_private_dir(run_dir, allocator)
+	}
+	if !ensure_private_dir(containers_dir, allocator) {
+		return "", false
 	}
 	json_str := marshal_container_record_json(rec, allocator)
 	defer delete(json_str, allocator)
@@ -1028,13 +1459,7 @@ save_container_record :: proc(
 	tmp_path := join_dir_file(containers_dir, tmp_name, allocator)
 	defer delete(tmp_path, allocator)
 
-	if werr := os.write_entire_file(tmp_path, transmute([]u8)json_str); werr != nil {
-		_ = os.remove(tmp_path)
-		delete(final_path, allocator)
-		return "", false
-	}
-	if rerr := os.rename(tmp_path, final_path); rerr != nil {
-		_ = os.remove(tmp_path)
+	if !write_private_file_atomic(tmp_path, final_path, transmute([]u8)json_str, allocator) {
 		delete(final_path, allocator)
 		return "", false
 	}
@@ -1062,6 +1487,7 @@ load_container_record :: proc(path: string, allocator := context.allocator) -> (
 	rec.id = json_obj_string(obj, "id", allocator)
 	rec.name = json_obj_string(obj, "name", allocator)
 	rec.pid = i32(json_obj_i64(obj, "pid"))
+	rec.pid_start_usec = u64(max(json_obj_i64(obj, "pid_start_usec"), 0))
 	rec.image = json_obj_string(obj, "image", allocator)
 	rec.command = json_obj_string(obj, "command", allocator)
 	rec.created_unix = json_obj_i64(obj, "created_unix")
@@ -1316,7 +1742,7 @@ load_container_record :: proc(path: string, allocator := context.allocator) -> (
 		}
 	}
 
-	if len(rec.id) == 0 || (rec.status != "exited" && rec.pid <= 0) {
+	if !is_valid_container_id(rec.id) || (rec.status != "exited" && rec.pid <= 0) {
 		destroy_container_record(&rec, allocator)
 		return {}, false
 	}
@@ -1361,10 +1787,19 @@ list_containers_with :: proc(
 		if strings.has_prefix(fi.name, ".tmp-") || !strings.has_suffix(fi.name, ".json") {
 			continue
 		}
+		stem := fi.name[:len(fi.name) - len(".json")]
+		if !is_valid_container_id(stem) {
+			continue
+		}
 		full_path := join_dir_file(containers_dir, fi.name, allocator)
 		rec, lok := load_container_record(full_path, allocator)
 		if !lok {
 			_ = os.remove(full_path)
+			delete(full_path, allocator)
+			continue
+		}
+		if rec.id != stem {
+			destroy_container_record(&rec, allocator)
 			delete(full_path, allocator)
 			continue
 		}
@@ -1425,8 +1860,13 @@ mark_container_exited :: proc(
 	finished_unix: i64,
 	allocator := context.allocator,
 ) -> bool {
+	if !is_valid_container_id(id) {
+		return false
+	}
 	sync.mutex_lock(&g_container_state_mu)
 	defer sync.mutex_unlock(&g_container_state_mu)
+	lock_fd, _ := acquire_container_state_flock(containers_dir, allocator)
+	defer release_container_state_flock(lock_fd)
 	fname := fmt.aprintf("%s.json", id, allocator = allocator)
 	defer delete(fname, allocator)
 	fpath := join_dir_file(containers_dir, fname, allocator)
@@ -1441,10 +1881,11 @@ mark_container_exited :: proc(
 	delete(rec.status, allocator)
 	rec.status = strings.clone("exited", allocator)
 	rec.pid = 0
+	rec.pid_start_usec = 0
 	rec.exit_code = exit_code
 	rec.finished_unix = finished_unix
 
-	saved_path, sok := save_container_record(containers_dir, rec, allocator)
+	saved_path, sok := save_container_record_unlocked(containers_dir, rec, allocator)
 	if !sok {
 		return false
 	}
@@ -1457,7 +1898,7 @@ container_state_file_exists :: proc(
 	id: string,
 	allocator := context.allocator,
 ) -> bool {
-	if len(containers_dir) == 0 || len(id) == 0 {
+	if len(containers_dir) == 0 || !is_valid_container_id(id) {
 		return false
 	}
 	fname := fmt.aprintf("%s.json", id, allocator = allocator)
@@ -1472,7 +1913,7 @@ is_container_manually_stopped :: proc(
 	id: string,
 	allocator := context.allocator,
 ) -> bool {
-	if len(containers_dir) == 0 || len(id) == 0 {
+	if len(containers_dir) == 0 || !is_valid_container_id(id) {
 		return false
 	}
 	fname := fmt.aprintf("%s.json", id, allocator = allocator)
@@ -1493,8 +1934,13 @@ mark_container_manually_stopped :: proc(
 	stopped: bool,
 	allocator := context.allocator,
 ) -> bool {
+	if !is_valid_container_id(id) {
+		return false
+	}
 	sync.mutex_lock(&g_container_state_mu)
 	defer sync.mutex_unlock(&g_container_state_mu)
+	lock_fd, _ := acquire_container_state_flock(containers_dir, allocator)
+	defer release_container_state_flock(lock_fd)
 	fname := fmt.aprintf("%s.json", id, allocator = allocator)
 	defer delete(fname, allocator)
 	fpath := join_dir_file(containers_dir, fname, allocator)
@@ -1505,7 +1951,7 @@ mark_container_manually_stopped :: proc(
 	}
 	defer destroy_container_record(&rec, allocator)
 	rec.manually_stopped = stopped
-	saved_path, sok := save_container_record(containers_dir, rec, allocator)
+	saved_path, sok := save_container_record_unlocked(containers_dir, rec, allocator)
 	if !sok do return false
 	delete(saved_path, allocator)
 	return true
@@ -1517,8 +1963,13 @@ update_container_restart_count :: proc(
 	restart_count: int,
 	allocator := context.allocator,
 ) -> bool {
+	if !is_valid_container_id(id) {
+		return false
+	}
 	sync.mutex_lock(&g_container_state_mu)
 	defer sync.mutex_unlock(&g_container_state_mu)
+	lock_fd, _ := acquire_container_state_flock(containers_dir, allocator)
+	defer release_container_state_flock(lock_fd)
 	fname := fmt.aprintf("%s.json", id, allocator = allocator)
 	defer delete(fname, allocator)
 	fpath := join_dir_file(containers_dir, fname, allocator)
@@ -1529,7 +1980,7 @@ update_container_restart_count :: proc(
 	}
 	defer destroy_container_record(&rec, allocator)
 	rec.restart_count = restart_count
-	saved_path, sok := save_container_record(containers_dir, rec, allocator)
+	saved_path, sok := save_container_record_unlocked(containers_dir, rec, allocator)
 	if !sok do return false
 	delete(saved_path, allocator)
 	return true
@@ -1541,8 +1992,13 @@ update_container_ports :: proc(
 	ports: []string,
 	allocator := context.allocator,
 ) -> bool {
+	if !is_valid_container_id(id) {
+		return false
+	}
 	sync.mutex_lock(&g_container_state_mu)
 	defer sync.mutex_unlock(&g_container_state_mu)
+	lock_fd, _ := acquire_container_state_flock(containers_dir, allocator)
+	defer release_container_state_flock(lock_fd)
 	fname := fmt.aprintf("%s.json", id, allocator = allocator)
 	defer delete(fname, allocator)
 	fpath := join_dir_file(containers_dir, fname, allocator)
@@ -1566,7 +2022,7 @@ update_container_ports :: proc(
 		rec.ports = nil
 	}
 
-	saved_path, sok := save_container_record(containers_dir, rec, allocator)
+	saved_path, sok := save_container_record_unlocked(containers_dir, rec, allocator)
 	if !sok {
 		return false
 	}
@@ -1582,11 +2038,13 @@ update_container_health :: proc(
 	health: Health_State,
 	allocator := context.allocator,
 ) -> bool {
-	if len(containers_dir) == 0 || len(id) == 0 {
+	if len(containers_dir) == 0 || !is_valid_container_id(id) {
 		return false
 	}
 	sync.mutex_lock(&g_container_state_mu)
 	defer sync.mutex_unlock(&g_container_state_mu)
+	lock_fd, _ := acquire_container_state_flock(containers_dir, allocator)
+	defer release_container_state_flock(lock_fd)
 
 	fname := fmt.aprintf("%s.json", id, allocator = allocator)
 	defer delete(fname, allocator)
@@ -1602,7 +2060,7 @@ update_container_health :: proc(
 	destroy_health_state(&rec.health, allocator)
 	rec.health = clone_health_state(health, allocator)
 
-	saved_path, sok := save_container_record(containers_dir, rec, allocator)
+	saved_path, sok := save_container_record_unlocked(containers_dir, rec, allocator)
 	if !sok {
 		return false
 	}
@@ -1632,8 +2090,13 @@ update_container_running_state :: proc(
 	network_gateway := "",
 	network_mac := "",
 ) -> bool {
+	if !is_valid_container_id(id) {
+		return false
+	}
 	sync.mutex_lock(&g_container_state_mu)
 	defer sync.mutex_unlock(&g_container_state_mu)
+	lock_fd, _ := acquire_container_state_flock(containers_dir, allocator)
+	defer release_container_state_flock(lock_fd)
 	fname := fmt.aprintf("%s.json", id, allocator = allocator)
 	defer delete(fname, allocator)
 	fpath := join_dir_file(containers_dir, fname, allocator)
@@ -1648,6 +2111,12 @@ update_container_running_state :: proc(
 	delete(rec.status, allocator)
 	rec.status = strings.clone("running", allocator)
 	rec.pid = pid
+	rec.pid_start_usec = 0
+	if pid > 0 {
+		if st_usec, sok_u := get_pid_start_usec(pid); sok_u {
+			rec.pid_start_usec = st_usec
+		}
+	}
 	rec.finished_unix = 0
 	rec.exit_code = 0
 	rec.detached = detached
@@ -1693,7 +2162,7 @@ update_container_running_state :: proc(
 		rec.health = Health_State{status = strings.clone("starting", allocator)}
 	}
 
-	saved_path, sok := save_container_record(containers_dir, rec, allocator)
+	saved_path, sok := save_container_record_unlocked(containers_dir, rec, allocator)
 	if !sok {
 		return false
 	}
@@ -1702,6 +2171,19 @@ update_container_running_state :: proc(
 }
 
 allocate_container_identity :: proc(
+	containers_dir: string,
+	requested_name: string,
+	allocator := context.allocator,
+) -> (id: string, name: string, err: Container_Register_Error, err_msg: string) {
+	sync.mutex_lock(&g_container_state_mu)
+	defer sync.mutex_unlock(&g_container_state_mu)
+	lock_fd, _ := acquire_container_state_flock(containers_dir, allocator)
+	defer release_container_state_flock(lock_fd)
+	return allocate_container_identity_unlocked(containers_dir, requested_name, allocator)
+}
+
+@(private)
+allocate_container_identity_unlocked :: proc(
 	containers_dir: string,
 	requested_name: string,
 	allocator := context.allocator,
@@ -1783,13 +2265,21 @@ register_container_state :: proc(
 	exec_sock_path := "",
 	replay: Container_Replay_Config = {},
 ) -> (handle: Container_State_Handle, err: Container_Register_Error, err_msg: string) {
+	sync.mutex_lock(&g_container_state_mu)
+	defer sync.mutex_unlock(&g_container_state_mu)
+	lock_fd, _ := acquire_container_state_flock(containers_dir, allocator)
+	defer release_container_state_flock(lock_fd)
+
 	id: string
 	name: string
 	if len(pre_id) > 0 {
+		if !is_valid_container_id(pre_id) {
+			return {}, .Invalid_Name, strings.clone("invalid container ID", allocator)
+		}
 		id = strings.clone(pre_id, allocator)
 		name = strings.clone(pre_name, allocator) if len(pre_name) > 0 else generate_container_name(id, allocator)
 	} else {
-		alloc_id, alloc_name, alloc_err, alloc_msg := allocate_container_identity(containers_dir, requested_name, allocator)
+		alloc_id, alloc_name, alloc_err, alloc_msg := allocate_container_identity_unlocked(containers_dir, requested_name, allocator)
 		if alloc_err != .None {
 			return {}, alloc_err, alloc_msg
 		}
@@ -1802,11 +2292,19 @@ register_container_state :: proc(
 		init_health = Health_State{status = "starting"}
 	}
 
+	pid_start: u64 = 0
+	if pid > 0 {
+		if st_usec, sok_u := get_pid_start_usec(pid); sok_u {
+			pid_start = st_usec
+		}
+	}
+
 	eff_vcpus := vcpus if vcpus > 0 else 1
 	rec := Container_Record{
-		id           = id,
-		name         = name,
-		pid          = pid,
+		id             = id,
+		name           = name,
+		pid            = pid,
+		pid_start_usec = pid_start,
 		image        = image,
 		command      = command,
 		created_unix = time.to_unix_seconds(time.now()),
@@ -1854,7 +2352,7 @@ register_container_state :: proc(
 		health           = init_health,
 	}
 
-	state_path, sok := save_container_record(containers_dir, rec, allocator)
+	state_path, sok := save_container_record_unlocked(containers_dir, rec, allocator)
 	if !sok {
 		delete(id, allocator)
 		delete(name, allocator)

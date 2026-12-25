@@ -322,8 +322,17 @@ test_ps_stop_and_kill_real_os_processes :: proc(t: ^testing.T) {
 	testing.expect(t, strings.contains(ps_q, h1.id), "ps -q contains h1.id")
 	testing.expect(t, strings.contains(ps_q, h2.id), "ps -q contains h2.id")
 
+	verify_sleep_test_pid :: proc(rec: Container_Record) -> bool {
+		cur, ok := get_pid_start_usec(rec.pid)
+		if !ok do return false
+		if rec.pid_start_usec > 0 && cur != rec.pid_start_usec do return false
+		path, pok := get_pid_executable_path(rec.pid, context.temp_allocator)
+		defer delete(path, context.temp_allocator)
+		return pok && strings.has_suffix(path, "/sleep")
+	}
+
 	// `dokar stop` sends SIGTERM to non---rm sleeper-stop, confirms exit, and marks state exited.
-	stop_out, stop_code := stop_containers_in_dir(cdir, []string{"sleeper-stop"}, 5)
+	stop_out, stop_code := stop_containers_in_dir(cdir, []string{"sleeper-stop"}, 5, context.allocator, verify_sleep_test_pid)
 	defer destroy_signal_outcomes(stop_out)
 	testing.expect_value(t, stop_code, 0)
 	testing.expect_value(t, len(stop_out), 1)
@@ -339,7 +348,7 @@ test_ps_stop_and_kill_real_os_processes :: proc(t: ^testing.T) {
 	// `dokar kill` sends SIGKILL to --rm sleeper-kill by ID prefix, confirms exit, and removes state file.
 	if len(h2.id) >= 6 {
 		prefix2 := h2.id[:6]
-		kill_out, kill_code := kill_containers_in_dir(cdir, []string{prefix2}, .SIGKILL)
+		kill_out, kill_code := kill_containers_in_dir(cdir, []string{prefix2}, .SIGKILL, context.allocator, verify_sleep_test_pid)
 		defer destroy_signal_outcomes(kill_out)
 		testing.expect_value(t, kill_code, 0)
 		testing.expect_value(t, len(kill_out), 1)

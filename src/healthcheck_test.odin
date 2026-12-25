@@ -394,23 +394,23 @@ test_healthcheck_ps_formatting_filter_and_inspect :: proc(t: ^testing.T) {
 	}
 
 	rec_starting := Container_Record{
-		id = "hc0000000001", name = "svc-starting", pid = self_pid, image = "alpine",
+		id = "ac0000000001", name = "svc-starting", pid = self_pid, image = "alpine",
 		command = "sleep 60", created_unix = now_unix - 10, mem_mib = 128, vcpus = 1,
 		status = "running", healthcheck = hc_cfg, health = Health_State{status = "starting"},
 	}
 	rec_healthy := Container_Record{
-		id = "hc0000000002", name = "svc-healthy", pid = self_pid, image = "alpine",
+		id = "ac0000000002", name = "svc-healthy", pid = self_pid, image = "alpine",
 		command = "sleep 60", created_unix = now_unix - 20, mem_mib = 128, vcpus = 1,
 		status = "running", healthcheck = hc_cfg, health = Health_State{status = "healthy"},
 	}
 	rec_unhealthy := Container_Record{
-		id = "hc0000000003", name = "svc-unhealthy", pid = self_pid, image = "alpine",
+		id = "ac0000000003", name = "svc-unhealthy", pid = self_pid, image = "alpine",
 		command = "sleep 60", created_unix = now_unix - 30, mem_mib = 128, vcpus = 1,
 		status = "running", healthcheck = hc_cfg,
 		health = Health_State{status = "unhealthy", failing_streak = 2, log = hlog[:]},
 	}
 	rec_none := Container_Record{
-		id = "hc0000000004", name = "svc-plain", pid = self_pid, image = "alpine",
+		id = "ac0000000004", name = "svc-plain", pid = self_pid, image = "alpine",
 		command = "sleep 60", created_unix = now_unix - 40, mem_mib = 128, vcpus = 1,
 		status = "running",
 	}
@@ -665,7 +665,7 @@ services:
 
 	// Container without healthcheck returns No_Healthcheck
 	rec_nohc := Container_Record{
-		id = "nohc00000001", name = "hctest-nohc-1", pid = i32(posix.getpid()),
+		id = "a0ac00000001", name = "hctest-nohc-1", pid = i32(posix.getpid()),
 		image = "alpine", command = "sleep 60", created_unix = time.to_unix_seconds(time.now()),
 		mem_mib = 128, vcpus = 1, status = "running",
 	}
@@ -676,7 +676,7 @@ services:
 
 	// service_completed_successfully: exit 0 -> Ready, exit 1 -> Failed_Exit
 	rec_done0 := Container_Record{
-		id = "done00000001", name = "hctest-migrate-1", pid = 0,
+		id = "d0ae00000001", name = "hctest-migrate-1", pid = 0,
 		image = "alpine", command = "true", created_unix = time.to_unix_seconds(time.now()),
 		mem_mib = 128, vcpus = 1, status = "exited", exit_code = 0,
 	}
@@ -686,7 +686,7 @@ services:
 	testing.expect_value(t, w_d0.status, Compose_Dep_Wait_Status.Ready)
 
 	rec_done1 := Container_Record{
-		id = "done00000002", name = "hctest-fail-1", pid = 0,
+		id = "d0ae00000002", name = "hctest-fail-1", pid = 0,
 		image = "alpine", command = "false", created_unix = time.to_unix_seconds(time.now()),
 		mem_mib = 128, vcpus = 1, status = "exited", exit_code = 1,
 	}

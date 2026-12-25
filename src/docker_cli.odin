@@ -70,6 +70,7 @@ Logs_CLI_Options :: struct {
 	follow:     bool,
 	timestamps: bool,
 	tail_all:   bool,
+	strip_ansi: bool,
 	tail_lines: int,
 	has_since:  bool,
 	since_raw:  string,
@@ -198,6 +199,12 @@ parse_logs_args :: proc(args: []string) -> (opts: Logs_CLI_Options, ok: bool) {
 				}
 				opts.follow = true
 				opts.timestamps = true
+			case "--strip-ansi":
+				if has_eq {
+					opts.err_msg = arg
+					return opts, false
+				}
+				opts.strip_ansi = true
 			case "--since":
 				val := inline_val
 				if !has_eq {
@@ -988,6 +995,90 @@ filter_and_format_log_bytes :: proc(
 	return out[:]
 }
 
+// Strips ANSI CSI/OSC/ESC sequences and dangerous C0/C1/BiDi override control characters
+// while preserving '\n', '\r', and '\t'.
+sanitize_log_bytes_strip_ansi :: proc(data: []u8, allocator := context.allocator) -> []u8 {
+	out := make([dynamic]u8, 0, len(data), allocator)
+	i := 0
+	for i < len(data) {
+		b := data[i]
+		// ESC sequences
+		if b == 0x1b {
+			if i + 1 >= len(data) {
+				i += 1
+				continue
+			}
+			next := data[i + 1]
+			if next == '[' {
+				// CSI: ESC [ <param/intermediate>* <final 0x40..0x7E>
+				i += 2
+				for i < len(data) && !(data[i] >= 0x40 && data[i] <= 0x7e) {
+					i += 1
+				}
+				if i < len(data) {
+					i += 1
+				}
+				continue
+			}
+			if next == ']' || next == 'P' || next == 'X' || next == '^' || next == '_' {
+				// OSC / DCS / SOS / PM / APC: terminated by BEL (0x07) or ST (ESC \)
+				i += 2
+				for i < len(data) {
+					if data[i] == 0x07 {
+						i += 1
+						break
+					}
+					if data[i] == 0x1b && i + 1 < len(data) && data[i + 1] == '\\' {
+						i += 2
+						break
+					}
+					i += 1
+				}
+				continue
+			}
+			// Other 2-byte ESC sequence (e.g. ESC c, ESC ( B)
+			i += 2
+			if (next == '(' || next == ')' || next == '*' || next == '+') && i < len(data) {
+				i += 1
+			}
+			continue
+		}
+		// 8-bit CSI (0x9B)
+		if b == 0x9b {
+			i += 1
+			for i < len(data) && !(data[i] >= 0x40 && data[i] <= 0x7e) {
+				i += 1
+			}
+			if i < len(data) {
+				i += 1
+			}
+			continue
+		}
+		// UTF-8 C1 control block U+0080..U+009F (0xC2 0x80..0x9F)
+		if b == 0xc2 && i + 1 < len(data) && data[i + 1] >= 0x80 && data[i + 1] <= 0x9f {
+			i += 2
+			continue
+		}
+		// UTF-8 BiDi override & isolate controls:
+		// U+202A..U+202E (0xE2 0x80 0xAA..0xAE) and U+2066..U+2069 (0xE2 0x81 0xA6..0xA9)
+		if b == 0xe2 && i + 2 < len(data) {
+			if (data[i + 1] == 0x80 && data[i + 2] >= 0xaa && data[i + 2] <= 0xae) ||
+			   (data[i + 1] == 0x81 && data[i + 2] >= 0xa6 && data[i + 2] <= 0xa9) {
+				i += 3
+				continue
+			}
+		}
+		// Non-tab/newline/CR C0 control chars and DEL
+		if (b < 0x20 && b != '\n' && b != '\r' && b != '\t') || b == 0x7f {
+			i += 1
+			continue
+		}
+		append(&out, b)
+		i += 1
+	}
+	return out[:]
+}
+
 read_container_logs_in_dir_with_opts :: proc(
 	containers_dir: string,
 	opts: Logs_CLI_Options,
@@ -1017,11 +1108,21 @@ read_container_logs_in_dir_with_opts :: proc(
 			return nil, fmt.aprintf("failed to read log file '%s': %v", rec.log_path, rerr, allocator = allocator), false
 		}
 		if opts.tail_all {
+			if opts.strip_ansi {
+				clean := sanitize_log_bytes_strip_ansi(raw, allocator)
+				delete(raw, allocator)
+				return clean, "", true
+			}
 			return raw, "", true
 		}
 		sliced := slice_tail_lines(raw, opts.tail_lines)
-		out := make([]u8, len(sliced), allocator)
-		copy(out, sliced)
+		out: []u8
+		if opts.strip_ansi {
+			out = sanitize_log_bytes_strip_ansi(sliced, allocator)
+		} else {
+			out = make([]u8, len(sliced), allocator)
+			copy(out, sliced)
+		}
 		delete(raw, allocator)
 		return out, "", true
 	}
@@ -1073,6 +1174,11 @@ read_container_logs_in_dir_with_opts :: proc(
 		fallback_ts_ns,
 		allocator,
 	)
+	if opts.strip_ansi {
+		clean := sanitize_log_bytes_strip_ansi(formatted, allocator)
+		delete(formatted, allocator)
+		return clean, "", true
+	}
 	return formatted, "", true
 }
 
@@ -1167,6 +1273,7 @@ rm_containers_in_dir :: proc(
 	targets: []string,
 	force: bool,
 	allocator := context.allocator,
+	verify_pid_fn: PID_Verify_Fn = verify_container_pid_for_signal,
 ) -> (outcomes: []Signal_Target_Outcome, exit_code: int) {
 	recs := list_all_containers(containers_dir, allocator)
 	defer destroy_container_records(recs, allocator)
@@ -1200,11 +1307,16 @@ rm_containers_in_dir :: proc(
 				had_error = true
 				continue
 			}
-			rc := posix.kill(posix.pid_t(rec.pid), .SIGTERM)
-			if rc == .OK {
-				if !wait_for_pid_exit(rec.pid, 2000, 25) {
-					_ = posix.kill(posix.pid_t(rec.pid), .SIGKILL)
-					_ = wait_for_pid_exit(rec.pid, 500, 10)
+			verifier: PID_Verify_Fn = verify_pid_fn if verify_pid_fn != nil else PID_Verify_Fn(verify_container_pid_for_signal)
+			if verifier(rec) {
+				rc := posix.kill(posix.pid_t(rec.pid), .SIGTERM)
+				if rc == .OK {
+					if !wait_for_pid_exit(rec.pid, 2000, 25) {
+						if verifier(rec) {
+							_ = posix.kill(posix.pid_t(rec.pid), .SIGKILL)
+							_ = wait_for_pid_exit(rec.pid, 500, 10)
+						}
+					}
 				}
 			}
 		}
@@ -2192,6 +2304,9 @@ format_ps_output :: proc(
 
 @(private)
 remove_container_state_file :: proc(containers_dir: string, id: string, allocator := context.allocator) {
+	if !is_valid_container_id(id) {
+		return
+	}
 	fname := fmt.aprintf("%s.json", id, allocator = allocator)
 	defer delete(fname, allocator)
 	fpath := join_dir_file(containers_dir, fname, allocator)
@@ -2225,6 +2340,7 @@ stop_containers_in_dir :: proc(
 	targets: []string,
 	timeout_seconds: int,
 	allocator := context.allocator,
+	verify_pid_fn: PID_Verify_Fn = verify_container_pid_for_signal,
 ) -> (outcomes: []Signal_Target_Outcome, exit_code: int) {
 	recs := list_all_containers(containers_dir, allocator)
 	defer destroy_container_records(recs, allocator)
@@ -2258,6 +2374,17 @@ stop_containers_in_dir :: proc(
 			_ = mark_container_manually_stopped(containers_dir, rec.id, true, allocator)
 		}
 
+		verifier: PID_Verify_Fn = verify_pid_fn if verify_pid_fn != nil else PID_Verify_Fn(verify_container_pid_for_signal)
+		if !verifier(rec) {
+			out[i] = Signal_Target_Outcome{
+				target  = target,
+				ok      = false,
+				err_msg = fmt.aprintf("refusing to signal container '%s' (pid %d): process identity mismatch (possible PID reuse)", target, rec.pid, allocator = allocator),
+			}
+			had_error = true
+			continue
+		}
+
 		escalated_kill := false
 		rc := posix.kill(posix.pid_t(rec.pid), .SIGTERM)
 		if rc != .OK {
@@ -2275,8 +2402,10 @@ stop_containers_in_dir :: proc(
 			exited := wait_for_pid_exit(rec.pid, i64(timeout_seconds) * 1000, 25)
 			if !exited {
 				escalated_kill = true
-				_ = posix.kill(posix.pid_t(rec.pid), .SIGKILL)
-				_ = wait_for_pid_exit(rec.pid, 500, 10)
+				if verifier(rec) {
+					_ = posix.kill(posix.pid_t(rec.pid), .SIGKILL)
+					_ = wait_for_pid_exit(rec.pid, 500, 10)
+				}
 			}
 		}
 
@@ -2316,6 +2445,7 @@ kill_containers_in_dir :: proc(
 	targets: []string,
 	sig: posix.Signal,
 	allocator := context.allocator,
+	verify_pid_fn: PID_Verify_Fn = verify_container_pid_for_signal,
 ) -> (outcomes: []Signal_Target_Outcome, exit_code: int) {
 	recs := list_live_containers(containers_dir, allocator)
 	defer destroy_container_records(recs, allocator)
@@ -2340,6 +2470,16 @@ kill_containers_in_dir :: proc(
 		rec := recs[idx]
 		if !rec.auto_rm {
 			_ = mark_container_manually_stopped(containers_dir, rec.id, true, allocator)
+		}
+		verifier: PID_Verify_Fn = verify_pid_fn if verify_pid_fn != nil else PID_Verify_Fn(verify_container_pid_for_signal)
+		if !verifier(rec) {
+			out[i] = Signal_Target_Outcome{
+				target  = target,
+				ok      = false,
+				err_msg = fmt.aprintf("refusing to kill container '%s' (pid %d): process identity mismatch (possible PID reuse)", target, rec.pid, allocator = allocator),
+			}
+			had_error = true
+			continue
 		}
 		rc := posix.kill(posix.pid_t(rec.pid), sig)
 		if rc != .OK {
@@ -3574,13 +3714,25 @@ cmd_logs :: proc(args: []string) -> int {
 			opts.tail_all, opts.tail_lines, fallback_ts_ns, context.allocator,
 		)
 		if len(filtered) > 0 {
-			_, _ = os.write(os.stdout, filtered)
+			if opts.strip_ansi {
+				clean := sanitize_log_bytes_strip_ansi(filtered, context.allocator)
+				if len(clean) > 0 do _, _ = os.write(os.stdout, clean)
+				delete(clean)
+			} else {
+				_, _ = os.write(os.stdout, filtered)
+			}
 		}
 		delete(filtered)
 	} else {
 		to_write := init_data if opts.tail_all else slice_tail_lines(init_data, opts.tail_lines)
 		if len(to_write) > 0 {
-			_, _ = os.write(os.stdout, to_write)
+			if opts.strip_ansi {
+				clean := sanitize_log_bytes_strip_ansi(to_write, context.allocator)
+				if len(clean) > 0 do _, _ = os.write(os.stdout, clean)
+				delete(clean)
+			} else {
+				_, _ = os.write(os.stdout, to_write)
+			}
 		}
 	}
 	delete(init_data)
@@ -3611,14 +3763,20 @@ cmd_logs :: proc(args: []string) -> int {
 	pending := make([dynamic]u8, 0, 512, context.allocator)
 	defer delete(pending)
 
-	emit_stream_line :: proc(line: []u8, show_ts: bool, has_since: bool, since_ns: i64, has_until: bool, until_ns: i64) {
+	emit_stream_line :: proc(line: []u8, show_ts: bool, strip_ansi: bool, has_since: bool, since_ns: i64, has_until: bool, until_ns: i64) {
 		if len(line) == 0 {
 			return
 		}
 		now_stream_ns := time.to_unix_nanoseconds(time.now())
 		out := filter_and_format_log_bytes(line, show_ts, has_since, since_ns, has_until, until_ns, true, 0, now_stream_ns, context.allocator)
 		if len(out) > 0 {
-			_, _ = os.write(os.stdout, out)
+			if strip_ansi {
+				clean := sanitize_log_bytes_strip_ansi(out, context.allocator)
+				if len(clean) > 0 do _, _ = os.write(os.stdout, clean)
+				delete(clean)
+			} else {
+				_, _ = os.write(os.stdout, out)
+			}
 		}
 		delete(out)
 	}
@@ -3629,6 +3787,7 @@ cmd_logs :: proc(args: []string) -> int {
 		pending: ^[dynamic]u8,
 		need_ts: bool,
 		show_ts: bool,
+		strip_ansi: bool,
 		has_since: bool,
 		since_ns: i64,
 		has_until: bool,
@@ -3638,13 +3797,19 @@ cmd_logs :: proc(args: []string) -> int {
 			n, rerr := os.read(f, buf)
 			if n > 0 {
 				if !need_ts {
-					_, _ = os.write(os.stdout, buf[:n])
+					if strip_ansi {
+						clean := sanitize_log_bytes_strip_ansi(buf[:n], context.allocator)
+						if len(clean) > 0 do _, _ = os.write(os.stdout, clean)
+						delete(clean)
+					} else {
+						_, _ = os.write(os.stdout, buf[:n])
+					}
 				} else {
 					append(pending, ..buf[:n])
 					start := 0
 					for i := 0; i < len(pending); i += 1 {
 						if pending[i] == '\n' {
-							emit_stream_line(pending[start:i + 1], show_ts, has_since, since_ns, has_until, until_ns)
+							emit_stream_line(pending[start:i + 1], show_ts, strip_ansi, has_since, since_ns, has_until, until_ns)
 							start = i + 1
 						}
 					}
@@ -3664,7 +3829,7 @@ cmd_logs :: proc(args: []string) -> int {
 	}
 
 	for !sync.atomic_load(&g_logs_follow_stop) {
-		drain_log(f, buf[:], &pending, need_ts_processing, opts.timestamps, opts.has_since, since_ns, opts.has_until, until_ns)
+		drain_log(f, buf[:], &pending, need_ts_processing, opts.timestamps, opts.strip_ansi, opts.has_since, since_ns, opts.has_until, until_ns)
 		if opts.has_until && time.to_unix_nanoseconds(time.now()) > until_ns {
 			break
 		}
@@ -3676,13 +3841,13 @@ cmd_logs :: proc(args: []string) -> int {
 			}
 		}
 		if done {
-			drain_log(f, buf[:], &pending, need_ts_processing, opts.timestamps, opts.has_since, since_ns, opts.has_until, until_ns)
+			drain_log(f, buf[:], &pending, need_ts_processing, opts.timestamps, opts.strip_ansi, opts.has_since, since_ns, opts.has_until, until_ns)
 			break
 		}
 		time.sleep(25 * time.Millisecond)
 	}
 	if need_ts_processing && len(pending) > 0 {
-		emit_stream_line(pending[:], opts.timestamps, opts.has_since, since_ns, opts.has_until, until_ns)
+		emit_stream_line(pending[:], opts.timestamps, opts.strip_ansi, opts.has_since, since_ns, opts.has_until, until_ns)
 	}
 	return 0
 }

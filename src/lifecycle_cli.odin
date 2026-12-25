@@ -527,19 +527,26 @@ launch_started_container_detached :: proc(
 	id: string,
 	existing_log_path: string,
 ) -> (err_msg: string, ok: bool) {
+	run_dir := resolve_ephemeral_run_dir(env, context.allocator)
+	defer delete(run_dir)
+	_ = ensure_private_dir(run_dir, context.allocator)
+	real_run, _ := canonicalize_state_dir(run_dir, context.allocator)
+	defer delete(real_run)
+	allowed_run := [1]string{real_run}
+
 	log_path := ""
 	owns_log_path := false
-	if len(existing_log_path) > 0 {
+	if len(existing_log_path) > 0 && len(real_run) > 0 && is_path_parent_within_canonical_roots(existing_log_path, allowed_run[:], context.allocator) {
 		log_path = existing_log_path
 		slash := strings.last_index_byte(log_path, '/')
 		if slash > 0 {
-			_ = os.make_directory_all(log_path[:slash])
+			_ = ensure_private_dir(log_path[:slash], context.allocator)
 		}
 	} else {
 		logs_dir := resolve_logs_dir(env, context.allocator)
 		defer delete(logs_dir)
-		if mk_err := os.make_directory_all(logs_dir); mk_err != nil && !os.is_dir(logs_dir) {
-			return fmt.aprintf("failed to create logs directory '%s': %v", logs_dir, mk_err), false
+		if !ensure_private_dir(logs_dir, context.allocator) {
+			return fmt.aprintf("failed to create logs directory '%s'", logs_dir), false
 		}
 		log_path = container_log_path(logs_dir, id, context.allocator)
 		owns_log_path = true
@@ -559,9 +566,6 @@ launch_started_container_detached :: proc(
 		return fmt.aprintf("failed to open container log '%s': %v", log_path, lerr), false
 	}
 
-	run_dir := resolve_ephemeral_run_dir(env, context.allocator)
-	defer delete(run_dir)
-	_ = os.make_directory_all(run_dir)
 	ready_name := fmt.aprintf(".ready-start-%s", id)
 	ready_path := join_dir_file(run_dir, ready_name)
 	delete(ready_name)
@@ -690,13 +694,32 @@ cmd_start_detached :: proc(args: []string) -> int {
 		fmt.eprintln("error: invalid internal _start-detached invocation")
 		return 2
 	}
-	_ = posix.setsid()
 	id := args[0]
 	log_path := args[1]
 	ready_path := args[2]
+	if !is_valid_container_id(id) {
+		fmt.eprintln("error: invalid container ID in internal _start-detached invocation")
+		return 2
+	}
 
 	env := read_env_paths(context.allocator)
 	defer destroy_env_paths(env, context.allocator)
+
+	run_dir := resolve_ephemeral_run_dir(env, context.allocator)
+	defer delete(run_dir)
+	real_run, rok := canonicalize_state_dir(run_dir, context.allocator)
+	defer delete(real_run)
+	if !rok {
+		fmt.eprintln("error: runtime directory does not exist for internal _start-detached invocation")
+		return 2
+	}
+	allowed := [1]string{real_run}
+	if !is_path_parent_within_canonical_roots(log_path, allowed[:], context.allocator) ||
+	   !is_path_parent_within_canonical_roots(ready_path, allowed[:], context.allocator) {
+		fmt.eprintln("error: detached start log/ready path must reside inside $DOKAR_HOME/run")
+		return 2
+	}
+	_ = posix.setsid()
 
 	cdir := resolve_containers_dir(env, context.allocator)
 	defer delete(cdir)

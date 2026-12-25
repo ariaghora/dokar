@@ -1374,25 +1374,25 @@ test_compose_up_wait_options_help_and_readiness_states :: proc(t: ^testing.T) {
 
 	hc_cmd := [?]string{"CMD-SHELL", "true"}
 	rec_db := Container_Record{
-		id = "wdb000000001", name = "wproj-db-1", pid = i32(posix.getpid()),
+		id = "adb000000001", name = "wproj-db-1", pid = i32(posix.getpid()),
 		image = "postgres:16", command = "postgres", created_unix = time.to_unix_seconds(time.now()),
 		mem_mib = 128, vcpus = 1, status = "running",
 		healthcheck = Healthcheck_Config{test = hc_cmd[:]},
 		health      = Health_State{status = "starting"},
 	}
 	rec_web := Container_Record{
-		id = "wweb00000001", name = "wproj-web-1", pid = i32(posix.getpid()),
+		id = "aeb000000001", name = "wproj-web-1", pid = i32(posix.getpid()),
 		image = "alpine:3.21", command = "sleep 60", created_unix = time.to_unix_seconds(time.now()),
 		mem_mib = 128, vcpus = 1, status = "running",
 	}
 	rec_disabled_hc := Container_Record{
-		id = "wdis00000001", name = "wproj-disabled-1", pid = i32(posix.getpid()),
+		id = "ad1500000001", name = "wproj-disabled-1", pid = i32(posix.getpid()),
 		image = "alpine:3.21", command = "sleep 60", created_unix = time.to_unix_seconds(time.now()),
 		mem_mib = 128, vcpus = 1, status = "running",
 		healthcheck = Healthcheck_Config{disabled = true},
 	}
 	rec_oneshot_ok := Container_Record{
-		id = "wone00000001", name = "wproj-migrate-1", pid = 0,
+		id = "a0ae00000001", name = "wproj-migrate-1", pid = 0,
 		image = "alpine:3.21", command = "true", created_unix = time.to_unix_seconds(time.now()),
 		mem_mib = 128, vcpus = 1, status = "exited", exit_code = 0,
 	}
@@ -1416,7 +1416,7 @@ test_compose_up_wait_options_help_and_readiness_states :: proc(t: ^testing.T) {
 	testing.expect(t, strings.contains(w_to.err_msg, "db"), "timeout error names pending service")
 
 	// 3b. Transition starting -> healthy makes whole stack Ready
-	uctx := Compose_Up_Wait_Updater_Ctx{containers_dir = cdir, container_id = "wdb000000001", next_status = "healthy", delay_ms = 35}
+	uctx := Compose_Up_Wait_Updater_Ctx{containers_dir = cdir, container_id = "adb000000001", next_status = "healthy", delay_ms = 35}
 	uth := thread.create(compose_up_wait_updater_proc)
 	uth.data = &uctx
 	thread.start(uth)
@@ -1427,20 +1427,20 @@ test_compose_up_wait_options_help_and_readiness_states :: proc(t: ^testing.T) {
 	testing.expect_value(t, w_ready.status, Compose_Dep_Wait_Status.Ready)
 
 	// 3c. Unhealthy service fails immediately with .Unhealthy
-	_ = update_container_health(cdir, "wdb000000001", Health_State{status = "unhealthy"})
+	_ = update_container_health(cdir, "adb000000001", Health_State{status = "unhealthy"})
 	w_unh := compose_wait_for_services_ready_in_dir(cdir, targets_ok, 2 * time.Second, compose_up_wait_always_alive, nil, 10 * time.Millisecond, false)
 	defer destroy_compose_dep_wait_result(&w_unh)
 	testing.expect_value(t, w_unh.status, Compose_Dep_Wait_Status.Unhealthy)
 
 	// 3d. Healthchecked service exiting unexpectedly fails with .Exited
-	_ = mark_container_exited(cdir, "wdb000000001", 0, time.to_unix_seconds(time.now()))
+	_ = mark_container_exited(cdir, "adb000000001", 0, time.to_unix_seconds(time.now()))
 	w_hc_exit := compose_wait_for_services_ready_in_dir(cdir, []Compose_Wait_Target{{service = "db", container_name = "wproj-db-1"}}, 2 * time.Second, compose_up_wait_always_alive, nil, 10 * time.Millisecond, false)
 	defer destroy_compose_dep_wait_result(&w_hc_exit)
 	testing.expect_value(t, w_hc_exit.status, Compose_Dep_Wait_Status.Exited)
 
 	// 3e. Non-healthchecked service exiting with non-zero code fails with .Failed_Exit
 	rec_fail := Container_Record{
-		id = "wfail0000001", name = "wproj-fail-1", pid = 0,
+		id = "afa110000001", name = "wproj-fail-1", pid = 0,
 		image = "alpine:3.21", command = "false", created_unix = time.to_unix_seconds(time.now()),
 		mem_mib = 128, vcpus = 1, status = "exited", exit_code = 2,
 	}
