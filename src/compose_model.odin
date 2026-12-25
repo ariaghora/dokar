@@ -7,6 +7,8 @@ import "core:slice"
 import "core:strconv"
 import "core:strings"
 
+import "oci"
+
 // =============================================================================
 // Docker Compose Model, Parser, Dependency Graph & Argv Translation
 // =============================================================================
@@ -260,6 +262,38 @@ destroy_compose_project :: proc(proj: ^Compose_Project, allocator := context.all
 	delete(proj.volumes)
 	delete(proj.default_network_name, allocator)
 	proj^ = {}
+}
+
+@(private)
+compose_has_control_chars :: proc(s: string) -> bool {
+	for i := 0; i < len(s); i += 1 {
+		ch := s[i]
+		if ch < 0x20 || ch == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+@(private)
+compose_is_safe_field :: proc(s: string) -> bool {
+	if len(s) == 0 || s[0] == '-' || compose_has_control_chars(s) {
+		return false
+	}
+	return true
+}
+
+@(private)
+compose_is_valid_image_ref :: proc(image: string) -> bool {
+	if !compose_is_safe_field(image) || is_rootfs_image_path(image) {
+		return false
+	}
+	parsed, err := oci.parse_image_ref(image, context.temp_allocator)
+	if err != .None {
+		return false
+	}
+	oci.destroy_image_ref(&parsed, context.temp_allocator)
+	return true
 }
 
 // Sanitizes a project name per Docker Compose rules:
@@ -785,6 +819,10 @@ parse_compose_service_volume :: proc(
 		if derr != nil {
 			cleaned_dst = strings.clone(dst_str, allocator)
 		}
+		if len(src_str) > 0 && !compose_is_safe_field(src_str) {
+			delete(cleaned_dst, allocator)
+			return fmt.aprintf("invalid volume name '%s'", src_str, allocator = allocator), false
+		}
 		append(&svc.volumes, Compose_Volume_Mount{
 			mount_type   = .Volume,
 			source       = strings.clone(src_str, allocator),
@@ -866,32 +904,56 @@ parse_compose_service_node :: proc(
 		switch k {
 		case "image":
 			if v.kind == .Scalar {
+				if len(v.scalar) > 0 && !compose_is_valid_image_ref(v.scalar) {
+					return fmt.aprintf("service '%s': invalid image reference '%s'", svc.name, v.scalar, allocator = allocator), false
+				}
 				delete(svc.image, allocator)
 				svc.image = strings.clone(v.scalar, allocator)
 			}
 		case "container_name":
 			if v.kind == .Scalar {
+				if len(v.scalar) > 0 && (!compose_is_safe_field(v.scalar) || !is_valid_container_name(v.scalar)) {
+					return fmt.aprintf("service '%s': invalid container_name '%s'", svc.name, v.scalar, allocator = allocator), false
+				}
 				delete(svc.container_name, allocator)
 				svc.container_name = strings.clone(v.scalar, allocator)
 			}
 		case "build":
 			if v.kind == .Scalar {
+				if !compose_is_safe_field(v.scalar) {
+					return fmt.aprintf("service '%s': invalid build context '%s'", svc.name, v.scalar, allocator = allocator), false
+				}
 				delete(svc.build.context_dir, allocator)
 				svc.build.context_dir = resolve_compose_rel_path(v.scalar, compose_dir, allocator)
+				if !compose_is_safe_field(svc.build.context_dir) {
+					return fmt.aprintf("service '%s': invalid resolved build context '%s'", svc.name, svc.build.context_dir, allocator = allocator), false
+				}
 				svc.build.has_build = true
 			} else if v.kind == .Mapping {
 				svc.build.has_build = true
 				if cn, has_c := yaml_map_get(v, "context"); has_c && cn.kind == .Scalar {
+					if !compose_is_safe_field(cn.scalar) {
+						return fmt.aprintf("service '%s': invalid build context '%s'", svc.name, cn.scalar, allocator = allocator), false
+					}
 					delete(svc.build.context_dir, allocator)
 					svc.build.context_dir = resolve_compose_rel_path(cn.scalar, compose_dir, allocator)
+					if !compose_is_safe_field(svc.build.context_dir) {
+						return fmt.aprintf("service '%s': invalid resolved build context '%s'", svc.name, svc.build.context_dir, allocator = allocator), false
+					}
 				} else if len(svc.build.context_dir) == 0 {
 					svc.build.context_dir = strings.clone(compose_dir, allocator)
 				}
 				if dn, has_d := yaml_map_get(v, "dockerfile"); has_d && dn.kind == .Scalar {
+					if len(dn.scalar) > 0 && !compose_is_safe_field(dn.scalar) {
+						return fmt.aprintf("service '%s': invalid build dockerfile '%s'", svc.name, dn.scalar, allocator = allocator), false
+					}
 					delete(svc.build.dockerfile, allocator)
 					svc.build.dockerfile = strings.clone(dn.scalar, allocator)
 				}
 				if tn, has_t := yaml_map_get(v, "target"); has_t && tn.kind == .Scalar {
+					if len(tn.scalar) > 0 && !compose_is_safe_field(tn.scalar) {
+						return fmt.aprintf("service '%s': invalid build target '%s'", svc.name, tn.scalar, allocator = allocator), false
+					}
 					delete(svc.build.target, allocator)
 					svc.build.target = strings.clone(tn.scalar, allocator)
 				}
@@ -921,16 +983,25 @@ parse_compose_service_node :: proc(
 			}
 		case "working_dir":
 			if v.kind == .Scalar {
+				if compose_has_control_chars(v.scalar) {
+					return fmt.aprintf("service '%s': invalid working_dir containing control characters", svc.name, allocator = allocator), false
+				}
 				delete(svc.working_dir, allocator)
 				svc.working_dir = strings.clone(v.scalar, allocator)
 			}
 		case "user":
 			if v.kind == .Scalar {
+				if compose_has_control_chars(v.scalar) {
+					return fmt.aprintf("service '%s': invalid user containing control characters", svc.name, allocator = allocator), false
+				}
 				delete(svc.user, allocator)
 				svc.user = strings.clone(v.scalar, allocator)
 			}
 		case "hostname":
 			if v.kind == .Scalar {
+				if len(v.scalar) > 0 && !compose_is_safe_field(v.scalar) {
+					return fmt.aprintf("service '%s': invalid hostname '%s'", svc.name, v.scalar, allocator = allocator), false
+				}
 				delete(svc.hostname, allocator)
 				svc.hostname = strings.clone(v.scalar, allocator)
 			}
@@ -1015,6 +1086,9 @@ parse_compose_service_node :: proc(
 			if v.kind == .Sequence {
 				for item in v.items {
 					if item.kind == .Scalar && len(item.scalar) > 0 {
+						if !compose_is_safe_field(item.scalar) {
+							return fmt.aprintf("service '%s': invalid network name '%s'", svc.name, item.scalar, allocator = allocator), false
+						}
 						append(&svc.networks, Compose_Service_Network{
 							key = strings.clone(item.scalar, allocator),
 						})
@@ -1022,6 +1096,9 @@ parse_compose_service_node :: proc(
 				}
 			} else if v.kind == .Mapping {
 				for &e in v.entries {
+					if !compose_is_safe_field(e.key) {
+						return fmt.aprintf("service '%s': invalid network name '%s'", svc.name, e.key, allocator = allocator), false
+					}
 					snet := Compose_Service_Network{
 						key = strings.clone(e.key, allocator),
 					}
@@ -1029,6 +1106,11 @@ parse_compose_service_node :: proc(
 						if an, has_a := yaml_map_get(&e.value, "aliases"); has_a && an.kind == .Sequence {
 							for aitem in an.items {
 								if aitem.kind == .Scalar && len(aitem.scalar) > 0 {
+									if !compose_is_safe_field(aitem.scalar) {
+										destroy_compose_string_list(&snet.aliases, allocator)
+										delete(snet.key, allocator)
+										return fmt.aprintf("service '%s': invalid network alias '%s'", svc.name, aitem.scalar, allocator = allocator), false
+									}
 									append(&snet.aliases, strings.clone(aitem.scalar, allocator))
 								}
 							}
@@ -1039,6 +1121,9 @@ parse_compose_service_node :: proc(
 			}
 		case "network_mode":
 			if v.kind == .Scalar {
+				if len(v.scalar) > 0 && !compose_is_safe_field(v.scalar) {
+					return fmt.aprintf("service '%s': invalid network_mode '%s'", svc.name, v.scalar, allocator = allocator), false
+				}
 				delete(svc.network_mode, allocator)
 				svc.network_mode = strings.clone(v.scalar, allocator)
 			}
@@ -1204,6 +1289,9 @@ finalize_compose_project :: proc(proj: ^Compose_Project, allocator := context.al
 		} else {
 			net.resolved_name = fmt.aprintf("%s_%s", proj.name, net.key, allocator = allocator)
 		}
+		if !compose_is_safe_field(net.resolved_name) {
+			return fmt.aprintf("invalid network name '%s'", net.resolved_name, allocator = allocator), false
+		}
 		if net.key == "default" {
 			has_custom_default = true
 			proj.default_network_name = strings.clone(net.resolved_name, allocator)
@@ -1224,6 +1312,9 @@ finalize_compose_project :: proc(proj: ^Compose_Project, allocator := context.al
 		} else {
 			vol.resolved_name = fmt.aprintf("%s_%s", proj.name, vol.key, allocator = allocator)
 		}
+		if !compose_is_safe_field(vol.resolved_name) {
+			return fmt.aprintf("invalid volume name '%s'", vol.resolved_name, allocator = allocator), false
+		}
 	}
 
 	// Resolve per-service volumes and networks
@@ -1234,6 +1325,9 @@ finalize_compose_project :: proc(proj: ^Compose_Project, allocator := context.al
 					delete(m.source, allocator)
 					m.source = strings.clone(vdef.resolved_name, allocator)
 				} else {
+					if !compose_is_safe_field(m.volume_key) {
+						return fmt.aprintf("service '%s': invalid volume name '%s'", svc.name, m.volume_key, allocator = allocator), false
+					}
 					resolved := fmt.aprintf("%s_%s", proj.name, m.volume_key, allocator = allocator)
 					delete(m.source, allocator)
 					m.source = resolved
@@ -1328,6 +1422,10 @@ parse_compose_documents :: proc(
 
 		if nets_node, has_nets := yaml_map_get(&root, "networks"); has_nets && nets_node.kind == .Mapping {
 			for &entry in nets_node.entries {
+				if !compose_is_safe_field(entry.key) {
+					destroy_compose_project(&proj, allocator)
+					return {}, fmt.aprintf("invalid network name '%s'", entry.key, allocator = allocator), false
+				}
 				ndef: ^Compose_Network_Def
 				if existing, found := compose_find_network_def(&proj, entry.key); found {
 					ndef = existing
@@ -1340,6 +1438,10 @@ parse_compose_documents :: proc(
 				}
 				if entry.value.kind == .Mapping {
 					if nn, has_n := yaml_map_get(&entry.value, "name"); has_n && nn.kind == .Scalar {
+						if len(nn.scalar) > 0 && !compose_is_safe_field(nn.scalar) {
+							destroy_compose_project(&proj, allocator)
+							return {}, fmt.aprintf("invalid network name '%s'", nn.scalar, allocator = allocator), false
+						}
 						delete(ndef.name, allocator)
 						ndef.name = strings.clone(nn.scalar, allocator)
 					}
@@ -1349,6 +1451,10 @@ parse_compose_documents :: proc(
 						} else if en.kind == .Mapping {
 							ndef.external = true
 							if enn, has_enn := yaml_map_get(en, "name"); has_enn && enn.kind == .Scalar {
+								if len(enn.scalar) > 0 && !compose_is_safe_field(enn.scalar) {
+									destroy_compose_project(&proj, allocator)
+									return {}, fmt.aprintf("invalid external network name '%s'", enn.scalar, allocator = allocator), false
+								}
 								delete(ndef.name, allocator)
 								ndef.name = strings.clone(enn.scalar, allocator)
 							}
@@ -1369,6 +1475,10 @@ parse_compose_documents :: proc(
 
 		if vols_node, has_vols := yaml_map_get(&root, "volumes"); has_vols && vols_node.kind == .Mapping {
 			for &entry in vols_node.entries {
+				if !compose_is_safe_field(entry.key) {
+					destroy_compose_project(&proj, allocator)
+					return {}, fmt.aprintf("invalid volume name '%s'", entry.key, allocator = allocator), false
+				}
 				vdef: ^Compose_Volume_Def
 				if existing, found := compose_find_volume_def(&proj, entry.key); found {
 					vdef = existing
@@ -1381,6 +1491,10 @@ parse_compose_documents :: proc(
 				}
 				if entry.value.kind == .Mapping {
 					if nn, has_n := yaml_map_get(&entry.value, "name"); has_n && nn.kind == .Scalar {
+						if len(nn.scalar) > 0 && !compose_is_safe_field(nn.scalar) {
+							destroy_compose_project(&proj, allocator)
+							return {}, fmt.aprintf("invalid volume name '%s'", nn.scalar, allocator = allocator), false
+						}
 						delete(vdef.name, allocator)
 						vdef.name = strings.clone(nn.scalar, allocator)
 					}
@@ -1390,6 +1504,10 @@ parse_compose_documents :: proc(
 						} else if en.kind == .Mapping {
 							vdef.external = true
 							if enn, has_enn := yaml_map_get(en, "name"); has_enn && enn.kind == .Scalar {
+								if len(enn.scalar) > 0 && !compose_is_safe_field(enn.scalar) {
+									destroy_compose_project(&proj, allocator)
+									return {}, fmt.aprintf("invalid external volume name '%s'", enn.scalar, allocator = allocator), false
+								}
 								delete(vdef.name, allocator)
 								vdef.name = strings.clone(enn.scalar, allocator)
 							}
@@ -1409,6 +1527,10 @@ parse_compose_documents :: proc(
 				return {}, strings.clone("'services' must be a YAML mapping", allocator), false
 			}
 			for &entry in svcs_node.entries {
+				if !compose_is_safe_field(entry.key) {
+					destroy_compose_project(&proj, allocator)
+					return {}, fmt.aprintf("invalid service name '%s'", entry.key, allocator = allocator), false
+				}
 				svc_ptr: ^Compose_Service
 				if existing, found := compose_find_service(&proj, entry.key); found {
 					svc_ptr = existing
@@ -1911,9 +2033,15 @@ build_service_run_args :: proc(
 		return nil, fmt.aprintf("service '%s' has neither 'image' nor 'build' specified", svc.name, allocator = allocator), false
 	}
 	defer delete(image, allocator)
+	if !compose_is_valid_image_ref(image) {
+		return nil, fmt.aprintf("service '%s': invalid image reference '%s'", svc.name, image, allocator = allocator), false
+	}
 
 	cname := compose_service_container_name(proj, svc, allocator)
 	defer delete(cname, allocator)
+	if !compose_is_safe_field(cname) || !is_valid_container_name(cname) {
+		return nil, fmt.aprintf("service '%s': invalid container name '%s'", svc.name, cname, allocator = allocator), false
+	}
 
 	argv = make([dynamic]string, 0, 24, allocator)
 	append(&argv, strings.clone("-d", allocator))
@@ -2103,7 +2231,7 @@ build_service_run_args :: proc(
 		}
 	}
 
-	append(&argv, strings.clone(image, allocator))
+	append(&argv, fmt.aprintf("--image=%s", image, allocator = allocator))
 
 	extra_ep := svc.entrypoint[1:] if (svc.has_entrypoint && len(svc.entrypoint) > 1) else nil
 	if len(extra_ep) > 0 || (svc.has_command && len(svc.command) > 0) {
@@ -2139,6 +2267,13 @@ build_service_build_args :: proc(
 	}
 	tag := compose_service_image_name(proj, svc, allocator)
 	defer delete(tag, allocator)
+	if !compose_is_valid_image_ref(tag) {
+		return nil, fmt.aprintf("service '%s': invalid build image tag '%s'", svc.name, tag, allocator = allocator), false
+	}
+	ctx := svc.build.context_dir if len(svc.build.context_dir) > 0 else proj.project_dir
+	if !compose_is_safe_field(ctx) {
+		return nil, fmt.aprintf("service '%s': invalid build context '%s'", svc.name, ctx, allocator = allocator), false
+	}
 
 	argv = make([dynamic]string, 0, 12, allocator)
 	append(&argv, strings.clone("-t", allocator), strings.clone(tag, allocator))
@@ -2162,7 +2297,7 @@ build_service_build_args :: proc(
 	for earg in extra_build_args {
 		append(&argv, strings.clone("--build-arg", allocator), strings.clone(earg, allocator))
 	}
-	ctx := svc.build.context_dir if len(svc.build.context_dir) > 0 else proj.project_dir
+	append(&argv, strings.clone("--", allocator))
 	append(&argv, strings.clone(ctx, allocator))
 	return argv, "", true
 }

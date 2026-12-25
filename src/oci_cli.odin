@@ -186,11 +186,40 @@ parse_pull_args :: proc(args: []string) -> (opts: Pull_CLI_Options, ok: bool) {
 			opts.show_help = true
 			return opts, true
 		}
+		if arg == "--" {
+			if i + 1 < len(args) {
+				if len(opts.image_ref) > 0 || i + 2 < len(args) {
+					opts.err_msg = "pull accepts exactly 1 image reference"
+					return opts, false
+				}
+				opts.image_ref = args[i + 1]
+			}
+			break
+		}
 		if strings.has_prefix(arg, "-") {
 			flag, inline_val, has_eq := split_flag_eq(arg)
 			switch flag {
 			case "-q", "--quiet":
 				opts.quiet = true
+			case "--image":
+				val := inline_val
+				if !has_eq {
+					if i + 1 >= len(args) {
+						opts.err_msg = "--image requires an OCI image reference"
+						return opts, false
+					}
+					i += 1
+					val = args[i]
+				}
+				if len(opts.image_ref) > 0 {
+					opts.err_msg = "pull accepts exactly 1 image reference"
+					return opts, false
+				}
+				if !compose_is_valid_image_ref(val) {
+					opts.err_msg = "invalid --image reference"
+					return opts, false
+				}
+				opts.image_ref = val
 			case "--progress":
 				val := inline_val
 				if !has_eq {

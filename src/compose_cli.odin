@@ -3755,7 +3755,11 @@ cmd_compose_exec :: proc(gopts: Compose_Global_Options, cwd: string) -> int {
 	for ef in opts.env_files {
 		append(&exec_args, "--env-file", ef)
 	}
-	append(&exec_args, target_container, "--")
+	if !compose_is_safe_field(target_container) {
+		fmt.eprintf("error: invalid target container name '%s'\n", target_container)
+		return 1
+	}
+	append(&exec_args, "--", target_container, "--")
 	for c in opts.command {
 		append(&exec_args, c)
 	}
@@ -4430,12 +4434,16 @@ compose_pull_child_exec :: proc(
 	defer mem.dynamic_arena_destroy(&arena)
 	a := mem.dynamic_arena_allocator(&arena)
 
+	if !compose_is_valid_image_ref(job.image_ref) {
+		return 1, fmt.aprintf("invalid image reference '%s'", job.image_ref, allocator = allocator)
+	}
+
 	cmd := make([dynamic]string, 0, 6, a)
 	append(&cmd, ctx.exe_path, "pull", "-q")
 	if len(job.platform) > 0 {
 		append(&cmd, "--platform", job.platform)
 	}
-	append(&cmd, job.image_ref)
+	append(&cmd, fmt.aprintf("--image=%s", job.image_ref, allocator = a))
 
 	pipe_r, pipe_w, perr := os.pipe()
 	if perr != nil {
@@ -5306,6 +5314,12 @@ build_service_oneoff_run_args :: proc(
 		return nil, fmt.aprintf("service '%s' has neither 'image' nor 'build' specified", svc.name, allocator = allocator), false
 	}
 	defer delete(image, allocator)
+	if !compose_is_valid_image_ref(image) {
+		return nil, fmt.aprintf("service '%s': invalid image reference '%s'", svc.name, image, allocator = allocator), false
+	}
+	if !compose_is_safe_field(container_name) || !is_valid_container_name(container_name) {
+		return nil, fmt.aprintf("service '%s': invalid container name '%s'", svc.name, container_name, allocator = allocator), false
+	}
 
 	argv = make([dynamic]string, 0, 28, allocator)
 	if opts.rm {
@@ -5495,7 +5509,7 @@ build_service_oneoff_run_args :: proc(
 		} else {
 			append(&argv, strings.clone("--entrypoint", allocator), strings.clone(ep_words[0], allocator))
 		}
-		append(&argv, strings.clone(image, allocator))
+		append(&argv, fmt.aprintf("--image=%s", image, allocator = allocator))
 		extra_ep := ep_words[1:] if len(ep_words) > 1 else nil
 		if len(extra_ep) > 0 || len(opts.command) > 0 {
 			append(&argv, strings.clone("--", allocator))
@@ -5514,7 +5528,7 @@ build_service_oneoff_run_args :: proc(
 				append(&argv, strings.clone("--entrypoint", allocator), strings.clone(svc.entrypoint[0], allocator))
 			}
 		}
-		append(&argv, strings.clone(image, allocator))
+		append(&argv, fmt.aprintf("--image=%s", image, allocator = allocator))
 		extra_ep := svc.entrypoint[1:] if (svc.has_entrypoint && len(svc.entrypoint) > 1) else nil
 		eff_cmd := opts.command if len(opts.command) > 0 else (svc.command[:] if svc.has_command else nil)
 		if len(extra_ep) > 0 || len(eff_cmd) > 0 {

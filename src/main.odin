@@ -1032,7 +1032,7 @@ append_env_flag :: proc(
 	lookup_env: Env_Lookup_Fn,
 	allocator := context.allocator,
 ) -> bool {
-	if len(spec) == 0 {
+	if len(spec) == 0 || strings.index_byte(spec, 0) >= 0 {
 		return false
 	}
 	if eq_idx := strings.index_byte(spec, '='); eq_idx >= 0 {
@@ -1045,6 +1045,9 @@ append_env_flag :: proc(
 	if lookup_env != nil {
 		if val, found := lookup_env(spec, allocator); found {
 			defer delete(val, allocator)
+			if strings.index_byte(val, 0) >= 0 {
+				return false
+			}
 			append(envs, fmt.aprintf("%s=%s", spec, val, allocator = allocator))
 		}
 	}
@@ -1072,6 +1075,18 @@ finalize_run_opts :: proc(
 	if opts.persist && opts.read_only {
 		destroy_run_cli_options(opts, allocator)
 		opts.err_msg = "--persist cannot be combined with --read-only"
+		return false
+	}
+	if opts.has_image_ref && opts.has_explicit_rootfs {
+		destroy_run_cli_options(opts, allocator)
+		opts.err_msg = "--image cannot be combined with --rootfs"
+		opts.err_exit_code = 125
+		return false
+	}
+	if opts.has_image_ref && opts.has_from_snapshot {
+		destroy_run_cli_options(opts, allocator)
+		opts.err_msg = "--image cannot be combined with --from-snapshot"
+		opts.err_exit_code = 125
 		return false
 	}
 	if opts.has_from_snapshot {
@@ -1336,7 +1351,7 @@ parse_run_args_with_context_impl :: proc(
 				}
 				return opts, true
 			}
-			if !opts.has_explicit_rootfs {
+			if !opts.has_explicit_rootfs && !opts.has_image_ref {
 				if is_rootfs_image_path(arg) {
 					opts.explicit_rootfs = arg
 					opts.has_explicit_rootfs = true
@@ -1378,6 +1393,26 @@ parse_run_args_with_context_impl :: proc(
 
 		flag, inline_val, has_eq := split_flag_eq(arg)
 		switch flag {
+		case "--image":
+			val := inline_val
+			if !has_eq {
+				if i + 1 >= len(args) {
+					destroy_run_cli_options(&opts, allocator)
+					opts.err_msg = "--image requires an OCI image reference"
+					opts.err_exit_code = 125
+					return opts, false
+				}
+				i += 1
+				val = args[i]
+			}
+			if !compose_is_valid_image_ref(val) {
+				destroy_run_cli_options(&opts, allocator)
+				opts.err_msg = "invalid --image reference"
+				opts.err_exit_code = 125
+				return opts, false
+			}
+			opts.image_ref = val
+			opts.has_image_ref = true
 		case "--rootfs":
 			val := inline_val
 			if !has_eq {
@@ -1594,9 +1629,9 @@ parse_run_args_with_context_impl :: proc(
 				i += 1
 				val = args[i]
 			}
-			if len(val) == 0 {
+			if len(val) == 0 || strings.index_byte(val, 0) >= 0 {
 				destroy_run_cli_options(&opts, allocator)
-				opts.err_msg = "--workdir requires a non-empty path"
+				opts.err_msg = "--workdir requires a non-empty path without NUL bytes"
 				return opts, false
 			}
 			opts.workdir = val
@@ -1611,6 +1646,11 @@ parse_run_args_with_context_impl :: proc(
 				i += 1
 				val = args[i]
 			}
+			if strings.index_byte(val, 0) >= 0 {
+				destroy_run_cli_options(&opts, allocator)
+				opts.err_msg = "--entrypoint must not contain NUL bytes"
+				return opts, false
+			}
 			opts.entrypoint = val
 			opts.has_entrypoint = true
 		case "--hostname":
@@ -1624,9 +1664,9 @@ parse_run_args_with_context_impl :: proc(
 				i += 1
 				val = args[i]
 			}
-			if len(val) == 0 {
+			if len(val) == 0 || compose_has_control_chars(val) {
 				destroy_run_cli_options(&opts, allocator)
-				opts.err_msg = "--hostname requires a non-empty name"
+				opts.err_msg = "--hostname requires a non-empty name without control characters"
 				return opts, false
 			}
 			opts.hostname = val

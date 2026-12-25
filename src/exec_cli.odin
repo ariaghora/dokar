@@ -166,7 +166,7 @@ parse_exec_args_with_env :: proc(
 			continue
 		}
 		if arg == "-w" || arg == "--workdir" {
-			if i + 1 >= len(args) || len(args[i + 1]) == 0 {
+			if i + 1 >= len(args) || len(args[i + 1]) == 0 || strings.index_byte(args[i + 1], 0) >= 0 {
 				opts.err_msg = "missing path for -w/--workdir"
 				opts.err_exit_code = 125
 				return opts, false
@@ -177,7 +177,7 @@ parse_exec_args_with_env :: proc(
 		}
 		if strings.has_prefix(arg, "--workdir=") {
 			val := arg[len("--workdir="):]
-			if len(val) == 0 {
+			if len(val) == 0 || strings.index_byte(val, 0) >= 0 {
 				opts.err_msg = "missing path for --workdir"
 				opts.err_exit_code = 125
 				return opts, false

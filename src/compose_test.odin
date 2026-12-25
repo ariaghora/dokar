@@ -522,7 +522,7 @@ networks:
 	// Verify image & extra entrypoint arg "-c" + split command follow
 	n := len(argv)
 	testing.expect(t, n >= 8, "trailing args present")
-	testing.expect_value(t, argv[n - 8], "myapp/api:v1")
+	testing.expect_value(t, argv[n - 8], "--image=myapp/api:v1")
 	testing.expect_value(t, argv[n - 7], "--")
 	testing.expect_value(t, argv[n - 6], "-c")
 	testing.expect_value(t, argv[n - 5], "echo")
