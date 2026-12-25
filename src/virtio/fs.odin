@@ -57,6 +57,8 @@ FUSE_DIRENTPLUS_HDR  :: 152
 @(private)
 DARWIN_O_RDONLY    :: c.int(0x00000000)
 @(private)
+DARWIN_O_NONBLOCK  :: c.int(0x00000004)
+@(private)
 DARWIN_O_NOFOLLOW  :: c.int(0x00000100)
 @(private)
 DARWIN_O_EVTONLY   :: c.int(0x00008000)
@@ -988,15 +990,16 @@ fs_find_inode_by_parent_name :: proc(d: ^FS_Device, parent_id: u64, name: []u8) 
 @(private)
 fs_open_inode_anchor_fd :: proc(parent_fd: posix.FD, cname: cstring, st: ^posix.stat_t) -> (posix.FD, i32) {
 	if posix.S_ISDIR(st.st_mode) {
-		fd := posix.openat(parent_fd, cname, {.DIRECTORY, .NOFOLLOW, .CLOEXEC})
+		fd := posix.openat(parent_fd, cname, {.DIRECTORY, .NOFOLLOW, .CLOEXEC, .NONBLOCK})
 		if fd < 0 {
 			return -1, darwin_errno_to_linux(posix.errno())
 		}
 		return fd, 0
 	}
-	// Regular files, symlinks, FIFOs: O_EVTONLY | O_SYMLINK never follows symlinks
-	// and works even on mode 0000 files, while supporting fstat/fchmod/futimens.
-	raw_flags := transmute(posix.O_Flags)(DARWIN_O_EVTONLY | DARWIN_O_SYMLINK | DARWIN_O_CLOEXEC)
+	// Regular files, symlinks, FIFOs: O_EVTONLY | O_SYMLINK | O_NONBLOCK never follows
+	// symlinks, never blocks on FIFOs/devices, and works even on mode 0000 files while
+	// supporting fstat/fchmod/futimens.
+	raw_flags := transmute(posix.O_Flags)(DARWIN_O_EVTONLY | DARWIN_O_SYMLINK | DARWIN_O_CLOEXEC | DARWIN_O_NONBLOCK)
 	fd := posix.openat(parent_fd, cname, raw_flags)
 	if fd < 0 {
 		return -1, darwin_errno_to_linux(posix.errno())
