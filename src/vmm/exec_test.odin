@@ -1188,9 +1188,9 @@ test_exec_bridge_docker_send_cancellation_when_stalled :: proc(t: ^testing.T) {
 	testing.expect(t, exec_bridge_start(&bridge, "", &uart2, &uart_mu, 0, &wake_req, &guest_ready, false, dh))
 	defer exec_bridge_stop(&bridge)
 
-	// Fill docker_rx_buf so exec_bridge_docker_send blocks in backpressure wait
+	// Fill both rt.rx_buf (EXEC_RX_RING_CAP) and docker_rx_buf (DOCKER_BRIDGE_MAX_QUEUED) so send blocks
 	sync.mutex_lock(&bridge.docker_rx_mu)
-	resize(&bridge.docker_rx_buf, DOCKER_BRIDGE_MAX_QUEUED + 16)
+	resize(&bridge.docker_rx_buf, DOCKER_BRIDGE_MAX_QUEUED + EXEC_RX_RING_CAP + 64)
 	bridge.docker_rx_off = 0
 	sync.mutex_unlock(&bridge.docker_rx_mu)
 

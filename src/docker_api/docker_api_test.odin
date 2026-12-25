@@ -1224,7 +1224,7 @@ test_security_bridge_buffer_cap_events_data_dup_open_and_cancel :: proc(t: ^test
 
 		// Saturate bridge.docker_rx_buf to trigger backpressure wait in exec_bridge_docker_send
 		sync.mutex_lock(&bridge.docker_rx_mu)
-		resize(&bridge.docker_rx_buf, vmm.DOCKER_BRIDGE_MAX_QUEUED + 64)
+		resize(&bridge.docker_rx_buf, vmm.DOCKER_BRIDGE_MAX_QUEUED + vmm.EXEC_RX_RING_CAP + 64)
 		bridge.docker_rx_off = 0
 		sync.mutex_unlock(&bridge.docker_rx_mu)
 
