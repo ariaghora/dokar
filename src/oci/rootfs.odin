@@ -120,6 +120,44 @@ rootfs_ext2_progress_cb :: proc(user_data: rawptr, ev: ext2.OCI_Build_Progress) 
 	})
 }
 
+// Verifies a layer blob's uncompressed tar SHA-256 against its config.rootfs.diff_ids entry.
+@(private = "file")
+verify_layer_diff_id :: proc(layer_path: string, expected_diff_id: string) -> bool {
+	algo, _, valid := split_digest(expected_diff_id)
+	if !valid || algo != "sha256" {
+		return false
+	}
+
+	// Peek first 4 bytes to detect encoding without loading raw tar layers into RAM.
+	f, oerr := os.open(layer_path, os.O_RDONLY)
+	if oerr != nil {
+		return false
+	}
+	magic: [4]u8
+	n, _ := os.read(f, magic[:])
+	_ = os.close(f)
+	enc := ext2.detect_layer_encoding(magic[:max(n, 0)])
+	if enc == .Raw {
+		return verify_file_sha256_matches_digest(layer_path, expected_diff_id)
+	}
+
+	layer_arena: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&layer_arena)
+	defer mem.dynamic_arena_destroy(&layer_arena)
+	la := mem.dynamic_arena_allocator(&layer_arena)
+
+	raw, rerr := os.read_entire_file(layer_path, la)
+	if rerr != nil {
+		return false
+	}
+	tar_bytes, _, _, dec_ok := ext2.decompress_layer_bytes(raw, la)
+	if !dec_ok {
+		return false
+	}
+	actual_diff_id := ext2.sha256_bytes_digest(tar_bytes, la)
+	return actual_diff_id == expected_diff_id
+}
+
 // Ensures the immutable base ext2 image for manifest_digest exists in <store.root_dir>/rootfs/.
 // Cache hit fast path: returns immediately without touching layer blobs when <manifest-hex>.img
 // already exists and is non-empty.
@@ -133,6 +171,7 @@ ensure_image_rootfs :: proc(
 	allocator := context.allocator,
 	progress_cb: Progress_Proc = nil,
 	progress_userdata: rawptr = nil,
+	expected_diff_ids: []string = nil,
 ) -> (
 	res: Rootfs_Result,
 	err: OCI_Error,
@@ -177,6 +216,9 @@ ensure_image_rootfs :: proc(
 	}
 
 	// 3. Resolve & validate every ordered layer blob on disk before building.
+	if len(expected_diff_ids) > 0 && len(expected_diff_ids) != len(layer_digests) {
+		return {}, .Digest_Mismatch
+	}
 	sources := make([]ext2.Layer_Source, len(layer_digests), a)
 	for d, i in layer_digests {
 		lpath, lpok := store_blob_path(store, d, a)
@@ -185,6 +227,11 @@ ensure_image_rootfs :: proc(
 		}
 		if !os.is_file(lpath) {
 			return {}, .Missing_Blob
+		}
+		if len(expected_diff_ids) > 0 {
+			if !verify_layer_diff_id(lpath, expected_diff_ids[i]) {
+				return {}, .Digest_Mismatch
+			}
 		}
 		sources[i] = lpath
 	}
@@ -322,7 +369,7 @@ ensure_pulled_image_rootfs :: proc(
 	res: Rootfs_Result,
 	err: OCI_Error,
 ) {
-	return ensure_image_rootfs(store, img.manifest_digest, img.layer_digests, opts, allocator, progress_cb, progress_userdata)
+	return ensure_image_rootfs(store, img.manifest_digest, img.layer_digests, opts, allocator, progress_cb, progress_userdata, img.config.diff_ids)
 }
 
 // Convenience wrapper to ensure the cached ext2 rootfs directly from a stored image reference.
@@ -348,6 +395,7 @@ ensure_ref_rootfs :: proc(
 		return {}, .Invalid_Reference
 	}
 	man_dig: string
+	cfg_dig: string
 	layers_snap: []string
 	{
 		lock_fd, lok := store_index_lock(store, false)
@@ -364,6 +412,7 @@ ensure_ref_rootfs :: proc(
 		}
 		entry := store.index.entries[idx]
 		man_dig = strings.clone(entry.manifest_digest, a)
+		cfg_dig = strings.clone(entry.config_digest, a)
 		start := int(entry.layer_start)
 		cnt := int(entry.layer_count)
 		layers_snap = make([]string, cnt, a)
@@ -371,7 +420,17 @@ ensure_ref_rootfs :: proc(
 			layers_snap[i] = strings.clone(store.index.layer_digests[start + i], a)
 		}
 	}
-	return ensure_image_rootfs(store, man_dig, layers_snap, opts, allocator)
+
+	diff_ids: []string
+	if cfg_path, cpok := store_blob_path(store, cfg_dig, a); cpok && os.is_file(cfg_path) {
+		if cfg_bytes, rerr := os.read_entire_file(cfg_path, a); rerr == nil {
+			if img_cfg, perr := parse_image_config(cfg_bytes, a); perr == .None {
+				diff_ids = img_cfg.diff_ids
+			}
+		}
+	}
+
+	return ensure_image_rootfs(store, man_dig, layers_snap, opts, allocator, nil, nil, diff_ids)
 }
 
 // =============================================================================

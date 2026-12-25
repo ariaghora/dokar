@@ -4,6 +4,7 @@ import "core:c"
 import "core:crypto/hash"
 import "core:encoding/endian"
 import "core:encoding/hex"
+import "core:encoding/json"
 import "core:fmt"
 import "core:mem"
 import "core:os"
@@ -34,6 +35,8 @@ INDEX_MAGIC   :: "DOKAROCI"
 INDEX_VERSION :: u32(1)
 
 DEFAULT_PULL_CONCURRENCY :: 6
+
+GC_ORPHAN_BLOB_GRACE_SECONDS :: i64(600) // 10-minute grace window protecting recently-written orphan blobs
 
 OCI_Error :: enum {
 	None,
@@ -78,16 +81,18 @@ Image_Index :: struct {
 OCI_Store :: Store
 
 Store :: struct {
-	root_dir:        string,
-	blobs_dir:       string,
-	rootfs_dir:      string,
-	tmp_dir:         string,
-	index_path:      string,
-	index_lock_path: string,
-	index_mu:        sync.Mutex,
-	index:           Image_Index,
-	allocator:       mem.Allocator,
-	tmp_seq:         u64,
+	root_dir:                string,
+	blobs_dir:               string,
+	rootfs_dir:              string,
+	tmp_dir:                 string,
+	leases_dir:              string,
+	index_path:              string,
+	index_lock_path:         string,
+	index_mu:                sync.Mutex,
+	index:                   Image_Index,
+	allocator:               mem.Allocator,
+	tmp_seq:                 u64,
+	gc_orphan_grace_seconds: i64, // 0 => GC_ORPHAN_BLOB_GRACE_SECONDS; <0 => 0 grace
 }
 
 PID_Alive_Fn :: #type proc(pid: i32) -> bool
@@ -232,6 +237,155 @@ parse_tmp_part_pid :: proc(filename: string) -> (pid: i32, ok: bool) {
 	return parse_positive_i32(before_seq[pid_dash + 1:])
 }
 
+// Parses the owning PID from a streamed temp blob file name in oci/tmp/:
+// `stream-<pid>-<seq>-<hex_ts>.tmp`.
+parse_tmp_stream_pid :: proc(filename: string) -> (pid: i32, ok: bool) {
+	if !strings.has_prefix(filename, "stream-") || !strings.has_suffix(filename, ".tmp") {
+		return 0, false
+	}
+	if len(filename) <= 11 {
+		return 0, false
+	}
+	body := filename[7 : len(filename) - 4]
+	ts_dash := strings.last_index_byte(body, '-')
+	if ts_dash <= 0 || !is_all_ascii_hex(body[ts_dash + 1:]) {
+		return 0, false
+	}
+	before_ts := body[:ts_dash]
+	seq_dash := strings.last_index_byte(before_ts, '-')
+	if seq_dash <= 0 || !is_all_ascii_digits(before_ts[seq_dash + 1:]) {
+		return 0, false
+	}
+	return parse_positive_i32(before_ts[:seq_dash])
+}
+
+// Parses the owning PID from an active GC lease file in oci/leases/:
+// `lease-<pid>-<seq>.lease`.
+parse_gc_lease_pid :: proc(filename: string) -> (pid: i32, ok: bool) {
+	if !strings.has_prefix(filename, "lease-") || !strings.has_suffix(filename, ".lease") {
+		return 0, false
+	}
+	if len(filename) <= 12 {
+		return 0, false
+	}
+	body := filename[6 : len(filename) - 6]
+	seq_dash := strings.last_index_byte(body, '-')
+	if seq_dash <= 0 || !is_all_ascii_digits(body[seq_dash + 1:]) {
+		return 0, false
+	}
+	return parse_positive_i32(body[:seq_dash])
+}
+
+Store_GC_Lease :: struct {
+	path:      string,
+	allocator: mem.Allocator,
+}
+
+store_acquire_gc_lease :: proc(store: ^Store, allocator := context.allocator) -> (lease: Store_GC_Lease, ok: bool) {
+	if store == nil || len(store.leases_dir) == 0 {
+		return {}, false
+	}
+	if !ensure_dir(store.leases_dir) {
+		return {}, false
+	}
+	for _ in 0 ..< 16 {
+		seq := sync.atomic_add(&g_store_tmp_seq, 1) + 1
+		cand := fmt.aprintf("%s/lease-%d-%d.lease", store.leases_dir, os.get_pid(), seq, allocator = allocator)
+		ccand := strings.clone_to_cstring(cand, context.temp_allocator)
+		fd := posix.open(ccand, {.WRONLY, .CREAT, .EXCL, .NOFOLLOW, .CLOEXEC}, posix.mode_t{.IRUSR, .IWUSR})
+		delete(ccand, context.temp_allocator)
+		if fd >= 0 {
+			posix.close(fd)
+			return Store_GC_Lease{path = cand, allocator = allocator}, true
+		}
+		delete(cand, allocator)
+		if posix.errno() != .EEXIST {
+			return {}, false
+		}
+	}
+	return {}, false
+}
+
+store_release_gc_lease :: proc(lease: ^Store_GC_Lease) {
+	if lease == nil || len(lease.path) == 0 {
+		return
+	}
+	_ = os.remove(lease.path)
+	delete(lease.path, lease.allocator)
+	lease^ = {}
+}
+
+@(private)
+has_active_gc_lease_and_sweep_dead_locked :: proc(
+	store: ^Store,
+	alive_fn: PID_Alive_Fn,
+	a: mem.Allocator,
+) -> bool {
+	if store == nil || len(store.leases_dir) == 0 || !os.is_dir(store.leases_dir) {
+		return false
+	}
+	has_live := false
+	if entries, derr := os.read_all_directory_by_path(store.leases_dir, a); derr == nil {
+		for fi in entries {
+			if fi.type == .Directory do continue
+			if !strings.has_prefix(fi.name, "lease-") || !strings.has_suffix(fi.name, ".lease") do continue
+			pid, pok := parse_gc_lease_pid(fi.name)
+			if is_live_tmp_file(pid, pok, alive_fn) {
+				has_live = true
+				continue
+			}
+			full := fmt.aprintf("%s/%s", store.leases_dir, fi.name, allocator = a)
+			_ = os.remove(full)
+		}
+	}
+	return has_live
+}
+
+@(private)
+Build_Cache_Ref_JSON :: struct {
+	has_layer:    bool   `json:"has_layer"`,
+	layer_digest: string `json:"layer_digest"`,
+}
+
+// Collects layer blob digests referenced by sibling `<data_dir>/build-cache/*.json` entries
+// under the store lock so concurrent GC never deletes cached build layer blobs.
+@(private)
+collect_build_cache_live_blobs_locked :: proc(
+	store: ^Store,
+	live_blobs: ^map[string]struct{},
+	a: mem.Allocator,
+) {
+	if store == nil || len(store.root_dir) == 0 {
+		return
+	}
+	slash := strings.last_index_byte(store.root_dir, '/')
+	if slash <= 0 {
+		return
+	}
+	bc_dir := fmt.aprintf("%s/build-cache", store.root_dir[:slash], allocator = a)
+	if !os.is_dir(bc_dir) {
+		return
+	}
+	entries, derr := os.read_all_directory_by_path(bc_dir, a)
+	if derr != nil {
+		return
+	}
+	for fi in entries {
+		if fi.type == .Directory do continue
+		if !strings.has_suffix(fi.name, ".json") do continue
+		if fi.size <= 0 || fi.size > 1024 * 1024 do continue
+		full := fmt.aprintf("%s/%s", bc_dir, fi.name, allocator = a)
+		raw, rerr := os.read_entire_file(full, a)
+		if rerr != nil do continue
+		parsed: Build_Cache_Ref_JSON
+		if json.unmarshal(raw, &parsed, .JSON, a) == nil && parsed.has_layer {
+			if _, lhex, ok := split_digest(parsed.layer_digest); ok {
+				live_blobs[lhex] = {}
+			}
+		}
+	}
+}
+
 // Parses the owning PID from a staging rootfs temp file name in oci/rootfs/:
 // `.tmp-<hex>-<pid>-<seq>-<ts>.img`.
 parse_rootfs_tmp_pid :: proc(filename: string) -> (pid: i32, ok: bool) {
@@ -280,8 +434,15 @@ sweep_dead_tmp_dir :: proc(
 	if entries, derr := os.read_all_directory_by_path(tmp_dir, a); derr == nil {
 		for fi in entries {
 			if fi.type == .Directory do continue
-			if !strings.has_suffix(fi.name, ".part") do continue
-			pid, pok := parse_tmp_part_pid(fi.name)
+			pid: i32
+			pok: bool
+			if strings.has_suffix(fi.name, ".part") {
+				pid, pok = parse_tmp_part_pid(fi.name)
+			} else if strings.has_prefix(fi.name, "stream-") && strings.has_suffix(fi.name, ".tmp") {
+				pid, pok = parse_tmp_stream_pid(fi.name)
+			} else {
+				continue
+			}
 			if is_live_tmp_file(pid, pok, alive_fn) do continue
 			full := fmt.aprintf("%s/%s", tmp_dir, fi.name, allocator = a)
 			if os.remove(full) == nil {
@@ -388,6 +549,9 @@ gc_replaced_entries_locked :: proc(
 			live_blobs[lhex] = {}
 		}
 	}
+	collect_build_cache_live_blobs_locked(store, &live_blobs, a)
+	active_lease := has_active_gc_lease_and_sweep_dead_locked(store, alive_fn, a)
+
 	for p in protected_rootfs_paths {
 		if len(p) == 0 do continue
 		live_rootfs[p] = {}
@@ -407,7 +571,7 @@ gc_replaced_entries_locked :: proc(
 					_ = os.remove(rpath)
 				}
 			}
-			if mhex not_in live_blobs {
+			if !active_lease && mhex not_in live_blobs {
 				bpath := fmt.aprintf("%s/%s", store.blobs_dir, mhex, allocator = a)
 				if os.is_file(bpath) {
 					_ = os.remove(bpath)
@@ -415,18 +579,20 @@ gc_replaced_entries_locked :: proc(
 			}
 		}
 
-		if _, chex, ok := split_digest(rep.config_digest); ok && chex not_in live_blobs {
-			bpath := fmt.aprintf("%s/%s", store.blobs_dir, chex, allocator = a)
-			if os.is_file(bpath) {
-				_ = os.remove(bpath)
-			}
-		}
-
-		for ld in rep.layer_digests {
-			if _, lhex, ok := split_digest(ld); ok && lhex not_in live_blobs {
-				bpath := fmt.aprintf("%s/%s", store.blobs_dir, lhex, allocator = a)
+		if !active_lease {
+			if _, chex, ok := split_digest(rep.config_digest); ok && chex not_in live_blobs {
+				bpath := fmt.aprintf("%s/%s", store.blobs_dir, chex, allocator = a)
 				if os.is_file(bpath) {
 					_ = os.remove(bpath)
+				}
+			}
+
+			for ld in rep.layer_digests {
+				if _, lhex, ok := split_digest(ld); ok && lhex not_in live_blobs {
+					bpath := fmt.aprintf("%s/%s", store.blobs_dir, lhex, allocator = a)
+					if os.is_file(bpath) {
+						_ = os.remove(bpath)
+					}
 				}
 			}
 		}
@@ -841,6 +1007,7 @@ store_open :: proc(root_dir: string, allocator := context.allocator) -> (store: 
 		blobs_dir       = fmt.aprintf("%s/blobs/sha256", trimmed, allocator = allocator),
 		rootfs_dir      = fmt.aprintf("%s/rootfs", trimmed, allocator = allocator),
 		tmp_dir         = fmt.aprintf("%s/tmp", trimmed, allocator = allocator),
+		leases_dir      = fmt.aprintf("%s/leases", trimmed, allocator = allocator),
 		index_path      = fmt.aprintf("%s/index.dat", trimmed, allocator = allocator),
 		index_lock_path = fmt.aprintf("%s/index.lock", trimmed, allocator = allocator),
 		allocator       = allocator,
@@ -848,7 +1015,7 @@ store_open :: proc(root_dir: string, allocator := context.allocator) -> (store: 
 	s.index.entries = make(#soa[dynamic]Image_Index_Entry, 0, 16, allocator)
 	s.index.layer_digests = make([dynamic]string, 0, 32, allocator)
 
-	if !ensure_dir(s.blobs_dir) || !ensure_dir(s.tmp_dir) {
+	if !ensure_dir(s.blobs_dir) || !ensure_dir(s.tmp_dir) || !ensure_dir(s.leases_dir) {
 		store_close(&s)
 		return {}, .Store_IO_Failed
 	}
@@ -873,6 +1040,7 @@ store_close :: proc(store: ^Store) {
 	delete(store.blobs_dir, a)
 	delete(store.rootfs_dir, a)
 	delete(store.tmp_dir, a)
+	delete(store.leases_dir, a)
 	delete(store.index_path, a)
 	delete(store.index_lock_path, a)
 	store^ = {}
@@ -1373,6 +1541,7 @@ shared_auth_destroy :: proc(auth: ^Shared_Auth_State) {
 	sync.mutex_lock(&auth.mu)
 	defer sync.mutex_unlock(&auth.mu)
 	if len(auth.bearer_token) > 0 {
+		zero_string_bytes(auth.bearer_token)
 		delete(auth.bearer_token, auth.token_allocator)
 		auth.bearer_token = ""
 	}
@@ -1401,6 +1570,7 @@ shared_auth_set_token :: proc(auth: ^Shared_Auth_State, new_token: string) {
 	sync.mutex_lock(&auth.mu)
 	defer sync.mutex_unlock(&auth.mu)
 	if len(auth.bearer_token) > 0 {
+		zero_string_bytes(auth.bearer_token)
 		delete(auth.bearer_token, auth.token_allocator)
 	}
 	auth.bearer_token = strings.clone(new_token, auth.token_allocator)
@@ -1462,9 +1632,15 @@ registry_request_with_auth :: proc(
 		}
 
 		tok_snap := shared_auth_snapshot(auth, allocator)
-		defer delete(tok_snap, allocator)
+		defer {
+			zero_string_bytes(tok_snap)
+			delete(tok_snap, allocator)
+		}
 		auth_buf := ""
-		defer delete(auth_buf, allocator)
+		defer {
+			zero_string_bytes(auth_buf)
+			delete(auth_buf, allocator)
+		}
 		sent_basic := false
 
 		if send_auth {
@@ -1530,7 +1706,10 @@ registry_request_with_auth :: proc(
 				if terr != .None {
 					return {}, terr
 				}
-				defer delete(new_tok, allocator)
+				defer {
+					zero_string_bytes(new_tok)
+					delete(new_tok, allocator)
+				}
 				shared_auth_set_token(auth, new_tok)
 				continue
 
@@ -1569,6 +1748,50 @@ guarded_progress_cb :: proc(user_data: rawptr, ev: Progress_Event) {
 	gp.cb(gp.userdata, ev)
 }
 
+// Zero-allocation streaming SHA-256 verification of a file on disk against a `sha256:<hex>` digest.
+@(private)
+verify_file_sha256_matches_digest :: proc(path: string, digest: string) -> bool {
+	algo, expected_hex, valid := split_digest(digest)
+	if !valid || algo != "sha256" {
+		return false
+	}
+	f, oerr := os.open(path, os.O_RDONLY)
+	if oerr != nil {
+		return false
+	}
+	defer _ = os.close(f)
+
+	ctx: hash.Context
+	hash.init(&ctx, .SHA256)
+
+	buf: [64 * 1024]u8
+	for {
+		n, rerr := os.read(f, buf[:])
+		if n > 0 {
+			hash.update(&ctx, buf[:n])
+		}
+		if rerr == .EOF {
+			break
+		}
+		if rerr != nil {
+			return false
+		}
+		if n == 0 {
+			break
+		}
+	}
+
+	raw: [32]u8
+	hash.final(&ctx, raw[:])
+	hex_digits := "0123456789abcdef"
+	actual_hex: [64]u8
+	for b, i in raw {
+		actual_hex[i * 2] = hex_digits[b >> 4]
+		actual_hex[i * 2 + 1] = hex_digits[b & 0x0F]
+	}
+	return string(actual_hex[:]) == expected_hex
+}
+
 @(private)
 check_cached_blob :: proc(
 	store: ^Store,
@@ -1588,10 +1811,21 @@ check_cached_blob :: proc(
 	if os.is_file(final_path) {
 		fi, serr := os.stat(final_path, scratch_alloc)
 		if serr == nil {
-			sz := u64(fi.size)
+			sz_i64 := fi.size
 			os.file_info_delete(fi, scratch_alloc)
-			if expected_size <= 0 || sz == u64(expected_size) {
-				return final_path, true, true, sz
+			if sz_i64 >= 0 {
+				sz := u64(sz_i64)
+				if expected_size > 0 {
+					if sz > 0 && sz == u64(expected_size) {
+						return final_path, true, true, sz
+					}
+				} else {
+					// Zero or unknown expected_size: verify full SHA-256 on disk
+					// so empty/truncated/corrupt cached files never pass as cache hits.
+					if verify_file_sha256_matches_digest(final_path, digest) {
+						return final_path, true, true, sz
+					}
+				}
 			}
 		}
 	}
@@ -1743,9 +1977,15 @@ ensure_blob_present :: proc(
 		hdrs: [1]HTTP_Header
 		hdr_count := 0
 		tok_snap := shared_auth_snapshot(auth, scratch_alloc)
-		defer delete(tok_snap, scratch_alloc)
+		defer {
+			zero_string_bytes(tok_snap)
+			delete(tok_snap, scratch_alloc)
+		}
 		auth_buf := ""
-		defer delete(auth_buf, scratch_alloc)
+		defer {
+			zero_string_bytes(auth_buf)
+			delete(auth_buf, scratch_alloc)
+		}
 		sent_basic := false
 		if len(tok_snap) > 0 {
 			auth_buf = fmt.aprintf("Bearer %s", tok_snap, allocator = scratch_alloc)
@@ -1808,7 +2048,10 @@ ensure_blob_present :: proc(
 				if terr != .None {
 					return "", false, 0, terr
 				}
-				defer delete(new_tok, scratch_alloc)
+				defer {
+					zero_string_bytes(new_tok)
+					delete(new_tok, scratch_alloc)
+				}
 				shared_auth_set_token(auth, new_tok)
 				continue
 
@@ -2042,6 +2285,7 @@ pull_image :: proc(
 	basic_auth := ""
 	creds_username := ""
 	creds_id_token := ""
+	creds_password := ""
 	if !opts.disable_docker_config {
 		creds, found := resolve_registry_credentials(ref.registry, Auth_Options{
 			config_path        = opts.docker_config_path,
@@ -2055,9 +2299,18 @@ pull_image :: proc(
 				basic_auth = ba
 			}
 			creds_username = creds.username
+			creds_password = creds.password
 			creds_id_token = creds.identity_token
 		}
 	}
+	defer {
+		zero_string_bytes(basic_auth)
+		zero_string_bytes(creds_password)
+		zero_string_bytes(creds_id_token)
+	}
+
+	gc_lease, _ := store_acquire_gc_lease(store, a)
+	defer store_release_gc_lease(&gc_lease)
 
 	auth := Shared_Auth_State{
 		token_allocator = allocator,
@@ -2471,6 +2724,9 @@ pull_image :: proc(
 		if serr := index_save(store); serr != .None {
 			return {}, serr
 		}
+		// Release our own pull lease before running tag-overwrite GC so we don't block ourselves,
+		// while any other concurrent pull's lease continues to protect its in-flight blobs.
+		store_release_gc_lease(&gc_lease)
 		if rep.replaced {
 			replaced_old = true
 			reps := [1]Replaced_Entry_Info{rep}
@@ -2693,6 +2949,23 @@ remove_image :: proc(
 		return {}, .Image_Not_Cached
 	}
 
+	// Record the blobs owned by the removed image so they can be reclaimed immediately
+	// (unless still referenced by another tag, build-cache, or an active concurrent GC lease).
+	removed_blobs := make(map[string]struct{}, int(store.index.entries[idx].layer_count) + 2, a)
+	if _, mhex, ok := split_digest(store.index.entries[idx].manifest_digest); ok {
+		removed_blobs[strings.clone(mhex, a)] = {}
+	}
+	if _, chex, ok := split_digest(store.index.entries[idx].config_digest); ok {
+		removed_blobs[strings.clone(chex, a)] = {}
+	}
+	rm_lstart := int(store.index.entries[idx].layer_start)
+	rm_lcnt := int(store.index.entries[idx].layer_count)
+	for j := 0; j < rm_lcnt; j += 1 {
+		if _, lhex, ok := split_digest(store.index.layer_digests[rm_lstart + j]); ok {
+			removed_blobs[strings.clone(lhex, a)] = {}
+		}
+	}
+
 	// Free strings owned by removed entry and remove from #soa table.
 	sa := store.allocator
 	delete(store.index.entries[idx].canonical_ref, sa)
@@ -2710,7 +2983,7 @@ remove_image :: proc(
 
 	// Sweep all unreferenced blobs, all unreferenced rootfs/*.img (respecting
 	// protected_rootfs_paths), and all dead-PID tmp/*.part + rootfs/.tmp-*.img files.
-	sw := sweep_unreferenced_artifacts_locked(store, protected_rootfs_paths, alive_fn, a)
+	sw := sweep_unreferenced_artifacts_locked(store, protected_rootfs_paths, alive_fn, a, removed_blobs)
 
 	return Remove_Result{
 		removed_ref          = true,
@@ -2754,6 +3027,7 @@ sweep_unreferenced_artifacts_locked :: proc(
 	protected_rootfs_paths: []string,
 	alive_fn: PID_Alive_Fn,
 	a: mem.Allocator,
+	removed_blobs: map[string]struct{} = nil,
 ) -> Sweep_Result {
 	live_blobs := make(map[string]struct{}, 32, a)
 	live_rootfs := make(map[string]struct{}, 16, a)
@@ -2772,6 +3046,9 @@ sweep_unreferenced_artifacts_locked :: proc(
 			live_blobs[lhex] = {}
 		}
 	}
+	collect_build_cache_live_blobs_locked(store, &live_blobs, a)
+	active_lease := has_active_gc_lease_and_sweep_dead_locked(store, alive_fn, a)
+
 	for p in protected_rootfs_paths {
 		if len(p) == 0 do continue
 		live_rootfs[p] = {}
@@ -2782,11 +3059,26 @@ sweep_unreferenced_artifacts_locked :: proc(
 
 	res: Sweep_Result
 
-	if os.is_dir(store.blobs_dir) {
+	grace_sec := store.gc_orphan_grace_seconds
+	if grace_sec == 0 {
+		grace_sec = GC_ORPHAN_BLOB_GRACE_SECONDS
+	} else if grace_sec < 0 {
+		grace_sec = 0
+	}
+	now_sec := time.to_unix_seconds(time.now())
+
+	if !active_lease && os.is_dir(store.blobs_dir) {
 		if entries, derr := os.read_all_directory_by_path(store.blobs_dir, a); derr == nil {
 			for fi in entries {
 				if fi.type == .Directory do continue
 				if _, is_live := live_blobs[fi.name]; is_live do continue
+				is_removed := (removed_blobs != nil) && (fi.name in removed_blobs)
+				if !is_removed && grace_sec > 0 {
+					mtime_sec := time.to_unix_seconds(fi.modification_time)
+					if mtime_sec > now_sec - grace_sec {
+						continue
+					}
+				}
 				full := fmt.aprintf("%s/%s", store.blobs_dir, fi.name, allocator = a)
 				if os.remove(full) == nil {
 					res.blobs_removed += 1

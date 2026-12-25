@@ -366,12 +366,14 @@ test_oci_cli_e2e_pull_images_run_resolve_alpine_fastpath_and_rmi :: proc(t: ^tes
 
 	l0_dig := cli_sha256_digest(l0_gz[:])
 	defer delete(l0_dig)
+	l0_diff_id := cli_sha256_digest(l0_tar[:])
+	defer delete(l0_diff_id)
 	l1_dig := cli_sha256_digest(l1_tar[:])
 	defer delete(l1_dig)
 
 	cfg_json := fmt.aprintf(
 		`{{"architecture":"arm64","os":"linux","config":{{"Entrypoint":["/usr/bin/app","--serve"],"Cmd":["--port","8080"],"Env":["PATH=/usr/bin:/bin","APP_ENV=prod"],"WorkingDir":"/srv/app","User":"1000:2000"}},"rootfs":{{"type":"layers","diff_ids":["%s","%s"]}}}}`,
-		l0_dig,
+		l0_diff_id,
 		l1_dig,
 	)
 	defer delete(cfg_json)

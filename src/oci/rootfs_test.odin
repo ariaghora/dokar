@@ -232,10 +232,21 @@ test_oci_pull_materialize_rootfs_cache_hit_and_multitag_gc :: proc(t: ^testing.T
 	l1_dig := sha256_digest_str(l1_zst[:])
 	defer delete(l1_dig)
 
+	l0_tar_dec, _, l0_dec_owned, l0_dec_ok := ext2.decompress_layer_bytes(l0_gz[:])
+	defer if l0_dec_owned do delete(l0_tar_dec)
+	testing.expect(t, l0_dec_ok, "decompress l0_gz for OCI diff_id")
+	l1_tar_dec, _, l1_dec_owned, l1_dec_ok := ext2.decompress_layer_bytes(l1_zst[:])
+	defer if l1_dec_owned do delete(l1_tar_dec)
+	testing.expect(t, l1_dec_ok, "decompress l1_zst for OCI diff_id")
+	l0_diff_id := sha256_digest_str(l0_tar_dec)
+	defer delete(l0_diff_id)
+	l1_diff_id := sha256_digest_str(l1_tar_dec)
+	defer delete(l1_diff_id)
+
 	config_json := fmt.aprintf(
 		`{{"architecture":"arm64","os":"linux","config":{{"Entrypoint":["/usr/local/bin/hello.sh"],"Cmd":[],"Env":["PATH=/usr/local/bin:/usr/bin:/bin"],"WorkingDir":"/etc"}},"rootfs":{{"type":"layers","diff_ids":["%s","%s"]}}}}`,
-		l0_dig,
-		l1_dig,
+		l0_diff_id,
+		l1_diff_id,
 	)
 	defer delete(config_json)
 	config_bytes := transmute([]u8)config_json
