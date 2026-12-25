@@ -1626,6 +1626,7 @@ cmd_image :: proc(args: []string) -> int {
 read_line_from_stdin :: proc(allocator := context.allocator) -> (line: string, ok: bool) {
 	buf := make([dynamic]u8, 0, 128, allocator)
 	b: [1]u8
+	defer b[0] = 0
 	read_any := false
 	for {
 		n, rerr := os.read(os.stdin, b[:])
@@ -1640,6 +1641,7 @@ read_line_from_stdin :: proc(allocator := context.allocator) -> (line: string, o
 			}
 		} else {
 			if rerr != nil && !read_any {
+				if len(buf) > 0 do mem.zero_explicit(raw_data(buf[:]), len(buf))
 				delete(buf)
 				return "", false
 			}
@@ -1656,6 +1658,7 @@ read_line_from_stdin :: proc(allocator := context.allocator) -> (line: string, o
 read_all_stdin_trimmed_eol :: proc(allocator := context.allocator) -> (data: string, ok: bool) {
 	buf := make([dynamic]u8, 0, 256, allocator)
 	chunk: [1024]u8
+	defer mem.zero_explicit(&chunk[0], len(chunk))
 	for {
 		n, rerr := os.read(os.stdin, chunk[:])
 		if n > 0 {
@@ -1724,7 +1727,12 @@ cmd_login :: proc(args: []string) -> int {
 
 	password := opts.password
 	owned_password := false
-	defer if owned_password do delete(password)
+	defer if owned_password {
+		if len(password) > 0 {
+			mem.zero_explicit(raw_data(password), len(password))
+		}
+		delete(password)
+	}
 
 	if opts.has_password {
 		fmt.eprintln("WARNING! Using --password via the CLI is insecure. Use --password-stdin.")
@@ -1754,6 +1762,7 @@ cmd_login :: proc(args: []string) -> int {
 	if opts.password_stdin {
 		p_in, p_ok := read_all_stdin_trimmed_eol(context.allocator)
 		if !p_ok || len(p_in) == 0 {
+			if len(p_in) > 0 do mem.zero_explicit(raw_data(p_in), len(p_in))
 			delete(p_in)
 			fmt.eprintln("error: password read from stdin is empty")
 			return 1
@@ -1768,6 +1777,7 @@ cmd_login :: proc(args: []string) -> int {
 		fmt.eprint("Password: ")
 		p_in, p_ok := read_password_noecho(context.allocator)
 		if !p_ok || len(p_in) == 0 {
+			if len(p_in) > 0 do mem.zero_explicit(raw_data(p_in), len(p_in))
 			delete(p_in)
 			fmt.eprintln("error: password cannot be empty")
 			return 1

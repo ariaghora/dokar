@@ -1,15 +1,40 @@
 package oci
 
+import "core:c"
 import "core:encoding/base64"
 import "core:encoding/json"
 import "core:fmt"
 import "core:mem"
 import "core:os"
 import "core:strings"
+import "core:sync"
 import "core:sys/posix"
+import "core:time"
 
 // Canonical Docker Hub key written to config.json and passed to credential helpers.
 DOCKER_HUB_AUTH_SERVER :: "https://index.docker.io/v1/"
+
+CREDENTIAL_HELPER_MAX_STDOUT_BYTES   :: 64 * 1024 // 64 KiB cap on helper stdout
+DEFAULT_CREDENTIAL_HELPER_TIMEOUT_MS :: 20_000    // 20s timeout on helper execution
+
+@(private)
+g_auth_config_mu: sync.Mutex
+@(private)
+g_auth_tmp_seq: u64
+
+@(private)
+zero_string_bytes :: proc(s: string) {
+	if len(s) > 0 {
+		mem.zero_explicit(raw_data(s), len(s))
+	}
+}
+
+@(private)
+zero_bytes :: proc(b: []u8) {
+	if len(b) > 0 {
+		mem.zero_explicit(raw_data(b), len(b))
+	}
+}
 
 Registry_Credentials :: struct {
 	username:       string,
@@ -19,6 +44,8 @@ Registry_Credentials :: struct {
 }
 
 registry_credentials_destroy :: proc(creds: ^Registry_Credentials, allocator := context.allocator) {
+	zero_string_bytes(creds.password)
+	zero_string_bytes(creds.identity_token)
 	delete(creds.username, allocator)
 	delete(creds.password, allocator)
 	delete(creds.identity_token, allocator)
@@ -52,7 +79,9 @@ credentials_to_basic_auth_header :: proc(
 	a := mem.dynamic_arena_allocator(&arena)
 
 	raw := fmt.aprintf("%s:%s", creds.username, creds.password, allocator = a)
+	defer zero_string_bytes(raw)
 	encoded := base64.encode(transmute([]u8)raw, allocator = a)
+	defer zero_string_bytes(encoded)
 	return fmt.aprintf("Basic %s", encoded, allocator = allocator), true
 }
 
@@ -83,6 +112,7 @@ Auth_Options :: struct {
 	helper_exec:        Credential_Helper_Exec_Proc,
 	helper_userdata:    rawptr,
 	helper_search_path: string,
+	helper_timeout_ms:  int,
 }
 
 Login_Options :: struct {
@@ -104,24 +134,11 @@ normalize_auth_registry :: proc(raw: string, allocator := context.allocator) -> 
 	if len(s) == 0 {
 		return strings.clone(DEFAULT_REGISTRY, allocator)
 	}
-	if strings.has_prefix(s, "https://") {
-		s = s[len("https://"):]
-	} else if strings.has_prefix(s, "http://") {
-		s = s[len("http://"):]
+	norm, _, ok := canonicalize_registry_host(s, "https", true, allocator)
+	if !ok {
+		return ""
 	}
-	if slash := strings.index_byte(s, '/'); slash >= 0 {
-		s = s[:slash]
-	}
-	lower := strings.to_lower(s, allocator)
-	if len(lower) == 0 ||
-		lower == "docker.io" ||
-		lower == "index.docker.io" ||
-		lower == "registry-1.docker.io" ||
-		lower == "registry.hub.docker.com" {
-		delete(lower, allocator)
-		return strings.clone(DEFAULT_REGISTRY, allocator)
-	}
-	return lower
+	return norm
 }
 
 // Returns the canonical key stored in Docker's config.json `auths` / credential store:
@@ -143,6 +160,9 @@ registry_key_matches :: proc(entry_key: string, target_registry: string) -> bool
 
 	k_norm := normalize_auth_registry(entry_key, a)
 	t_norm := normalize_auth_registry(target_registry, a)
+	if len(k_norm) == 0 || len(t_norm) == 0 {
+		return false
+	}
 	return k_norm == t_norm
 }
 
@@ -166,23 +186,11 @@ parse_login_server :: proc(
 			true
 	}
 
-	eff_scheme := "http" if insecure_http else "https"
-	rest := s
-	if strings.has_prefix(rest, "https://") {
-		eff_scheme = "https"
-		rest = rest[len("https://"):]
-	} else if strings.has_prefix(rest, "http://") {
-		eff_scheme = "http"
-		rest = rest[len("http://"):]
-	}
-	if slash := strings.index_byte(rest, '/'); slash >= 0 {
-		rest = rest[:slash]
-	}
-	if len(rest) == 0 || !validate_registry(rest) {
+	scheme_hint := "http" if insecure_http else "https"
+	norm_host, eff_scheme, cok := canonicalize_registry_host(s, scheme_hint, true, allocator)
+	if !cok {
 		return "", "", "", false
 	}
-
-	norm_host := normalize_auth_registry(rest, allocator)
 	cfg_key := docker_config_auth_key(norm_host, allocator)
 	return strings.clone(eff_scheme, allocator), norm_host, cfg_key, true
 }
@@ -232,13 +240,48 @@ credential_helper_action_str :: proc(action: Credential_Helper_Action) -> string
 	return "get"
 }
 
-@(private)
-is_executable_file :: proc(path: string, scratch: mem.Allocator) -> bool {
-	if len(path) == 0 || !os.is_file(path) {
+// Strictly validates credential helper suffix against [A-Za-z0-9._-]+ (non-empty, not "." or "..").
+is_valid_credential_helper_name :: proc(name: string) -> bool {
+	if len(name) == 0 || len(name) > 128 || name == "." || name == ".." {
 		return false
 	}
-	cpath := strings.clone_to_cstring(path, scratch)
-	return posix.access(cpath, {.X_OK}) == .OK
+	for i := 0; i < len(name); i += 1 {
+		ch := name[i]
+		valid := (ch >= 'a' && ch <= 'z') ||
+			(ch >= 'A' && ch <= 'Z') ||
+			(ch >= '0' && ch <= '9') ||
+			ch == '.' || ch == '_' || ch == '-'
+		if !valid {
+			return false
+		}
+	}
+	return true
+}
+
+@(private)
+is_safe_executable_helper :: proc(dir: string, bin_path: string, scratch: mem.Allocator) -> bool {
+	if len(dir) == 0 || dir[0] != '/' || len(bin_path) == 0 {
+		return false
+	}
+	cdir := strings.clone_to_cstring(dir, scratch)
+	dir_st: posix.stat_t
+	if posix.stat(cdir, &dir_st) != .OK {
+		return false
+	}
+	if !posix.S_ISDIR(dir_st.st_mode) || (.IWOTH in dir_st.st_mode) {
+		return false
+	}
+
+	cbin := strings.clone_to_cstring(bin_path, scratch)
+	bin_st: posix.stat_t
+	// Use lstat so symlinks (and non-regular files such as FIFOs/sockets/dirs) are rejected.
+	if posix.lstat(cbin, &bin_st) != .OK {
+		return false
+	}
+	if !posix.S_ISREG(bin_st.st_mode) || (.IWOTH in bin_st.st_mode) {
+		return false
+	}
+	return posix.access(cbin, {.X_OK}) == .OK
 }
 
 @(private)
@@ -247,11 +290,7 @@ find_credential_helper_binary :: proc(
 	search_path: string,
 	allocator: mem.Allocator,
 ) -> (exe_path: string, found: bool) {
-	if len(helper_name) == 0 {
-		return "", false
-	}
-	// Reject path traversal in helper name (must be a plain helper suffix like "osxkeychain" or "ecr-login").
-	if strings.index_any(helper_name, "/\\") >= 0 {
+	if !is_valid_credential_helper_name(helper_name) {
 		return "", false
 	}
 
@@ -274,15 +313,25 @@ find_credential_helper_binary :: proc(
 		colon := strings.index_byte(rest, ':')
 		dir := rest[:colon] if colon >= 0 else rest
 		rest = rest[colon + 1:] if colon >= 0 else ""
-		if len(dir) == 0 {
+		// Skip empty and non-absolute PATH entries (e.g. "." or relative paths).
+		if len(dir) == 0 || dir[0] != '/' {
 			continue
 		}
-		cand := fmt.aprintf("%s/%s", strings.trim_right(dir, "/"), bin_name, allocator = a)
-		if is_executable_file(cand, a) {
+		trimmed_dir := strings.trim_right(dir, "/")
+		cand := fmt.aprintf("%s/%s", trimmed_dir, bin_name, allocator = a)
+		if is_safe_executable_helper(dir, cand, a) {
 			return strings.clone(cand, allocator), true
 		}
 	}
 	return "", false
+}
+
+@(private)
+set_fd_nonblock :: proc(fd: posix.FD) {
+	flags := posix.fcntl(fd, .GETFL)
+	if flags >= 0 {
+		_ = posix.fcntl(fd, .SETFL, flags | c.int(posix.O_NONBLOCK))
+	}
 }
 
 // Default credential helper runner executing `docker-credential-<helper> <get|store|erase>`.
@@ -301,6 +350,33 @@ default_credential_helper_exec :: proc(
 	if user_data != nil {
 		search_path = (^string)(user_data)^
 	}
+	return default_credential_helper_exec_with_timeout(
+		search_path,
+		helper_name,
+		action,
+		stdin_data,
+		DEFAULT_CREDENTIAL_HELPER_TIMEOUT_MS,
+		allocator,
+	)
+}
+
+@(private)
+default_credential_helper_exec_with_timeout :: proc(
+	search_path: string,
+	helper_name: string,
+	action: Credential_Helper_Action,
+	stdin_data: string,
+	timeout_ms: int,
+	allocator: mem.Allocator,
+) -> (
+	stdout_data: string,
+	exit_code: int,
+	ok: bool,
+) {
+	if !is_valid_credential_helper_name(helper_name) {
+		return "", -1, false
+	}
+	eff_timeout_ms := timeout_ms if timeout_ms > 0 else DEFAULT_CREDENTIAL_HELPER_TIMEOUT_MS
 
 	arena: mem.Dynamic_Arena
 	mem.dynamic_arena_init(&arena)
@@ -347,36 +423,137 @@ default_credential_helper_exec :: proc(
 		return "", -1, false
 	}
 
-	// Write input payload and close stdin so helper sees EOF immediately.
-	if len(stdin_data) > 0 {
-		raw := transmute([]u8)stdin_data
-		written := 0
-		for written < len(raw) {
-			n, werr := os.write(in_w, raw[written:])
-			if werr != nil || n <= 0 {
-				break
-			}
-			written += n
-		}
-	}
-	_ = os.close(in_w)
+	in_fd := posix.FD(os.fd(in_w))
+	out_fd := posix.FD(os.fd(out_r))
+	set_fd_nonblock(in_fd)
+	set_fd_nonblock(out_fd)
 
-	// Drain stdout completely before waiting.
+	in_open := true
+	out_open := true
+	if len(stdin_data) == 0 {
+		_ = os.close(in_w)
+		in_open = false
+	}
+
+	raw_in := transmute([]u8)stdin_data
+	written := 0
 	out_buf := make([dynamic]u8, 0, 256, allocator)
 	chunk: [1024]u8
-	for {
-		n, rerr := os.read(out_r, chunk[:])
-		if n > 0 {
-			append(&out_buf, ..chunk[:n])
-		}
-		if n <= 0 || rerr != nil {
+	defer zero_bytes(chunk[:])
+
+	deadline := time.tick_add(time.tick_now(), time.Duration(eff_timeout_ms) * time.Millisecond)
+	aborted := false
+
+	for in_open || out_open {
+		rem := time.tick_diff(time.tick_now(), deadline)
+		if rem <= 0 {
+			aborted = true
 			break
 		}
-	}
-	_ = os.close(out_r)
+		rem_ms := int(rem / time.Millisecond)
+		if rem_ms <= 0 {
+			rem_ms = 1
+		}
 
-	state, werr := os.process_wait(proc_h)
+		pfds: [2]posix.pollfd
+		nfds: posix.nfds_t = 0
+		in_slot := -1
+		out_slot := -1
+		if in_open {
+			in_slot = int(nfds)
+			pfds[nfds] = posix.pollfd{fd = in_fd, events = {.OUT}}
+			nfds += 1
+		}
+		if out_open {
+			out_slot = int(nfds)
+			pfds[nfds] = posix.pollfd{fd = out_fd, events = {.IN}}
+			nfds += 1
+		}
+
+		prc := posix.poll(&pfds[0], nfds, c.int(rem_ms))
+		if prc < 0 {
+			if posix.errno() == .EINTR {
+				continue
+			}
+			aborted = true
+			break
+		}
+		if prc == 0 {
+			aborted = true
+			break
+		}
+
+		if in_slot >= 0 && pfds[in_slot].revents != {} {
+			if (.ERR in pfds[in_slot].revents) || (.HUP in pfds[in_slot].revents) || (.NVAL in pfds[in_slot].revents) {
+				_ = os.close(in_w)
+				in_open = false
+			} else if .OUT in pfds[in_slot].revents {
+				rem_in := len(raw_in) - written
+				nw := posix.write(in_fd, raw_data(raw_in[written:]), uint(rem_in))
+				if nw > 0 {
+					written += int(nw)
+					if written >= len(raw_in) {
+						_ = os.close(in_w)
+						in_open = false
+					}
+				} else if nw < 0 {
+					en := posix.errno()
+					if en != .EAGAIN && en != .EWOULDBLOCK && en != .EINTR {
+						_ = os.close(in_w)
+						in_open = false
+					}
+				} else {
+					_ = os.close(in_w)
+					in_open = false
+				}
+			}
+		}
+
+		if out_slot >= 0 && pfds[out_slot].revents != {} {
+			nr := posix.read(out_fd, &chunk[0], len(chunk))
+			if nr > 0 {
+				if len(out_buf) + int(nr) > CREDENTIAL_HELPER_MAX_STDOUT_BYTES {
+					aborted = true
+					break
+				}
+				append(&out_buf, ..chunk[:int(nr)])
+			} else if nr == 0 {
+				_ = os.close(out_r)
+				out_open = false
+			} else {
+				en := posix.errno()
+				if en != .EAGAIN && en != .EWOULDBLOCK && en != .EINTR {
+					_ = os.close(out_r)
+					out_open = false
+				}
+			}
+		}
+	}
+
+	if in_open {
+		_ = os.close(in_w)
+	}
+	if out_open {
+		_ = os.close(out_r)
+	}
+
+	if aborted {
+		_ = os.process_kill(proc_h)
+		_, _ = os.process_wait(proc_h, 2 * time.Second)
+		zero_bytes(out_buf[:])
+		delete(out_buf)
+		return "", -1, false
+	}
+
+	rem_wait := time.tick_diff(time.tick_now(), deadline)
+	if rem_wait <= 0 {
+		rem_wait = time.Millisecond
+	}
+	state, werr := os.process_wait(proc_h, rem_wait)
 	if werr != nil {
+		_ = os.process_kill(proc_h)
+		_, _ = os.process_wait(proc_h, 2 * time.Second)
+		zero_bytes(out_buf[:])
 		delete(out_buf)
 		return "", -1, false
 	}
@@ -396,11 +573,20 @@ invoke_credential_helper :: proc(
 	exit_code: int,
 	ok: bool,
 ) {
+	if !is_valid_credential_helper_name(helper_name) {
+		return "", -1, false
+	}
 	if opts.helper_exec != nil {
 		return opts.helper_exec(opts.helper_userdata, helper_name, action, stdin_data, allocator)
 	}
-	sp := opts.helper_search_path
-	return default_credential_helper_exec(rawptr(&sp), helper_name, action, stdin_data, allocator)
+	return default_credential_helper_exec_with_timeout(
+		opts.helper_search_path,
+		helper_name,
+		action,
+		stdin_data,
+		opts.helper_timeout_ms,
+		allocator,
+	)
 }
 
 @(private)
@@ -437,10 +623,12 @@ helper_get_credentials :: proc(
 
 	for cand in candidates {
 		out, code, ok := invoke_credential_helper(opts, helper_name, .Get, cand, a)
+		defer zero_string_bytes(out)
 		if !ok || code != 0 || len(strings.trim_space(out)) == 0 {
 			continue
 		}
 		parsed: Credential_Helper_JSON
+		defer zero_string_bytes(parsed.secret)
 		if uerr := json.unmarshal(transmute([]u8)out, &parsed, .JSON, a); uerr != nil {
 			continue
 		}
@@ -477,6 +665,7 @@ helper_store_credentials :: proc(
 	a := mem.dynamic_arena_allocator(&arena)
 
 	sb := strings.builder_make(a)
+	defer zero_bytes(sb.buf[:])
 	strings.write_string(&sb, `{"ServerURL":`)
 	write_json_string_auth(&sb, server_key)
 	strings.write_string(&sb, `,"Username":`)
@@ -565,6 +754,7 @@ decode_basic_auth_b64 :: proc(
 	if derr != nil {
 		return "", "", false
 	}
+	defer zero_bytes(decoded)
 	raw := string(decoded)
 	colon := strings.index_byte(raw, ':')
 	if colon < 0 {
@@ -619,6 +809,7 @@ resolve_registry_credentials :: proc(
 	if rerr != nil || len(raw) == 0 {
 		return {}, false
 	}
+	defer zero_bytes(raw)
 
 	parsed: Docker_Config_JSON
 	if uerr := json.unmarshal(raw, &parsed, .JSON, a); uerr != nil {
@@ -685,12 +876,55 @@ lookup_docker_config_basic_auth :: proc(
 	if !ok {
 		return "", false
 	}
+	defer zero_string_bytes(creds.password)
+	defer zero_string_bytes(creds.identity_token)
 	return credentials_to_basic_auth_header(creds, allocator)
 }
 
 // =============================================================================
 // Docker config.json Writing & Logout (Preserves Unrelated Keys, 0600 Perms)
 // =============================================================================
+
+@(private)
+acquire_config_lock :: proc(path: string, create_parent: bool, scratch: mem.Allocator) -> (fd: posix.FD, ok: bool) {
+	if slash := strings.last_index_byte(path, '/'); slash > 0 {
+		parent := path[:slash]
+		if !os.is_dir(parent) {
+			if !create_parent {
+				return -1, false
+			}
+			if merr := os.make_directory_all(parent); merr != nil {
+				return -1, false
+			}
+			_ = os.chmod(parent, {.Read_User, .Write_User, .Execute_User})
+		}
+	}
+	sync.mutex_lock(&g_auth_config_mu)
+	lock_path := fmt.aprintf("%s.lock", path, allocator = scratch)
+	clock := strings.clone_to_cstring(lock_path, scratch)
+	lfd := posix.open(clock, {.RDWR, .CREAT, .NOFOLLOW, .CLOEXEC}, posix.mode_t{.IRUSR, .IWUSR})
+	if lfd < 0 {
+		sync.mutex_unlock(&g_auth_config_mu)
+		return -1, false
+	}
+	_ = posix.fchmod(lfd, posix.mode_t{.IRUSR, .IWUSR})
+	for {
+		if flock(c.int(lfd), FLOCK_EX) == 0 {
+			return lfd, true
+		}
+		if posix.errno() != .EINTR {
+			posix.close(lfd)
+			sync.mutex_unlock(&g_auth_config_mu)
+			return -1, false
+		}
+	}
+}
+
+@(private)
+release_config_lock :: proc(fd: posix.FD) {
+	flock_release(fd)
+	sync.mutex_unlock(&g_auth_config_mu)
+}
 
 @(private)
 write_config_file_atomic_0600 :: proc(path: string, data: []u8, scratch: mem.Allocator) -> OCI_Error {
@@ -705,32 +939,52 @@ write_config_file_atomic_0600 :: proc(path: string, data: []u8, scratch: mem.All
 		}
 	}
 
-	tmp_path := fmt.aprintf("%s.tmp.%d", path, os.get_pid(), allocator = scratch)
-	defer _ = os.remove(tmp_path)
-
-	f, oerr := os.open(tmp_path, os.O_WRONLY | os.O_CREATE | os.O_TRUNC, os.Permissions{.Read_User, .Write_User})
-	if oerr != nil {
+	tmp_path: string
+	fd: posix.FD = -1
+	for _ in 0 ..< 16 {
+		seq := sync.atomic_add(&g_auth_tmp_seq, 1) + 1
+		cand := fmt.aprintf("%s.tmp.%d.%d.%x", path, os.get_pid(), seq, u64(time.now()._nsec), allocator = scratch)
+		ccand := strings.clone_to_cstring(cand, scratch)
+		opened := posix.open(ccand, {.WRONLY, .CREAT, .EXCL, .NOFOLLOW, .CLOEXEC}, posix.mode_t{.IRUSR, .IWUSR})
+		if opened >= 0 {
+			tmp_path = cand
+			fd = opened
+			break
+		}
+		if posix.errno() != .EEXIST {
+			return .Store_IO_Failed
+		}
+	}
+	if fd < 0 {
 		return .Store_IO_Failed
 	}
+	defer _ = os.remove(tmp_path)
+
+	// Enforce exact 0600 permissions on the open descriptor regardless of process umask.
+	if posix.fchmod(fd, posix.mode_t{.IRUSR, .IWUSR}) != .OK {
+		posix.close(fd)
+		return .Store_IO_Failed
+	}
+
 	written := 0
 	write_failed := false
 	for written < len(data) {
-		n, werr := os.write(f, data[written:])
-		if werr != nil || n <= 0 {
+		rem_data := len(data) - written
+		nw := posix.write(fd, raw_data(data[written:]), uint(rem_data))
+		if nw > 0 {
+			written += int(nw)
+		} else if nw < 0 && posix.errno() == .EINTR {
+			continue
+		} else {
 			write_failed = true
 			break
 		}
-		written += n
 	}
-	_ = os.close(f)
-	if write_failed {
+	close_ok := posix.close(fd) == .OK
+	if write_failed || !close_ok {
 		return .Store_IO_Failed
 	}
 
-	// Enforce exact 0600 permissions regardless of process umask.
-	if cerr := os.chmod(tmp_path, {.Read_User, .Write_User}); cerr != nil {
-		return .Store_IO_Failed
-	}
 	if rerr := os.rename(tmp_path, path); rerr != nil {
 		return .Store_IO_Failed
 	}
@@ -800,6 +1054,12 @@ save_docker_config_credentials :: proc(
 		return .Store_IO_Failed
 	}
 
+	lock_fd, lok := acquire_config_lock(path, true, a)
+	if !lok {
+		return .Store_IO_Failed
+	}
+	defer release_config_lock(lock_fd)
+
 	root, lerr := load_config_root_object(path, a)
 	if lerr != .None {
 		return lerr
@@ -836,7 +1096,9 @@ save_docker_config_credentials :: proc(
 		// Docker writes an empty `{}` entry in `auths` when backed by a credential helper.
 	} else {
 		raw_pair := fmt.aprintf("%s:%s", username, password, allocator = a)
+		defer zero_string_bytes(raw_pair)
 		b64 := base64.encode(transmute([]u8)raw_pair, allocator = a)
+		defer zero_string_bytes(b64)
 		entry_obj["auth"] = json.String(b64)
 	}
 
@@ -851,9 +1113,11 @@ save_docker_config_credentials :: proc(
 	if merr != nil {
 		return .Store_IO_Failed
 	}
+	defer zero_bytes(out_bytes)
 
 	// Append trailing newline for clean POSIX text file formatting.
 	final_buf := make([]u8, len(out_bytes) + 1, a)
+	defer zero_bytes(final_buf)
 	copy(final_buf, out_bytes)
 	final_buf[len(out_bytes)] = '\n'
 
@@ -878,6 +1142,12 @@ remove_docker_config_credentials :: proc(
 	if !os.is_file(path) {
 		return .None
 	}
+
+	lock_fd, lok := acquire_config_lock(path, false, a)
+	if !lok {
+		return .Store_IO_Failed
+	}
+	defer release_config_lock(lock_fd)
 
 	root, lerr := load_config_root_object(path, a)
 	if lerr != .None {
@@ -924,7 +1194,9 @@ remove_docker_config_credentials :: proc(
 	if merr != nil {
 		return .Store_IO_Failed
 	}
+	defer zero_bytes(out_bytes)
 	final_buf := make([]u8, len(out_bytes) + 1, a)
+	defer zero_bytes(final_buf)
 	copy(final_buf, out_bytes)
 	final_buf[len(out_bytes)] = '\n'
 
@@ -998,6 +1270,7 @@ verify_registry_login :: proc(
 		password = password,
 	}
 	basic_hdr, has_basic := credentials_to_basic_auth_header(creds, a)
+	defer zero_string_bytes(basic_hdr)
 
 	switch ch.kind {
 	case .Bearer:
@@ -1015,7 +1288,9 @@ verify_registry_login :: proc(
 		if terr != .None {
 			return terr
 		}
+		defer zero_string_bytes(tok)
 		auth_val := fmt.aprintf("Bearer %s", tok, allocator = a)
+		defer zero_string_bytes(auth_val)
 		hdrs := [1]HTTP_Header{{name = "Authorization", value = auth_val}}
 		auth_resp, aherr := client.request(client.user_data, HTTP_Request{
 			method          = "GET",

@@ -53,16 +53,9 @@ split_digest :: proc(d: string) -> (algo: string, hex_str: string, ok: bool) {
 	algo = d[:colon]
 	hex_str = d[colon + 1:]
 
-	expected_len := 0
-	if algo == "sha256" {
-		expected_len = 64
-	} else if algo == "sha512" {
-		expected_len = 128
-	} else {
-		return "", "", false
-	}
-
-	if len(hex_str) != expected_len {
+	// Only sha256 is verified and stored across the OCI runtime; reject unsupported
+	// digest algorithms (including sha512:) consistently at parse time.
+	if algo != "sha256" || len(hex_str) != 64 {
 		return "", "", false
 	}
 	for i := 0; i < len(hex_str); i += 1 {
@@ -255,11 +248,87 @@ validate_repository :: proc(repo: string) -> Ref_Error {
 	return .None
 }
 
+// Unified registry host normalization used across both image references (ref.odin)
+// and Docker auth/login configuration (auth.odin):
+// - case-insensitive http:// / https:// scheme stripping (when allow_scheme_and_path is true)
+// - rejects unknown schemes, embedded userinfo@, backslashes, and control characters
+// - strips default :443 (https/default) and :80 (http) ports (including IPv6 literals)
+// - lowercases host and maps Docker Hub aliases to DEFAULT_REGISTRY
+@(private)
+canonicalize_registry_host :: proc(
+	raw: string,
+	scheme_hint := "https",
+	allow_scheme_and_path := false,
+	allocator := context.allocator,
+) -> (
+	norm: string,
+	eff_scheme: string,
+	ok: bool,
+) {
+	s := strings.trim_space(raw) if allow_scheme_and_path else raw
+	if len(s) == 0 {
+		return "", "", false
+	}
+	for i := 0; i < len(s); i += 1 {
+		if s[i] <= 0x20 || s[i] == 0x7f {
+			return "", "", false
+		}
+	}
+
+	eff_scheme = "http" if strings.equal_fold(scheme_hint, "http") else "https"
+	if allow_scheme_and_path {
+		if sep := strings.index(s, "://"); sep >= 0 {
+			scheme_raw := s[:sep]
+			if strings.equal_fold(scheme_raw, "https") {
+				eff_scheme = "https"
+			} else if strings.equal_fold(scheme_raw, "http") {
+				eff_scheme = "http"
+			} else {
+				return "", "", false
+			}
+			s = s[sep + 3:]
+		}
+		if cut := strings.index_any(s, "/?#"); cut >= 0 {
+			s = s[:cut]
+		}
+	}
+
+	// Reject userinfo (user:pass@host) and backslashes.
+	if len(s) == 0 || strings.index_any(s, "@\\") >= 0 {
+		return "", "", false
+	}
+	if !validate_registry(s) {
+		return "", "", false
+	}
+
+	lower := strings.to_lower(s, allocator)
+	host_slice := lower
+	if eff_scheme == "http" && strings.has_suffix(host_slice, ":80") {
+		host_slice = host_slice[:len(host_slice) - 3]
+	} else if eff_scheme != "http" && strings.has_suffix(host_slice, ":443") {
+		host_slice = host_slice[:len(host_slice) - 4]
+	}
+
+	if host_slice == "docker.io" ||
+		host_slice == "index.docker.io" ||
+		host_slice == "registry-1.docker.io" ||
+		host_slice == "registry.hub.docker.com" {
+		delete(lower, allocator)
+		return strings.clone(DEFAULT_REGISTRY, allocator), eff_scheme, true
+	}
+
+	if len(host_slice) != len(lower) {
+		trimmed := strings.clone(host_slice, allocator)
+		delete(lower, allocator)
+		return trimmed, eff_scheme, true
+	}
+	return lower, eff_scheme, true
+}
+
 @(private)
 normalize_registry_host :: proc(raw_reg: string) -> string {
-	lower := strings.to_lower(raw_reg, context.temp_allocator)
-	if lower == "docker.io" || lower == "index.docker.io" || lower == "registry-1.docker.io" {
-		return DEFAULT_REGISTRY
+	if norm, _, ok := canonicalize_registry_host(raw_reg, "https", false, context.temp_allocator); ok {
+		return norm
 	}
 	return raw_reg
 }
@@ -321,6 +390,8 @@ parse_image_ref :: proc(raw: string, allocator := context.allocator) -> (ref: Im
 
 	// 3. Split optional explicit registry from repository.
 	reg_part := DEFAULT_REGISTRY
+	owned_reg_part := false
+	defer if owned_reg_part do delete(reg_part, allocator)
 	repo_part := name_part
 
 	first_slash := strings.index_byte(name_part, '/')
@@ -332,12 +403,14 @@ parse_image_ref :: proc(raw: string, allocator := context.allocator) -> (ref: Im
 		rest_seg := name_part[first_slash + 1:]
 		looks_like_registry := strings.index_byte(first_seg, '.') >= 0 ||
 			strings.index_byte(first_seg, ':') >= 0 ||
-			first_seg == "localhost"
+			strings.equal_fold(first_seg, "localhost")
 		if looks_like_registry {
-			if !validate_registry(first_seg) {
+			norm_reg, _, rok := canonicalize_registry_host(first_seg, "https", false, allocator)
+			if !rok {
 				return {}, .Invalid_Registry
 			}
-			reg_part = normalize_registry_host(first_seg)
+			reg_part = norm_reg
+			owned_reg_part = true
 			repo_part = rest_seg
 		}
 	}
@@ -354,7 +427,13 @@ parse_image_ref :: proc(raw: string, allocator := context.allocator) -> (ref: Im
 		final_repo = strings.clone(repo_part, allocator)
 	}
 
-	final_reg := strings.to_lower(reg_part, allocator)
+	final_reg: string
+	if owned_reg_part {
+		final_reg = reg_part
+		owned_reg_part = false
+	} else {
+		final_reg = strings.clone(reg_part, allocator)
+	}
 	final_tag := strings.clone(tag_part, allocator)
 	final_dig := strings.clone(digest_part, allocator)
 
@@ -424,7 +503,7 @@ ref_error_string :: proc(err: Ref_Error) -> string {
 	case .Invalid_Repository:   return "invalid repository name"
 	case .Uppercase_Repository: return "repository name must be lowercase"
 	case .Invalid_Tag:          return "invalid image tag"
-	case .Invalid_Digest:       return "invalid digest (expected sha256:<64-hex> or sha512:<128-hex>)"
+	case .Invalid_Digest:       return "invalid digest (expected sha256:<64-hex>)"
 	}
 	return "unknown reference error"
 }
