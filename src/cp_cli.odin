@@ -984,6 +984,18 @@ cp_host_extractor_destroy :: proc(ex: ^Cp_Host_Tar_Extractor) {
 	ex^ = {}
 }
 
+@(private = "file")
+cp_host_ex_set_err :: proc(ex: ^Cp_Host_Tar_Extractor, msg: string) {
+	delete(ex.err_msg, ex.allocator)
+	ex.err_msg = strings.clone(msg, ex.allocator)
+}
+
+@(private = "file")
+cp_host_ex_set_errf :: proc(ex: ^Cp_Host_Tar_Extractor, format: string, args: ..any) {
+	delete(ex.err_msg, ex.allocator)
+	ex.err_msg = fmt.aprintf(format, ..args, allocator = ex.allocator)
+}
+
 // Resolves a tar leaf entry to (parent_fd, leaf_name) strictly anchored inside ex.root_fd.
 @(private = "file")
 cp_host_extractor_open_leaf_parent :: proc(
@@ -996,14 +1008,14 @@ cp_host_extractor_open_leaf_parent :: proc(
 			return -1, false, "", true, true
 		}
 		if !cp_is_valid_component(ex.single_rebase) {
-			ex.err_msg = fmt.aprintf("unsafe destination filename '%s'", ex.single_rebase, allocator = ex.allocator)
+			cp_host_ex_set_errf(ex, "unsafe destination filename '%s'", ex.single_rebase)
 			return -1, false, "", false, false
 		}
 		ex.single_handled = true
 		return ex.root_fd, false, ex.single_rebase, false, true
 	}
 	if !cp_parse_tar_rel_components(tar_path, parts_buf) {
-		ex.err_msg = fmt.aprintf("unsafe archive path '%s'", tar_path, allocator = ex.allocator)
+		cp_host_ex_set_errf(ex, "unsafe archive path '%s'", tar_path)
 		return -1, false, "", false, false
 	}
 	if len(parts_buf^) == 0 {
@@ -1011,7 +1023,7 @@ cp_host_extractor_open_leaf_parent :: proc(
 	}
 	pfd, powned, pok := cp_dirfd_walk_or_mkdir(ex.root_fd, parts_buf[:len(parts_buf^) - 1])
 	if !pok {
-		ex.err_msg = fmt.aprintf("refusing to traverse unsafe or non-directory parent for '%s'", tar_path, allocator = ex.allocator)
+		cp_host_ex_set_errf(ex, "refusing to traverse unsafe or non-directory parent for '%s'", tar_path)
 		return -1, false, "", false, false
 	}
 	return pfd, powned, parts_buf[len(parts_buf^) - 1], false, true
@@ -1021,13 +1033,13 @@ cp_host_extractor_open_leaf_parent :: proc(
 cp_host_ex_on_dir :: proc(ctx: rawptr, path: string, mode: u16, uid: u16, gid: u16, mtime: u32) -> bool {
 	ex := (^Cp_Host_Tar_Extractor)(ctx)
 	if len(ex.single_rebase) > 0 {
-		ex.err_msg = strings.clone("unexpected directory entry when extracting single file", ex.allocator)
+		cp_host_ex_set_err(ex, "unexpected directory entry when extracting single file")
 		return false
 	}
 	parts := make([dynamic]string, 0, 16, ex.allocator)
 	defer delete(parts)
 	if !cp_parse_tar_rel_components(path, &parts) {
-		ex.err_msg = fmt.aprintf("unsafe archive directory path '%s'", path, allocator = ex.allocator)
+		cp_host_ex_set_errf(ex, "unsafe archive directory path '%s'", path)
 		return false
 	}
 
@@ -1048,7 +1060,7 @@ cp_host_ex_on_dir :: proc(ctx: rawptr, path: string, mode: u16, uid: u16, gid: u
 
 	pfd, powned, pok := cp_dirfd_walk_or_mkdir(ex.root_fd, parts[:len(parts) - 1])
 	if !pok {
-		ex.err_msg = fmt.aprintf("refusing to traverse unsafe or non-directory parent for '%s'", path, allocator = ex.allocator)
+		cp_host_ex_set_errf(ex, "refusing to traverse unsafe or non-directory parent for '%s'", path)
 		return false
 	}
 	defer if powned do posix.close(pfd)
@@ -1057,7 +1069,7 @@ cp_host_ex_on_dir :: proc(ctx: rawptr, path: string, mode: u16, uid: u16, gid: u
 	cbuf: [256]u8
 	cleaf, cok := cp_component_to_cstr(&cbuf, leaf)
 	if !cok {
-		ex.err_msg = fmt.aprintf("unsafe archive directory component '%s'", leaf, allocator = ex.allocator)
+		cp_host_ex_set_errf(ex, "unsafe archive directory component '%s'", leaf)
 		return false
 	}
 
@@ -1066,20 +1078,20 @@ cp_host_ex_on_dir :: proc(ctx: rawptr, path: string, mode: u16, uid: u16, gid: u
 		posix.close(dfd)
 	} else {
 		if posix.errno() != .ENOENT {
-			ex.err_msg = fmt.aprintf("refusing to overwrite or traverse symlink/non-directory '%s'", path, allocator = ex.allocator)
+			cp_host_ex_set_errf(ex, "refusing to overwrite or traverse symlink/non-directory '%s'", path)
 			return false
 		}
 		// Create with owner rwx so nested files can be extracted even into 0555 dirs.
 		eff_mode := (mode & 0o0777) | 0o700
 		if posix.mkdirat(pfd, cleaf, transmute(posix.mode_t)eff_mode) != .OK {
 			if posix.errno() != .EEXIST {
-				ex.err_msg = fmt.aprintf("failed to create directory '%s'", path, allocator = ex.allocator)
+				cp_host_ex_set_errf(ex, "failed to create directory '%s'", path)
 				return false
 			}
 		}
 		vfd := posix.openat(pfd, cleaf, {.DIRECTORY, .NOFOLLOW, .CLOEXEC})
 		if vfd < 0 {
-			ex.err_msg = fmt.aprintf("refusing to traverse symlink/non-directory '%s'", path, allocator = ex.allocator)
+			cp_host_ex_set_errf(ex, "refusing to traverse symlink/non-directory '%s'", path)
 			return false
 		}
 		posix.close(vfd)
@@ -1100,7 +1112,7 @@ cp_host_ex_on_dir :: proc(ctx: rawptr, path: string, mode: u16, uid: u16, gid: u
 cp_host_ex_on_symlink :: proc(ctx: rawptr, path: string, target: string, uid: u16, gid: u16, mtime: u32) -> bool {
 	ex := (^Cp_Host_Tar_Extractor)(ctx)
 	if cp_string_has_nul(target) {
-		ex.err_msg = strings.clone("unsafe symlink target containing NUL byte", ex.allocator)
+		cp_host_ex_set_err(ex, "unsafe symlink target containing NUL byte")
 		return false
 	}
 	parts := make([dynamic]string, 0, 16, ex.allocator)
@@ -1117,7 +1129,7 @@ cp_host_ex_on_symlink :: proc(ctx: rawptr, path: string, target: string, uid: u1
 	cbuf: [256]u8
 	cleaf, cok := cp_component_to_cstr(&cbuf, leaf)
 	if !cok {
-		ex.err_msg = fmt.aprintf("unsafe symlink name '%s'", leaf, allocator = ex.allocator)
+		cp_host_ex_set_errf(ex, "unsafe symlink name '%s'", leaf)
 		return false
 	}
 	ctgt := strings.clone_to_cstring(target, ex.allocator)
@@ -1125,7 +1137,7 @@ cp_host_ex_on_symlink :: proc(ctx: rawptr, path: string, target: string, uid: u1
 
 	_ = posix.unlinkat(pfd, cleaf, {})
 	if posix.symlinkat(ctgt, pfd, cleaf) != .OK {
-		ex.err_msg = fmt.aprintf("failed to create symlink '%s'", path, allocator = ex.allocator)
+		cp_host_ex_set_errf(ex, "failed to create symlink '%s'", path)
 		return false
 	}
 	cp_apply_symlink_meta_at(pfd, cleaf, uid, gid, mtime, ex.archive)
@@ -1136,19 +1148,19 @@ cp_host_ex_on_symlink :: proc(ctx: rawptr, path: string, target: string, uid: u1
 cp_host_ex_on_hardlink :: proc(ctx: rawptr, path: string, target: string) -> bool {
 	ex := (^Cp_Host_Tar_Extractor)(ctx)
 	if len(ex.single_rebase) > 0 {
-		ex.err_msg = strings.clone("unexpected hardlink entry when extracting single file", ex.allocator)
+		cp_host_ex_set_err(ex, "unexpected hardlink entry when extracting single file")
 		return false
 	}
 	tparts := make([dynamic]string, 0, 16, ex.allocator)
 	defer delete(tparts)
 	if !cp_parse_tar_rel_components(target, &tparts) || len(tparts) == 0 {
-		ex.err_msg = fmt.aprintf("unsafe hardlink target '%s'", target, allocator = ex.allocator)
+		cp_host_ex_set_errf(ex, "unsafe hardlink target '%s'", target)
 		return false
 	}
 
 	tpfd, tpowned, tpok := cp_dirfd_walk_existing(ex.root_fd, tparts[:len(tparts) - 1])
 	if !tpok {
-		ex.err_msg = fmt.aprintf("unsafe or missing hardlink target parent '%s'", target, allocator = ex.allocator)
+		cp_host_ex_set_errf(ex, "unsafe or missing hardlink target parent '%s'", target)
 		return false
 	}
 	defer if tpowned do posix.close(tpfd)
@@ -1156,12 +1168,12 @@ cp_host_ex_on_hardlink :: proc(ctx: rawptr, path: string, target: string) -> boo
 	tbuf: [256]u8
 	ctleaf, tcok := cp_component_to_cstr(&tbuf, tparts[len(tparts) - 1])
 	if !tcok {
-		ex.err_msg = fmt.aprintf("unsafe hardlink target component '%s'", target, allocator = ex.allocator)
+		cp_host_ex_set_errf(ex, "unsafe hardlink target component '%s'", target)
 		return false
 	}
 	tst: posix.stat_t
 	if posix.fstatat(tpfd, ctleaf, &tst, {.SYMLINK_NOFOLLOW}) != .OK || !posix.S_ISREG(tst.st_mode) {
-		ex.err_msg = fmt.aprintf("hardlink target '%s' is not an extracted regular file", target, allocator = ex.allocator)
+		cp_host_ex_set_errf(ex, "hardlink target '%s' is not an extracted regular file", target)
 		return false
 	}
 
@@ -1179,12 +1191,12 @@ cp_host_ex_on_hardlink :: proc(ctx: rawptr, path: string, target: string) -> boo
 	dbuf: [256]u8
 	cdleaf, dcok := cp_component_to_cstr(&dbuf, dleaf)
 	if !dcok {
-		ex.err_msg = fmt.aprintf("unsafe hardlink destination '%s'", path, allocator = ex.allocator)
+		cp_host_ex_set_errf(ex, "unsafe hardlink destination '%s'", path)
 		return false
 	}
 	_ = posix.unlinkat(dpfd, cdleaf, {})
 	if posix.linkat(tpfd, ctleaf, dpfd, cdleaf, {}) != .OK {
-		ex.err_msg = fmt.aprintf("failed to create hardlink '%s' -> '%s'", path, target, allocator = ex.allocator)
+		cp_host_ex_set_errf(ex, "failed to create hardlink '%s' -> '%s'", path, target)
 		return false
 	}
 	return true
@@ -1213,13 +1225,13 @@ cp_host_ex_on_file_begin :: proc(ctx: rawptr, path: string, size: u64, mode: u16
 	cbuf: [256]u8
 	cleaf, cok := cp_component_to_cstr(&cbuf, leaf)
 	if !cok {
-		ex.err_msg = fmt.aprintf("unsafe archive filename '%s'", path, allocator = ex.allocator)
+		cp_host_ex_set_errf(ex, "unsafe archive filename '%s'", path)
 		return false
 	}
 	_ = posix.unlinkat(pfd, cleaf, {})
 	fd := posix.openat(pfd, cleaf, {.WRONLY, .CREAT, .EXCL, .NOFOLLOW, .CLOEXEC}, {.IRUSR, .IWUSR})
 	if fd < 0 {
-		ex.err_msg = fmt.aprintf("failed to create host file '%s'", path, allocator = ex.allocator)
+		cp_host_ex_set_errf(ex, "failed to create host file '%s'", path)
 		return false
 	}
 	delete(ex.cur_path, ex.allocator)
@@ -1239,7 +1251,7 @@ cp_host_ex_on_file_chunk :: proc(ctx: rawptr, data: []u8) -> bool {
 		return true
 	}
 	if !cp_write_all_fd(ex.cur_fd, data) {
-		ex.err_msg = fmt.aprintf("failed writing host file '%s'", ex.cur_path, allocator = ex.allocator)
+		cp_host_ex_set_errf(ex, "failed writing host file '%s'", ex.cur_path)
 		return false
 	}
 	return true
