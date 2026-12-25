@@ -101,13 +101,57 @@ clone_labels :: proc(src: []Label_KV, allocator: mem.Allocator) -> []Label_KV {
 	return out
 }
 
+FILTERS_MAX_BYTES :: 8 * 1024
+FILTERS_MAX_DEPTH :: 8
+
+@(private)
+json_within_max_depth :: proc(raw: string, max_depth: int) -> bool {
+	depth := 0
+	in_str := false
+	escaped := false
+	for i := 0; i < len(raw); i += 1 {
+		ch := raw[i]
+		if in_str {
+			if escaped {
+				escaped = false
+			} else if ch == '\\' {
+				escaped = true
+			} else if ch == '"' {
+				in_str = false
+			}
+			continue
+		}
+		switch ch {
+		case '"':
+			in_str = true
+		case '{', '[':
+			depth += 1
+			if depth > max_depth {
+				return false
+			}
+		case '}', ']':
+			depth -= 1
+			if depth < 0 {
+				return false
+			}
+		}
+	}
+	return !in_str && depth == 0
+}
+
 // Parses Docker API `filters` JSON parameter supporting both:
 //   {"status":["running"],"label":["a=1","b"]}
 // and legacy map-of-bool form:
 //   {"status":{"running":true},"label":{"a=1":true}}
 parse_filters_json :: proc(raw: string, allocator := context.allocator) -> (fs: Filter_Set, ok: bool) {
+	if len(raw) > FILTERS_MAX_BYTES {
+		return {}, false
+	}
 	if len(strings.trim_space(raw)) == 0 {
 		return {}, true
+	}
+	if !json_within_max_depth(raw, FILTERS_MAX_DEPTH) {
+		return {}, false
 	}
 	val, jerr := json.parse(transmute([]u8)raw, allocator = allocator)
 	if jerr != .None {
@@ -457,7 +501,7 @@ container_matches_filters :: proc(c: Container_Info, fs: Filter_Set) -> bool {
 }
 
 @(private)
-write_mounts_array :: proc(sb: ^strings.Builder, mounts: []Mount_Info) {
+write_mounts_array :: proc(sb: ^strings.Builder, mounts: []Mount_Info, expose_sensitive: bool) {
 	strings.write_byte(sb, '[')
 	for m, i in mounts {
 		if i > 0 do strings.write_byte(sb, ',')
@@ -469,7 +513,7 @@ write_mounts_array :: proc(sb: ^strings.Builder, mounts: []Mount_Info) {
 			write_json_str(sb, m.name)
 		}
 		strings.write_string(sb, `,"Source":`)
-		write_json_str(sb, m.source)
+		write_json_str(sb, m.source if expose_sensitive else "")
 		strings.write_string(sb, `,"Destination":`)
 		write_json_str(sb, m.destination)
 		fmt.sbprintf(sb, `,"Mode":"%s","RW":%s,"Propagation":"rprivate"`, "ro" if m.read_only else "rw", "false" if m.read_only else "true")
@@ -644,7 +688,7 @@ handle_containers_list :: proc(cfg: Config, req: HTTP_Request, allocator: mem.Al
 		strings.write_byte(&sb, ':')
 		write_endpoint_settings(&sb, c.id, ep)
 		strings.write_string(&sb, `}},"Mounts":`)
-		write_mounts_array(&sb, c.mounts)
+		write_mounts_array(&sb, c.mounts, cfg.expose_sensitive)
 		strings.write_byte(&sb, '}')
 	}
 	strings.write_string(&sb, "]\n")
@@ -734,7 +778,7 @@ handle_container_inspect :: proc(cfg: Config, req: HTTP_Request, target_id: stri
 		&sb,
 		`,"Running":%s,"Paused":false,"Restarting":false,"OOMKilled":false,"Dead":false,"Pid":%d,"ExitCode":%d,"Error":"","StartedAt":`,
 		"true" if is_running else "false",
-		c.pid if is_running else 0,
+		c.pid if (is_running && cfg.expose_sensitive) else 0,
 		c.exit_code,
 	)
 	write_json_str(&sb, started_iso)
@@ -761,7 +805,7 @@ handle_container_inspect :: proc(cfg: Config, req: HTTP_Request, target_id: stri
 	strings.write_string(&sb, `,"Name":`)
 	write_json_str(&sb, slash_name)
 	fmt.sbprintf(&sb, `,"RestartCount":%d,"Driver":"apfs-clonefile","Platform":"linux","Mounts":`, c.restart_count)
-	write_mounts_array(&sb, c.mounts)
+	write_mounts_array(&sb, c.mounts, cfg.expose_sensitive)
 
 	eff_hostname := c.hostname if len(c.hostname) > 0 else c.id
 	strings.write_string(&sb, `,"Config":{"Hostname":`)
@@ -778,7 +822,7 @@ handle_container_inspect :: proc(cfg: Config, req: HTTP_Request, target_id: stri
 	}
 	strings.write_byte(&sb, '}')
 	fmt.sbprintf(&sb, `,"Tty":%s,"OpenStdin":%s,"Env":`, "true" if c.tty else "false", "true" if c.interactive else "false")
-	write_json_str_array(&sb, c.env)
+	write_json_str_array(&sb, c.env if cfg.expose_sensitive else nil)
 	strings.write_string(&sb, `,"Cmd":`)
 	write_json_str_array(&sb, cmd_parts)
 	strings.write_string(&sb, `,"Image":`)

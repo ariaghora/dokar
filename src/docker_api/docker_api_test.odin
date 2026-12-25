@@ -430,7 +430,7 @@ test_endpoints_containers_and_networks_filters :: proc(t: ^testing.T) {
 		testing.expect_value(t, obj["Name"].(json.String), "/web-app")
 		st_obj := obj["State"].(json.Object)
 		testing.expect_value(t, st_obj["Running"].(json.Boolean), true)
-		testing.expect_value(t, st_obj["Pid"].(json.Integer), 4242)
+		testing.expect_value(t, st_obj["Pid"].(json.Integer), 0)
 		cfg_obj := obj["Config"].(json.Object)
 		testing.expect_value(t, cfg_obj["Labels"].(json.Object)["tier"].(json.String), "frontend")
 		_, has_exposed := cfg_obj["ExposedPorts"].(json.Object)["80/tcp"]
@@ -536,7 +536,14 @@ test_events_diff_and_concurrent_bridge_streaming :: proc(t: ^testing.T) {
 		delete(cap.out2)
 	}
 
-	mock_send :: proc(ctx: rawptr, msg_type: vmm.Exec_Msg_Type, conn_id: u32, payload: []u8) -> bool {
+	mock_send :: proc(
+		ctx: rawptr,
+		msg_type: vmm.Exec_Msg_Type,
+		conn_id: u32,
+		payload: []u8,
+		cancel_fn: vmm.Docker_Sock_Cancel_Fn = nil,
+		cancel_ctx: rawptr = nil,
+	) -> bool {
 		c := (^Capture)(ctx)
 		sync.mutex_lock(&c.mu)
 		defer sync.mutex_unlock(&c.mu)

@@ -12,6 +12,14 @@ import "core:time"
 import "../device"
 import "../hv"
 
+when ODIN_OS == .Darwin || ODIN_OS == .FreeBSD || ODIN_OS == .NetBSD || ODIN_OS == .OpenBSD {
+	foreign import libsystem_exec_bridge "system:System.framework"
+	@(default_calling_convention = "c")
+	foreign libsystem_exec_bridge {
+		getpeereid :: proc(fd: posix.FD, euid: ^posix.uid_t, egid: ^posix.gid_t) -> c.int ---
+	}
+}
+
 EXEC_TX_RING_CAP      :: 512 * 1024 // Power-of-2 ring for guest->host UART2 TX bytes (zero alloc on vCPU thread)
 EXEC_RX_RING_CAP      :: 256 * 1024 // Power-of-2 ring for host->guest UART2 RX frames
 EXEC_SLOT_OUT_CAP     :: 128 * 1024 // Power-of-2 outbound ring per concurrent exec client
@@ -45,6 +53,9 @@ Exec_Bridge_Runtime :: struct {
 	rx_count:     int,
 	local_tx:     [EXEC_TX_RING_CAP]u8,
 	guest_parser: Exec_Fixed_Parser,
+	guest_resyncing: bool,
+	resync_win:      [EXEC_HEADER_SIZE]u8,
+	resync_len:      int,
 }
 
 Snapshot_Req_Fn :: #type proc(ctx: rawptr, req_payload: []u8, resp_payload: ^[dynamic]u8)
@@ -52,7 +63,17 @@ Snapshot_Req_Fn :: #type proc(ctx: rawptr, req_payload: []u8, resp_payload: ^[dy
 // Optional callback interface for multiplexing in-VM /var/run/docker.sock frames
 // over UART2 without coupling src/vmm to HTTP or Docker API logic.
 // Zero resources are allocated when `on_frame == nil`.
-Docker_Sock_Send_Fn :: #type proc(bridge_ctx: rawptr, msg_type: Exec_Msg_Type, conn_id: u32, payload: []u8) -> bool
+Docker_Sock_Cancel_Fn :: #type proc(cancel_ctx: rawptr) -> bool
+Docker_Sock_Send_Fn :: #type proc(
+	bridge_ctx: rawptr,
+	msg_type: Exec_Msg_Type,
+	conn_id: u32,
+	payload: []u8,
+	cancel_fn: Docker_Sock_Cancel_Fn = nil,
+	cancel_ctx: rawptr = nil,
+) -> bool
+
+Exec_Peer_Auth_Fn :: #type proc(fd: posix.FD) -> bool
 
 Docker_Sock_Handler :: struct {
 	ctx:      rawptr,
@@ -79,10 +100,14 @@ Exec_Bridge :: struct {
 	docker_rx_buf:   [dynamic]u8,
 	docker_rx_off:   int,
 
-	tx_mu:          sync.Mutex,
-	tx_ring:        []u8,
-	tx_head:        int,
-	tx_count:       int,
+	tx_mu:            sync.Mutex,
+	tx_ring:          []u8,
+	tx_head:          int,
+	tx_count:         int,
+	tx_overrun:       bool,
+	tx_dropped_bytes: u64,
+
+	peer_auth_fn:     Exec_Peer_Auth_Fn,
 
 	stop:           bool,
 	started:        bool,
@@ -99,15 +124,20 @@ exec_bridge_docker_send :: proc(
 	msg_type: Exec_Msg_Type,
 	conn_id: u32,
 	payload: []u8,
+	cancel_fn: Docker_Sock_Cancel_Fn = nil,
+	cancel_ctx: rawptr = nil,
 ) -> bool {
 	b := (^Exec_Bridge)(bridge_ctx)
 	if b == nil || !b.started || sync.atomic_load(&b.stop) {
 		return false
 	}
+	if cancel_fn != nil && cancel_fn(cancel_ctx) {
+		return false
+	}
 
 	off := 0
 	for {
-		if sync.atomic_load(&b.stop) {
+		if sync.atomic_load(&b.stop) || (cancel_fn != nil && cancel_fn(cancel_ctx)) {
 			return false
 		}
 		rem := len(payload) - off
@@ -115,7 +145,11 @@ exec_bridge_docker_send :: proc(
 		chunk := payload[off : off + chunk_len] if chunk_len > 0 else nil
 
 		// Backpressure wait if outbound queue is temporarily full.
-		for !sync.atomic_load(&b.stop) {
+		enqueued := false
+		for {
+			if sync.atomic_load(&b.stop) || (cancel_fn != nil && cancel_fn(cancel_ctx)) {
+				return false
+			}
 			sync.mutex_lock(&b.docker_rx_mu)
 			queued := len(b.docker_rx_buf) - b.docker_rx_off
 			if queued < DOCKER_BRIDGE_MAX_QUEUED {
@@ -135,10 +169,14 @@ exec_bridge_docker_send :: proc(
 					w: u8 = 'D'
 					_ = posix.write(b.wake_pipe[1], &w, 1)
 				}
+				enqueued = true
 				break
 			}
 			sync.mutex_unlock(&b.docker_rx_mu)
 			time.sleep(2 * time.Millisecond)
+		}
+		if !enqueued {
+			return false
 		}
 
 		off += chunk_len
@@ -158,13 +196,17 @@ exec_uart_on_tx :: proc(ctx: rawptr, ch: u8) {
 	}
 	sync.mutex_lock(&b.tx_mu)
 	was_empty := b.tx_count == 0
+	was_overrun := b.tx_overrun
 	cap_len := len(b.tx_ring)
 	if cap_len > 0 && b.tx_count < cap_len {
 		tail := (b.tx_head + b.tx_count) & (cap_len - 1)
 		b.tx_ring[tail] = ch
 		b.tx_count += 1
+	} else if cap_len > 0 {
+		b.tx_overrun = true
+		b.tx_dropped_bytes += 1
 	}
-	need_wake := was_empty || (b.tx_count == cap_len / 2)
+	need_wake := was_empty || (b.tx_count == cap_len / 2) || (b.tx_overrun && !was_overrun)
 	sync.mutex_unlock(&b.tx_mu)
 	if need_wake && b.wake_pipe[1] >= 0 {
 		w: u8 = 'T'
@@ -380,6 +422,165 @@ exec_bridge_fail_guest_protocol_mismatch :: proc(rt: ^Exec_Bridge_Runtime) {
 }
 
 @(private)
+exec_client_msg_type_allowed :: proc(msg_type: Exec_Msg_Type) -> bool {
+	#partial switch msg_type {
+	case .Start, .Stdin, .Stdin_EOF, .Winch, .Signal, .Pids_Req, .Snapshot_Create:
+		return true
+	}
+	return false
+}
+
+@(private)
+exec_bridge_peer_authorized :: proc(cfd: posix.FD) -> bool {
+	when ODIN_OS == .Darwin || ODIN_OS == .FreeBSD || ODIN_OS == .NetBSD || ODIN_OS == .OpenBSD {
+		peer_uid: posix.uid_t
+		peer_gid: posix.gid_t
+		if getpeereid(cfd, &peer_uid, &peer_gid) != 0 {
+			return false
+		}
+		return peer_uid == posix.geteuid()
+	} else {
+		return true
+	}
+}
+
+@(private)
+exec_bridge_is_valid_resync_header :: proc(b: ^Exec_Bridge, rt: ^Exec_Bridge_Runtime, hdr: ^[EXEC_HEADER_SIZE]u8) -> bool {
+	if hdr[0] != EXEC_MAGIC_0 || hdr[1] != EXEC_MAGIC_1 || hdr[3] != 0 {
+		return false
+	}
+	mtype := Exec_Msg_Type(hdr[2])
+	sid, _ := endian.get_u32(hdr[4:8], .Little)
+	plen, _ := endian.get_u32(hdr[8:12], .Little)
+	if sid == 0 || plen > EXEC_MAX_PAYLOAD {
+		return false
+	}
+	#partial switch mtype {
+	case .Stdout, .Stderr, .Error:
+		return exec_bridge_find_slot_by_session(rt, sid) >= 0
+	case .Exit:
+		return plen == 4 && exec_bridge_find_slot_by_session(rt, sid) >= 0
+	case .Pids_Resp:
+		return plen == EXEC_PIDS_RESP_PAYLOAD_SIZE && exec_bridge_find_slot_by_session(rt, sid) >= 0
+	case .Docker_Open, .Docker_EOF, .Docker_Close:
+		return plen == 0 && b.docker_handler.on_frame != nil
+	case .Docker_Data:
+		return b.docker_handler.on_frame != nil
+	}
+	return false
+}
+
+@(private)
+exec_bridge_dispatch_guest_frame :: proc(b: ^Exec_Bridge, rt: ^Exec_Bridge_Runtime, frame: Exec_Frame) {
+	if frame.msg_type == .Docker_Open ||
+	   frame.msg_type == .Docker_Data ||
+	   frame.msg_type == .Docker_EOF ||
+	   frame.msg_type == .Docker_Close {
+		if b.docker_handler.on_frame != nil {
+			b.docker_handler.on_frame(b.docker_handler.ctx, frame.msg_type, frame.session_id, frame.payload, exec_bridge_docker_send, b)
+		}
+		return
+	}
+
+	slot_idx := exec_bridge_find_slot_by_session(rt, frame.session_id)
+	if slot_idx < 0 {
+		return
+	}
+	if rt.slots[slot_idx].state == .Draining {
+		if frame.msg_type == .Exit {
+			exec_bridge_release_slot(rt, slot_idx)
+		}
+		return
+	}
+	// Active client slot: route frame to its dedicated outbound ring.
+	if frame.msg_type == .Exit || frame.msg_type == .Pids_Resp {
+		rt.slots[slot_idx].guest_exited = true
+	}
+	pushed := exec_ring_push_frame(
+		rt.slot_out_buf[slot_idx][:],
+		&rt.slots[slot_idx].out_head,
+		&rt.slots[slot_idx].out_count,
+		frame.msg_type,
+		frame.payload,
+		frame.session_id,
+		frame.flags,
+	)
+	if !pushed {
+		// Apply brief write backpressure before declaring client wedged.
+		needed := EXEC_HEADER_SIZE + len(frame.payload)
+		if exec_bridge_flush_slot_out_wait(rt, slot_idx, needed) {
+			pushed = exec_ring_push_frame(
+				rt.slot_out_buf[slot_idx][:],
+				&rt.slots[slot_idx].out_head,
+				&rt.slots[slot_idx].out_count,
+				frame.msg_type,
+				frame.payload,
+				frame.session_id,
+				frame.flags,
+			)
+		}
+		if !pushed && rt.slots[slot_idx].state == .Active {
+			exec_bridge_abort_slot(rt, slot_idx)
+		}
+	}
+}
+
+@(private)
+exec_bridge_process_tx_bytes :: proc(b: ^Exec_Bridge, rt: ^Exec_Bridge_Runtime, data: []u8, had_overrun: bool) {
+	pos := 0
+	for pos < len(data) {
+		if rt.guest_resyncing {
+			ch := data[pos]
+			pos += 1
+			if rt.resync_len < EXEC_HEADER_SIZE {
+				rt.resync_win[rt.resync_len] = ch
+				rt.resync_len += 1
+			} else {
+				copy(rt.resync_win[:EXEC_HEADER_SIZE - 1], rt.resync_win[1:])
+				rt.resync_win[EXEC_HEADER_SIZE - 1] = ch
+			}
+			if rt.resync_len == EXEC_HEADER_SIZE && exec_bridge_is_valid_resync_header(b, rt, &rt.resync_win) {
+				exec_fixed_parser_reset(&rt.guest_parser)
+				_, frame, st := exec_fixed_parser_feed(&rt.guest_parser, rt.resync_win[:])
+				rt.resync_len = 0
+				rt.guest_resyncing = false
+				if st == .Frame_Ready {
+					exec_bridge_dispatch_guest_frame(b, rt, frame)
+				}
+			}
+			continue
+		}
+
+		consumed, frame, st := exec_fixed_parser_feed(&rt.guest_parser, data[pos:])
+		if consumed == 0 {
+			break
+		}
+		pos += consumed
+		if st == .Protocol_Error {
+			exec_fixed_parser_reset(&rt.guest_parser)
+			exec_bridge_fail_guest_protocol_mismatch(rt)
+			// Discard the rest of this corrupted burst so trailing bytes from a
+			// legacy header format (e.g. 8-byte EXEC_MSG_EXIT) cannot wedge the parser.
+			break
+		}
+		if st != .Frame_Ready {
+			continue
+		}
+		exec_bridge_dispatch_guest_frame(b, rt, frame)
+	}
+
+	if had_overrun {
+		// Bytes were dropped immediately after `data`: discard any truncated
+		// partial frame so subsequent bytes cannot splice into its payload,
+		// and resync onto the next valid frame header without tearing down
+		// unrelated active sessions.
+		exec_fixed_parser_reset(&rt.guest_parser)
+		rt.resync_len = 0
+		rt.guest_resyncing = true
+	}
+}
+
+@(private)
 exec_bridge_proc :: proc(t: ^thread.Thread) {
 	b := (^Exec_Bridge)(t.data)
 
@@ -405,6 +606,7 @@ exec_bridge_proc :: proc(t: ^thread.Thread) {
 
 		// 1. Drain guest TX bytes (ttyAMA2 -> host per-session client sockets).
 		n_tx := 0
+		had_overrun := false
 		sync.mutex_lock(&b.tx_mu)
 		if b.tx_count > 0 && len(b.tx_ring) > 0 {
 			cap_len := len(b.tx_ring)
@@ -418,78 +620,12 @@ exec_bridge_proc :: proc(t: ^thread.Thread) {
 			b.tx_head = 0
 			b.tx_count = 0
 		}
+		had_overrun = b.tx_overrun
+		b.tx_overrun = false
 		sync.mutex_unlock(&b.tx_mu)
 
-		if n_tx > 0 {
-			pos := 0
-			for pos < n_tx {
-				consumed, frame, st := exec_fixed_parser_feed(&rt.guest_parser, rt.local_tx[pos:n_tx])
-				if consumed == 0 {
-					break
-				}
-				pos += consumed
-				if st == .Protocol_Error {
-					exec_fixed_parser_reset(&rt.guest_parser)
-					exec_bridge_fail_guest_protocol_mismatch(rt)
-					// Discard the rest of this corrupted burst so trailing bytes from a
-					// legacy header format (e.g. 8-byte EXEC_MSG_EXIT) cannot wedge the parser.
-					break
-				}
-				if st != .Frame_Ready {
-					continue
-				}
-				if frame.msg_type == .Docker_Open ||
-				   frame.msg_type == .Docker_Data ||
-				   frame.msg_type == .Docker_EOF ||
-				   frame.msg_type == .Docker_Close {
-					if b.docker_handler.on_frame != nil {
-						b.docker_handler.on_frame(b.docker_handler.ctx, frame.msg_type, frame.session_id, frame.payload, exec_bridge_docker_send, b)
-					}
-					continue
-				}
-
-				slot_idx := exec_bridge_find_slot_by_session(rt, frame.session_id)
-				if slot_idx < 0 {
-					continue
-				}
-				if rt.slots[slot_idx].state == .Draining {
-					if frame.msg_type == .Exit {
-						exec_bridge_release_slot(rt, slot_idx)
-					}
-					continue
-				}
-				// Active client slot: route frame to its dedicated outbound ring.
-				if frame.msg_type == .Exit || frame.msg_type == .Pids_Resp {
-					rt.slots[slot_idx].guest_exited = true
-				}
-				pushed := exec_ring_push_frame(
-					rt.slot_out_buf[slot_idx][:],
-					&rt.slots[slot_idx].out_head,
-					&rt.slots[slot_idx].out_count,
-					frame.msg_type,
-					frame.payload,
-					frame.session_id,
-					frame.flags,
-				)
-				if !pushed {
-					// Apply brief write backpressure before declaring client wedged.
-					needed := EXEC_HEADER_SIZE + len(frame.payload)
-					if exec_bridge_flush_slot_out_wait(rt, slot_idx, needed) {
-						pushed = exec_ring_push_frame(
-							rt.slot_out_buf[slot_idx][:],
-							&rt.slots[slot_idx].out_head,
-							&rt.slots[slot_idx].out_count,
-							frame.msg_type,
-							frame.payload,
-							frame.session_id,
-							frame.flags,
-						)
-					}
-					if !pushed && rt.slots[slot_idx].state == .Active {
-						exec_bridge_abort_slot(rt, slot_idx)
-					}
-				}
-			}
+		if n_tx > 0 || had_overrun {
+			exec_bridge_process_tx_bytes(b, rt, rt.local_tx[:n_tx], had_overrun)
 		}
 
 		// 2. Flush queued guest->host frames to every active client socket.
@@ -636,6 +772,11 @@ exec_bridge_proc :: proc(t: ^thread.Thread) {
 				if cfd < 0 {
 					break
 				}
+				auth_ok := b.peer_auth_fn(cfd) if b.peer_auth_fn != nil else exec_bridge_peer_authorized(cfd)
+				if !auth_ok {
+					posix.close(cfd)
+					continue
+				}
 				set_fd_nonblock(cfd)
 				sid := next_session_id
 				next_session_id += 1
@@ -683,6 +824,10 @@ exec_bridge_proc :: proc(t: ^thread.Thread) {
 							break
 						}
 						if st == .Frame_Ready {
+							if !exec_client_msg_type_allowed(frame.msg_type) {
+								exec_bridge_abort_slot(rt, i)
+								break
+							}
 							if frame.msg_type == .Snapshot_Create {
 								resp_pl := make([dynamic]u8, 0, 128)
 								if b.on_snapshot_req != nil {
@@ -780,8 +925,24 @@ exec_bridge_start :: proc(
 		}
 
 		if slash := strings.last_index_byte(sock_path, '/'); slash > 0 {
-			if !ensure_dir_all(sock_path[:slash]) {
+			parent := sock_path[:slash]
+			if !ensure_dir_all(parent) {
 				return false
+			}
+			is_shared_tmp := parent == "/tmp" || parent == "/private/tmp" || parent == "/var/tmp" || parent == "/private/var/tmp"
+			if !is_shared_tmp {
+				cparent := strings.clone_to_cstring(parent, context.temp_allocator)
+				defer delete(cparent, context.temp_allocator)
+				pst: posix.stat_t
+				if posix.lstat(cparent, &pst) != .OK || !posix.S_ISDIR(pst.st_mode) {
+					return false
+				}
+				if pst.st_uid != posix.geteuid() {
+					return false
+				}
+				if posix.chmod(cparent, {.IRUSR, .IWUSR, .IXUSR}) != .OK {
+					return false
+				}
 			}
 		}
 		_ = os.remove(sock_path)
@@ -802,6 +963,13 @@ exec_bridge_start :: proc(
 
 		if posix.bind(lfd, (^posix.sockaddr)(&addr), posix.socklen_t(size_of(addr))) != .OK {
 			posix.close(lfd)
+			return false
+		}
+		csock := strings.clone_to_cstring(sock_path, context.temp_allocator)
+		defer delete(csock, context.temp_allocator)
+		if posix.chmod(csock, {.IRUSR, .IWUSR}) != .OK {
+			posix.close(lfd)
+			_ = os.remove(sock_path)
 			return false
 		}
 		if posix.listen(lfd, 32) != .OK {
@@ -886,6 +1054,8 @@ exec_bridge_stop :: proc(b: ^Exec_Bridge) {
 	b.tx_ring = nil
 	b.tx_head = 0
 	b.tx_count = 0
+	b.tx_overrun = false
+	b.tx_dropped_bytes = 0
 	b.started = false
 }
 

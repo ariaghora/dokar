@@ -10,6 +10,7 @@ DOCKER_MIN_API_VERSION :: "1.24"
 DOCKER_MAX_API_VERSION :: "1.50"
 HTTP_MAX_HEADER_BYTES  :: 64 * 1024
 HTTP_MAX_BODY_BYTES    :: 4 * 1024 * 1024
+HTTP_MAX_CHUNK_META_BYTES :: 16 * 1024
 
 HTTP_Parse_Status :: enum {
 	Need_More,
@@ -208,24 +209,72 @@ find_crlf :: proc(data: []u8) -> int {
 }
 
 @(private)
+parse_strict_decimal_int :: proc(s: string, max_val: int) -> (val: int, ok: bool) {
+	if len(s) == 0 {
+		return 0, false
+	}
+	acc: u64 = 0
+	for i in 0 ..< len(s) {
+		ch := s[i]
+		if ch < '0' || ch > '9' {
+			return 0, false
+		}
+		acc = acc * 10 + u64(ch - '0')
+		if acc > u64(max_val) {
+			return 0, false
+		}
+	}
+	return int(acc), true
+}
+
+@(private)
+parse_strict_hex_u64 :: proc(s: string, max_val: u64) -> (val: u64, ok: bool) {
+	if len(s) == 0 {
+		return 0, false
+	}
+	acc: u64 = 0
+	for i in 0 ..< len(s) {
+		nib, nok := hex_nibble(s[i])
+		if !nok {
+			return 0, false
+		}
+		if acc > (max_val - u64(nib)) / 16 {
+			return 0, false
+		}
+		acc = (acc << 4) | u64(nib)
+	}
+	return acc, true
+}
+
+@(private)
 parse_chunked_body :: proc(
 	src: []u8,
 	allocator: mem.Allocator,
 ) -> (body: []u8, consumed: int, status: HTTP_Parse_Status) {
 	out := make([dynamic]u8, 0, 256, allocator)
 	pos := 0
+	meta_bytes := 0
 	for {
 		nl := find_crlf(src[pos:])
 		if nl < 0 {
+			if meta_bytes + (len(src) - pos) > HTTP_MAX_CHUNK_META_BYTES {
+				delete(out)
+				return nil, 0, .Bad_Request
+			}
 			delete(out)
 			return nil, 0, .Need_More
 		}
+		if meta_bytes + nl + 2 > HTTP_MAX_CHUNK_META_BYTES {
+			delete(out)
+			return nil, 0, .Bad_Request
+		}
+		meta_bytes += nl + 2
 		size_line := strings.trim_space(string(src[pos : pos + nl]))
 		if semi := strings.index_byte(size_line, ';'); semi >= 0 {
 			size_line = strings.trim_space(size_line[:semi])
 		}
-		chunk_sz, ok := strconv.parse_u64_of_base(size_line, 16)
-		if !ok || chunk_sz > HTTP_MAX_BODY_BYTES {
+		chunk_sz, ok := parse_strict_hex_u64(size_line, HTTP_MAX_BODY_BYTES)
+		if !ok {
 			delete(out)
 			return nil, 0, .Bad_Request
 		}
@@ -234,9 +283,18 @@ parse_chunked_body :: proc(
 			for {
 				tnl := find_crlf(src[pos:])
 				if tnl < 0 {
+					if meta_bytes + (len(src) - pos) > HTTP_MAX_CHUNK_META_BYTES {
+						delete(out)
+						return nil, 0, .Bad_Request
+					}
 					delete(out)
 					return nil, 0, .Need_More
 				}
+				if meta_bytes + tnl + 2 > HTTP_MAX_CHUNK_META_BYTES {
+					delete(out)
+					return nil, 0, .Bad_Request
+				}
+				meta_bytes += tnl + 2
 				pos += tnl + 2
 				if tnl == 0 {
 					return out[:], pos, .Ready
@@ -257,6 +315,11 @@ parse_chunked_body :: proc(
 			delete(out)
 			return nil, 0, .Bad_Request
 		}
+		if meta_bytes + 2 > HTTP_MAX_CHUNK_META_BYTES {
+			delete(out)
+			return nil, 0, .Bad_Request
+		}
+		meta_bytes += 2
 		pos += 2
 	}
 }
@@ -317,7 +380,9 @@ parse_http_request :: proc(
 
 	headers := make([dynamic]Header_KV, 0, 8, allocator)
 	content_length := 0
+	has_content_length := false
 	is_chunked := false
+	has_transfer_encoding := false
 	conn_hdr := ""
 
 	if first_crlf >= 0 {
@@ -335,15 +400,24 @@ parse_http_request :: proc(
 					delete(headers)
 					return {}, 0, .Bad_Request
 				}
-				hname := strings.trim_space(line[:colon])
+				raw_hname := line[:colon]
+				if strings.index_any(raw_hname, " \t") >= 0 {
+					for h in headers {
+						delete(h.name, allocator)
+						delete(h.value, allocator)
+					}
+					delete(headers)
+					return {}, 0, .Bad_Request
+				}
+				hname := raw_hname
 				hval := strings.trim_space(line[colon + 1:])
 				append(&headers, Header_KV{
 					name  = strings.clone(hname, allocator),
 					value = strings.clone(hval, allocator),
 				})
 				if strings.equal_fold(hname, "Content-Length") {
-					cl, ok := strconv.parse_int(hval)
-					if !ok || cl < 0 || cl > HTTP_MAX_BODY_BYTES {
+					cl, ok := parse_strict_decimal_int(hval, HTTP_MAX_BODY_BYTES)
+					if !ok || (has_content_length && cl != content_length) {
 						for h in headers {
 							delete(h.name, allocator)
 							delete(h.value, allocator)
@@ -351,13 +425,19 @@ parse_http_request :: proc(
 						delete(headers)
 						return {}, 0, .Bad_Request
 					}
+					has_content_length = true
 					content_length = cl
 				} else if strings.equal_fold(hname, "Transfer-Encoding") {
-					low_te := strings.to_lower(hval, allocator)
-					if strings.contains(low_te, "chunked") {
-						is_chunked = true
+					if has_transfer_encoding || !strings.equal_fold(hval, "chunked") {
+						for h in headers {
+							delete(h.name, allocator)
+							delete(h.value, allocator)
+						}
+						delete(headers)
+						return {}, 0, .Bad_Request
 					}
-					delete(low_te, allocator)
+					has_transfer_encoding = true
+					is_chunked = true
 				} else if strings.equal_fold(hname, "Connection") {
 					conn_hdr = hval
 				}
@@ -367,6 +447,15 @@ parse_http_request :: proc(
 			}
 			hrem = hrem[nl + 2:]
 		}
+	}
+
+	if has_content_length && has_transfer_encoding {
+		for h in headers {
+			delete(h.name, allocator)
+			delete(h.value, allocator)
+		}
+		delete(headers)
+		return {}, 0, .Bad_Request
 	}
 
 	body_start := hdr_end + 4

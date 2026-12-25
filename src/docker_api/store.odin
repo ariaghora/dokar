@@ -64,6 +64,7 @@ Config :: struct {
 	kernel_version: string, // default "linux-arm64"
 	alive_fn:       PID_Alive_Fn,
 	events_poll_ms: int,    // default 300
+	expose_sensitive: bool, // default false: redact cross-container Config.Env, host Mounts[].Source, and host State.Pid
 }
 
 Label_KV :: struct {

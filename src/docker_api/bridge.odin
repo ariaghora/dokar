@@ -9,6 +9,7 @@ import "core:time"
 import "../vmm"
 
 MAX_CONNS :: 16
+CONN_MAX_BUFFERED_BYTES :: HTTP_MAX_HEADER_BYTES + HTTP_MAX_BODY_BYTES
 
 @(private)
 Conn :: struct {
@@ -17,13 +18,15 @@ Conn :: struct {
 	send_fn:  vmm.Docker_Sock_Send_Fn,
 	send_ctx: rawptr,
 
-	mu:       sync.Mutex,
-	cond:     sync.Cond,
-	in_buf:   [dynamic]u8,
-	in_eof:   bool,
-	closed:   bool,
-	done:     bool,
-	th:       ^thread.Thread,
+	mu:               sync.Mutex,
+	cond:             sync.Cond,
+	in_buf:           [dynamic]u8,
+	local_len:        int,
+	streaming_events: bool,
+	in_eof:           bool,
+	closed:           bool,
+	done:             bool,
+	th:               ^thread.Thread,
 }
 
 Server :: struct {
@@ -46,6 +49,7 @@ server_init :: proc(s: ^Server, cfg: Config, allocator := context.allocator) {
 			kernel_version = strings.clone(cfg.kernel_version, allocator) if len(cfg.kernel_version) > 0 else strings.clone("linux-arm64", allocator),
 			alive_fn       = cfg.alive_fn,
 			events_poll_ms = cfg.events_poll_ms if cfg.events_poll_ms > 0 else 300,
+			expose_sensitive = cfg.expose_sensitive,
 		},
 		allocator = allocator,
 	}
@@ -144,16 +148,38 @@ conn_is_stopped :: proc(c: ^Conn) -> bool {
 }
 
 @(private)
+conn_send_cancelled :: proc(ctx: rawptr) -> bool {
+	c := (^Conn)(ctx)
+	return conn_is_stopped(c)
+}
+
+@(private)
+Close_Cancel_Ctx :: struct {
+	srv:        ^Server,
+	start:      time.Tick,
+	timeout_ms: i64,
+}
+
+@(private)
+close_send_cancelled :: proc(ctx: rawptr) -> bool {
+	cc := (^Close_Cancel_Ctx)(ctx)
+	if cc.srv != nil && sync.atomic_load(&cc.srv.stopping) {
+		return true
+	}
+	return i64(time.duration_milliseconds(time.tick_since(cc.start))) >= cc.timeout_ms
+}
+
+@(private)
 stream_events :: proc(c: ^Conn, opts: Events_Options, allocator: mem.Allocator) -> bool {
 	if opts.is_head {
 		hdrs := build_chunked_headers(200, "application/json", opts.keep_alive, allocator)
 		defer delete(hdrs, allocator)
-		return c.send_fn(c.send_ctx, .Docker_Data, c.conn_id, hdrs)
+		return c.send_fn(c.send_ctx, .Docker_Data, c.conn_id, hdrs, conn_send_cancelled, c)
 	}
 
 	hdrs := build_chunked_headers(200, "application/json", false, allocator)
 	defer delete(hdrs, allocator)
-	if !c.send_fn(c.send_ctx, .Docker_Data, c.conn_id, hdrs) {
+	if !c.send_fn(c.send_ctx, .Docker_Data, c.conn_id, hdrs, conn_send_cancelled, c) {
 		return false
 	}
 
@@ -176,7 +202,7 @@ stream_events :: proc(c: ^Conn, opts: Events_Options, allocator: mem.Allocator) 
 					js := marshal_event_json(ev, allocator)
 					line := strings.concatenate({js, "\n"}, allocator)
 					chunk := build_chunk_frame(transmute([]u8)line, allocator)
-					ok := c.send_fn(c.send_ctx, .Docker_Data, c.conn_id, chunk)
+					ok := c.send_fn(c.send_ctx, .Docker_Data, c.conn_id, chunk, conn_send_cancelled, c)
 					delete(chunk, allocator)
 					delete(line, allocator)
 					delete(js, allocator)
@@ -199,7 +225,7 @@ stream_events :: proc(c: ^Conn, opts: Events_Options, allocator: mem.Allocator) 
 					js := marshal_event_json(ev, allocator)
 					line := strings.concatenate({js, "\n"}, allocator)
 					chunk := build_chunk_frame(transmute([]u8)line, allocator)
-					ok := c.send_fn(c.send_ctx, .Docker_Data, c.conn_id, chunk)
+					ok := c.send_fn(c.send_ctx, .Docker_Data, c.conn_id, chunk, conn_send_cancelled, c)
 					delete(chunk, allocator)
 					delete(line, allocator)
 					delete(js, allocator)
@@ -215,7 +241,7 @@ stream_events :: proc(c: ^Conn, opts: Events_Options, allocator: mem.Allocator) 
 		now_sec := time.to_unix_seconds(now_t)
 		if opts.has_until && now_sec >= opts.until {
 			term := build_chunk_frame(nil, allocator)
-			_ = c.send_fn(c.send_ctx, .Docker_Data, c.conn_id, term)
+			_ = c.send_fn(c.send_ctx, .Docker_Data, c.conn_id, term, conn_send_cancelled, c)
 			delete(term, allocator)
 			return true
 		}
@@ -246,7 +272,7 @@ stream_events :: proc(c: ^Conn, opts: Events_Options, allocator: mem.Allocator) 
 			js := marshal_event_json(ev, allocator)
 			line := strings.concatenate({js, "\n"}, allocator)
 			chunk := build_chunk_frame(transmute([]u8)line, allocator)
-			ok := c.send_fn(c.send_ctx, .Docker_Data, c.conn_id, chunk)
+			ok := c.send_fn(c.send_ctx, .Docker_Data, c.conn_id, chunk, conn_send_cancelled, c)
 			delete(chunk, allocator)
 			delete(line, allocator)
 			delete(js, allocator)
@@ -277,8 +303,14 @@ conn_worker_proc :: proc(t: ^thread.Thread) {
 			sync.cond_wait(&c.cond, &c.mu)
 		}
 		if len(c.in_buf) > 0 {
-			append(&local, ..c.in_buf[:])
-			clear(&c.in_buf)
+			if len(local) + len(c.in_buf) > CONN_MAX_BUFFERED_BYTES {
+				c.closed = true
+				clear(&c.in_buf)
+			} else {
+				append(&local, ..c.in_buf[:])
+				clear(&c.in_buf)
+				c.local_len = len(local)
+			}
 		}
 		eof = c.in_eof
 		closed = c.closed || sync.atomic_load(&c.srv.stopping)
@@ -296,7 +328,7 @@ conn_worker_proc :: proc(t: ^thread.Thread) {
 			}
 			if st == .Bad_Request {
 				resp := json_error_response(400, "bad HTTP request", false, false, a)
-				_ = c.send_fn(c.send_ctx, .Docker_Data, c.conn_id, resp)
+				_ = c.send_fn(c.send_ctx, .Docker_Data, c.conn_id, resp, conn_send_cancelled, c)
 				delete(resp, a)
 				should_close = true
 				break
@@ -306,6 +338,9 @@ conn_worker_proc :: proc(t: ^thread.Thread) {
 				copy(local[:rem], local[consumed:])
 			}
 			resize(&local, rem)
+			sync.mutex_lock(&c.mu)
+			c.local_len = rem
+			sync.mutex_unlock(&c.mu)
 
 			keep_alive := req.keep_alive
 			resp, is_events, eopts := handle_request(c.srv.cfg, req, a)
@@ -313,6 +348,21 @@ conn_worker_proc :: proc(t: ^thread.Thread) {
 
 			if is_events {
 				is_head := eopts.is_head
+				if !is_head {
+					sync.mutex_lock(&c.mu)
+					if len(c.in_buf) > 0 || len(local) > 0 {
+						c.closed = true
+						clear(&c.in_buf)
+					} else {
+						c.streaming_events = true
+					}
+					sync.mutex_unlock(&c.mu)
+					if conn_is_stopped(c) {
+						destroy_events_options(&eopts, a)
+						should_close = true
+						break
+					}
+				}
 				ok := stream_events(c, eopts, a)
 				destroy_events_options(&eopts, a)
 				if !ok || !is_head || !keep_alive {
@@ -322,7 +372,7 @@ conn_worker_proc :: proc(t: ^thread.Thread) {
 				continue
 			}
 
-			ok := c.send_fn(c.send_ctx, .Docker_Data, c.conn_id, resp)
+			ok := c.send_fn(c.send_ctx, .Docker_Data, c.conn_id, resp, conn_send_cancelled, c)
 			delete(resp, a)
 			if !ok || !keep_alive {
 				should_close = true
@@ -339,7 +389,8 @@ conn_worker_proc :: proc(t: ^thread.Thread) {
 	}
 
 	if !sync.atomic_load(&c.srv.stopping) {
-		_ = c.send_fn(c.send_ctx, .Docker_Close, c.conn_id, nil)
+		cc := Close_Cancel_Ctx{srv = c.srv, start = time.tick_now(), timeout_ms = 50}
+		_ = c.send_fn(c.send_ctx, .Docker_Close, c.conn_id, nil, close_send_cancelled, &cc)
 	}
 }
 
@@ -362,16 +413,26 @@ server_on_frame :: proc(
 
 	#partial switch msg_type {
 	case .Docker_Open:
+		duplicate := false
 		free_slot := -1
 		for i in 0 ..< MAX_CONNS {
-			if s.conns[i] == nil {
+			if s.conns[i] != nil {
+				if s.conns[i].conn_id == conn_id {
+					duplicate = true
+					break
+				}
+			} else if free_slot < 0 {
 				free_slot = i
-				break
 			}
+		}
+		if duplicate {
+			sync.mutex_unlock(&s.mu)
+			return
 		}
 		if free_slot < 0 {
 			sync.mutex_unlock(&s.mu)
-			_ = send_fn(send_ctx, .Docker_Close, conn_id, nil)
+			cc := Close_Cancel_Ctx{srv = s, start = time.tick_now(), timeout_ms = 2}
+			_ = send_fn(send_ctx, .Docker_Close, conn_id, nil, close_send_cancelled, &cc)
 			return
 		}
 		c := new(Conn, s.allocator)
@@ -385,7 +446,8 @@ server_on_frame :: proc(
 			delete(c.in_buf)
 			free(c, s.allocator)
 			sync.mutex_unlock(&s.mu)
-			_ = send_fn(send_ctx, .Docker_Close, conn_id, nil)
+			cc := Close_Cancel_Ctx{srv = s, start = time.tick_now(), timeout_ms = 2}
+			_ = send_fn(send_ctx, .Docker_Close, conn_id, nil, close_send_cancelled, &cc)
 			return
 		}
 		th.data = c
@@ -400,10 +462,16 @@ server_on_frame :: proc(
 			c := s.conns[i]
 			if c != nil && c.conn_id == conn_id {
 				sync.mutex_lock(&c.mu)
-				if len(payload) > 0 {
-					append(&c.in_buf, ..payload)
+				if !c.closed {
+					if c.streaming_events || len(c.in_buf) + c.local_len + len(payload) > CONN_MAX_BUFFERED_BYTES {
+						c.closed = true
+						clear(&c.in_buf)
+						sync.cond_signal(&c.cond)
+					} else if len(payload) > 0 {
+						append(&c.in_buf, ..payload)
+						sync.cond_signal(&c.cond)
+					}
 				}
-				sync.cond_signal(&c.cond)
 				sync.mutex_unlock(&c.mu)
 				break
 			}
