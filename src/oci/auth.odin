@@ -1088,6 +1088,8 @@ save_docker_config_credentials :: proc(
 		delete_key(&auths_obj, sk)
 	}
 
+	b64_auth := ""
+	defer zero_string_bytes(b64_auth)
 	entry_obj := make(json.Object, 2, a)
 	if helper_name, use_helper := extract_helper_from_root_obj(root, registry); use_helper {
 		if !helper_store_credentials(opts, helper_name, canonical_key, username, password) {
@@ -1097,9 +1099,8 @@ save_docker_config_credentials :: proc(
 	} else {
 		raw_pair := fmt.aprintf("%s:%s", username, password, allocator = a)
 		defer zero_string_bytes(raw_pair)
-		b64 := base64.encode(transmute([]u8)raw_pair, allocator = a)
-		defer zero_string_bytes(b64)
-		entry_obj["auth"] = json.String(b64)
+		b64_auth = base64.encode(transmute([]u8)raw_pair, allocator = a)
+		entry_obj["auth"] = json.String(b64_auth)
 	}
 
 	auths_obj[canonical_key] = entry_obj
