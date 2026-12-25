@@ -154,6 +154,17 @@ test_container_image_and_system_prune_protects_running_resources :: proc(t: ^tes
 	stale_part := fmt.aprintf("%s/download-123.part", store.tmp_dir)
 	defer delete(stale_part)
 	testing.expect(t, os.write_entire_file(orphan_blob, transmute([]u8)string("orphan-blob-data-0123456789")) == nil, "write orphan blob")
+	{
+		// Backdate orphan_blob past GC_ORPHAN_BLOB_GRACE_SECONDS so it is eligible for GC sweep.
+		aged_sec := posix.time_t(time.to_unix_seconds(time.now()) - oci.GC_ORPHAN_BLOB_GRACE_SECONDS - 60)
+		times := [2]posix.timespec{
+			{tv_sec = aged_sec, tv_nsec = 0},
+			{tv_sec = aged_sec, tv_nsec = 0},
+		}
+		c_orphan := strings.clone_to_cstring(orphan_blob)
+		defer delete(c_orphan)
+		testing.expect(t, posix.utimensat(posix.AT_FDCWD, c_orphan, &times, {}) == .OK, "backdate orphan blob mtime")
+	}
 	testing.expect(t, os.write_entire_file(orphan_rootfs, transmute([]u8)string("orphan-rootfs-ext2-data-0123456789")) == nil, "write orphan rootfs")
 	testing.expect(t, os.write_entire_file(stale_part, transmute([]u8)string("partial-temp")) == nil, "write stale part")
 	oci.store_close(&store)
