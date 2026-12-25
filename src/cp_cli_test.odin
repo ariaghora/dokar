@@ -770,3 +770,302 @@ test_cp_streaming_tar_parser_chunked_and_pax_long_paths :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(cap.got_data), len(payload))
 	testing.expect(t, string(cap.got_data[:]) == string(payload), "streamed binary payload exact match")
 }
+
+@(private = "file")
+cp_test_feed_tar_to_extractor :: proc(ex: ^Cp_Host_Tar_Extractor, tar_bytes: []u8) -> bool {
+	p: ext2.Tar_Stream_Parser
+	ext2.tar_stream_init(&p, ext2.Tar_Stream_Callbacks{
+		ctx           = ex,
+		on_dir        = cp_host_ex_on_dir,
+		on_symlink    = cp_host_ex_on_symlink,
+		on_hardlink   = cp_host_ex_on_hardlink,
+		on_file_begin = cp_host_ex_on_file_begin,
+		on_file_chunk = cp_host_ex_on_file_chunk,
+		on_file_end   = cp_host_ex_on_file_end,
+	}, context.allocator)
+	defer ext2.tar_stream_destroy(&p)
+	if !ext2.tar_stream_feed(&p, tar_bytes) {
+		return false
+	}
+	return ext2.tar_stream_finish(&p)
+}
+
+@(test)
+test_cp_security_tar_extractor_confinement_and_apfs_case_collision :: proc(t: ^testing.T) {
+	base := cp_test_make_dir(t, "sec-tar-confinement")
+	defer delete(base)
+	defer _ = os.remove_all(base)
+
+	outside := join_dir_file(base, "outside")
+	defer delete(outside)
+	testing.expect(t, os.make_directory_all(outside) == nil, "mkdir outside")
+
+	pwned := join_dir_file(outside, "pwned.txt")
+	defer delete(pwned)
+
+	// 1. Symlink + same-case child escape (`a -> outside`, `a/pwned.txt`)
+	{
+		dst := join_dir_file(base, "dst_same_case")
+		defer delete(dst)
+		testing.expect(t, os.make_directory_all(dst) == nil, "mkdir dst_same_case")
+
+		w: ext2.Tar_Writer
+		ext2.tar_writer_init(&w, context.allocator)
+		defer ext2.tar_writer_destroy(&w)
+		ext2.tar_writer_add_symlink(&w, "a", outside, 0, 0, 1700000000)
+		ext2.tar_writer_add_file(&w, "a/pwned.txt", transmute([]u8)string("escape"), 0o644, 0, 0, 1700000000)
+		tar_bytes := ext2.tar_writer_finish(&w)
+		defer delete(tar_bytes)
+
+		ex: Cp_Host_Tar_Extractor
+		testing.expect(t, cp_host_extractor_init(&ex, dst, "", false, false, context.allocator), "init extractor")
+		defer cp_host_extractor_destroy(&ex)
+		ok := cp_test_feed_tar_to_extractor(&ex, tar_bytes)
+		cp_host_extractor_finish(&ex)
+		testing.expect(t, !ok, "symlink traversal must be rejected")
+		testing.expect(t, !os.exists(pwned), "file must not be written outside root_fd")
+	}
+
+	// 2. macOS case-insensitive APFS case-collision escape (`a -> outside`, `A/pwned.txt`)
+	{
+		dst := join_dir_file(base, "dst_case_collision")
+		defer delete(dst)
+		testing.expect(t, os.make_directory_all(dst) == nil, "mkdir dst_case_collision")
+
+		w: ext2.Tar_Writer
+		ext2.tar_writer_init(&w, context.allocator)
+		defer ext2.tar_writer_destroy(&w)
+		ext2.tar_writer_add_symlink(&w, "a", outside, 0, 0, 1700000000)
+		ext2.tar_writer_add_dir(&w, "A", 0o755, 0, 0, 1700000000)
+		ext2.tar_writer_add_file(&w, "A/pwned.txt", transmute([]u8)string("apfs-escape"), 0o644, 0, 0, 1700000000)
+		tar_bytes := ext2.tar_writer_finish(&w)
+		defer delete(tar_bytes)
+
+		ex: Cp_Host_Tar_Extractor
+		testing.expect(t, cp_host_extractor_init(&ex, dst, "", false, false, context.allocator), "init extractor")
+		defer cp_host_extractor_destroy(&ex)
+		ok := cp_test_feed_tar_to_extractor(&ex, tar_bytes)
+		cp_host_extractor_finish(&ex)
+		// On case-insensitive APFS this fails with ELOOP; on case-sensitive FS `A` is a real dir inside dst.
+		// Either way, `outside/pwned.txt` MUST NEVER be written!
+		testing.expect(t, !os.exists(pwned), "APFS case-collision must never write outside root_fd")
+		// On macOS default APFS (case-insensitive), verify it was actively rejected rather than creating a dir.
+		a_upper := join_dir_file(dst, "A")
+		defer delete(a_upper)
+		c_upper := strings.clone_to_cstring(a_upper)
+		defer delete(c_upper)
+		st: posix.stat_t
+		if posix.lstat(c_upper, &st) == .OK && posix.S_ISLNK(st.st_mode) {
+			testing.expect(t, !ok, "case-insensitive APFS symlink collision must be rejected")
+		}
+	}
+
+	// 3. Pre-existing host symlink inside destination must not be traversed
+	{
+		dst := join_dir_file(base, "dst_preexisting")
+		defer delete(dst)
+		testing.expect(t, os.make_directory_all(dst) == nil, "mkdir dst_preexisting")
+		pre_link := join_dir_file(dst, "pre")
+		defer delete(pre_link)
+		c_pre := strings.clone_to_cstring(pre_link)
+		defer delete(c_pre)
+		c_out := strings.clone_to_cstring(outside)
+		defer delete(c_out)
+		testing.expect(t, posix.symlink(c_out, c_pre) == .OK, "create preexisting symlink")
+
+		w: ext2.Tar_Writer
+		ext2.tar_writer_init(&w, context.allocator)
+		defer ext2.tar_writer_destroy(&w)
+		ext2.tar_writer_add_file(&w, "pre/pwned.txt", transmute([]u8)string("pre-escape"), 0o644, 0, 0, 1700000000)
+		tar_bytes := ext2.tar_writer_finish(&w)
+		defer delete(tar_bytes)
+
+		ex: Cp_Host_Tar_Extractor
+		testing.expect(t, cp_host_extractor_init(&ex, dst, "", false, false, context.allocator), "init extractor")
+		defer cp_host_extractor_destroy(&ex)
+		ok := cp_test_feed_tar_to_extractor(&ex, tar_bytes)
+		cp_host_extractor_finish(&ex)
+		testing.expect(t, !ok, "preexisting symlink traversal must be rejected")
+		testing.expect(t, !os.exists(pwned), "file must not escape via preexisting symlink")
+	}
+
+	// 4. Component & path parser rejects '/', '\x00', '.', '..', leading '/', and interior '.'
+	{
+		testing.expect(t, !cp_is_valid_component(""), "empty component rejected")
+		testing.expect(t, !cp_is_valid_component("."), "dot rejected")
+		testing.expect(t, !cp_is_valid_component(".."), "dotdot rejected")
+		testing.expect(t, !cp_is_valid_component("a/b"), "slash in component rejected")
+		testing.expect(t, !cp_is_valid_component("a\x00b"), "NUL in component rejected")
+		testing.expect(t, cp_is_valid_component("normal_file.txt"), "normal component accepted")
+
+		parts := make([dynamic]string, 0, 8)
+		defer delete(parts)
+		testing.expect(t, !cp_parse_tar_rel_components("../escape", &parts), "leading .. rejected")
+		testing.expect(t, !cp_parse_tar_rel_components("a/../b", &parts), "interior .. rejected")
+		testing.expect(t, !cp_parse_tar_rel_components("a/./b", &parts), "interior . rejected")
+		testing.expect(t, !cp_parse_tar_rel_components("/etc/passwd", &parts), "absolute path rejected")
+		testing.expect(t, !cp_parse_tar_rel_components("a/b\x00c", &parts), "NUL in tar path rejected")
+		testing.expect(t, cp_parse_tar_rel_components("./sub/file.txt", &parts) && len(parts) == 2, "leading ./ accepted")
+		testing.expect(t, cp_parse_tar_rel_components(".", &parts) && len(parts) == 0, "root dot accepted")
+		testing.expect(t, cp_parse_tar_rel_components("./", &parts) && len(parts) == 0, "root ./ accepted")
+	}
+}
+
+@(test)
+test_cp_security_hardlink_single_rebase_mode_strip_and_argv :: proc(t: ^testing.T) {
+	base := cp_test_make_dir(t, "sec-hl-mode-argv")
+	defer delete(base)
+	defer _ = os.remove_all(base)
+
+	outside_file := join_dir_file(base, "secret.txt")
+	defer delete(outside_file)
+	cp_test_write_file(t, outside_file, transmute([]u8)string("secret"), 0o600)
+
+	dst := join_dir_file(base, "dst")
+	defer delete(dst)
+	testing.expect(t, os.make_directory_all(dst) == nil, "mkdir dst")
+
+	// 1. Hardlink to symlink and traversal hardlink rejected; valid regular-file hardlink succeeds; SUID/SGID/sticky stripped
+	{
+		ex: Cp_Host_Tar_Extractor
+		testing.expect(t, cp_host_extractor_init(&ex, dst, "", false, false, context.allocator), "init extractor")
+		defer cp_host_extractor_destroy(&ex)
+
+		testing.expect(t, cp_host_ex_on_symlink(&ex, "sym_secret", outside_file, 0, 0, 1700000000), "create symlink")
+		testing.expect(t, !cp_host_ex_on_hardlink(&ex, "steal_sym", "sym_secret"), "hardlink to symlink must be rejected")
+		testing.expect(t, !cp_host_ex_on_hardlink(&ex, "steal_rel", "../secret.txt"), "hardlink traversal must be rejected")
+
+		// Extract SUID+SGID+sticky file & dir, plus valid hardlink
+		testing.expect(t, cp_host_ex_on_dir(&ex, "suid_dir", 0o3755, 0, 0, 1700000000), "create dir with special bits")
+		testing.expect(t, cp_host_ex_on_file_begin(&ex, "suid_dir/tool", 4, 0o6755, 0, 0, 1700000000), "begin suid file")
+		testing.expect(t, cp_host_ex_on_file_chunk(&ex, transmute([]u8)string("data")), "write file chunk")
+		testing.expect(t, cp_host_ex_on_file_end(&ex), "end file")
+		testing.expect(t, cp_host_ex_on_hardlink(&ex, "suid_dir/tool_hl", "suid_dir/tool"), "valid hardlink succeeds")
+		cp_host_extractor_finish(&ex)
+
+		dir_path := join_dir_file(dst, "suid_dir")
+		defer delete(dir_path)
+		c_dir := strings.clone_to_cstring(dir_path)
+		defer delete(c_dir)
+		dst_st: posix.stat_t
+		testing.expect(t, posix.lstat(c_dir, &dst_st) == .OK, "lstat suid_dir")
+		testing.expect_value(t, u16(transmute(u16)dst_st.st_mode) & 0o7777, u16(0o0755))
+
+		f1 := join_dir_file(dst, "suid_dir/tool")
+		defer delete(f1)
+		f2 := join_dir_file(dst, "suid_dir/tool_hl")
+		defer delete(f2)
+		cf1 := strings.clone_to_cstring(f1)
+		defer delete(cf1)
+		cf2 := strings.clone_to_cstring(f2)
+		defer delete(cf2)
+		st1, st2: posix.stat_t
+		testing.expect(t, posix.lstat(cf1, &st1) == .OK && posix.lstat(cf2, &st2) == .OK, "lstat hardlinked files")
+		testing.expect_value(t, u16(transmute(u16)st1.st_mode) & 0o7777, u16(0o0755))
+		testing.expect_value(t, st1.st_ino, st2.st_ino)
+	}
+
+	// 2. single_rebase forbids cp_host_ex_on_dir and cp_host_ex_on_hardlink
+	{
+		ex: Cp_Host_Tar_Extractor
+		testing.expect(t, cp_host_extractor_init(&ex, dst, "only_file.txt", false, false, context.allocator), "init single_rebase extractor")
+		defer cp_host_extractor_destroy(&ex)
+		testing.expect(t, !cp_host_ex_on_dir(&ex, "injected_dir", 0o755, 0, 0, 1700000000), "dir forbidden under single_rebase")
+		testing.expect(t, !cp_host_ex_on_hardlink(&ex, "only_file.txt", "suid_dir/tool"), "hardlink forbidden under single_rebase")
+	}
+
+	// 3. M-6: cp_build_running_from_argv always uses `--` option terminators
+	{
+		argv_buf: [6]string
+		p1, ok1 := plan_cp_operation("/app/-weird-dir/.", "/tmp/dst", .Dir, .Dir, .Dir, false)
+		defer destroy_cp_plan(&p1)
+		testing.expect(t, ok1, "plan dir")
+		argv1, _ := cp_build_running_from_argv(p1, false, &argv_buf)
+		testing.expect(t, strings.contains(argv1[2], `cd -- "$1"`), "cd uses -- terminator")
+
+		p2, ok2 := plan_cp_operation("/app/--checkpoint-action=exec=sh", "/tmp/dst", .File, .Dir, .Dir, false)
+		defer destroy_cp_plan(&p2)
+		testing.expect(t, ok2, "plan dash file")
+		argv2, _ := cp_build_running_from_argv(p2, false, &argv_buf)
+		testing.expect(t, strings.contains(argv2[2], `tar -cf - -C "$1" -- "$2"`), "tar uses -- terminator")
+
+		p3, ok3 := plan_cp_operation("/app/-link", "-", .Symlink_File, .Stdio, .Dir, true)
+		defer destroy_cp_plan(&p3)
+		testing.expect(t, ok3, "plan -L dash symlink to stdout")
+		argv3, _ := cp_build_running_from_argv(p3, true, &argv_buf)
+		testing.expect(t, strings.contains(argv3[2], `tar -chf - -C "$1" -- "$2"`), "tar -chf uses -- terminator")
+	}
+}
+
+@(test)
+test_cp_security_stopped_vfs_extraction_confinement_and_mode_strip :: proc(t: ^testing.T) {
+	base := cp_test_make_dir(t, "sec-vfs-extract")
+	defer delete(base)
+	defer _ = os.remove_all(base)
+
+	outside := join_dir_file(base, "outside")
+	defer delete(outside)
+	testing.expect(t, os.make_directory_all(outside) == nil, "mkdir outside")
+	pwned := join_dir_file(outside, "pwned.txt")
+	defer delete(pwned)
+
+	dst := join_dir_file(base, "dst")
+	defer delete(dst)
+	testing.expect(t, os.make_directory_all(dst) == nil, "mkdir dst")
+
+	cdst := strings.clone_to_cstring(dst)
+	defer delete(cdst)
+	root_fd := posix.open(cdst, {.DIRECTORY, .CLOEXEC})
+	testing.expect(t, root_fd >= 0, "open root_fd")
+	defer posix.close(root_fd)
+
+	// 1. Directly crafted VFS with malicious child names ('/', '..') and APFS case-collision symlink+dir
+	tree: ext2.VFS_Tree
+	ext2.vfs_init(&tree, context.allocator)
+	defer ext2.vfs_destroy(&tree)
+
+	ext2.vfs_set_file(&tree, []string{"suid.bin"}, transmute([]u8)string("bin"), 0o6755, 0, 0, 1700000000)
+	ext2.vfs_set_dir(&tree, []string{"sticky_dir"}, 0o1777, 0, 0, 1700000000)
+	ext2.vfs_set_symlink(&tree, []string{"a"}, outside, 0, 0, 1700000000)
+	ext2.vfs_set_file(&tree, []string{"A", "pwned.txt"}, transmute([]u8)string("vfs-escape"), 0o644, 0, 0, 1700000000)
+
+	emitted := make(map[u32]string, 8)
+	defer {
+		for _, v in emitted do delete(v)
+		delete(emitted)
+	}
+	deferred := make([dynamic]Cp_Deferred_Host_Dir, 0, 8)
+	defer {
+		for d in deferred do delete(d.path)
+		delete(deferred)
+	}
+
+	// Extract SUID file & sticky dir -> special bits must be stripped
+	suid_id, sok := ext2.vfs_lookup_parts(&tree, []string{"suid.bin"}, false)
+	testing.expect(t, sok, "lookup suid.bin")
+	testing.expect(t, cp_vfs_extract_node_recursive_to_host(&tree, suid_id, root_fd, root_fd, "suid.bin", "suid.bin", false, &emitted, &deferred, context.allocator), "extract suid.bin")
+
+	sdir_id, sdok := ext2.vfs_lookup_parts(&tree, []string{"sticky_dir"}, false)
+	testing.expect(t, sdok, "lookup sticky_dir")
+	testing.expect(t, cp_vfs_extract_node_recursive_to_host(&tree, sdir_id, root_fd, root_fd, "sticky_dir", "sticky_dir", false, &emitted, &deferred, context.allocator), "extract sticky_dir")
+	cp_apply_deferred_host_dirs(root_fd, deferred[:], false, context.allocator)
+
+	st: posix.stat_t
+	testing.expect(t, posix.fstatat(root_fd, "suid.bin", &st, {.SYMLINK_NOFOLLOW}) == .OK, "stat suid.bin")
+	testing.expect_value(t, u16(transmute(u16)st.st_mode) & 0o7777, u16(0o0755))
+	testing.expect(t, posix.fstatat(root_fd, "sticky_dir", &st, {.SYMLINK_NOFOLLOW}) == .OK, "stat sticky_dir")
+	testing.expect_value(t, u16(transmute(u16)st.st_mode) & 0o7777, u16(0o0777))
+
+	// Reject invalid component names containing '/', '..', '\x00'
+	testing.expect(t, !cp_vfs_extract_node_recursive_to_host(&tree, suid_id, root_fd, root_fd, "../escape", "../escape", false, &emitted, &deferred, context.allocator), "reject .. component")
+	testing.expect(t, !cp_vfs_extract_node_recursive_to_host(&tree, suid_id, root_fd, root_fd, "bad/name", "bad/name", false, &emitted, &deferred, context.allocator), "reject / component")
+	testing.expect(t, !cp_vfs_extract_node_recursive_to_host(&tree, suid_id, root_fd, root_fd, "bad\x00name", "bad\x00name", false, &emitted, &deferred, context.allocator), "reject NUL component")
+
+	// APFS case-collision: extract symlink `a -> outside`, then dir `A` -> must never write outside
+	a_id, aok := ext2.vfs_lookup_parts(&tree, []string{"a"}, false)
+	A_id, Aok := ext2.vfs_lookup_parts(&tree, []string{"A"}, false)
+	testing.expect(t, aok && Aok, "lookup a and A")
+	testing.expect(t, cp_vfs_extract_node_recursive_to_host(&tree, a_id, root_fd, root_fd, "a", "a", false, &emitted, &deferred, context.allocator), "extract symlink a")
+	_ = cp_vfs_extract_node_recursive_to_host(&tree, A_id, root_fd, root_fd, "A", "A", false, &emitted, &deferred, context.allocator)
+	testing.expect(t, !os.exists(pwned), "VFS APFS case-collision must never write outside root_fd")
+}

@@ -571,7 +571,7 @@ cp_stat_host_path :: proc(path: string, allocator := context.allocator) -> Cp_Pa
 }
 
 // Validates a single host/VFS path component (must be non-empty, not "." or "..", and free of '/' and NUL).
-@(private = "file")
+@(private)
 cp_is_valid_component :: proc(name: string) -> bool {
 	if len(name) == 0 || name == "." || name == ".." {
 		return false
@@ -609,7 +609,7 @@ cp_string_has_nul :: proc(s: string) -> bool {
 // Allows root markers (".", "./") and leading "./" prefixes produced by `tar -cf - .`,
 // as well as trailing slashes on directories, while strictly rejecting leading '/',
 // NUL bytes, "..", interior ".", and empty interior segments.
-@(private = "file")
+@(private)
 cp_parse_tar_rel_components :: proc(raw: string, out: ^[dynamic]string) -> bool {
 	clear(out)
 	if cp_string_has_nul(raw) {
@@ -774,7 +774,7 @@ cp_dirfd_walk_or_mkdir :: proc(root_fd: posix.FD, parts: []string) -> (fd: posix
 }
 
 // Applies deferred directory metadata strictly via root_fd + O_DIRECTORY | O_NOFOLLOW (deepest first).
-@(private = "file")
+@(private)
 cp_apply_deferred_host_dirs :: proc(root_fd: posix.FD, deferred_dirs: []Cp_Deferred_Host_Dir, archive: bool, allocator: mem.Allocator) {
 	if root_fd < 0 {
 		return
@@ -802,7 +802,7 @@ cp_apply_deferred_host_dirs :: proc(root_fd: posix.FD, deferred_dirs: []Cp_Defer
 }
 
 // Opens (and if required by `plan`, creates via mkdirat + O_NOFOLLOW) the destination root dirfd.
-@(private = "file")
+@(private)
 cp_open_extract_root_dirfd :: proc(plan: Cp_Plan, allocator: mem.Allocator) -> (root_fd: posix.FD, err_msg: string, ok: bool) {
 	if !plan.src_is_dir {
 		if !cp_is_valid_component(plan.rebase_name) {
@@ -891,7 +891,7 @@ Cp_Host_Inode_Key :: struct {
 	ino: u64,
 }
 
-@(private = "file")
+@(private)
 Cp_Deferred_Host_Dir :: struct {
 	path:  string,
 	mode:  u16,
@@ -904,7 +904,7 @@ Cp_Deferred_Host_Dir :: struct {
 // Streaming Tar -> Host Extractor (O(1) RAM for Running Container -> Host)
 // =============================================================================
 
-@(private = "file")
+@(private)
 Cp_Host_Tar_Extractor :: struct {
 	root_fd:          posix.FD,
 	root_fd_owned:    bool,
@@ -923,7 +923,7 @@ Cp_Host_Tar_Extractor :: struct {
 	allocator:        mem.Allocator,
 }
 
-@(private = "file")
+@(private)
 cp_host_extractor_init_fd :: proc(
 	ex: ^Cp_Host_Tar_Extractor,
 	root_fd: posix.FD,
@@ -945,7 +945,7 @@ cp_host_extractor_init_fd :: proc(
 	}
 }
 
-@(private = "file")
+@(private)
 cp_host_extractor_init :: proc(
 	ex: ^Cp_Host_Tar_Extractor,
 	root_dir: string,
@@ -965,7 +965,7 @@ cp_host_extractor_init :: proc(
 	return true
 }
 
-@(private = "file")
+@(private)
 cp_host_extractor_destroy :: proc(ex: ^Cp_Host_Tar_Extractor) {
 	if ex.cur_fd >= 0 {
 		posix.close(ex.cur_fd)
@@ -1017,7 +1017,7 @@ cp_host_extractor_open_leaf_parent :: proc(
 	return pfd, powned, parts_buf[len(parts_buf^) - 1], false, true
 }
 
-@(private = "file")
+@(private)
 cp_host_ex_on_dir :: proc(ctx: rawptr, path: string, mode: u16, uid: u16, gid: u16, mtime: u32) -> bool {
 	ex := (^Cp_Host_Tar_Extractor)(ctx)
 	if len(ex.single_rebase) > 0 {
@@ -1096,7 +1096,7 @@ cp_host_ex_on_dir :: proc(ctx: rawptr, path: string, mode: u16, uid: u16, gid: u
 	return true
 }
 
-@(private = "file")
+@(private)
 cp_host_ex_on_symlink :: proc(ctx: rawptr, path: string, target: string, uid: u16, gid: u16, mtime: u32) -> bool {
 	ex := (^Cp_Host_Tar_Extractor)(ctx)
 	if cp_string_has_nul(target) {
@@ -1132,7 +1132,7 @@ cp_host_ex_on_symlink :: proc(ctx: rawptr, path: string, target: string, uid: u1
 	return true
 }
 
-@(private = "file")
+@(private)
 cp_host_ex_on_hardlink :: proc(ctx: rawptr, path: string, target: string) -> bool {
 	ex := (^Cp_Host_Tar_Extractor)(ctx)
 	if len(ex.single_rebase) > 0 {
@@ -1190,7 +1190,7 @@ cp_host_ex_on_hardlink :: proc(ctx: rawptr, path: string, target: string) -> boo
 	return true
 }
 
-@(private = "file")
+@(private)
 cp_host_ex_on_file_begin :: proc(ctx: rawptr, path: string, size: u64, mode: u16, uid: u16, gid: u16, mtime: u32) -> bool {
 	_ = size
 	ex := (^Cp_Host_Tar_Extractor)(ctx)
@@ -1232,7 +1232,7 @@ cp_host_ex_on_file_begin :: proc(ctx: rawptr, path: string, size: u64, mode: u16
 	return true
 }
 
-@(private = "file")
+@(private)
 cp_host_ex_on_file_chunk :: proc(ctx: rawptr, data: []u8) -> bool {
 	ex := (^Cp_Host_Tar_Extractor)(ctx)
 	if ex.cur_fd < 0 || len(data) == 0 {
@@ -1245,7 +1245,7 @@ cp_host_ex_on_file_chunk :: proc(ctx: rawptr, data: []u8) -> bool {
 	return true
 }
 
-@(private = "file")
+@(private)
 cp_host_ex_on_file_end :: proc(ctx: rawptr) -> bool {
 	ex := (^Cp_Host_Tar_Extractor)(ctx)
 	if ex.cur_fd >= 0 {
@@ -1260,7 +1260,7 @@ cp_host_ex_on_file_end :: proc(ctx: rawptr) -> bool {
 	return true
 }
 
-@(private = "file")
+@(private)
 cp_host_extractor_finish :: proc(ex: ^Cp_Host_Tar_Extractor) {
 	if ex.cur_fd >= 0 {
 		_ = cp_host_ex_on_file_end(ex)
@@ -1948,6 +1948,48 @@ cp_fd_tar_sink :: proc(user_data: rawptr, data: []u8) -> bool {
 	return cp_write_all_fd(fd, data)
 }
 
+@(private)
+cp_build_running_from_argv :: proc(
+	plan: Cp_Plan,
+	to_stdout: bool,
+	argv_storage: ^[6]string,
+) -> (argv: []string, use_prefix_rewrite: bool) {
+	parent_dir := cp_dirname(plan.src_clean)
+	base_name := cp_basename(plan.src_clean)
+	if to_stdout {
+		if plan.src_is_dir {
+			if plan.copy_contents_only {
+				argv_storage^ = {"/bin/sh", "-c", `cd -- "$1" && tar -cf - .`, "_", plan.src_clean, ""}
+				return argv_storage[:5], false
+			} else if plan.follow_src_symlink {
+				// Follow top-level symlink via `cd` while preserving nested symlinks; rewrite prefix to rebase_name.
+				argv_storage^ = {"/bin/sh", "-c", `cd -- "$1" && tar -cf - .`, "_", plan.src_clean, ""}
+				return argv_storage[:5], true
+			} else {
+				argv_storage^ = {"/bin/sh", "-c", `tar -cf - -C "$1" -- "$2"`, "_", parent_dir, base_name}
+				return argv_storage[:6], false
+			}
+		}
+		if plan.follow_src_symlink {
+			argv_storage^ = {"/bin/sh", "-c", `tar -chf - -C "$1" -- "$2"`, "_", parent_dir, base_name}
+		} else {
+			argv_storage^ = {"/bin/sh", "-c", `tar -cf - -C "$1" -- "$2"`, "_", parent_dir, base_name}
+		}
+		return argv_storage[:6], false
+	}
+
+	if plan.src_is_dir {
+		argv_storage^ = {"/bin/sh", "-c", `cd -- "$1" && tar -cf - .`, "_", plan.src_clean, ""}
+		return argv_storage[:5], false
+	}
+	if plan.follow_src_symlink {
+		argv_storage^ = {"/bin/sh", "-c", `tar -chf - -C "$1" -- "$2"`, "_", parent_dir, base_name}
+	} else {
+		argv_storage^ = {"/bin/sh", "-c", `tar -cf - -C "$1" -- "$2"`, "_", parent_dir, base_name}
+	}
+	return argv_storage[:6], false
+}
+
 // Live `CONTAINER:SRC -> HOST:DEST` (or `-`) over the running container's exec socket.
 @(private = "file")
 cp_running_from_container :: proc(
@@ -1988,47 +2030,8 @@ cp_running_from_container :: proc(
 	}
 
 	// Build guest tar producer command.
-	use_prefix_rewrite := false
 	argv_storage: [6]string
-	argv: []string
-	parent_dir := cp_dirname(plan.src_clean)
-	base_name := cp_basename(plan.src_clean)
-
-	if opts.host_path == "-" {
-		if plan.src_is_dir {
-			if plan.copy_contents_only {
-				argv_storage = {"/bin/sh", "-c", `cd -- "$1" && tar -cf - .`, "_", plan.src_clean, ""}
-				argv = argv_storage[:5]
-			} else if plan.follow_src_symlink {
-				// Follow top-level symlink via `cd` while preserving nested symlinks; rewrite prefix to rebase_name.
-				use_prefix_rewrite = true
-				argv_storage = {"/bin/sh", "-c", `cd -- "$1" && tar -cf - .`, "_", plan.src_clean, ""}
-				argv = argv_storage[:5]
-			} else {
-				argv_storage = {"/bin/sh", "-c", `tar -cf - -C "$1" -- "$2"`, "_", parent_dir, base_name}
-				argv = argv_storage[:6]
-			}
-		} else {
-			if plan.follow_src_symlink {
-				argv_storage = {"/bin/sh", "-c", `tar -chf - -C "$1" -- "$2"`, "_", parent_dir, base_name}
-			} else {
-				argv_storage = {"/bin/sh", "-c", `tar -cf - -C "$1" -- "$2"`, "_", parent_dir, base_name}
-			}
-			argv = argv_storage[:6]
-		}
-	} else {
-		if plan.src_is_dir {
-			argv_storage = {"/bin/sh", "-c", `cd -- "$1" && tar -cf - .`, "_", plan.src_clean, ""}
-			argv = argv_storage[:5]
-		} else {
-			if plan.follow_src_symlink {
-				argv_storage = {"/bin/sh", "-c", `tar -chf - -C "$1" -- "$2"`, "_", parent_dir, base_name}
-			} else {
-				argv_storage = {"/bin/sh", "-c", `tar -cf - -C "$1" -- "$2"`, "_", parent_dir, base_name}
-			}
-			argv = argv_storage[:6]
-		}
-	}
+	argv, use_prefix_rewrite := cp_build_running_from_argv(plan, opts.host_path == "-", &argv_storage)
 
 	sfd, cok := exec_connect_with_retry(sock_path, rec.pid)
 	if !cok {
@@ -2414,7 +2417,7 @@ cp_vfs_stat_path :: proc(tree: ^ext2.VFS_Tree, cleaned_abs: string, allocator :=
 	return .Missing
 }
 
-@(private = "file")
+@(private)
 cp_vfs_extract_node_recursive_to_host :: proc(
 	tree: ^ext2.VFS_Tree,
 	node_id: u32,
