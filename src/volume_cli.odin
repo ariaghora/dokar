@@ -425,11 +425,37 @@ container_uses_volume :: proc(rec: Container_Record, vol_name: string, vol_mount
 	return false
 }
 
-@(private)
-compute_dir_size_bytes :: proc(dir_path: string, allocator := context.allocator) -> u64 {
-	if len(dir_path) == 0 || !os.is_dir(dir_path) {
+@(private = "file")
+VOLUME_DIR_SIZE_MAX_DEPTH :: 64
+
+@(private = "file")
+Volume_Inode_Key :: struct {
+	dev: posix.dev_t,
+	ino: posix.ino_t,
+}
+
+@(private = "file")
+compute_dir_size_bytes_impl :: proc(
+	dir_path: string,
+	depth: int,
+	seen: ^map[Volume_Inode_Key]struct{},
+	allocator := context.allocator,
+) -> u64 {
+	if depth > VOLUME_DIR_SIZE_MAX_DEPTH || len(dir_path) == 0 {
 		return 0
 	}
+	cdir := strings.clone_to_cstring(dir_path, allocator)
+	defer delete(cdir, allocator)
+	dst: posix.stat_t
+	if posix.lstat(cdir, &dst) != .OK || posix.S_ISLNK(dst.st_mode) || !posix.S_ISDIR(dst.st_mode) {
+		return 0
+	}
+	dir_key := Volume_Inode_Key{dev = dst.st_dev, ino = dst.st_ino}
+	if dir_key in seen^ {
+		return 0
+	}
+	seen[dir_key] = {}
+
 	entries, derr := os.read_all_directory_by_path(dir_path, allocator)
 	if derr != nil {
 		return 0
@@ -438,20 +464,38 @@ compute_dir_size_bytes :: proc(dir_path: string, allocator := context.allocator)
 
 	total: u64 = 0
 	for fi in entries {
+		if fi.name == "." || fi.name == ".." {
+			continue
+		}
 		full := join_dir_file(dir_path, fi.name, allocator)
 		defer delete(full, allocator)
-		if fi.type == .Directory {
-			total += compute_dir_size_bytes(full, allocator)
-		} else {
-			cfull := strings.clone_to_cstring(full, allocator)
-			defer delete(cfull, allocator)
-			st: posix.stat_t
-			if posix.lstat(cfull, &st) == .OK && st.st_size > 0 {
+		cfull := strings.clone_to_cstring(full, allocator)
+		defer delete(cfull, allocator)
+		st: posix.stat_t
+		if posix.lstat(cfull, &st) != .OK {
+			continue
+		}
+		if posix.S_ISLNK(st.st_mode) {
+			continue
+		}
+		if posix.S_ISDIR(st.st_mode) {
+			total += compute_dir_size_bytes_impl(full, depth + 1, seen, allocator)
+		} else if posix.S_ISREG(st.st_mode) && st.st_size > 0 {
+			fkey := Volume_Inode_Key{dev = st.st_dev, ino = st.st_ino}
+			if !(fkey in seen^) {
+				seen[fkey] = {}
 				total += u64(st.st_size)
 			}
 		}
 	}
 	return total
+}
+
+@(private)
+compute_dir_size_bytes :: proc(dir_path: string, allocator := context.allocator) -> u64 {
+	seen := make(map[Volume_Inode_Key]struct{}, 64, allocator)
+	defer delete(seen)
+	return compute_dir_size_bytes_impl(dir_path, 0, &seen, allocator)
 }
 
 remove_volumes_in_dir :: proc(

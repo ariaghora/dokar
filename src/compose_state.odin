@@ -75,6 +75,24 @@ destroy_compose_project_states :: proc(states: []Compose_Project_State, allocato
 	delete(states, allocator)
 }
 
+// Strictly validates Compose project names: ^[a-z0-9][a-z0-9_-]*$
+is_valid_compose_project_name :: proc(name: string) -> bool {
+	if len(name) == 0 || len(name) > 128 {
+		return false
+	}
+	first := name[0]
+	if !((first >= 'a' && first <= 'z') || (first >= '0' && first <= '9')) {
+		return false
+	}
+	for i := 1; i < len(name); i += 1 {
+		ch := name[i]
+		if !((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == '-') {
+			return false
+		}
+	}
+	return true
+}
+
 // Returns <data_dir>/compose without creating directories.
 resolve_compose_dir :: proc(env: Env_Paths, allocator := context.allocator) -> string {
 	data_dir := resolve_data_dir_from_env(env, allocator)
@@ -272,7 +290,11 @@ unmarshal_compose_project_state_json :: proc(
 		}
 	}
 
-	return st, len(st.name) > 0
+	if !is_valid_compose_project_name(st.name) {
+		destroy_compose_project_state(&st, allocator)
+		return {}, false
+	}
+	return st, true
 }
 
 save_compose_project_state :: proc(
@@ -280,13 +302,16 @@ save_compose_project_state :: proc(
 	st: Compose_Project_State,
 	allocator := context.allocator,
 ) -> (err_msg: string, ok: bool) {
-	if len(st.name) == 0 {
-		return strings.clone("compose project name cannot be empty", allocator), false
+	if !is_valid_compose_project_name(st.name) {
+		return fmt.aprintf("invalid compose project name '%s' (expected ^[a-z0-9][a-z0-9_-]*$)", st.name, allocator = allocator), false
+	}
+	if !ensure_private_dir(compose_dir, allocator) {
+		return fmt.aprintf("failed to create compose root dir '%s'", compose_dir, allocator = allocator), false
 	}
 	pdir := compose_project_dir_path(compose_dir, st.name, allocator)
 	defer delete(pdir, allocator)
-	if mk_err := os.make_directory_all(pdir); mk_err != nil && !os.is_dir(pdir) {
-		return fmt.aprintf("failed to create compose metadata dir '%s': %v", pdir, mk_err, allocator = allocator), false
+	if !ensure_private_dir(pdir, allocator) {
+		return fmt.aprintf("failed to create compose metadata dir '%s'", pdir, allocator = allocator), false
 	}
 
 	to_write := st
@@ -303,12 +328,8 @@ save_compose_project_state :: proc(
 	tmp_path := join_dir_file(pdir, tmp_name, allocator)
 	defer delete(tmp_path, allocator)
 
-	if werr := os.write_entire_file(tmp_path, transmute([]u8)payload); werr != nil {
-		return fmt.aprintf("failed to write compose metadata '%s': %v", target, werr, allocator = allocator), false
-	}
-	if rerr := os.rename(tmp_path, target); rerr != nil {
-		_ = os.remove(tmp_path)
-		return fmt.aprintf("failed to atomically replace compose metadata '%s': %v", target, rerr, allocator = allocator), false
+	if !write_private_file_atomic(tmp_path, target, transmute([]u8)payload, allocator) {
+		return fmt.aprintf("failed to write compose metadata '%s'", target, allocator = allocator), false
 	}
 	return "", true
 }
@@ -318,6 +339,9 @@ load_compose_project_state :: proc(
 	project_name: string,
 	allocator := context.allocator,
 ) -> (st: Compose_Project_State, ok: bool) {
+	if !is_valid_compose_project_name(project_name) {
+		return {}, false
+	}
 	path := compose_project_state_path(compose_dir, project_name, allocator)
 	defer delete(path, allocator)
 	if !os.is_file(path) {
@@ -328,7 +352,15 @@ load_compose_project_state :: proc(
 		return {}, false
 	}
 	defer delete(raw, allocator)
-	return unmarshal_compose_project_state_json(raw, allocator)
+	loaded, lok := unmarshal_compose_project_state_json(raw, allocator)
+	if !lok {
+		return {}, false
+	}
+	if loaded.name != project_name {
+		destroy_compose_project_state(&loaded, allocator)
+		return {}, false
+	}
+	return loaded, true
 }
 
 delete_compose_project_state :: proc(
@@ -336,14 +368,17 @@ delete_compose_project_state :: proc(
 	project_name: string,
 	allocator := context.allocator,
 ) {
-	if len(project_name) == 0 {
+	if len(compose_dir) == 0 || !is_valid_compose_project_name(project_name) {
 		return
 	}
+	real_root, rok := canonicalize_state_dir(compose_dir, allocator)
+	if !rok {
+		return
+	}
+	defer delete(real_root, allocator)
 	pdir := compose_project_dir_path(compose_dir, project_name, allocator)
 	defer delete(pdir, allocator)
-	if os.is_dir(pdir) {
-		_ = os.remove_all(pdir)
-	}
+	safe_remove_dir_tree_under_root(pdir, real_root, 0, allocator)
 }
 
 list_compose_project_states :: proc(
@@ -361,7 +396,7 @@ list_compose_project_states :: proc(
 
 	out := make([dynamic]Compose_Project_State, 0, len(entries), allocator)
 	for fi in entries {
-		if fi.type != .Directory || strings.has_prefix(fi.name, ".") {
+		if fi.type != .Directory || strings.has_prefix(fi.name, ".") || !is_valid_compose_project_name(fi.name) {
 			continue
 		}
 		if st, ok := load_compose_project_state(compose_dir, fi.name, allocator); ok {

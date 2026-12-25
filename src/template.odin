@@ -29,110 +29,103 @@ parse_filter_kv :: proc(raw: string) -> (kv: Filter_KV, ok: bool) {
 	}, true
 }
 
-// Wildcard glob matcher supporting '*', '?', '[abc]' / '[a-z]' / '[^abc]' / '[!abc]', and '\' escapes.
-// Zero heap allocations.
-glob_match :: proc(pattern: string, text: string) -> bool {
-	return glob_match_impl(pattern, 0, text, 0)
+// Matches a single non-'*' glob unit at pat[pi] against byte ch.
+@(private = "file")
+glob_match_unit :: proc(pat: string, pi: int, ch: u8) -> (next_pi: int, matched: bool) {
+	c := pat[pi]
+	switch c {
+	case '?':
+		return pi + 1, true
+	case '[':
+		end := pi + 1
+		neg := false
+		if end < len(pat) && (pat[end] == '^' || pat[end] == '!') {
+			neg = true
+			end += 1
+		}
+		if end < len(pat) && pat[end] == ']' {
+			end += 1
+		}
+		for end < len(pat) && pat[end] != ']' {
+			end += 1
+		}
+		if end >= len(pat) {
+			return pi + 1, ch == '['
+		}
+		hit := false
+		k := pi + 1 + (1 if neg else 0)
+		for k < end {
+			if k + 2 < end && pat[k + 1] == '-' {
+				if ch >= pat[k] && ch <= pat[k + 2] {
+					hit = true
+				}
+				k += 3
+			} else {
+				if ch == pat[k] {
+					hit = true
+				}
+				k += 1
+			}
+		}
+		if neg {
+			hit = !hit
+		}
+		return end + 1, hit
+	case '\\':
+		lit_idx := pi + 1 if pi + 1 < len(pat) else pi
+		return lit_idx + 1, ch == pat[lit_idx]
+	case:
+		return pi + 1, ch == c
+	}
 }
 
-@(private = "file")
-glob_match_impl :: proc(pat: string, pi_start: int, txt: string, ti_start: int) -> bool {
-	pi := pi_start
-	ti := ti_start
-	for pi < len(pat) {
-		c := pat[pi]
-		switch c {
-		case '*':
-			for pi < len(pat) && pat[pi] == '*' {
-				pi += 1
-			}
-			if pi == len(pat) {
-				return true
-			}
-			for t := ti; t <= len(txt); t += 1 {
-				if glob_match_impl(pat, pi, txt, t) {
-					return true
+// Iterative two-pointer wildcard glob matcher supporting '*', '?', '[abc]' / '[a-z]' / '[^abc]' / '[!abc]', and '\' escapes.
+// O(len(pattern) * len(text)) worst-case time, zero heap allocations, no recursion.
+glob_match :: proc(pattern: string, text: string) -> bool {
+	pi := 0
+	ti := 0
+	star_pi := -1
+	star_ti := -1
+
+	for ti < len(text) {
+		if pi < len(pattern) {
+			if pattern[pi] == '*' {
+				for pi < len(pattern) && pattern[pi] == '*' {
+					pi += 1
 				}
+				star_pi = pi
+				star_ti = ti
+				continue
 			}
-			return false
-		case '?':
-			if ti >= len(txt) {
-				return false
-			}
-			pi += 1
-			ti += 1
-		case '[':
-			if ti >= len(txt) {
-				return false
-			}
-			end := pi + 1
-			neg := false
-			if end < len(pat) && (pat[end] == '^' || pat[end] == '!') {
-				neg = true
-				end += 1
-			}
-			if end < len(pat) && pat[end] == ']' {
-				end += 1
-			}
-			for end < len(pat) && pat[end] != ']' {
-				end += 1
-			}
-			if end >= len(pat) {
-				if txt[ti] != '[' {
-					return false
-				}
-				pi += 1
+			next_pi, hit := glob_match_unit(pattern, pi, text[ti])
+			if hit {
+				pi = next_pi
 				ti += 1
 				continue
 			}
-			ch := txt[ti]
-			matched := false
-			k := pi + 1 + (1 if neg else 0)
-			for k < end {
-				if k + 2 < end && pat[k + 1] == '-' {
-					if ch >= pat[k] && ch <= pat[k + 2] {
-						matched = true
-					}
-					k += 3
-				} else {
-					if ch == pat[k] {
-						matched = true
-					}
-					k += 1
-				}
-			}
-			if neg {
-				matched = !matched
-			}
-			if !matched {
-				return false
-			}
-			pi = end + 1
-			ti += 1
-		case '\\':
-			if pi + 1 < len(pat) {
-				pi += 1
-			}
-			if ti >= len(txt) || txt[ti] != pat[pi] {
-				return false
-			}
-			pi += 1
-			ti += 1
-		case:
-			if ti >= len(txt) || txt[ti] != c {
-				return false
-			}
-			pi += 1
-			ti += 1
 		}
+		if star_pi >= 0 {
+			star_ti += 1
+			ti = star_ti
+			pi = star_pi
+			continue
+		}
+		return false
 	}
-	return ti == len(txt)
+
+	for pi < len(pattern) && pattern[pi] == '*' {
+		pi += 1
+	}
+	return pi == len(pattern)
 }
 
 // =============================================================================
 // Lightweight Linear-Time Thompson NFA Regex Engine (for ps -f name=<regex>)
 // Supports: ^, $, ., *, +, ?, {n,m}, [...], [^...], (...), (?:...), |, \d\w\s\.
 // =============================================================================
+
+MAX_RX_INSTS :: 4096
+MAX_RX_DEPTH :: 32
 
 @(private = "file")
 Rx_Inst_Kind :: enum {
@@ -173,6 +166,7 @@ Rx_Parser :: struct {
 	pos:   int,
 	prog:  [dynamic]Rx_Inst,
 	alloc: mem.Allocator,
+	depth: int,
 	err:   bool,
 }
 
@@ -237,6 +231,10 @@ rx_bitset_add_escape :: proc(bits: ^[4]u64, esc: u8) {
 
 @(private = "file")
 rx_emit :: proc(p: ^Rx_Parser, inst: Rx_Inst) -> int {
+	if p.err || len(p.prog) >= MAX_RX_INSTS {
+		p.err = true
+		return 0
+	}
 	idx := len(p.prog)
 	append(&p.prog, inst)
 	return idx
@@ -244,7 +242,13 @@ rx_emit :: proc(p: ^Rx_Parser, inst: Rx_Inst) -> int {
 
 @(private = "file")
 rx_patch :: proc(p: ^Rx_Parser, outs: []Rx_Patch, target: int) {
+	if p.err {
+		return
+	}
 	for pt in outs {
+		if pt.inst < 0 || pt.inst >= len(p.prog) {
+			continue
+		}
 		if pt.slot == 1 {
 			p.prog[pt.inst].out1 = target
 		} else {
@@ -266,6 +270,10 @@ rx_make_outs :: proc(p: ^Rx_Parser, initial: ..Rx_Patch) -> [dynamic]Rx_Patch {
 rx_clone_sub :: proc(p: ^Rx_Parser, start_idx: int, end_idx: int) -> Rx_Sub {
 	base := len(p.prog)
 	count := end_idx - start_idx
+	if p.err || count < 0 || base + count > MAX_RX_INSTS {
+		p.err = true
+		return {}
+	}
 	outs := make([dynamic]Rx_Patch, 0, 4, p.alloc)
 	for i := 0; i < count; i += 1 {
 		inst := p.prog[start_idx + i]
@@ -381,21 +389,26 @@ rx_parse_quantified :: proc(p: ^Rx_Parser) -> Rx_Sub {
 				first_used = true
 				for _ in 1 ..< min_rep {
 					cp := rx_clone_sub(p, atom_start_pc, atom_end_pc)
+					if p.err do return sub
 					rx_patch(p, result.outs[:], cp.start)
 					result.outs = cp.outs
 				}
 			}
 			if !has_max {
 				cp := rx_clone_sub(p, atom_start_pc, atom_end_pc)
+				if p.err do return sub
 				sp := rx_emit(p, Rx_Inst{kind = .Split, out1 = cp.start, out2 = -1})
+				if p.err do return sub
 				rx_patch(p, cp.outs[:], sp)
 				rx_patch(p, result.outs[:], sp)
 				result.outs = rx_make_outs(p, Rx_Patch{inst = sp, slot = 2})
 			} else if max_rep > min_rep {
 				for _ in min_rep ..< max_rep {
 					cp := sub if !first_used else rx_clone_sub(p, atom_start_pc, atom_end_pc)
+					if p.err do return sub
 					first_used = true
 					sp := rx_emit(p, Rx_Inst{kind = .Split, out1 = cp.start, out2 = -1})
+					if p.err do return sub
 					rx_patch(p, result.outs[:], sp)
 					outs := make([dynamic]Rx_Patch, 0, len(cp.outs) + 1, p.alloc)
 					for o in cp.outs do append(&outs, o)
@@ -450,6 +463,13 @@ rx_parse_atom :: proc(p: ^Rx_Parser) -> Rx_Sub {
 	c := p.pat[p.pos]
 	switch c {
 	case '(':
+		p.depth += 1
+		if p.depth > MAX_RX_DEPTH {
+			p.depth -= 1
+			p.err = true
+			return {}
+		}
+		defer p.depth -= 1
 		p.pos += 1
 		if p.pos + 1 < len(p.pat) && p.pat[p.pos] == '?' && p.pat[p.pos + 1] == ':' {
 			p.pos += 2
@@ -573,6 +593,9 @@ regex_search :: proc(pattern: string, text: string, allocator := context.allocat
 		return false, false
 	}
 	m_id := rx_emit(&p, Rx_Inst{kind = .Match})
+	if p.err {
+		return false, false
+	}
 	rx_patch(&p, root.outs[:], m_id)
 
 	n_inst := len(p.prog)
