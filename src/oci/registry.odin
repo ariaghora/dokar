@@ -637,6 +637,27 @@ parse_image_config :: proc(data: []u8, allocator := context.allocator) -> (cfg: 
 		return {}, .Invalid_JSON
 	}
 
+	// Reject NUL bytes in security-sensitive OCI image config fields at ingress.
+	if strings.index_byte(raw.config.working_dir, 0) >= 0 ||
+	   strings.index_byte(raw.config.user, 0) >= 0 {
+		return {}, .Invalid_JSON
+	}
+	for e in raw.config.env {
+		if strings.index_byte(e, 0) >= 0 {
+			return {}, .Invalid_JSON
+		}
+	}
+	for ep in raw.config.entrypoint {
+		if strings.index_byte(ep, 0) >= 0 {
+			return {}, .Invalid_JSON
+		}
+	}
+	for cmd in raw.config.cmd {
+		if strings.index_byte(cmd, 0) >= 0 {
+			return {}, .Invalid_JSON
+		}
+	}
+
 	exposed_ports: []string
 	if len(raw.config.exposed_ports) > 0 {
 		keys := make([dynamic]string, 0, len(raw.config.exposed_ports), a)

@@ -647,6 +647,9 @@ parse_env_file_contents :: proc(
 		if len(line) > 0 && line[len(line) - 1] == '\r' {
 			line = line[:len(line) - 1]
 		}
+		if strings.index_byte(line, 0) >= 0 {
+			return fmt.aprintf("invalid env-file line %d: NUL byte is not allowed", line_no, allocator = allocator), false
+		}
 
 		trimmed := strings.trim_space(line)
 		if len(trimmed) > 0 && trimmed[0] != '#' {
@@ -665,6 +668,9 @@ parse_env_file_contents :: proc(
 				if lookup_env != nil {
 					if val, found := lookup_env(key, allocator); found {
 						defer delete(val, allocator)
+						if strings.index_byte(val, 0) >= 0 {
+							return fmt.aprintf("invalid env-file line %d: NUL byte is not allowed", line_no, allocator = allocator), false
+						}
 						kv := fmt.aprintf("%s=%s", key, val, allocator = allocator)
 						defer delete(kv, allocator)
 						upsert_env_entry(out, kv, allocator)

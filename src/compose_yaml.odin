@@ -10,6 +10,10 @@ import "core:strings"
 // Pure Odin YAML Parser & Compose Variable Interpolation
 // =============================================================================
 
+YAML_MAX_DEPTH                 :: 64
+YAML_MAX_NODES                 :: 50_000
+YAML_MAX_EXPANDED_STRING_BYTES :: 4 * 1024 * 1024 // 4 MiB
+
 Yaml_Kind :: enum {
 	Null,
 	Scalar,
@@ -137,12 +141,15 @@ Yaml_Line :: struct {
 
 @(private = "file")
 Yaml_Parser :: struct {
-	lines:     []Yaml_Line,
-	pos:       int,
-	anchors:   map[string]Yaml_Node,
-	allocator: mem.Allocator,
-	err_msg:   string,
-	failed:    bool,
+	lines:          []Yaml_Line,
+	pos:            int,
+	anchors:        map[string]Yaml_Node,
+	allocator:      mem.Allocator,
+	err_msg:        string,
+	failed:         bool,
+	depth:          int,
+	node_count:     int,
+	expanded_bytes: int,
 }
 
 @(private = "file")
@@ -163,6 +170,117 @@ yaml_set_errf :: proc(p: ^Yaml_Parser, line_no: int, format: string, args: ..any
 	inner := fmt.aprintf(format, ..args, allocator = p.allocator)
 	defer delete(inner, p.allocator)
 	p.err_msg = fmt.aprintf("YAML parse error at line %d: %s", line_no, inner, allocator = p.allocator)
+}
+
+@(private = "file")
+yaml_account_node :: proc(p: ^Yaml_Parser, line_no: int) -> bool {
+	if p.failed {
+		return false
+	}
+	p.node_count += 1
+	if p.node_count > YAML_MAX_NODES {
+		yaml_set_errf(p, line_no, "YAML document exceeds maximum node limit (%d)", YAML_MAX_NODES)
+		return false
+	}
+	return true
+}
+
+@(private = "file")
+yaml_account_bytes :: proc(p: ^Yaml_Parser, line_no: int, n: int) -> bool {
+	if p.failed {
+		return false
+	}
+	if n > YAML_MAX_EXPANDED_STRING_BYTES || p.expanded_bytes > YAML_MAX_EXPANDED_STRING_BYTES - n {
+		yaml_set_errf(p, line_no, "YAML document exceeds maximum expanded string limit (%d bytes)", YAML_MAX_EXPANDED_STRING_BYTES)
+		return false
+	}
+	p.expanded_bytes += n
+	return true
+}
+
+@(private = "file")
+yaml_enter_depth :: proc(p: ^Yaml_Parser, line_no: int) -> bool {
+	if p.failed {
+		return false
+	}
+	p.depth += 1
+	if p.depth > YAML_MAX_DEPTH {
+		p.depth -= 1
+		yaml_set_errf(p, line_no, "YAML nesting exceeds maximum depth (%d)", YAML_MAX_DEPTH)
+		return false
+	}
+	return true
+}
+
+@(private = "file")
+yaml_leave_depth :: proc(p: ^Yaml_Parser) {
+	p.depth -= 1
+}
+
+@(private = "file")
+yaml_node_clone_bounded :: proc(p: ^Yaml_Parser, node: Yaml_Node, line_no: int) -> Yaml_Node {
+	if !yaml_account_node(p, line_no) {
+		return Yaml_Node{kind = .Null}
+	}
+	switch node.kind {
+	case .Null:
+		return Yaml_Node{kind = .Null}
+	case .Scalar:
+		if !yaml_account_bytes(p, line_no, len(node.scalar)) {
+			return Yaml_Node{kind = .Null}
+		}
+		return Yaml_Node{
+			kind   = .Scalar,
+			scalar = strings.clone(node.scalar, p.allocator),
+			quoted = node.quoted,
+		}
+	case .Sequence:
+		if !yaml_enter_depth(p, line_no) {
+			return Yaml_Node{kind = .Null}
+		}
+		defer yaml_leave_depth(p)
+		out := Yaml_Node{
+			kind  = .Sequence,
+			items = make([dynamic]Yaml_Node, 0, len(node.items), p.allocator),
+		}
+		for item in node.items {
+			cloned := yaml_node_clone_bounded(p, item, line_no)
+			if p.failed {
+				yaml_node_destroy(&cloned, p.allocator)
+				yaml_node_destroy(&out, p.allocator)
+				return Yaml_Node{kind = .Null}
+			}
+			append(&out.items, cloned)
+		}
+		return out
+	case .Mapping:
+		if !yaml_enter_depth(p, line_no) {
+			return Yaml_Node{kind = .Null}
+		}
+		defer yaml_leave_depth(p)
+		out := Yaml_Node{
+			kind    = .Mapping,
+			entries = make([dynamic]Yaml_Map_Entry, 0, len(node.entries), p.allocator),
+		}
+		for entry in node.entries {
+			if !yaml_account_bytes(p, line_no, len(entry.key)) {
+				yaml_node_destroy(&out, p.allocator)
+				return Yaml_Node{kind = .Null}
+			}
+			cloned_val := yaml_node_clone_bounded(p, entry.value, line_no)
+			if p.failed {
+				yaml_node_destroy(&cloned_val, p.allocator)
+				yaml_node_destroy(&out, p.allocator)
+				return Yaml_Node{kind = .Null}
+			}
+			append(&out.entries, Yaml_Map_Entry{
+				key   = strings.clone(entry.key, p.allocator),
+				value = cloned_val,
+			})
+		}
+		return out
+	}
+	return Yaml_Node{kind = .Null}
 }
 
 @(private = "file")
@@ -257,10 +375,14 @@ yaml_is_seq_prefix :: proc(s: string) -> bool {
 }
 
 @(private = "file")
-yaml_unescape_double_quoted :: proc(inner: string, allocator := context.allocator) -> string {
+yaml_unescape_double_quoted :: proc(inner: string, allocator := context.allocator) -> (out: string, ok: bool) {
 	sb := strings.builder_make(allocator)
 	for i := 0; i < len(inner); i += 1 {
 		ch := inner[i]
+		if ch == 0 {
+			strings.builder_destroy(&sb)
+			return "", false
+		}
 		if ch == '\\' && i + 1 < len(inner) {
 			i += 1
 			esc := inner[i]
@@ -278,11 +400,16 @@ yaml_unescape_double_quoted :: proc(inner: string, allocator := context.allocato
 			case '/':
 				strings.write_byte(&sb, '/')
 			case '0':
-				strings.write_byte(&sb, 0)
+				strings.builder_destroy(&sb)
+				return "", false
 			case 'u':
 				if i + 4 < len(inner) {
 					hex_str := inner[i + 1 : i + 5]
 					if v, vok := strconv.parse_u64(hex_str, 16); vok {
+						if v == 0 {
+							strings.builder_destroy(&sb)
+							return "", false
+						}
 						strings.write_rune(&sb, rune(v))
 						i += 4
 						continue
@@ -297,7 +424,7 @@ yaml_unescape_double_quoted :: proc(inner: string, allocator := context.allocato
 			strings.write_byte(&sb, ch)
 		}
 	}
-	return strings.to_string(sb)
+	return strings.to_string(sb), true
 }
 
 @(private = "file")
@@ -392,14 +519,31 @@ yaml_parse_key_token :: proc(raw_key: string, line_no: int, p: ^Yaml_Parser) -> 
 			yaml_set_err(p, line_no, "unterminated double-quoted mapping key")
 			return "", false
 		}
-		return yaml_unescape_double_quoted(k[1 : len(k) - 1], p.allocator), true
+		unesc, uok := yaml_unescape_double_quoted(k[1 : len(k) - 1], p.allocator)
+		if !uok {
+			yaml_set_err(p, line_no, "NUL byte is not allowed in double-quoted mapping key")
+			return "", false
+		}
+		if !yaml_account_bytes(p, line_no, len(unesc)) {
+			delete(unesc, p.allocator)
+			return "", false
+		}
+		return unesc, true
 	}
 	if k[0] == '\'' {
 		if len(k) < 2 || k[len(k) - 1] != '\'' {
 			yaml_set_err(p, line_no, "unterminated single-quoted mapping key")
 			return "", false
 		}
-		return yaml_unescape_single_quoted(k[1 : len(k) - 1], p.allocator), true
+		unesc := yaml_unescape_single_quoted(k[1 : len(k) - 1], p.allocator)
+		if !yaml_account_bytes(p, line_no, len(unesc)) {
+			delete(unesc, p.allocator)
+			return "", false
+		}
+		return unesc, true
+	}
+	if !yaml_account_bytes(p, line_no, len(k)) {
+		return "", false
 	}
 	return strings.clone(k, p.allocator), true
 }
@@ -421,16 +565,21 @@ yaml_extract_anchor :: proc(s: string) -> (anchor: string, rest: string, has_anc
 }
 
 @(private = "file")
-yaml_store_anchor :: proc(p: ^Yaml_Parser, name: string, node: Yaml_Node) {
+yaml_store_anchor :: proc(p: ^Yaml_Parser, name: string, node: Yaml_Node, line_no: int) {
 	if len(name) == 0 {
+		return
+	}
+	cloned := yaml_node_clone_bounded(p, node, line_no)
+	if p.failed {
+		yaml_node_destroy(&cloned, p.allocator)
 		return
 	}
 	if existing, found := &p.anchors[name]; found {
 		yaml_node_destroy(existing, p.allocator)
-		existing^ = yaml_node_clone(node, p.allocator)
+		existing^ = cloned
 		return
 	}
-	p.anchors[strings.clone(name, p.allocator)] = yaml_node_clone(node, p.allocator)
+	p.anchors[strings.clone(name, p.allocator)] = cloned
 }
 
 @(private = "file")
@@ -442,7 +591,7 @@ yaml_parse_scalar_token :: proc(p: ^Yaml_Parser, raw: string, line_no: int) -> Y
 	if s[0] == '*' {
 		alias_name := strings.trim_space(s[1:])
 		if anchored, ok := p.anchors[alias_name]; ok {
-			return yaml_node_clone(anchored, p.allocator)
+			return yaml_node_clone_bounded(p, anchored, line_no)
 		}
 		yaml_set_errf(p, line_no, "unknown YAML alias '*%s'", alias_name)
 		return Yaml_Node{kind = .Null}
@@ -452,9 +601,21 @@ yaml_parse_scalar_token :: proc(p: ^Yaml_Parser, raw: string, line_no: int) -> Y
 			yaml_set_err(p, line_no, "unterminated double-quoted string")
 			return Yaml_Node{kind = .Null}
 		}
+		if !yaml_account_node(p, line_no) {
+			return Yaml_Node{kind = .Null}
+		}
+		unesc, uok := yaml_unescape_double_quoted(s[1 : len(s) - 1], p.allocator)
+		if !uok {
+			yaml_set_err(p, line_no, "NUL byte is not allowed in double-quoted string")
+			return Yaml_Node{kind = .Null}
+		}
+		if !yaml_account_bytes(p, line_no, len(unesc)) {
+			delete(unesc, p.allocator)
+			return Yaml_Node{kind = .Null}
+		}
 		return Yaml_Node{
 			kind   = .Scalar,
-			scalar = yaml_unescape_double_quoted(s[1 : len(s) - 1], p.allocator),
+			scalar = unesc,
 			quoted = true,
 		}
 	}
@@ -463,13 +624,27 @@ yaml_parse_scalar_token :: proc(p: ^Yaml_Parser, raw: string, line_no: int) -> Y
 			yaml_set_err(p, line_no, "unterminated single-quoted string")
 			return Yaml_Node{kind = .Null}
 		}
+		if !yaml_account_node(p, line_no) {
+			return Yaml_Node{kind = .Null}
+		}
+		unesc := yaml_unescape_single_quoted(s[1 : len(s) - 1], p.allocator)
+		if !yaml_account_bytes(p, line_no, len(unesc)) {
+			delete(unesc, p.allocator)
+			return Yaml_Node{kind = .Null}
+		}
 		return Yaml_Node{
 			kind   = .Scalar,
-			scalar = yaml_unescape_single_quoted(s[1 : len(s) - 1], p.allocator),
+			scalar = unesc,
 			quoted = true,
 		}
 	}
 	if s == "~" || s == "null" || s == "Null" || s == "NULL" {
+		return Yaml_Node{kind = .Null}
+	}
+	if !yaml_account_node(p, line_no) {
+		return Yaml_Node{kind = .Null}
+	}
+	if !yaml_account_bytes(p, line_no, len(s)) {
 		return Yaml_Node{kind = .Null}
 	}
 	return Yaml_Node{
@@ -590,9 +765,20 @@ yaml_parse_block_scalar :: proc(
 		}
 	}
 
+	line_no := p.lines[p.pos - 1].line_no if p.pos > 0 && p.pos <= len(p.lines) else 1
+	if !yaml_account_node(p, line_no) {
+		strings.builder_destroy(&sb)
+		return Yaml_Node{kind = .Null}
+	}
+	res_str := strings.to_string(sb)
+	if !yaml_account_bytes(p, line_no, len(res_str)) {
+		delete(res_str, p.allocator)
+		return Yaml_Node{kind = .Null}
+	}
+
 	return Yaml_Node{
 		kind   = .Scalar,
-		scalar = strings.to_string(sb),
+		scalar = res_str,
 		quoted = true,
 	}
 }
@@ -613,6 +799,7 @@ yaml_flow_collect_balanced :: proc(p: ^Yaml_Parser, first_slice: string, start_l
 	in_single := false
 	in_double := false
 	escaped := false
+	overflow := false
 
 	scan_chunk :: proc(
 		sb: ^strings.Builder,
@@ -621,8 +808,13 @@ yaml_flow_collect_balanced :: proc(p: ^Yaml_Parser, first_slice: string, start_l
 		in_single: ^bool,
 		in_double: ^bool,
 		escaped: ^bool,
+		overflow: ^bool,
 	) -> bool {
 		for i := 0; i < len(chunk); i += 1 {
+			if strings.builder_len(sb^) >= YAML_MAX_EXPANDED_STRING_BYTES {
+				overflow^ = true
+				return true
+			}
 			ch := chunk[i]
 			if in_double^ {
 				strings.write_byte(sb, ch)
@@ -662,6 +854,10 @@ yaml_flow_collect_balanced :: proc(p: ^Yaml_Parser, first_slice: string, start_l
 			}
 			if ch == '[' || ch == '{' {
 				depth^ += 1
+				if depth^ > YAML_MAX_DEPTH {
+					overflow^ = true
+					return true
+				}
 			} else if ch == ']' || ch == '}' {
 				depth^ -= 1
 			}
@@ -673,7 +869,16 @@ yaml_flow_collect_balanced :: proc(p: ^Yaml_Parser, first_slice: string, start_l
 		return depth^ <= 0
 	}
 
-	done := scan_chunk(&sb, first_slice, &depth, &in_single, &in_double, &escaped)
+	done := scan_chunk(&sb, first_slice, &depth, &in_single, &in_double, &escaped, &overflow)
+	if overflow {
+		strings.builder_destroy(&sb)
+		if depth > YAML_MAX_DEPTH {
+			yaml_set_errf(p, start_line_no, "YAML flow collection exceeds maximum depth (%d)", YAML_MAX_DEPTH)
+		} else {
+			yaml_set_errf(p, start_line_no, "YAML flow collection exceeds maximum size (%d bytes)", YAML_MAX_EXPANDED_STRING_BYTES)
+		}
+		return "", false
+	}
 	for !done {
 		if p.pos >= len(p.lines) {
 			strings.builder_destroy(&sb)
@@ -686,7 +891,16 @@ yaml_flow_collect_balanced :: proc(p: ^Yaml_Parser, first_slice: string, start_l
 		if line.empty {
 			continue
 		}
-		done = scan_chunk(&sb, line.content, &depth, &in_single, &in_double, &escaped)
+		done = scan_chunk(&sb, line.content, &depth, &in_single, &in_double, &escaped, &overflow)
+		if overflow {
+			strings.builder_destroy(&sb)
+			if depth > YAML_MAX_DEPTH {
+				yaml_set_errf(p, start_line_no, "YAML flow collection exceeds maximum depth (%d)", YAML_MAX_DEPTH)
+			} else {
+				yaml_set_errf(p, start_line_no, "YAML flow collection exceeds maximum size (%d bytes)", YAML_MAX_EXPANDED_STRING_BYTES)
+			}
+			return "", false
+		}
 	}
 	return strings.to_string(sb), true
 }
@@ -735,9 +949,21 @@ yaml_flow_parse_value :: proc(c: ^Yaml_Flow_Cursor) -> Yaml_Node {
 			if b == '"' {
 				inner := c.text[start:c.offset]
 				c.offset += 1
+				if !yaml_account_node(c.p, c.line_no) {
+					return Yaml_Node{kind = .Null}
+				}
+				unesc, uok := yaml_unescape_double_quoted(inner, c.p.allocator)
+				if !uok {
+					yaml_set_err(c.p, c.line_no, "NUL byte is not allowed in double-quoted string")
+					return Yaml_Node{kind = .Null}
+				}
+				if !yaml_account_bytes(c.p, c.line_no, len(unesc)) {
+					delete(unesc, c.p.allocator)
+					return Yaml_Node{kind = .Null}
+				}
 				return Yaml_Node{
 					kind   = .Scalar,
-					scalar = yaml_unescape_double_quoted(inner, c.p.allocator),
+					scalar = unesc,
 					quoted = true,
 				}
 			}
@@ -757,9 +983,17 @@ yaml_flow_parse_value :: proc(c: ^Yaml_Flow_Cursor) -> Yaml_Node {
 				}
 				inner := c.text[start:c.offset]
 				c.offset += 1
+				if !yaml_account_node(c.p, c.line_no) {
+					return Yaml_Node{kind = .Null}
+				}
+				unesc := yaml_unescape_single_quoted(inner, c.p.allocator)
+				if !yaml_account_bytes(c.p, c.line_no, len(unesc)) {
+					delete(unesc, c.p.allocator)
+					return Yaml_Node{kind = .Null}
+				}
 				return Yaml_Node{
 					kind   = .Scalar,
-					scalar = yaml_unescape_single_quoted(inner, c.p.allocator),
+					scalar = unesc,
 					quoted = true,
 				}
 			}
@@ -782,6 +1016,10 @@ yaml_flow_parse_value :: proc(c: ^Yaml_Flow_Cursor) -> Yaml_Node {
 
 @(private = "file")
 yaml_flow_parse_seq :: proc(c: ^Yaml_Flow_Cursor) -> Yaml_Node {
+	if !yaml_account_node(c.p, c.line_no) || !yaml_enter_depth(c.p, c.line_no) {
+		return Yaml_Node{kind = .Null}
+	}
+	defer yaml_leave_depth(c.p)
 	c.offset += 1 // consume '['
 	node := Yaml_Node{
 		kind  = .Sequence,
@@ -851,11 +1089,18 @@ yaml_flow_parse_map_key :: proc(c: ^Yaml_Flow_Cursor) -> (key: string, ok: bool)
 		yaml_set_err(c.p, c.line_no, "empty key in flow mapping")
 		return "", false
 	}
+	if !yaml_account_bytes(c.p, c.line_no, len(raw)) {
+		return "", false
+	}
 	return strings.clone(raw, c.p.allocator), true
 }
 
 @(private = "file")
 yaml_flow_parse_map :: proc(c: ^Yaml_Flow_Cursor) -> Yaml_Node {
+	if !yaml_account_node(c.p, c.line_no) || !yaml_enter_depth(c.p, c.line_no) {
+		return Yaml_Node{kind = .Null}
+	}
+	defer yaml_leave_depth(c.p)
 	c.offset += 1 // consume '{'
 	node := Yaml_Node{
 		kind    = .Mapping,
@@ -939,20 +1184,34 @@ yaml_map_upsert :: proc(m: ^Yaml_Node, key: string, val: Yaml_Node, allocator :=
 }
 
 @(private = "file")
-yaml_map_merge_from :: proc(dst: ^Yaml_Node, src: Yaml_Node, allocator := context.allocator) {
+yaml_map_merge_from :: proc(p: ^Yaml_Parser, dst: ^Yaml_Node, src: Yaml_Node, line_no: int) {
+	if p.failed {
+		return
+	}
 	if src.kind == .Mapping {
 		for entry in src.entries {
 			if _, exists := yaml_map_get(dst, entry.key); !exists {
+				if !yaml_account_bytes(p, line_no, len(entry.key)) {
+					return
+				}
+				cloned_val := yaml_node_clone_bounded(p, entry.value, line_no)
+				if p.failed {
+					yaml_node_destroy(&cloned_val, p.allocator)
+					return
+				}
 				append(&dst.entries, Yaml_Map_Entry{
-					key   = strings.clone(entry.key, allocator),
-					value = yaml_node_clone(entry.value, allocator),
+					key   = strings.clone(entry.key, p.allocator),
+					value = cloned_val,
 				})
 			}
 		}
 	} else if src.kind == .Sequence {
 		for item in src.items {
 			if item.kind == .Mapping {
-				yaml_map_merge_from(dst, item, allocator)
+				yaml_map_merge_from(p, dst, item, line_no)
+				if p.failed {
+					return
+				}
 			}
 		}
 	}
@@ -992,13 +1251,18 @@ yaml_parse_inline_or_nested_value :: proc(
 	}
 
 	if has_anchor && !p.failed {
-		yaml_store_anchor(p, anchor, res)
+		yaml_store_anchor(p, anchor, res, line_no)
 	}
 	return res
 }
 
 @(private = "file")
 yaml_parse_sequence :: proc(p: ^Yaml_Parser, seq_indent: int) -> Yaml_Node {
+	start_line_no := p.lines[p.pos].line_no if p.pos < len(p.lines) else 1
+	if !yaml_account_node(p, start_line_no) || !yaml_enter_depth(p, start_line_no) {
+		return Yaml_Node{kind = .Null}
+	}
+	defer yaml_leave_depth(p)
 	node := Yaml_Node{
 		kind  = .Sequence,
 		items = make([dynamic]Yaml_Node, 0, 4, p.allocator),
@@ -1084,6 +1348,10 @@ yaml_parse_mapping_with_first :: proc(
 	first_colon: int,
 	first_line_no: int,
 ) -> Yaml_Node {
+	if !yaml_account_node(p, first_line_no) || !yaml_enter_depth(p, first_line_no) {
+		return Yaml_Node{kind = .Null}
+	}
+	defer yaml_leave_depth(p)
 	node := Yaml_Node{
 		kind    = .Mapping,
 		entries = make([dynamic]Yaml_Map_Entry, 0, 8, p.allocator),
@@ -1162,7 +1430,11 @@ yaml_parse_mapping_with_first :: proc(
 	}
 
 	for m in merges {
-		yaml_map_merge_from(&node, m, p.allocator)
+		yaml_map_merge_from(p, &node, m, first_line_no)
+		if p.failed {
+			yaml_node_destroy(&node, p.allocator)
+			return Yaml_Node{kind = .Null}
+		}
 	}
 	return node
 }
@@ -1201,6 +1473,9 @@ yaml_parse :: proc(
 	err_msg: string,
 	ok: bool,
 ) {
+	if strings.index_byte(input, 0) >= 0 {
+		return Yaml_Node{kind = .Null}, strings.clone("YAML parse error: NUL byte is not allowed", allocator), false
+	}
 	lines := yaml_preprocess_lines(input, allocator)
 	defer delete(lines, allocator)
 
@@ -1274,6 +1549,9 @@ parse_compose_dotenv :: proc(
 		if len(line) > 0 && line[len(line) - 1] == '\r' {
 			line = line[:len(line) - 1]
 		}
+		if strings.index_byte(line, 0) >= 0 {
+			return fmt.aprintf("invalid .env line %d: NUL byte is not allowed", line_no, allocator = allocator), false
+		}
 
 		trimmed := strings.trim_space(line)
 		if len(trimmed) > 0 && trimmed[0] != '#' {
@@ -1307,7 +1585,11 @@ parse_compose_dotenv :: proc(
 						}
 					}
 					if end_q > 0 {
-						val = yaml_unescape_double_quoted(val_raw[1:end_q], allocator)
+						unesc, uok := yaml_unescape_double_quoted(val_raw[1:end_q], allocator)
+						if !uok {
+							return fmt.aprintf("invalid .env line %d: NUL byte is not allowed", line_no, allocator = allocator), false
+						}
+						val = unesc
 						owns_val = true
 					} else {
 						val = val_raw
@@ -1431,26 +1713,88 @@ interpolate_compose_string :: proc(
 	err_msg: string,
 	ok: bool,
 ) {
+	total_bytes := 0
+	return interpolate_compose_string_impl(input, dotenv, host_lookup, 0, &total_bytes, allocator)
+}
+
+@(private = "file")
+interpolate_compose_string_impl :: proc(
+	input: string,
+	dotenv: map[string]string,
+	host_lookup: Env_Lookup_Fn,
+	depth: int,
+	total_bytes: ^int,
+	allocator := context.allocator,
+) -> (
+	out: string,
+	err_msg: string,
+	ok: bool,
+) {
+	if depth > YAML_MAX_DEPTH {
+		return "", fmt.aprintf("variable interpolation exceeds maximum depth (%d)", YAML_MAX_DEPTH, allocator = allocator), false
+	}
+	if strings.index_byte(input, 0) >= 0 {
+		return "", strings.clone("NUL byte is not allowed in compose string", allocator), false
+	}
 	if strings.index_byte(input, '$') < 0 {
+		if len(input) > YAML_MAX_EXPANDED_STRING_BYTES || total_bytes^ > YAML_MAX_EXPANDED_STRING_BYTES - len(input) {
+			return "", fmt.aprintf("interpolated compose strings exceed maximum size (%d bytes)", YAML_MAX_EXPANDED_STRING_BYTES, allocator = allocator), false
+		}
+		total_bytes^ += len(input)
 		return strings.clone(input, allocator), "", true
+	}
+
+	append_checked :: proc(sb: ^strings.Builder, s: string, total_bytes: ^int, allocator: mem.Allocator) -> (err: string, ok: bool) {
+		if strings.index_byte(s, 0) >= 0 {
+			return strings.clone("NUL byte is not allowed in interpolated compose value", allocator), false
+		}
+		if len(s) > YAML_MAX_EXPANDED_STRING_BYTES ||
+		   strings.builder_len(sb^) > YAML_MAX_EXPANDED_STRING_BYTES - len(s) ||
+		   total_bytes^ > YAML_MAX_EXPANDED_STRING_BYTES - len(s) {
+			return fmt.aprintf("interpolated compose string exceeds maximum size (%d bytes)", YAML_MAX_EXPANDED_STRING_BYTES, allocator = allocator), false
+		}
+		strings.write_string(sb, s)
+		total_bytes^ += len(s)
+		return "", true
+	}
+
+	append_byte_checked :: proc(sb: ^strings.Builder, b: u8, total_bytes: ^int, allocator: mem.Allocator) -> (err: string, ok: bool) {
+		if b == 0 {
+			return strings.clone("NUL byte is not allowed in interpolated compose value", allocator), false
+		}
+		if strings.builder_len(sb^) >= YAML_MAX_EXPANDED_STRING_BYTES || total_bytes^ >= YAML_MAX_EXPANDED_STRING_BYTES {
+			return fmt.aprintf("interpolated compose string exceeds maximum size (%d bytes)", YAML_MAX_EXPANDED_STRING_BYTES, allocator = allocator), false
+		}
+		strings.write_byte(sb, b)
+		total_bytes^ += 1
+		return "", true
 	}
 
 	sb := strings.builder_make(allocator)
 	i := 0
 	for i < len(input) {
 		if input[i] != '$' {
-			strings.write_byte(&sb, input[i])
+			if aerr, aok := append_byte_checked(&sb, input[i], total_bytes, allocator); !aok {
+				strings.builder_destroy(&sb)
+				return "", aerr, false
+			}
 			i += 1
 			continue
 		}
 		if i + 1 >= len(input) {
-			strings.write_byte(&sb, '$')
+			if aerr, aok := append_byte_checked(&sb, '$', total_bytes, allocator); !aok {
+				strings.builder_destroy(&sb)
+				return "", aerr, false
+			}
 			i += 1
 			continue
 		}
 		next := input[i + 1]
 		if next == '$' {
-			strings.write_byte(&sb, '$')
+			if aerr, aok := append_byte_checked(&sb, '$', total_bytes, allocator); !aok {
+				strings.builder_destroy(&sb)
+				return "", aerr, false
+			}
 			i += 2
 			continue
 		}
@@ -1477,35 +1821,57 @@ interpolate_compose_string :: proc(
 
 			if len(op_rest) == 0 {
 				if found {
-					strings.write_string(&sb, val)
+					if aerr, aok := append_checked(&sb, val, total_bytes, allocator); !aok {
+						strings.builder_destroy(&sb)
+						return "", aerr, false
+					}
 				}
 			} else if strings.has_prefix(op_rest, ":-") {
 				if found && len(val) > 0 {
-					strings.write_string(&sb, val)
+					if aerr, aok := append_checked(&sb, val, total_bytes, allocator); !aok {
+						strings.builder_destroy(&sb)
+						return "", aerr, false
+					}
 				} else {
-					def_val, derr, dok := interpolate_compose_string(op_rest[2:], dotenv, host_lookup, allocator)
+					sub_bytes := 0
+					def_val, derr, dok := interpolate_compose_string_impl(op_rest[2:], dotenv, host_lookup, depth + 1, &sub_bytes, allocator)
 					if !dok {
 						strings.builder_destroy(&sb)
 						return "", derr, false
 					}
-					strings.write_string(&sb, def_val)
+					aerr, aok := append_checked(&sb, def_val, total_bytes, allocator)
 					delete(def_val, allocator)
+					if !aok {
+						strings.builder_destroy(&sb)
+						return "", aerr, false
+					}
 				}
 			} else if strings.has_prefix(op_rest, "-") {
 				if found {
-					strings.write_string(&sb, val)
+					if aerr, aok := append_checked(&sb, val, total_bytes, allocator); !aok {
+						strings.builder_destroy(&sb)
+						return "", aerr, false
+					}
 				} else {
-					def_val, derr, dok := interpolate_compose_string(op_rest[1:], dotenv, host_lookup, allocator)
+					sub_bytes := 0
+					def_val, derr, dok := interpolate_compose_string_impl(op_rest[1:], dotenv, host_lookup, depth + 1, &sub_bytes, allocator)
 					if !dok {
 						strings.builder_destroy(&sb)
 						return "", derr, false
 					}
-					strings.write_string(&sb, def_val)
+					aerr, aok := append_checked(&sb, def_val, total_bytes, allocator)
 					delete(def_val, allocator)
+					if !aok {
+						strings.builder_destroy(&sb)
+						return "", aerr, false
+					}
 				}
 			} else if strings.has_prefix(op_rest, ":?") {
 				if found && len(val) > 0 {
-					strings.write_string(&sb, val)
+					if aerr, aok := append_checked(&sb, val, total_bytes, allocator); !aok {
+						strings.builder_destroy(&sb)
+						return "", aerr, false
+					}
 				} else {
 					custom := op_rest[2:]
 					strings.builder_destroy(&sb)
@@ -1516,7 +1882,10 @@ interpolate_compose_string :: proc(
 				}
 			} else if strings.has_prefix(op_rest, "?") {
 				if found {
-					strings.write_string(&sb, val)
+					if aerr, aok := append_checked(&sb, val, total_bytes, allocator); !aok {
+						strings.builder_destroy(&sb)
+						return "", aerr, false
+					}
 				} else {
 					custom := op_rest[1:]
 					strings.builder_destroy(&sb)
@@ -1527,23 +1896,33 @@ interpolate_compose_string :: proc(
 				}
 			} else if strings.has_prefix(op_rest, ":+") {
 				if found && len(val) > 0 {
-					alt_val, aerr, aok := interpolate_compose_string(op_rest[2:], dotenv, host_lookup, allocator)
+					sub_bytes := 0
+					alt_val, aerr, aok := interpolate_compose_string_impl(op_rest[2:], dotenv, host_lookup, depth + 1, &sub_bytes, allocator)
 					if !aok {
 						strings.builder_destroy(&sb)
 						return "", aerr, false
 					}
-					strings.write_string(&sb, alt_val)
+					cerr, cok := append_checked(&sb, alt_val, total_bytes, allocator)
 					delete(alt_val, allocator)
+					if !cok {
+						strings.builder_destroy(&sb)
+						return "", cerr, false
+					}
 				}
 			} else if strings.has_prefix(op_rest, "+") {
 				if found {
-					alt_val, aerr, aok := interpolate_compose_string(op_rest[1:], dotenv, host_lookup, allocator)
+					sub_bytes := 0
+					alt_val, aerr, aok := interpolate_compose_string_impl(op_rest[1:], dotenv, host_lookup, depth + 1, &sub_bytes, allocator)
 					if !aok {
 						strings.builder_destroy(&sb)
 						return "", aerr, false
 					}
-					strings.write_string(&sb, alt_val)
+					cerr, cok := append_checked(&sb, alt_val, total_bytes, allocator)
 					delete(alt_val, allocator)
+					if !cok {
+						strings.builder_destroy(&sb)
+						return "", cerr, false
+					}
 				}
 			} else {
 				strings.builder_destroy(&sb)
@@ -1560,16 +1939,25 @@ interpolate_compose_string :: proc(
 			var_name := input[i + 1 : name_end]
 			val, found, owned := lookup_compose_var(var_name, dotenv, host_lookup, allocator)
 			if found {
-				strings.write_string(&sb, val)
-			}
-			if owned {
+				aerr, aok := append_checked(&sb, val, total_bytes, allocator)
+				if owned {
+					delete(val, allocator)
+				}
+				if !aok {
+					strings.builder_destroy(&sb)
+					return "", aerr, false
+				}
+			} else if owned {
 				delete(val, allocator)
 			}
 			i = name_end
 			continue
 		}
 		// Bare '$' followed by non-identifier character (e.g. "$@" in shell command) -> keep literal.
-		strings.write_byte(&sb, '$')
+		if aerr, aok := append_byte_checked(&sb, '$', total_bytes, allocator); !aok {
+			strings.builder_destroy(&sb)
+			return "", aerr, false
+		}
 		i += 1
 	}
 
@@ -1586,14 +1974,33 @@ yaml_interpolate_node :: proc(
 	err_msg: string,
 	ok: bool,
 ) {
+	total_bytes := 0
+	return yaml_interpolate_node_impl(node, dotenv, host_lookup, 0, &total_bytes, allocator)
+}
+
+@(private = "file")
+yaml_interpolate_node_impl :: proc(
+	node: ^Yaml_Node,
+	dotenv: map[string]string,
+	host_lookup: Env_Lookup_Fn,
+	depth: int,
+	total_bytes: ^int,
+	allocator := context.allocator,
+) -> (
+	err_msg: string,
+	ok: bool,
+) {
 	if node == nil {
 		return "", true
+	}
+	if depth > YAML_MAX_DEPTH {
+		return fmt.aprintf("YAML interpolation exceeds maximum depth (%d)", YAML_MAX_DEPTH, allocator = allocator), false
 	}
 	switch node.kind {
 	case .Null:
 		return "", true
 	case .Scalar:
-		interp, err, iok := interpolate_compose_string(node.scalar, dotenv, host_lookup, allocator)
+		interp, err, iok := interpolate_compose_string_impl(node.scalar, dotenv, host_lookup, 0, total_bytes, allocator)
 		if !iok {
 			return err, false
 		}
@@ -1602,20 +2009,20 @@ yaml_interpolate_node :: proc(
 		return "", true
 	case .Sequence:
 		for &item in node.items {
-			if err, iok := yaml_interpolate_node(&item, dotenv, host_lookup, allocator); !iok {
+			if err, iok := yaml_interpolate_node_impl(&item, dotenv, host_lookup, depth + 1, total_bytes, allocator); !iok {
 				return err, false
 			}
 		}
 		return "", true
 	case .Mapping:
 		for &entry in node.entries {
-			interp_k, kerr, kok := interpolate_compose_string(entry.key, dotenv, host_lookup, allocator)
+			interp_k, kerr, kok := interpolate_compose_string_impl(entry.key, dotenv, host_lookup, 0, total_bytes, allocator)
 			if !kok {
 				return kerr, false
 			}
 			delete(entry.key, allocator)
 			entry.key = interp_k
-			if err, vok := yaml_interpolate_node(&entry.value, dotenv, host_lookup, allocator); !vok {
+			if err, vok := yaml_interpolate_node_impl(&entry.value, dotenv, host_lookup, depth + 1, total_bytes, allocator); !vok {
 				return err, false
 			}
 		}
