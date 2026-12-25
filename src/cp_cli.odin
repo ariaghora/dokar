@@ -570,51 +570,66 @@ cp_stat_host_path :: proc(path: string, allocator := context.allocator) -> Cp_Pa
 	return .File
 }
 
+// Validates a single host/VFS path component (must be non-empty, not "." or "..", and free of '/' and NUL).
 @(private = "file")
-cp_set_host_mtime :: proc(cpath: cstring, mtime: u32, nofollow := false) {
-	if mtime == 0 {
-		return
+cp_is_valid_component :: proc(name: string) -> bool {
+	if len(name) == 0 || name == "." || name == ".." {
+		return false
 	}
-	times := [2]posix.timespec{
-		{tv_sec = posix.time_t(mtime), tv_nsec = 0},
-		{tv_sec = posix.time_t(mtime), tv_nsec = 0},
+	for i := 0; i < len(name); i += 1 {
+		b := name[i]
+		if b == '/' || b == 0 {
+			return false
+		}
 	}
-	flags: posix.AT_Flags = {.SYMLINK_NOFOLLOW} if nofollow else {}
-	_ = posix.utimensat(posix.AT_FDCWD, cpath, &times, flags)
+	return true
 }
 
 @(private = "file")
-cp_maybe_chown :: proc(cpath: cstring, uid: u16, gid: u16, archive: bool, nofollow := false) {
-	if !archive {
-		return
+cp_component_to_cstr :: proc(buf: ^[256]u8, seg: string) -> (cstring, bool) {
+	if !cp_is_valid_component(seg) || len(seg) >= len(buf) {
+		return nil, false
 	}
-	if nofollow {
-		_ = posix.lchown(cpath, posix.uid_t(uid), posix.gid_t(gid))
-	} else {
-		_ = posix.chown(cpath, posix.uid_t(uid), posix.gid_t(gid))
-	}
+	copy(buf[:len(seg)], seg)
+	buf[len(seg)] = 0
+	return cstring(&buf[0]), true
 }
 
 @(private = "file")
-cp_ensure_host_parent_dirs :: proc(full_path: string, allocator := context.allocator) -> bool {
-	slash := strings.last_index_byte(full_path, '/')
-	if slash <= 0 {
+cp_string_has_nul :: proc(s: string) -> bool {
+	for i := 0; i < len(s); i += 1 {
+		if s[i] == 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// Parses a tar entry path into validated relative components.
+// Allows root markers (".", "./") and leading "./" prefixes produced by `tar -cf - .`,
+// as well as trailing slashes on directories, while strictly rejecting leading '/',
+// NUL bytes, "..", interior ".", and empty interior segments.
+@(private = "file")
+cp_parse_tar_rel_components :: proc(raw: string, out: ^[dynamic]string) -> bool {
+	clear(out)
+	if cp_string_has_nul(raw) {
+		return false
+	}
+	if len(raw) == 0 {
 		return true
 	}
-	parent := full_path[:slash]
-	if os.is_dir(parent) {
+	if raw[0] == '/' {
+		return false
+	}
+	s := raw
+	for strings.has_prefix(s, "./") {
+		s = s[2:]
+	}
+	s = strings.trim_right(s, "/")
+	if len(s) == 0 || s == "." {
 		return true
 	}
-	return os.make_directory_all(parent) == nil
-}
-
-// Sanitizes an archive entry path to a safe relative path without leading '/' or '..' escape.
-@(private = "file")
-cp_sanitize_tar_rel_path :: proc(raw: string, allocator := context.allocator) -> (rel: string, ok: bool) {
-	parts := make([dynamic]string, 0, 16, allocator)
-	defer delete(parts)
-
-	rest := raw
+	rest := s
 	for len(rest) > 0 {
 		slash := strings.index_byte(rest, '/')
 		seg := rest
@@ -624,17 +639,22 @@ cp_sanitize_tar_rel_path :: proc(raw: string, allocator := context.allocator) ->
 		} else {
 			rest = ""
 		}
-		if len(seg) == 0 || seg == "." {
-			continue
+		if !cp_is_valid_component(seg) {
+			clear(out)
+			return false
 		}
-		if seg == ".." {
-			if len(parts) == 0 {
-				return "", false
-			}
-			pop(&parts)
-			continue
-		}
-		append(&parts, seg)
+		append(out, seg)
+	}
+	return true
+}
+
+// Sanitizes an archive entry path to a safe relative path without leading '/' or '..' escape.
+@(private = "file")
+cp_sanitize_tar_rel_path :: proc(raw: string, allocator := context.allocator) -> (rel: string, ok: bool) {
+	parts := make([dynamic]string, 0, 16, allocator)
+	defer delete(parts)
+	if !cp_parse_tar_rel_components(raw, &parts) {
+		return "", false
 	}
 	if len(parts) == 0 {
 		return "", true
@@ -647,6 +667,222 @@ cp_sanitize_tar_rel_path :: proc(raw: string, allocator := context.allocator) ->
 		strings.write_string(&sb, p)
 	}
 	return strings.to_string(sb), true
+}
+
+@(private = "file")
+cp_apply_fd_meta :: proc(fd: posix.FD, mode: u16, uid: u16, gid: u16, mtime: u32, archive: bool) {
+	// Strip S_ISUID | S_ISGID | S_ISVTX bits (M-6).
+	safe_mode := mode & 0o0777
+	_ = posix.fchmod(fd, transmute(posix.mode_t)safe_mode)
+	if archive {
+		_ = posix.fchown(fd, posix.uid_t(uid), posix.gid_t(gid))
+	}
+	if mtime != 0 {
+		times := [2]posix.timespec{
+			{tv_sec = posix.time_t(mtime), tv_nsec = 0},
+			{tv_sec = posix.time_t(mtime), tv_nsec = 0},
+		}
+		_ = posix.futimens(fd, &times)
+	}
+}
+
+@(private = "file")
+cp_apply_symlink_meta_at :: proc(parent_fd: posix.FD, cname: cstring, uid: u16, gid: u16, mtime: u32, archive: bool) {
+	if archive {
+		_ = posix.fchownat(parent_fd, cname, posix.uid_t(uid), posix.gid_t(gid), {.SYMLINK_NOFOLLOW})
+	}
+	if mtime == 0 {
+		return
+	}
+	times := [2]posix.timespec{
+		{tv_sec = posix.time_t(mtime), tv_nsec = 0},
+		{tv_sec = posix.time_t(mtime), tv_nsec = 0},
+	}
+	_ = posix.utimensat(parent_fd, cname, &times, {.SYMLINK_NOFOLLOW})
+}
+
+// Walks an existing relative directory path from `root_fd` strictly using O_DIRECTORY | O_NOFOLLOW.
+// Never creates directories and never traverses symlinks (defeating APFS case-collision escapes).
+// If `owned` is true, caller must close the returned fd.
+@(private = "file")
+cp_dirfd_walk_existing :: proc(root_fd: posix.FD, parts: []string) -> (fd: posix.FD, owned: bool, ok: bool) {
+	if root_fd < 0 {
+		return -1, false, false
+	}
+	cur_fd := root_fd
+	cur_owned := false
+	cbuf: [256]u8
+	for seg in parts {
+		cseg, cok := cp_component_to_cstr(&cbuf, seg)
+		if !cok {
+			if cur_owned do posix.close(cur_fd)
+			return -1, false, false
+		}
+		next_fd := posix.openat(cur_fd, cseg, {.DIRECTORY, .NOFOLLOW, .CLOEXEC})
+		if next_fd < 0 {
+			if cur_owned do posix.close(cur_fd)
+			return -1, false, false
+		}
+		if cur_owned do posix.close(cur_fd)
+		cur_fd = next_fd
+		cur_owned = true
+	}
+	return cur_fd, cur_owned, true
+}
+
+// Walks or creates each directory component in `parts` strictly anchored inside `root_fd`.
+// Every step uses O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC; any existing symlink or non-directory
+// (including case-insensitive APFS case-collisions such as symlink `a` + dir `A`) is rejected.
+// If `owned` is true, caller must close the returned fd.
+@(private = "file")
+cp_dirfd_walk_or_mkdir :: proc(root_fd: posix.FD, parts: []string) -> (fd: posix.FD, owned: bool, ok: bool) {
+	if root_fd < 0 {
+		return -1, false, false
+	}
+	cur_fd := root_fd
+	cur_owned := false
+	cbuf: [256]u8
+	for seg in parts {
+		cseg, cok := cp_component_to_cstr(&cbuf, seg)
+		if !cok {
+			if cur_owned do posix.close(cur_fd)
+			return -1, false, false
+		}
+		next_fd := posix.openat(cur_fd, cseg, {.DIRECTORY, .NOFOLLOW, .CLOEXEC})
+		if next_fd < 0 {
+			if posix.errno() != .ENOENT {
+				if cur_owned do posix.close(cur_fd)
+				return -1, false, false
+			}
+			if posix.mkdirat(cur_fd, cseg, transmute(posix.mode_t)u16(0o755)) != .OK {
+				if posix.errno() != .EEXIST {
+					if cur_owned do posix.close(cur_fd)
+					return -1, false, false
+				}
+			}
+			next_fd = posix.openat(cur_fd, cseg, {.DIRECTORY, .NOFOLLOW, .CLOEXEC})
+			if next_fd < 0 {
+				if cur_owned do posix.close(cur_fd)
+				return -1, false, false
+			}
+		}
+		if cur_owned do posix.close(cur_fd)
+		cur_fd = next_fd
+		cur_owned = true
+	}
+	return cur_fd, cur_owned, true
+}
+
+// Applies deferred directory metadata strictly via root_fd + O_DIRECTORY | O_NOFOLLOW (deepest first).
+@(private = "file")
+cp_apply_deferred_host_dirs :: proc(root_fd: posix.FD, deferred_dirs: []Cp_Deferred_Host_Dir, archive: bool, allocator: mem.Allocator) {
+	if root_fd < 0 {
+		return
+	}
+	parts := make([dynamic]string, 0, 16, allocator)
+	defer delete(parts)
+	for i := len(deferred_dirs) - 1; i >= 0; i -= 1 {
+		d := deferred_dirs[i]
+		if len(d.path) == 0 {
+			cp_apply_fd_meta(root_fd, d.mode, d.uid, d.gid, d.mtime, archive)
+			continue
+		}
+		if !cp_parse_tar_rel_components(d.path, &parts) {
+			continue
+		}
+		dfd, owned, ok := cp_dirfd_walk_existing(root_fd, parts[:])
+		if !ok {
+			continue
+		}
+		cp_apply_fd_meta(dfd, d.mode, d.uid, d.gid, d.mtime, archive)
+		if owned {
+			posix.close(dfd)
+		}
+	}
+}
+
+// Opens (and if required by `plan`, creates via mkdirat + O_NOFOLLOW) the destination root dirfd.
+@(private = "file")
+cp_open_extract_root_dirfd :: proc(plan: Cp_Plan, allocator: mem.Allocator) -> (root_fd: posix.FD, err_msg: string, ok: bool) {
+	if !plan.src_is_dir {
+		if !cp_is_valid_component(plan.rebase_name) {
+			return -1, fmt.aprintf("unsafe destination filename '%s'", plan.rebase_name, allocator = allocator), false
+		}
+		cbase := strings.clone_to_cstring(plan.extract_base_dir, allocator)
+		defer delete(cbase, allocator)
+		fd := posix.open(cbase, {.DIRECTORY, .CLOEXEC})
+		if fd < 0 {
+			return -1, fmt.aprintf("failed to open destination directory '%s'", plan.extract_base_dir, allocator = allocator), false
+		}
+		return fd, "", true
+	}
+
+	if plan.copy_contents_only && !plan.create_dst_dir {
+		cbase := strings.clone_to_cstring(plan.extract_base_dir, allocator)
+		defer delete(cbase, allocator)
+		fd := posix.open(cbase, {.DIRECTORY, .CLOEXEC})
+		if fd < 0 {
+			return -1, fmt.aprintf("failed to open destination directory '%s'", plan.extract_base_dir, allocator = allocator), false
+		}
+		return fd, "", true
+	}
+
+	if plan.create_dst_dir {
+		parent := cp_dirname(plan.extract_base_dir)
+		leaf := cp_basename(plan.extract_base_dir)
+		cbuf: [256]u8
+		cleaf, cok := cp_component_to_cstr(&cbuf, leaf)
+		if !cok {
+			return -1, fmt.aprintf("unsafe destination directory name '%s'", leaf, allocator = allocator), false
+		}
+		cparent := strings.clone_to_cstring(parent, allocator)
+		defer delete(cparent, allocator)
+		pfd := posix.open(cparent, {.DIRECTORY, .CLOEXEC})
+		if pfd < 0 {
+			return -1, fmt.aprintf("failed to open destination parent directory '%s'", parent, allocator = allocator), false
+		}
+		defer posix.close(pfd)
+		if posix.mkdirat(pfd, cleaf, transmute(posix.mode_t)u16(0o700)) != .OK {
+			if posix.errno() != .EEXIST {
+				return -1, fmt.aprintf("failed to create destination directory '%s'", plan.extract_base_dir, allocator = allocator), false
+			}
+		}
+		fd := posix.openat(pfd, cleaf, {.DIRECTORY, .NOFOLLOW, .CLOEXEC})
+		if fd < 0 {
+			return -1, fmt.aprintf("failed to open destination directory '%s'", plan.extract_base_dir, allocator = allocator), false
+		}
+		return fd, "", true
+	}
+
+	// Copy directory into existing extract_base_dir/rebase_name
+	cbuf: [256]u8
+	crebase, cok := cp_component_to_cstr(&cbuf, plan.rebase_name)
+	if !cok {
+		return -1, fmt.aprintf("unsafe destination directory name '%s'", plan.rebase_name, allocator = allocator), false
+	}
+	cbase := strings.clone_to_cstring(plan.extract_base_dir, allocator)
+	defer delete(cbase, allocator)
+	bfd := posix.open(cbase, {.DIRECTORY, .CLOEXEC})
+	if bfd < 0 {
+		return -1, fmt.aprintf("failed to open destination directory '%s'", plan.extract_base_dir, allocator = allocator), false
+	}
+	defer posix.close(bfd)
+	fd := posix.openat(bfd, crebase, {.DIRECTORY, .NOFOLLOW, .CLOEXEC})
+	if fd < 0 {
+		if posix.errno() != .ENOENT {
+			return -1, fmt.aprintf("refusing to traverse non-directory or symlink '%s'", plan.rebase_name, allocator = allocator), false
+		}
+		if posix.mkdirat(bfd, crebase, transmute(posix.mode_t)u16(0o700)) != .OK {
+			if posix.errno() != .EEXIST {
+				return -1, fmt.aprintf("failed to create destination directory '%s'", plan.rebase_name, allocator = allocator), false
+			}
+		}
+		fd = posix.openat(bfd, crebase, {.DIRECTORY, .NOFOLLOW, .CLOEXEC})
+		if fd < 0 {
+			return -1, fmt.aprintf("failed to open destination directory '%s'", plan.rebase_name, allocator = allocator), false
+		}
+	}
+	return fd, "", true
 }
 
 @(private = "file")
@@ -670,20 +906,43 @@ Cp_Deferred_Host_Dir :: struct {
 
 @(private = "file")
 Cp_Host_Tar_Extractor :: struct {
-	root_dir:       string,
-	single_rebase:  string, // non-empty when extracting a single file/symlink with rename
-	single_handled: bool,
+	root_fd:          posix.FD,
+	root_fd_owned:    bool,
+	single_rebase:    string, // non-empty when extracting a single file/symlink with rename
+	single_handled:   bool,
 	update_root_meta: bool, // only chmod/utimes root_dir when newly created
-	archive:        bool,
-	cur_fd:         posix.FD,
-	cur_path:       string,
-	cur_mode:       u16,
-	cur_uid:        u16,
-	cur_gid:        u16,
-	cur_mtime:      u32,
-	deferred_dirs:  [dynamic]Cp_Deferred_Host_Dir,
-	err_msg:        string,
-	allocator:      mem.Allocator,
+	archive:          bool,
+	cur_fd:           posix.FD,
+	cur_path:         string,
+	cur_mode:         u16,
+	cur_uid:          u16,
+	cur_gid:          u16,
+	cur_mtime:        u32,
+	deferred_dirs:    [dynamic]Cp_Deferred_Host_Dir,
+	err_msg:          string,
+	allocator:        mem.Allocator,
+}
+
+@(private = "file")
+cp_host_extractor_init_fd :: proc(
+	ex: ^Cp_Host_Tar_Extractor,
+	root_fd: posix.FD,
+	take_ownership: bool,
+	single_rebase: string,
+	update_root_meta: bool,
+	archive: bool,
+	allocator := context.allocator,
+) {
+	ex^ = Cp_Host_Tar_Extractor{
+		root_fd          = root_fd,
+		root_fd_owned    = take_ownership,
+		single_rebase    = single_rebase,
+		update_root_meta = update_root_meta,
+		archive          = archive,
+		cur_fd           = -1,
+		deferred_dirs    = make([dynamic]Cp_Deferred_Host_Dir, 0, 16, allocator),
+		allocator        = allocator,
+	}
 }
 
 @(private = "file")
@@ -694,16 +953,16 @@ cp_host_extractor_init :: proc(
 	update_root_meta: bool,
 	archive: bool,
 	allocator := context.allocator,
-) {
-	ex^ = Cp_Host_Tar_Extractor{
-		root_dir         = root_dir,
-		single_rebase    = single_rebase,
-		update_root_meta = update_root_meta,
-		archive          = archive,
-		cur_fd        = -1,
-		deferred_dirs = make([dynamic]Cp_Deferred_Host_Dir, 0, 16, allocator),
-		allocator     = allocator,
+) -> bool {
+	croot := strings.clone_to_cstring(root_dir, allocator)
+	defer delete(croot, allocator)
+	fd := posix.open(croot, {.DIRECTORY, .CLOEXEC})
+	if fd < 0 {
+		ex^ = {}
+		return false
 	}
+	cp_host_extractor_init_fd(ex, fd, true, single_rebase, update_root_meta, archive, allocator)
+	return true
 }
 
 @(private = "file")
@@ -711,6 +970,10 @@ cp_host_extractor_destroy :: proc(ex: ^Cp_Host_Tar_Extractor) {
 	if ex.cur_fd >= 0 {
 		posix.close(ex.cur_fd)
 		ex.cur_fd = -1
+	}
+	if ex.root_fd >= 0 && ex.root_fd_owned {
+		posix.close(ex.root_fd)
+		ex.root_fd = -1
 	}
 	delete(ex.cur_path, ex.allocator)
 	for d in ex.deferred_dirs {
@@ -721,67 +984,111 @@ cp_host_extractor_destroy :: proc(ex: ^Cp_Host_Tar_Extractor) {
 	ex^ = {}
 }
 
+// Resolves a tar leaf entry to (parent_fd, leaf_name) strictly anchored inside ex.root_fd.
 @(private = "file")
-cp_host_extractor_resolve_dst :: proc(ex: ^Cp_Host_Tar_Extractor, tar_path: string) -> (full: string, skip: bool, ok: bool) {
+cp_host_extractor_open_leaf_parent :: proc(
+	ex: ^Cp_Host_Tar_Extractor,
+	tar_path: string,
+	parts_buf: ^[dynamic]string,
+) -> (parent_fd: posix.FD, parent_owned: bool, leaf: string, skip: bool, ok: bool) {
 	if len(ex.single_rebase) > 0 {
 		if ex.single_handled {
-			return "", true, true
+			return -1, false, "", true, true
+		}
+		if !cp_is_valid_component(ex.single_rebase) {
+			ex.err_msg = fmt.aprintf("unsafe destination filename '%s'", ex.single_rebase, allocator = ex.allocator)
+			return -1, false, "", false, false
 		}
 		ex.single_handled = true
-		return join_dir_file(ex.root_dir, ex.single_rebase, ex.allocator), false, true
+		return ex.root_fd, false, ex.single_rebase, false, true
 	}
-	rel, rok := cp_sanitize_tar_rel_path(tar_path, ex.allocator)
-	if !rok {
+	if !cp_parse_tar_rel_components(tar_path, parts_buf) {
 		ex.err_msg = fmt.aprintf("unsafe archive path '%s'", tar_path, allocator = ex.allocator)
-		return "", false, false
+		return -1, false, "", false, false
 	}
-	defer delete(rel, ex.allocator)
-	if len(rel) == 0 {
-		return "", true, true
+	if len(parts_buf^) == 0 {
+		return -1, false, "", true, true
 	}
-	return join_dir_file(ex.root_dir, rel, ex.allocator), false, true
+	pfd, powned, pok := cp_dirfd_walk_or_mkdir(ex.root_fd, parts_buf[:len(parts_buf^) - 1])
+	if !pok {
+		ex.err_msg = fmt.aprintf("refusing to traverse unsafe or non-directory parent for '%s'", tar_path, allocator = ex.allocator)
+		return -1, false, "", false, false
+	}
+	return pfd, powned, parts_buf[len(parts_buf^) - 1], false, true
 }
 
 @(private = "file")
 cp_host_ex_on_dir :: proc(ctx: rawptr, path: string, mode: u16, uid: u16, gid: u16, mtime: u32) -> bool {
 	ex := (^Cp_Host_Tar_Extractor)(ctx)
-	rel, rok := cp_sanitize_tar_rel_path(path, ex.allocator)
-	if !rok {
+	if len(ex.single_rebase) > 0 {
+		ex.err_msg = strings.clone("unexpected directory entry when extracting single file", ex.allocator)
+		return false
+	}
+	parts := make([dynamic]string, 0, 16, ex.allocator)
+	defer delete(parts)
+	if !cp_parse_tar_rel_components(path, &parts) {
 		ex.err_msg = fmt.aprintf("unsafe archive directory path '%s'", path, allocator = ex.allocator)
 		return false
 	}
-	defer delete(rel, ex.allocator)
 
-	full: string
-	if len(rel) == 0 {
+	safe_final_mode := (mode & 0o0777) if mode != 0 else u16(0o755)
+	if len(parts) == 0 {
 		if !ex.update_root_meta {
 			return true
 		}
-		full = strings.clone(ex.root_dir, ex.allocator)
-	} else {
-		full = join_dir_file(ex.root_dir, rel, ex.allocator)
+		append(&ex.deferred_dirs, Cp_Deferred_Host_Dir{
+			path  = "",
+			mode  = safe_final_mode,
+			uid   = uid,
+			gid   = gid,
+			mtime = mtime,
+		})
+		return true
 	}
-	if !os.is_dir(full) {
-		if !cp_ensure_host_parent_dirs(full, ex.allocator) {
-			delete(full, ex.allocator)
-			ex.err_msg = strings.clone("failed to create parent directories on host", ex.allocator)
+
+	pfd, powned, pok := cp_dirfd_walk_or_mkdir(ex.root_fd, parts[:len(parts) - 1])
+	if !pok {
+		ex.err_msg = fmt.aprintf("refusing to traverse unsafe or non-directory parent for '%s'", path, allocator = ex.allocator)
+		return false
+	}
+	defer if powned do posix.close(pfd)
+
+	leaf := parts[len(parts) - 1]
+	cbuf: [256]u8
+	cleaf, cok := cp_component_to_cstr(&cbuf, leaf)
+	if !cok {
+		ex.err_msg = fmt.aprintf("unsafe archive directory component '%s'", leaf, allocator = ex.allocator)
+		return false
+	}
+
+	dfd := posix.openat(pfd, cleaf, {.DIRECTORY, .NOFOLLOW, .CLOEXEC})
+	if dfd >= 0 {
+		posix.close(dfd)
+	} else {
+		if posix.errno() != .ENOENT {
+			ex.err_msg = fmt.aprintf("refusing to overwrite or traverse symlink/non-directory '%s'", path, allocator = ex.allocator)
 			return false
 		}
-		cfull := strings.clone_to_cstring(full, ex.allocator)
-		defer delete(cfull, ex.allocator)
 		// Create with owner rwx so nested files can be extracted even into 0555 dirs.
-		eff_mode := (mode & 0o777) | 0o700
-		if posix.mkdir(cfull, transmute(posix.mode_t)eff_mode) != .OK {
+		eff_mode := (mode & 0o0777) | 0o700
+		if posix.mkdirat(pfd, cleaf, transmute(posix.mode_t)eff_mode) != .OK {
 			if posix.errno() != .EEXIST {
-				delete(full, ex.allocator)
 				ex.err_msg = fmt.aprintf("failed to create directory '%s'", path, allocator = ex.allocator)
 				return false
 			}
 		}
+		vfd := posix.openat(pfd, cleaf, {.DIRECTORY, .NOFOLLOW, .CLOEXEC})
+		if vfd < 0 {
+			ex.err_msg = fmt.aprintf("refusing to traverse symlink/non-directory '%s'", path, allocator = ex.allocator)
+			return false
+		}
+		posix.close(vfd)
 	}
+
+	rel := strings.join(parts[:], "/", ex.allocator)
 	append(&ex.deferred_dirs, Cp_Deferred_Host_Dir{
-		path  = full,
-		mode  = mode if mode != 0 else 0o755,
+		path  = rel,
+		mode  = safe_final_mode,
 		uid   = uid,
 		gid   = gid,
 		mtime = mtime,
@@ -792,66 +1099,92 @@ cp_host_ex_on_dir :: proc(ctx: rawptr, path: string, mode: u16, uid: u16, gid: u
 @(private = "file")
 cp_host_ex_on_symlink :: proc(ctx: rawptr, path: string, target: string, uid: u16, gid: u16, mtime: u32) -> bool {
 	ex := (^Cp_Host_Tar_Extractor)(ctx)
-	full, skip, ok := cp_host_extractor_resolve_dst(ex, path)
+	if cp_string_has_nul(target) {
+		ex.err_msg = strings.clone("unsafe symlink target containing NUL byte", ex.allocator)
+		return false
+	}
+	parts := make([dynamic]string, 0, 16, ex.allocator)
+	defer delete(parts)
+	pfd, powned, leaf, skip, ok := cp_host_extractor_open_leaf_parent(ex, path, &parts)
 	if !ok {
 		return false
 	}
 	if skip {
 		return true
 	}
-	defer delete(full, ex.allocator)
+	defer if powned do posix.close(pfd)
 
-	if !cp_ensure_host_parent_dirs(full, ex.allocator) {
-		ex.err_msg = fmt.aprintf("failed to create parent dir for symlink '%s'", full, allocator = ex.allocator)
+	cbuf: [256]u8
+	cleaf, cok := cp_component_to_cstr(&cbuf, leaf)
+	if !cok {
+		ex.err_msg = fmt.aprintf("unsafe symlink name '%s'", leaf, allocator = ex.allocator)
 		return false
 	}
-	cfull := strings.clone_to_cstring(full, ex.allocator)
-	defer delete(cfull, ex.allocator)
 	ctgt := strings.clone_to_cstring(target, ex.allocator)
 	defer delete(ctgt, ex.allocator)
 
-	_ = posix.unlink(cfull)
-	if posix.symlink(ctgt, cfull) != .OK {
-		ex.err_msg = fmt.aprintf("failed to create symlink '%s'", full, allocator = ex.allocator)
+	_ = posix.unlinkat(pfd, cleaf, {})
+	if posix.symlinkat(ctgt, pfd, cleaf) != .OK {
+		ex.err_msg = fmt.aprintf("failed to create symlink '%s'", path, allocator = ex.allocator)
 		return false
 	}
-	cp_maybe_chown(cfull, uid, gid, ex.archive, nofollow = true)
-	cp_set_host_mtime(cfull, mtime, nofollow = true)
+	cp_apply_symlink_meta_at(pfd, cleaf, uid, gid, mtime, ex.archive)
 	return true
 }
 
 @(private = "file")
 cp_host_ex_on_hardlink :: proc(ctx: rawptr, path: string, target: string) -> bool {
 	ex := (^Cp_Host_Tar_Extractor)(ctx)
-	full, skip, ok := cp_host_extractor_resolve_dst(ex, path)
+	if len(ex.single_rebase) > 0 {
+		ex.err_msg = strings.clone("unexpected hardlink entry when extracting single file", ex.allocator)
+		return false
+	}
+	tparts := make([dynamic]string, 0, 16, ex.allocator)
+	defer delete(tparts)
+	if !cp_parse_tar_rel_components(target, &tparts) || len(tparts) == 0 {
+		ex.err_msg = fmt.aprintf("unsafe hardlink target '%s'", target, allocator = ex.allocator)
+		return false
+	}
+
+	tpfd, tpowned, tpok := cp_dirfd_walk_existing(ex.root_fd, tparts[:len(tparts) - 1])
+	if !tpok {
+		ex.err_msg = fmt.aprintf("unsafe or missing hardlink target parent '%s'", target, allocator = ex.allocator)
+		return false
+	}
+	defer if tpowned do posix.close(tpfd)
+
+	tbuf: [256]u8
+	ctleaf, tcok := cp_component_to_cstr(&tbuf, tparts[len(tparts) - 1])
+	if !tcok {
+		ex.err_msg = fmt.aprintf("unsafe hardlink target component '%s'", target, allocator = ex.allocator)
+		return false
+	}
+	tst: posix.stat_t
+	if posix.fstatat(tpfd, ctleaf, &tst, {.SYMLINK_NOFOLLOW}) != .OK || !posix.S_ISREG(tst.st_mode) {
+		ex.err_msg = fmt.aprintf("hardlink target '%s' is not an extracted regular file", target, allocator = ex.allocator)
+		return false
+	}
+
+	dparts := make([dynamic]string, 0, 16, ex.allocator)
+	defer delete(dparts)
+	dpfd, dpowned, dleaf, skip, ok := cp_host_extractor_open_leaf_parent(ex, path, &dparts)
 	if !ok {
 		return false
 	}
 	if skip {
 		return true
 	}
-	defer delete(full, ex.allocator)
+	defer if dpowned do posix.close(dpfd)
 
-	trel, trok := cp_sanitize_tar_rel_path(target, ex.allocator)
-	if !trok || len(trel) == 0 {
-		ex.err_msg = fmt.aprintf("unsafe hardlink target '%s'", target, allocator = ex.allocator)
+	dbuf: [256]u8
+	cdleaf, dcok := cp_component_to_cstr(&dbuf, dleaf)
+	if !dcok {
+		ex.err_msg = fmt.aprintf("unsafe hardlink destination '%s'", path, allocator = ex.allocator)
 		return false
 	}
-	defer delete(trel, ex.allocator)
-
-	tfull := join_dir_file(ex.root_dir, trel, ex.allocator)
-	defer delete(tfull, ex.allocator)
-
-	if !cp_ensure_host_parent_dirs(full, ex.allocator) {
-		return false
-	}
-	cfull := strings.clone_to_cstring(full, ex.allocator)
-	defer delete(cfull, ex.allocator)
-	ctfull := strings.clone_to_cstring(tfull, ex.allocator)
-	defer delete(ctfull, ex.allocator)
-	_ = posix.unlink(cfull)
-	if posix.link(ctfull, cfull) != .OK {
-		ex.err_msg = fmt.aprintf("failed to create hardlink '%s' -> '%s'", full, tfull, allocator = ex.allocator)
+	_ = posix.unlinkat(dpfd, cdleaf, {})
+	if posix.linkat(tpfd, ctleaf, dpfd, cdleaf, {}) != .OK {
+		ex.err_msg = fmt.aprintf("failed to create hardlink '%s' -> '%s'", path, target, allocator = ex.allocator)
 		return false
 	}
 	return true
@@ -861,7 +1194,13 @@ cp_host_ex_on_hardlink :: proc(ctx: rawptr, path: string, target: string) -> boo
 cp_host_ex_on_file_begin :: proc(ctx: rawptr, path: string, size: u64, mode: u16, uid: u16, gid: u16, mtime: u32) -> bool {
 	_ = size
 	ex := (^Cp_Host_Tar_Extractor)(ctx)
-	full, skip, ok := cp_host_extractor_resolve_dst(ex, path)
+	if ex.cur_fd >= 0 {
+		posix.close(ex.cur_fd)
+		ex.cur_fd = -1
+	}
+	parts := make([dynamic]string, 0, 16, ex.allocator)
+	defer delete(parts)
+	pfd, powned, leaf, skip, ok := cp_host_extractor_open_leaf_parent(ex, path, &parts)
 	if !ok {
 		return false
 	}
@@ -869,24 +1208,24 @@ cp_host_ex_on_file_begin :: proc(ctx: rawptr, path: string, size: u64, mode: u16
 		ex.cur_fd = -1
 		return true
 	}
-	if !cp_ensure_host_parent_dirs(full, ex.allocator) {
-		delete(full, ex.allocator)
-		ex.err_msg = strings.clone("failed to create parent directory on host", ex.allocator)
+	defer if powned do posix.close(pfd)
+
+	cbuf: [256]u8
+	cleaf, cok := cp_component_to_cstr(&cbuf, leaf)
+	if !cok {
+		ex.err_msg = fmt.aprintf("unsafe archive filename '%s'", path, allocator = ex.allocator)
 		return false
 	}
-	cfull := strings.clone_to_cstring(full, ex.allocator)
-	defer delete(cfull, ex.allocator)
-	_ = posix.unlink(cfull)
-	fd := posix.open(cfull, {.WRONLY, .CREAT, .TRUNC, .CLOEXEC}, {.IRUSR, .IWUSR})
+	_ = posix.unlinkat(pfd, cleaf, {})
+	fd := posix.openat(pfd, cleaf, {.WRONLY, .CREAT, .EXCL, .NOFOLLOW, .CLOEXEC}, {.IRUSR, .IWUSR})
 	if fd < 0 {
-		delete(full, ex.allocator)
 		ex.err_msg = fmt.aprintf("failed to create host file '%s'", path, allocator = ex.allocator)
 		return false
 	}
 	delete(ex.cur_path, ex.allocator)
 	ex.cur_fd = fd
-	ex.cur_path = full
-	ex.cur_mode = mode
+	ex.cur_path = strings.clone(path, ex.allocator)
+	ex.cur_mode = mode & 0o0777
 	ex.cur_uid = uid
 	ex.cur_gid = gid
 	ex.cur_mtime = mtime
@@ -910,15 +1249,11 @@ cp_host_ex_on_file_chunk :: proc(ctx: rawptr, data: []u8) -> bool {
 cp_host_ex_on_file_end :: proc(ctx: rawptr) -> bool {
 	ex := (^Cp_Host_Tar_Extractor)(ctx)
 	if ex.cur_fd >= 0 {
-		_ = posix.fchmod(ex.cur_fd, transmute(posix.mode_t)(ex.cur_mode & 0o7777))
+		cp_apply_fd_meta(ex.cur_fd, ex.cur_mode, ex.cur_uid, ex.cur_gid, ex.cur_mtime, ex.archive)
 		posix.close(ex.cur_fd)
 		ex.cur_fd = -1
 	}
 	if len(ex.cur_path) > 0 {
-		cfull := strings.clone_to_cstring(ex.cur_path, ex.allocator)
-		defer delete(cfull, ex.allocator)
-		cp_maybe_chown(cfull, ex.cur_uid, ex.cur_gid, ex.archive)
-		cp_set_host_mtime(cfull, ex.cur_mtime)
 		delete(ex.cur_path, ex.allocator)
 		ex.cur_path = ""
 	}
@@ -930,15 +1265,7 @@ cp_host_extractor_finish :: proc(ex: ^Cp_Host_Tar_Extractor) {
 	if ex.cur_fd >= 0 {
 		_ = cp_host_ex_on_file_end(ex)
 	}
-	// Apply final modes/ownership/mtimes in reverse order (deepest dirs first).
-	for i := len(ex.deferred_dirs) - 1; i >= 0; i -= 1 {
-		d := ex.deferred_dirs[i]
-		cpath := strings.clone_to_cstring(d.path, ex.allocator)
-		_ = posix.chmod(cpath, transmute(posix.mode_t)(d.mode & 0o7777))
-		cp_maybe_chown(cpath, d.uid, d.gid, ex.archive)
-		cp_set_host_mtime(cpath, d.mtime)
-		delete(cpath, ex.allocator)
-	}
+	cp_apply_deferred_host_dirs(ex.root_fd, ex.deferred_dirs[:], ex.archive, ex.allocator)
 }
 
 // =============================================================================
@@ -1670,34 +1997,34 @@ cp_running_from_container :: proc(
 	if opts.host_path == "-" {
 		if plan.src_is_dir {
 			if plan.copy_contents_only {
-				argv_storage = {"/bin/sh", "-c", `cd "$1" && tar -cf - .`, "_", plan.src_clean, ""}
+				argv_storage = {"/bin/sh", "-c", `cd -- "$1" && tar -cf - .`, "_", plan.src_clean, ""}
 				argv = argv_storage[:5]
 			} else if plan.follow_src_symlink {
 				// Follow top-level symlink via `cd` while preserving nested symlinks; rewrite prefix to rebase_name.
 				use_prefix_rewrite = true
-				argv_storage = {"/bin/sh", "-c", `cd "$1" && tar -cf - .`, "_", plan.src_clean, ""}
+				argv_storage = {"/bin/sh", "-c", `cd -- "$1" && tar -cf - .`, "_", plan.src_clean, ""}
 				argv = argv_storage[:5]
 			} else {
-				argv_storage = {"/bin/sh", "-c", `tar -cf - -C "$1" "$2"`, "_", parent_dir, base_name}
+				argv_storage = {"/bin/sh", "-c", `tar -cf - -C "$1" -- "$2"`, "_", parent_dir, base_name}
 				argv = argv_storage[:6]
 			}
 		} else {
 			if plan.follow_src_symlink {
-				argv_storage = {"/bin/sh", "-c", `tar -chf - -C "$1" "$2"`, "_", parent_dir, base_name}
+				argv_storage = {"/bin/sh", "-c", `tar -chf - -C "$1" -- "$2"`, "_", parent_dir, base_name}
 			} else {
-				argv_storage = {"/bin/sh", "-c", `tar -cf - -C "$1" "$2"`, "_", parent_dir, base_name}
+				argv_storage = {"/bin/sh", "-c", `tar -cf - -C "$1" -- "$2"`, "_", parent_dir, base_name}
 			}
 			argv = argv_storage[:6]
 		}
 	} else {
 		if plan.src_is_dir {
-			argv_storage = {"/bin/sh", "-c", `cd "$1" && tar -cf - .`, "_", plan.src_clean, ""}
+			argv_storage = {"/bin/sh", "-c", `cd -- "$1" && tar -cf - .`, "_", plan.src_clean, ""}
 			argv = argv_storage[:5]
 		} else {
 			if plan.follow_src_symlink {
-				argv_storage = {"/bin/sh", "-c", `tar -chf - -C "$1" "$2"`, "_", parent_dir, base_name}
+				argv_storage = {"/bin/sh", "-c", `tar -chf - -C "$1" -- "$2"`, "_", parent_dir, base_name}
 			} else {
-				argv_storage = {"/bin/sh", "-c", `tar -cf - -C "$1" "$2"`, "_", parent_dir, base_name}
+				argv_storage = {"/bin/sh", "-c", `tar -cf - -C "$1" -- "$2"`, "_", parent_dir, base_name}
 			}
 			argv = argv_storage[:6]
 		}
@@ -1733,8 +2060,6 @@ cp_running_from_container :: proc(
 	}
 
 	// Prepare output consumer (raw stdout, prefix-rewritten stdout, or host tar extractor).
-	extract_root := ""
-	defer delete(extract_root, allocator)
 	host_ex: Cp_Host_Tar_Extractor
 	has_host_ex := false
 	defer if has_host_ex do cp_host_extractor_destroy(&host_ex)
@@ -1751,23 +2076,17 @@ cp_running_from_container :: proc(
 	out_fd_copy := stdout_fd
 
 	if opts.host_path != "-" {
+		root_fd, rerr, rok := cp_open_extract_root_dirfd(plan, allocator)
+		defer delete(rerr, allocator)
+		if !rok {
+			fmt.eprintf("error: %s\n", rerr)
+			return 1
+		}
 		if plan.src_is_dir {
-			if plan.copy_contents_only {
-				extract_root = strings.clone(plan.extract_base_dir, allocator)
-			} else {
-				extract_root = join_dir_file(plan.extract_base_dir, plan.rebase_name, allocator)
-			}
-			if !os.is_dir(extract_root) {
-				if os.make_directory_all(extract_root) != nil {
-					fmt.eprintf("error: failed to create destination directory '%s'\n", extract_root)
-					return 1
-				}
-			}
 			update_root := plan.create_dst_dir || !plan.copy_contents_only
-			cp_host_extractor_init(&host_ex, extract_root, "", update_root, opts.archive, allocator)
+			cp_host_extractor_init_fd(&host_ex, root_fd, true, "", update_root, opts.archive, allocator)
 		} else {
-			extract_root = strings.clone(plan.extract_base_dir, allocator)
-			cp_host_extractor_init(&host_ex, extract_root, plan.rebase_name, false, opts.archive, allocator)
+			cp_host_extractor_init_fd(&host_ex, root_fd, true, plan.rebase_name, false, opts.archive, allocator)
 		}
 		has_host_ex = true
 		ext2.tar_stream_init(&tar_parser, ext2.Tar_Stream_Callbacks{
@@ -2099,86 +2418,106 @@ cp_vfs_stat_path :: proc(tree: ^ext2.VFS_Tree, cleaned_abs: string, allocator :=
 cp_vfs_extract_node_recursive_to_host :: proc(
 	tree: ^ext2.VFS_Tree,
 	node_id: u32,
-	host_dst: string,
+	root_fd: posix.FD,
+	parent_fd: posix.FD,
+	name: string,
+	rel_path: string,
 	archive: bool,
 	emitted_files: ^map[u32]string,
 	deferred_dirs: ^[dynamic]Cp_Deferred_Host_Dir,
 	allocator: mem.Allocator,
 ) -> bool {
+	cbuf: [256]u8
+	cname, cok := cp_component_to_cstr(&cbuf, name)
+	if !cok {
+		return false
+	}
 	n := &tree.nodes[node_id]
 	switch n.kind {
 	case .Whiteout, .Free:
 		return true
 	case .File:
-		if !cp_ensure_host_parent_dirs(host_dst, allocator) {
-			return false
-		}
-		cdst := strings.clone_to_cstring(host_dst, allocator)
-		defer delete(cdst, allocator)
-		_ = posix.unlink(cdst)
+		_ = posix.unlinkat(parent_fd, cname, {})
 
-		if first_host, seen := emitted_files[node_id]; seen {
-			cfirst := strings.clone_to_cstring(first_host, allocator)
-			defer delete(cfirst, allocator)
-			if posix.link(cfirst, cdst) == .OK {
-				return true
+		if first_rel, seen := emitted_files[node_id]; seen {
+			tparts := make([dynamic]string, 0, 16, allocator)
+			defer delete(tparts)
+			if cp_parse_tar_rel_components(first_rel, &tparts) && len(tparts) > 0 {
+				tpfd, tpowned, tpok := cp_dirfd_walk_existing(root_fd, tparts[:len(tparts) - 1])
+				if tpok {
+					defer if tpowned do posix.close(tpfd)
+					tbuf: [256]u8
+					if ctleaf, tcok := cp_component_to_cstr(&tbuf, tparts[len(tparts) - 1]); tcok {
+						tst: posix.stat_t
+						if posix.fstatat(tpfd, ctleaf, &tst, {.SYMLINK_NOFOLLOW}) == .OK && posix.S_ISREG(tst.st_mode) {
+							if posix.linkat(tpfd, ctleaf, parent_fd, cname, {}) == .OK {
+								return true
+							}
+						}
+					}
+				}
 			}
 		}
-		fd := posix.open(cdst, {.WRONLY, .CREAT, .TRUNC, .CLOEXEC}, {.IRUSR, .IWUSR})
+		fd := posix.openat(parent_fd, cname, {.WRONLY, .CREAT, .EXCL, .NOFOLLOW, .CLOEXEC}, {.IRUSR, .IWUSR})
 		if fd < 0 {
 			return false
 		}
 		wok := cp_write_all_fd(fd, n.data)
-		_ = posix.fchmod(fd, transmute(posix.mode_t)(n.mode & 0o7777))
+		cp_apply_fd_meta(fd, n.mode, n.uid, n.gid, n.mtime, archive)
 		posix.close(fd)
 		if !wok {
 			return false
 		}
-		cp_maybe_chown(cdst, n.uid, n.gid, archive)
-		cp_set_host_mtime(cdst, n.mtime)
 		if n.ref_count > 1 {
-			emitted_files[node_id] = strings.clone(host_dst, allocator)
+			emitted_files[node_id] = strings.clone(rel_path, allocator)
 		}
 		return true
 	case .Symlink:
-		if !cp_ensure_host_parent_dirs(host_dst, allocator) {
+		if cp_string_has_nul(n.target) {
 			return false
 		}
-		cdst := strings.clone_to_cstring(host_dst, allocator)
-		defer delete(cdst, allocator)
 		ctgt := strings.clone_to_cstring(n.target, allocator)
 		defer delete(ctgt, allocator)
-		_ = posix.unlink(cdst)
-		if posix.symlink(ctgt, cdst) != .OK {
+		_ = posix.unlinkat(parent_fd, cname, {})
+		if posix.symlinkat(ctgt, parent_fd, cname) != .OK {
 			return false
 		}
-		cp_maybe_chown(cdst, n.uid, n.gid, archive, nofollow = true)
-		cp_set_host_mtime(cdst, n.mtime, nofollow = true)
+		cp_apply_symlink_meta_at(parent_fd, cname, n.uid, n.gid, n.mtime, archive)
 		return true
 	case .Dir:
-		if !os.is_dir(host_dst) {
-			if !cp_ensure_host_parent_dirs(host_dst, allocator) {
+		dfd := posix.openat(parent_fd, cname, {.DIRECTORY, .NOFOLLOW, .CLOEXEC})
+		if dfd < 0 {
+			if posix.errno() != .ENOENT {
 				return false
 			}
-			cdst := strings.clone_to_cstring(host_dst, allocator)
-			eff_mode := (n.mode & 0o777) | 0o700
-			mok := posix.mkdir(cdst, transmute(posix.mode_t)eff_mode) == .OK || posix.errno() == .EEXIST
-			delete(cdst, allocator)
-			if !mok {
+			eff_mode := (n.mode & 0o0777) | 0o700
+			if posix.mkdirat(parent_fd, cname, transmute(posix.mode_t)eff_mode) != .OK {
+				if posix.errno() != .EEXIST {
+					return false
+				}
+			}
+			dfd = posix.openat(parent_fd, cname, {.DIRECTORY, .NOFOLLOW, .CLOEXEC})
+			if dfd < 0 {
 				return false
 			}
 		}
+		defer posix.close(dfd)
+
+		safe_mode := (n.mode & 0o0777) if n.mode != 0 else u16(0o755)
 		append(deferred_dirs, Cp_Deferred_Host_Dir{
-			path  = strings.clone(host_dst, allocator),
-			mode  = n.mode if n.mode != 0 else 0o755,
+			path  = strings.clone(rel_path, allocator),
+			mode  = safe_mode,
 			uid   = n.uid,
 			gid   = n.gid,
 			mtime = n.mtime,
 		})
 		for ch in n.children {
-			child_dst := join_dir_file(host_dst, ch.name, allocator)
-			ok := cp_vfs_extract_node_recursive_to_host(tree, ch.node_id, child_dst, archive, emitted_files, deferred_dirs, allocator)
-			delete(child_dst, allocator)
+			if !cp_is_valid_component(ch.name) {
+				return false
+			}
+			child_rel := fmt.aprintf("%s/%s", rel_path, ch.name, allocator = allocator) if len(rel_path) > 0 else strings.clone(ch.name, allocator)
+			ok := cp_vfs_extract_node_recursive_to_host(tree, ch.node_id, root_fd, dfd, ch.name, child_rel, archive, emitted_files, deferred_dirs, allocator)
+			delete(child_rel, allocator)
 			if !ok {
 				return false
 			}
@@ -2392,47 +2731,43 @@ cp_stopped_from_container :: proc(
 		delete(deferred_dirs)
 	}
 
+	root_fd, rerr, rok := cp_open_extract_root_dirfd(plan, allocator)
+	defer delete(rerr, allocator)
+	if !rok {
+		fmt.eprintf("error: %s\n", rerr)
+		return 1
+	}
+	defer posix.close(root_fd)
+
 	extract_ok := false
 	if plan.src_is_dir {
-		target_dir: string
-		if plan.copy_contents_only {
-			target_dir = strings.clone(plan.extract_base_dir, allocator)
-		} else {
-			target_dir = join_dir_file(plan.extract_base_dir, plan.rebase_name, allocator)
+		dir_node := &tree.nodes[src_nid]
+		if plan.create_dst_dir || !plan.copy_contents_only {
+			safe_root_mode := (dir_node.mode & 0o0777) if dir_node.mode != 0 else u16(0o755)
+			append(&deferred_dirs, Cp_Deferred_Host_Dir{
+				path  = "",
+				mode  = safe_root_mode,
+				uid   = dir_node.uid,
+				gid   = dir_node.gid,
+				mtime = dir_node.mtime,
+			})
 		}
-		defer delete(target_dir, allocator)
-
-		if plan.copy_contents_only && !plan.create_dst_dir {
-			// Copy children directly into existing target_dir without overwriting target_dir's own mode.
-			dir_node := &tree.nodes[src_nid]
-			extract_ok = true
-			for ch in dir_node.children {
-				child_dst := join_dir_file(target_dir, ch.name, allocator)
-				ok := cp_vfs_extract_node_recursive_to_host(&tree, ch.node_id, child_dst, opts.archive, &emitted_files, &deferred_dirs, allocator)
-				delete(child_dst, allocator)
-				if !ok {
-					extract_ok = false
-					break
-				}
+		extract_ok = true
+		for ch in dir_node.children {
+			if !cp_is_valid_component(ch.name) {
+				extract_ok = false
+				break
 			}
-		} else {
-			extract_ok = cp_vfs_extract_node_recursive_to_host(&tree, src_nid, target_dir, opts.archive, &emitted_files, &deferred_dirs, allocator)
+			if !cp_vfs_extract_node_recursive_to_host(&tree, ch.node_id, root_fd, root_fd, ch.name, ch.name, opts.archive, &emitted_files, &deferred_dirs, allocator) {
+				extract_ok = false
+				break
+			}
 		}
 	} else {
-		target_file := join_dir_file(plan.extract_base_dir, plan.rebase_name, allocator)
-		defer delete(target_file, allocator)
-		extract_ok = cp_vfs_extract_node_recursive_to_host(&tree, src_nid, target_file, opts.archive, &emitted_files, &deferred_dirs, allocator)
+		extract_ok = cp_vfs_extract_node_recursive_to_host(&tree, src_nid, root_fd, root_fd, plan.rebase_name, plan.rebase_name, opts.archive, &emitted_files, &deferred_dirs, allocator)
 	}
 
-	// Apply final directory modes/ownership/mtimes in reverse order (deepest first).
-	for i := len(deferred_dirs) - 1; i >= 0; i -= 1 {
-		d := deferred_dirs[i]
-		cpath := strings.clone_to_cstring(d.path, allocator)
-		_ = posix.chmod(cpath, transmute(posix.mode_t)(d.mode & 0o7777))
-		cp_maybe_chown(cpath, d.uid, d.gid, opts.archive)
-		cp_set_host_mtime(cpath, d.mtime)
-		delete(cpath, allocator)
-	}
+	cp_apply_deferred_host_dirs(root_fd, deferred_dirs[:], opts.archive, allocator)
 
 	if !extract_ok {
 		fmt.eprintf("error: failed to copy '%s' from container '%s' to '%s'\n", opts.container_path, opts.container, opts.host_path)
