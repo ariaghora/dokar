@@ -7,6 +7,7 @@ EXEC_MAGIC_1       :: u8('E')
 EXEC_HEADER_SIZE   :: 12
 EXEC_MAX_PAYLOAD   :: 65536
 EXEC_MAX_SESSIONS  :: 16
+EXEC_MAX_DETACHED  :: 32
 EXEC_STDIN_BUF_CAP :: 8192
 
 EXEC_MSG_START     :: u8(1)
@@ -60,7 +61,8 @@ Exec_Session :: struct {
 }
 
 Exec_Session_Table :: struct {
-	slots: #soa[EXEC_MAX_SESSIONS]Exec_Session,
+	slots:         #soa[EXEC_MAX_SESSIONS]Exec_Session,
+	detached_pids: [EXEC_MAX_DETACHED]i32,
 }
 
 g_exec_str_arena: [EXEC_MAX_PAYLOAD + 1024]u8
@@ -155,6 +157,34 @@ exec_table_init :: proc "contextless" (tbl: ^Exec_Session_Table) {
 			in_fd  = -1,
 			out_fd = -1,
 			err_fd = -1,
+		}
+	}
+	for i := 0; i < EXEC_MAX_DETACHED; i += 1 {
+		tbl.detached_pids[i] = -1
+	}
+}
+
+exec_table_find_free_detached :: proc "contextless" (tbl: ^Exec_Session_Table) -> int {
+	for i := 0; i < EXEC_MAX_DETACHED; i += 1 {
+		if tbl.detached_pids[i] <= 0 {
+			return i
+		}
+	}
+	// Reclaim any detached slot whose process already vanished before reap loop ran.
+	for i := 0; i < EXEC_MAX_DETACHED; i += 1 {
+		p := tbl.detached_pids[i]
+		if p > 0 && sys_kill(p, 0) == -ESRCH {
+			tbl.detached_pids[i] = -1
+			return i
+		}
+	}
+	return -1
+}
+
+exec_table_reap_detached_pid :: proc "contextless" (tbl: ^Exec_Session_Table, pid: i32) {
+	for i := 0; i < EXEC_MAX_DETACHED; i += 1 {
+		if tbl.detached_pids[i] == pid {
+			tbl.detached_pids[i] = -1
 		}
 	}
 }
@@ -336,6 +366,13 @@ exec_table_kill_all :: proc "contextless" (tbl: ^Exec_Session_Table) {
 		tbl.slots[i].active = false
 		tbl.slots[i].pid = -1
 	}
+	for i := 0; i < EXEC_MAX_DETACHED; i += 1 {
+		if tbl.detached_pids[i] > 0 {
+			_ = sys_kill(-tbl.detached_pids[i], SIGKILL)
+			_ = sys_kill(tbl.detached_pids[i], SIGKILL)
+			tbl.detached_pids[i] = -1
+		}
+	}
 }
 
 exec_handle_start :: proc "contextless" (
@@ -376,10 +413,18 @@ exec_handle_start :: proc "contextless" (
 	has_user_spec := (flags & EXEC_FLAG_HAS_USER_SPEC) != 0
 
 	slot_idx := -1
+	det_slot_idx := -1
 	if !detach {
 		slot_idx = exec_table_find_free(tbl)
 		if slot_idx < 0 {
 			exec_send_error(exec_fd, session_id, "maximum concurrent exec sessions reached")
+			exec_send_exit(exec_fd, session_id, 125)
+			return
+		}
+	} else {
+		det_slot_idx = exec_table_find_free_detached(tbl)
+		if det_slot_idx < 0 {
+			exec_send_error(exec_fd, session_id, "maximum concurrent detached exec processes reached")
 			exec_send_exit(exec_fd, session_id, 125)
 			return
 		}
@@ -584,6 +629,11 @@ exec_handle_start :: proc "contextless" (
 		if in_pipe_w >= 0 { _ = sys_close(in_pipe_w) }
 		if sig_pipe_r >= 0 { _ = sys_close(sig_pipe_r) }
 		if sig_pipe_w >= 0 { _ = sys_close(sig_pipe_w) }
+		if g_initramfs_root_fd >= 0 {
+			_ = sys_close(g_initramfs_root_fd)
+			g_initramfs_root_fd = -1
+		}
+		docker_sock_close_all(&g_docker_sock_table)
 		// Explicitly close all FDs belonging to other concurrent exec sessions.
 		for i := 0; i < EXEC_MAX_SESSIONS; i += 1 {
 			if tbl.slots[i].active {
@@ -649,6 +699,16 @@ exec_handle_start :: proc "contextless" (
 		eff_uid := has_uid ? uid : base_cfg.uid
 		eff_has_gid := has_gid || base_cfg.has_gid
 		eff_gid := has_gid ? gid : base_cfg.gid
+		if eff_has_uid && !eff_has_gid {
+			p_gid: u32 = 0
+			_ = lookup_passwd_by_uid("/etc/passwd", eff_uid, &p_gid, nil, nil, nil, nil)
+			eff_gid = p_gid
+			eff_has_gid = true
+		}
+
+		// Drop dangerous Linux capabilities (bounding, effective, permitted, inheritable)
+		// while still UID 0 (holding CAP_SETPCAP), before setgid/setuid/execve.
+		drop_container_capabilities()
 
 		if eff_has_uid || eff_has_gid {
 			if r := sys_setgroups(0, nil); r != 0 {
@@ -713,6 +773,9 @@ exec_handle_start :: proc "contextless" (
 		if sr == 1 && err_code != 0 {
 			exec_send_exit(exec_fd, session_id, i32(err_code))
 		} else {
+			if det_slot_idx >= 0 {
+				tbl.detached_pids[det_slot_idx] = pid
+			}
 			exec_send_exit(exec_fd, session_id, 0)
 		}
 		return

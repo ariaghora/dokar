@@ -171,6 +171,127 @@ mount_root_blk :: proc "contextless" (dev, target: cstring, flags: uintptr) -> i
 	return sys_mount(dev, target, "ext2", flags, nil)
 }
 
+// Drops dangerous Linux capabilities from bounding, effective, permitted, inheritable,
+// and ambient sets while keeping standard Docker default capabilities intact.
+drop_container_capabilities :: proc "contextless" () {
+	dropped := [?]u32{
+		CAP_SYS_MODULE,
+		CAP_SYS_RAWIO,
+		CAP_SYS_CHROOT,
+		CAP_SYS_PTRACE,
+		CAP_SYS_ADMIN,
+		CAP_SYS_BOOT,
+		CAP_SYS_TIME,
+		CAP_MKNOD,
+		CAP_MAC_OVERRIDE,
+		CAP_MAC_ADMIN,
+		CAP_SYSLOG,
+		CAP_PERFMON,
+		CAP_BPF,
+	}
+	for i := 0; i < len(dropped); i += 1 {
+		_ = sys_prctl(PR_CAPBSET_DROP, uintptr(dropped[i]))
+	}
+	_ = sys_prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL)
+
+	hdr := Cap_User_Header{version = LINUX_CAPABILITY_VERSION_3, pid = 0}
+	data: [2]Cap_User_Data
+	if sys_capget(&hdr, &data[0]) == 0 {
+		for i := 0; i < len(dropped); i += 1 {
+			c := dropped[i]
+			word := c >> 5
+			mask := ~(u32(1) << (c & 31))
+			if word < 2 {
+				data[word].effective &= mask
+				data[word].permitted &= mask
+				data[word].inheritable &= mask
+			}
+		}
+		_ = sys_capset(&hdr, &data[0])
+	}
+}
+
+// Walks `path` component-by-component strictly inside `root_fd` using O_NOFOLLOW | O_DIRECTORY,
+// creating missing directories. Rejects ".." and any symlink component so untrusted image
+// symlinks cannot escape into initramfs or overwrite files inside writable host bind mounts.
+walk_create_dirs_nofollow :: proc "contextless" (
+	root_fd: i32,
+	path: []u8,
+	create_leaf_dir: bool,
+) -> (dir_fd: i32, leaf: []u8, err: int) {
+	if root_fd < 0 || len(path) == 0 || path[0] != '/' {
+		return -1, nil, -EINVAL
+	}
+	cur_fd := sys_openat(root_fd, ".", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+	if cur_fd < 0 {
+		return -1, nil, int(cur_fd)
+	}
+
+	pos := 0
+	for pos < len(path) {
+		for pos < len(path) && path[pos] == '/' {
+			pos += 1
+		}
+		if pos >= len(path) {
+			break
+		}
+		start := pos
+		for pos < len(path) && path[pos] != '/' {
+			pos += 1
+		}
+		comp := path[start:pos]
+
+		// Check if there are any further non-slash components after this one.
+		next_pos := pos
+		for next_pos < len(path) && path[next_pos] == '/' {
+			next_pos += 1
+		}
+		is_last := (next_pos >= len(path))
+
+		if len(comp) == 1 && comp[0] == '.' {
+			continue
+		}
+		if len(comp) == 2 && comp[0] == '.' && comp[1] == '.' {
+			_ = sys_close(cur_fd)
+			return -1, nil, -EINVAL
+		}
+		if len(comp) >= 255 {
+			_ = sys_close(cur_fd)
+			return -1, nil, -ENAMETOOLONG
+		}
+		if is_last && !create_leaf_dir {
+			return cur_fd, comp, 0
+		}
+
+		cbuf: [256]u8
+		copy_bytes(cbuf[:], comp)
+		cbuf[len(comp)] = 0
+		cname := cstring(&cbuf[0])
+
+		next_fd := sys_openat(cur_fd, cname, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+		if next_fd < 0 && -next_fd == ENOENT {
+			mr := sys_mkdirat(cur_fd, cname, 0o755)
+			if mr != 0 && -mr != EEXIST {
+				_ = sys_close(cur_fd)
+				return -1, nil, mr
+			}
+			next_fd = sys_openat(cur_fd, cname, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+		}
+		if next_fd < 0 {
+			_ = sys_close(cur_fd)
+			return -1, nil, int(next_fd)
+		}
+		_ = sys_close(cur_fd)
+		cur_fd = next_fd
+	}
+
+	if !create_leaf_dir {
+		_ = sys_close(cur_fd)
+		return -1, nil, -EINVAL
+	}
+	return cur_fd, nil, 0
+}
+
 ensure_mount_dir :: proc "contextless" (root, guest_path: cstring, out_buf: []u8) -> int {
 	if root == nil || guest_path == nil {
 		return -EINVAL
@@ -183,35 +304,21 @@ ensure_mount_dir :: proc "contextless" (root, guest_path: cstring, out_buf: []u8
 	if len(rb) + len(gb) + 1 > len(out_buf) {
 		return -ENAMETOOLONG
 	}
+	root_fd := sys_open(root, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+	if root_fd < 0 {
+		return int(root_fd)
+	}
+	defer _ = sys_close(root_fd)
+
+	dir_fd, _, werr := walk_create_dirs_nofollow(root_fd, gb, true)
+	if werr != 0 {
+		return werr
+	}
+	_ = sys_close(dir_fd)
+
 	copy_bytes(out_buf, rb)
 	copy_bytes(out_buf[len(rb):], gb)
-	total := len(rb) + len(gb)
-	out_buf[total] = 0
-
-	st: Stat
-	if sys_stat(cstring(&out_buf[0]), &st) == 0 {
-		if is_dir_mode(st.st_mode) {
-			return 0
-		}
-		return -ENOTDIR
-	}
-
-	for i := len(rb) + 1; i < total; i += 1 {
-		if out_buf[i] == '/' && out_buf[i - 1] != '/' {
-			out_buf[i] = 0
-			r := sys_mkdir(cstring(&out_buf[0]), 0o755)
-			if r != 0 && -r != EEXIST && -r != EROFS {
-				return r
-			}
-			out_buf[i] = '/'
-		}
-	}
-	if out_buf[total - 1] != '/' {
-		r := sys_mkdir(cstring(&out_buf[0]), 0o755)
-		if r != 0 && -r != EEXIST {
-			return r
-		}
-	}
+	out_buf[len(rb) + len(gb)] = 0
 	return 0
 }
 
@@ -227,44 +334,48 @@ ensure_mount_file :: proc "contextless" (root, guest_path: cstring, out_buf: []u
 	if len(rb) + len(gb) + 1 > len(out_buf) {
 		return -ENAMETOOLONG
 	}
-	copy_bytes(out_buf, rb)
-	copy_bytes(out_buf[len(rb):], gb)
-	total := len(rb) + len(gb)
-	out_buf[total] = 0
+	root_fd := sys_open(root, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+	if root_fd < 0 {
+		return int(root_fd)
+	}
+	defer _ = sys_close(root_fd)
+
+	parent_fd, leaf, werr := walk_create_dirs_nofollow(root_fd, gb, false)
+	if werr != 0 {
+		return werr
+	}
+	defer _ = sys_close(parent_fd)
+
+	cbuf: [256]u8
+	copy_bytes(cbuf[:], leaf)
+	cbuf[len(leaf)] = 0
+	cname := cstring(&cbuf[0])
 
 	st: Stat
-	if sys_stat(cstring(&out_buf[0]), &st) == 0 {
+	if r := sys_fstatat(parent_fd, cname, &st, AT_SYMLINK_NOFOLLOW); r == 0 {
+		ftype := st.st_mode & S_IFMT
+		if ftype == S_IFLNK {
+			return -ELOOP
+		}
 		if is_dir_mode(st.st_mode) {
 			return -EISDIR
 		}
-		return 0
+		if ftype != S_IFREG {
+			return -EINVAL
+		}
+	} else if -r == ENOENT {
+		fd := sys_openat(parent_fd, cname, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, 0o644)
+		if fd < 0 {
+			return int(fd)
+		}
+		_ = sys_close(fd)
+	} else {
+		return r
 	}
 
-	last_slash := -1
-	for i := total - 1; i > len(rb); i -= 1 {
-		if out_buf[i] == '/' {
-			last_slash = i
-			break
-		}
-	}
-	if last_slash > len(rb) {
-		for i := len(rb) + 1; i <= last_slash; i += 1 {
-			if out_buf[i] == '/' && out_buf[i - 1] != '/' {
-				out_buf[i] = 0
-				r := sys_mkdir(cstring(&out_buf[0]), 0o755)
-				if r != 0 && -r != EEXIST && -r != EROFS {
-					return r
-				}
-				out_buf[i] = '/'
-			}
-		}
-	}
-
-	fd := sys_open(cstring(&out_buf[0]), O_CREAT | O_WRONLY | O_CLOEXEC, 0o644)
-	if fd < 0 {
-		return int(fd)
-	}
-	_ = sys_close(fd)
+	copy_bytes(out_buf, rb)
+	copy_bytes(out_buf[len(rb):], gb)
+	out_buf[len(rb) + len(gb)] = 0
 	return 0
 }
 
@@ -490,9 +601,24 @@ write_extra_hosts_file :: proc "contextless" (hosts: []Extra_Host) {
 	if len(hosts) == 0 {
 		return
 	}
-	fd := sys_open("/etc/hosts", O_RDWR | O_CREAT | O_APPEND | O_CLOEXEC, 0o644)
+	etc_fd := sys_open("/etc", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+	if etc_fd < 0 {
+		return
+	}
+	defer _ = sys_close(etc_fd)
+
+	hst: Stat
+	if sys_fstatat(etc_fd, "hosts", &hst, AT_SYMLINK_NOFOLLOW) == 0 && !is_reg_mode(hst.st_mode) {
+		return
+	}
+	fd := sys_openat(etc_fd, "hosts", O_RDWR | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC, 0o644)
 	if fd < 0 {
 		// Read-only rootfs returns EROFS; user-space DNS handler still resolves custom hosts.
+		return
+	}
+	fst: Stat
+	if sys_fstat(fd, &fst) != 0 || !is_reg_mode(fst.st_mode) {
+		_ = sys_close(fd)
 		return
 	}
 	existing: [4096]u8
@@ -543,20 +669,33 @@ write_extra_hosts_file :: proc "contextless" (hosts: []Extra_Host) {
 }
 
 exec_container_child :: proc "contextless" (cfg: ^Run_Config) -> ! {
-	if cfg.has_uid || cfg.has_gid {
+	eff_has_uid := cfg.has_uid
+	eff_uid := cfg.uid
+	eff_has_gid := cfg.has_gid
+	eff_gid := cfg.gid
+	if eff_has_uid && !eff_has_gid {
+		p_gid: u32 = 0
+		_ = lookup_passwd_by_uid("/etc/passwd", eff_uid, &p_gid, nil, nil, nil, nil)
+		eff_gid = p_gid
+		eff_has_gid = true
+	}
+
+	drop_container_capabilities()
+
+	if eff_has_uid || eff_has_gid {
 		if r := sys_setgroups(0, nil); r != 0 {
 			write_child_err("setgroups failed", nil, -r)
 			sys_exit(125)
 		}
 	}
-	if cfg.has_gid {
-		if r := sys_setgid(cfg.gid); r != 0 {
+	if eff_has_gid {
+		if r := sys_setgid(eff_gid); r != 0 {
 			write_child_err("setgid failed", nil, -r)
 			sys_exit(125)
 		}
 	}
-	if cfg.has_uid {
-		if r := sys_setuid(cfg.uid); r != 0 {
+	if eff_has_uid {
+		if r := sys_setuid(eff_uid); r != 0 {
 			write_child_err("setuid failed", nil, -r)
 			sys_exit(125)
 		}
@@ -576,6 +715,8 @@ run_container :: proc "contextless" () -> ! {
 	if !parse_run_config("/dokar.cfg", &g_cfg) {
 		poweroff_now()
 	}
+	// Immediately remove /dokar.cfg (which contains container env vars/secrets) from initramfs.
+	_ = sys_unlink("/dokar.cfg")
 	if g_cfg.has_time {
 		ts := Timespec{
 			tv_sec  = g_cfg.time_sec,
@@ -627,7 +768,7 @@ run_container :: proc "contextless" () -> ! {
 		load_module_if_present("/lib/modules/jbd2.ko")
 		load_module_if_present("/lib/modules/ext4.ko")
 
-		if want_overlay {
+		if want_overlay || (g_cfg.read_only && g_cfg.tmpfs_count > 0) {
 			load_module_if_present("/lib/modules/overlay.ko")
 		}
 		if g_cfg.enable_net {
@@ -639,6 +780,11 @@ run_container :: proc "contextless" () -> ! {
 			load_module_if_present("/lib/modules/fuse.ko")
 			load_module_if_present("/lib/modules/virtiofs.ko")
 		}
+	}
+	// Lock kernel module loading once required drivers are loaded.
+	if mfd := sys_open("/proc/sys/kernel/modules_disabled", O_WRONLY | O_CLOEXEC); mfd >= 0 {
+		write_all_str(mfd, "1\n")
+		_ = sys_close(mfd)
 	}
 
 	st: Stat
@@ -845,28 +991,64 @@ run_container :: proc "contextless" () -> ! {
 		}
 	}
 
+	// Mount a minimal private tmpfs at <new_root>/dev populated ONLY with safe container
+	// device nodes (never expose /dev/ttyAMA1, /dev/ttyAMA2, /dev/vda*, or /dev/mem).
 	{
 		mp: [64]u8
 		p := join_root_path(mp[:], new_root, "/dev")
 		_ = sys_mkdir(p, 0o755)
-		_ = sys_mount("/dev", p, nil, MS_BIND, nil)
+		_ = sys_mount("tmpfs", p, "tmpfs", MS_NOSUID, "mode=755,size=65536k")
 
-		p = join_root_path(mp[:], new_root, "/dev/pts")
-		_ = sys_mkdir(p, 0o755)
-		_ = sys_mount("devpts", p, "devpts", 0, "gid=5,mode=620,ptmxmode=0666")
+		dev_fd := sys_open(p, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+		if dev_fd >= 0 {
+			old_umask := sys_umask(0)
+			Dev_Node :: struct {
+				name: cstring,
+				mode: u32,
+				maj:  u32,
+				min:  u32,
+			}
+			nodes := [?]Dev_Node{
+				{"null",    S_IFCHR | 0o666, 1, 3},
+				{"zero",    S_IFCHR | 0o666, 1, 5},
+				{"full",    S_IFCHR | 0o666, 1, 7},
+				{"random",  S_IFCHR | 0o666, 1, 8},
+				{"urandom", S_IFCHR | 0o666, 1, 9},
+				{"tty",     S_IFCHR | 0o666, 5, 0},
+				{"console", S_IFCHR | 0o620, 5, 1},
+			}
+			for ni := 0; ni < len(nodes); ni += 1 {
+				n := nodes[ni]
+				_ = sys_mknodat(dev_fd, n.name, n.mode, linux_makedev(n.maj, n.min))
+				_ = sys_fchmodat(dev_fd, n.name, n.mode & 0o777, 0)
+			}
 
-		p = join_root_path(mp[:], new_root, "/dev/shm")
-		_ = sys_mkdir(p, 0o1777)
-		_ = sys_mount("tmpfs", p, "tmpfs", MS_NOSUID | MS_NODEV, "mode=1777,size=256m")
+			_ = sys_mkdirat(dev_fd, "pts", 0o755)
+			p_pts := join_root_path(mp[:], new_root, "/dev/pts")
+			if sys_mount("devpts", p_pts, "devpts", MS_NOSUID | MS_NOEXEC, "newinstance,ptmxmode=0666,mode=620,gid=5") != 0 {
+				_ = sys_mount("devpts", p_pts, "devpts", MS_NOSUID | MS_NOEXEC, "gid=5,mode=620,ptmxmode=0666")
+			}
 
-		p = join_root_path(mp[:], new_root, "/dev/fd")
-		_ = sys_symlink("/proc/self/fd", p)
-		p = join_root_path(mp[:], new_root, "/dev/stdin")
-		_ = sys_symlink("/proc/self/fd/0", p)
-		p = join_root_path(mp[:], new_root, "/dev/stdout")
-		_ = sys_symlink("/proc/self/fd/1", p)
-		p = join_root_path(mp[:], new_root, "/dev/stderr")
-		_ = sys_symlink("/proc/self/fd/2", p)
+			ptmx_st: Stat
+			if sys_fstatat(dev_fd, "pts/ptmx", &ptmx_st, AT_SYMLINK_NOFOLLOW) == 0 {
+				_ = sys_symlinkat("pts/ptmx", dev_fd, "ptmx")
+			} else {
+				_ = sys_mknodat(dev_fd, "ptmx", S_IFCHR | 0o666, linux_makedev(5, 2))
+				_ = sys_fchmodat(dev_fd, "ptmx", 0o666, 0)
+			}
+
+			_ = sys_mkdirat(dev_fd, "shm", 0o1777)
+			p_shm := join_root_path(mp[:], new_root, "/dev/shm")
+			_ = sys_mount("tmpfs", p_shm, "tmpfs", MS_NOSUID | MS_NODEV, "mode=1777,size=256m")
+
+			_ = sys_symlinkat("/proc/self/fd", dev_fd, "fd")
+			_ = sys_symlinkat("/proc/self/fd/0", dev_fd, "stdin")
+			_ = sys_symlinkat("/proc/self/fd/1", dev_fd, "stdout")
+			_ = sys_symlinkat("/proc/self/fd/2", dev_fd, "stderr")
+
+			_ = sys_umask(old_umask)
+			_ = sys_close(dev_fd)
+		}
 
 		p = join_root_path(mp[:], new_root, "/proc")
 		_ = sys_mkdir(p, 0o755)
@@ -1110,6 +1292,12 @@ run_container :: proc "contextless" () -> ! {
 		g_initramfs_root_fd = sys_open("/", O_RDONLY | O_CLOEXEC)
 	}
 
+	// Detach initramfs pseudo-filesystems now that PID 1 holds ctrl_fd/exec_fd/app_fd
+	// and the container rootfs has its own minimal /dev, /proc, /sys.
+	_ = sys_umount2("/dev", MNT_DETACH)
+	_ = sys_umount2("/proc", MNT_DETACH)
+	_ = sys_umount2("/sys", MNT_DETACH)
+
 	if r1 := sys_chdir(new_root); r1 != 0 {
 		if app_fd >= 0 {
 			log_err_errno_fd(app_fd, "failed to chroot into rootfs", -r1)
@@ -1117,19 +1305,35 @@ run_container :: proc "contextless" () -> ! {
 		}
 		report_exit_and_poweroff(ctrl_fd, 125)
 	}
-	if r2 := sys_chroot(new_root); r2 != 0 {
-		if app_fd >= 0 {
-			log_err_errno_fd(app_fd, "failed to chroot into rootfs", -r2)
-			tcdrain(app_fd)
+
+	// Switch root using pivot_root(".", ".") + umount2(".", MNT_DETACH) where supported,
+	// falling back to MS_MOVE over "/" + chroot(".") when initial "/" is Linux rootfs
+	// (initramfs has no parent mount so the kernel returns EINVAL to pivot_root directly).
+	pivoted := false
+	if !g_overlay_upper_mounted && sys_pivot_root(".", ".") == 0 {
+		_ = sys_umount2(".", MNT_DETACH)
+		if sys_chdir("/") == 0 {
+			pivoted = true
 		}
-		report_exit_and_poweroff(ctrl_fd, 125)
 	}
-	if r3 := sys_chdir("/"); r3 != 0 {
-		if app_fd >= 0 {
-			log_err_errno_fd(app_fd, "failed to chroot into rootfs", -r3)
-			tcdrain(app_fd)
+	if !pivoted {
+		if !g_overlay_upper_mounted {
+			_ = sys_mount(".", "/", nil, MS_MOVE, nil)
 		}
-		report_exit_and_poweroff(ctrl_fd, 125)
+		if r2 := sys_chroot("."); r2 != 0 {
+			if app_fd >= 0 {
+				log_err_errno_fd(app_fd, "failed to switch into rootfs", -r2)
+				tcdrain(app_fd)
+			}
+			report_exit_and_poweroff(ctrl_fd, 125)
+		}
+		if r3 := sys_chdir("/"); r3 != 0 {
+			if app_fd >= 0 {
+				log_err_errno_fd(app_fd, "failed to switch into rootfs", -r3)
+				tcdrain(app_fd)
+			}
+			report_exit_and_poweroff(ctrl_fd, 125)
+		}
 	}
 
 	resolv_created_by_init := false
@@ -1147,24 +1351,38 @@ run_container :: proc "contextless" () -> ! {
 		p = append_str(resolv_default_buf[:], p, "\n")
 		resolv_default_len = p
 
-		need_write_resolv := true
-		rst: Stat
-		if sys_lstat("/etc/resolv.conf", &rst) != 0 {
-			resolv_created_by_init = true
-		} else if efd := sys_open("/etc/resolv.conf", O_RDONLY | O_CLOEXEC); efd >= 0 {
-			existing_buf: [64]u8
-			en := sys_read(efd, &existing_buf[0], len(existing_buf))
-			_ = sys_close(efd)
-			if en == resolv_default_len && bytes_equal_slice(existing_buf[:en], resolv_default_buf[:resolv_default_len]) {
+		if etc_fd := sys_open("/etc", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC); etc_fd >= 0 {
+			need_write_resolv := true
+			rst: Stat
+			if sys_fstatat(etc_fd, "resolv.conf", &rst, AT_SYMLINK_NOFOLLOW) != 0 {
+				resolv_created_by_init = true
+			} else if !is_reg_mode(rst.st_mode) {
+				// Never follow or overwrite a symlink/special file at /etc/resolv.conf.
 				need_write_resolv = false
+			} else if efd := sys_openat(etc_fd, "resolv.conf", O_RDONLY | O_NOFOLLOW | O_CLOEXEC); efd >= 0 {
+				fst: Stat
+				if sys_fstat(efd, &fst) == 0 && is_reg_mode(fst.st_mode) {
+					existing_buf: [64]u8
+					en := sys_read(efd, &existing_buf[0], len(existing_buf))
+					if en == resolv_default_len && bytes_equal_slice(existing_buf[:en], resolv_default_buf[:resolv_default_len]) {
+						need_write_resolv = false
+					}
+				} else {
+					need_write_resolv = false
+				}
+				_ = sys_close(efd)
 			}
-		}
-		if need_write_resolv {
-			rfd := sys_open("/etc/resolv.conf", O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0o644)
-			if rfd >= 0 {
-				write_all(rfd, resolv_default_buf[:resolv_default_len])
-				_ = sys_close(rfd)
+			if need_write_resolv {
+				rfd := sys_openat(etc_fd, "resolv.conf", O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0o644)
+				if rfd >= 0 {
+					fst: Stat
+					if sys_fstat(rfd, &fst) == 0 && is_reg_mode(fst.st_mode) {
+						write_all(rfd, resolv_default_buf[:resolv_default_len])
+					}
+					_ = sys_close(rfd)
+				}
 			}
+			_ = sys_close(etc_fd)
 		}
 	}
 
@@ -1244,8 +1462,10 @@ run_container :: proc "contextless" () -> ! {
 
 	docker_sock_table_init(&g_docker_sock_table)
 	if g_cfg.docker_sock != nil && cstr_len(g_cfg.docker_sock) > 0 && exec_fd >= 0 {
-		// Bind & listen before spawning the container entrypoint so /var/run/docker.sock is immediately ready.
-		_ = docker_sock_setup(&g_docker_sock_table, g_cfg.docker_sock)
+		// Bind & listen with mode 0600 owned by the container's configured UID/GID.
+		sock_uid := g_cfg.has_uid ? g_cfg.uid : u32(0)
+		sock_gid := g_cfg.has_gid ? g_cfg.gid : u32(0)
+		_ = docker_sock_setup(&g_docker_sock_table, g_cfg.docker_sock, sock_uid, sock_gid)
 	}
 
 	sig_pipe := [2]i32{-1, -1}
@@ -1316,6 +1536,10 @@ run_container :: proc "contextless" () -> ! {
 		_ = sys_close(sig_pipe[1])
 		if exec_fd >= 0 {
 			_ = sys_close(exec_fd)
+		}
+		if g_initramfs_root_fd >= 0 {
+			_ = sys_close(g_initramfs_root_fd)
+			g_initramfs_root_fd = -1
 		}
 		docker_sock_close_all(&g_docker_sock_table)
 		if g_cfg.is_tty {
@@ -1389,6 +1613,8 @@ run_container :: proc "contextless" () -> ! {
 						g_exec_table.slots[es_idx].exit_code = 1
 					}
 					exec_session_close_in_fd(&g_exec_table, es_idx)
+				} else {
+					exec_table_reap_detached_pid(&g_exec_table, r)
 				}
 			}
 		}
@@ -1724,13 +1950,19 @@ run_container :: proc "contextless" () -> ! {
 	// Keep block-backed OverlayFS upperdir free of transient default /etc/resolv.conf
 	// when it did not exist in the lower layers and was left unmodified by the command.
 	if g_overlay_upper_mounted && resolv_created_by_init && resolv_default_len > 0 {
-		if cfd := sys_open("/etc/resolv.conf", O_RDONLY | O_CLOEXEC); cfd >= 0 {
-			chk_buf: [64]u8
-			cn := sys_read(cfd, &chk_buf[0], len(chk_buf))
-			_ = sys_close(cfd)
-			if cn == resolv_default_len && bytes_equal_slice(chk_buf[:cn], resolv_default_buf[:resolv_default_len]) {
-				_ = sys_unlink("/etc/resolv.conf")
+		if etc_fd := sys_open("/etc", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC); etc_fd >= 0 {
+			if cfd := sys_openat(etc_fd, "resolv.conf", O_RDONLY | O_NOFOLLOW | O_CLOEXEC); cfd >= 0 {
+				fst: Stat
+				if sys_fstat(cfd, &fst) == 0 && is_reg_mode(fst.st_mode) {
+					chk_buf: [64]u8
+					cn := sys_read(cfd, &chk_buf[0], len(chk_buf))
+					if cn == resolv_default_len && bytes_equal_slice(chk_buf[:cn], resolv_default_buf[:resolv_default_len]) {
+						_ = sys_unlinkat(etc_fd, "resolv.conf", 0)
+					}
+				}
+				_ = sys_close(cfd)
 			}
+			_ = sys_close(etc_fd)
 		}
 	}
 

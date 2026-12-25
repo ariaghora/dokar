@@ -6,11 +6,13 @@ import "base:intrinsics"
 SYS_dup3          :: uintptr(24)
 SYS_fcntl         :: uintptr(25)
 SYS_ioctl         :: uintptr(29)
+SYS_mknodat       :: uintptr(33)
 SYS_mkdirat       :: uintptr(34)
 SYS_unlinkat      :: uintptr(35)
 SYS_symlinkat     :: uintptr(36)
 SYS_umount2       :: uintptr(39)
 SYS_mount         :: uintptr(40)
+SYS_pivot_root    :: uintptr(41)
 SYS_faccessat     :: uintptr(48)
 SYS_chdir         :: uintptr(49)
 SYS_fchdir        :: uintptr(50)
@@ -26,7 +28,10 @@ SYS_write         :: uintptr(64)
 SYS_ppoll         :: uintptr(73)
 SYS_readlinkat    :: uintptr(78)
 SYS_fstatat       :: uintptr(79)
+SYS_fstat         :: uintptr(80)
 SYS_sync          :: uintptr(81)
+SYS_capget        :: uintptr(90)
+SYS_capset        :: uintptr(91)
 SYS_exit_group    :: uintptr(94)
 SYS_nanosleep     :: uintptr(101)
 SYS_clock_settime :: uintptr(112)
@@ -41,6 +46,8 @@ SYS_setsid        :: uintptr(157)
 SYS_setgroups     :: uintptr(159)
 SYS_uname         :: uintptr(160)
 SYS_sethostname   :: uintptr(161)
+SYS_umask         :: uintptr(166)
+SYS_prctl         :: uintptr(167)
 SYS_socket        :: uintptr(198)
 SYS_bind          :: uintptr(200)
 SYS_listen        :: uintptr(201)
@@ -65,10 +72,13 @@ O_RDONLY   :: u32(0)
 O_WRONLY   :: u32(1)
 O_RDWR     :: u32(2)
 O_CREAT    :: u32(0o0000100)
+O_EXCL     :: u32(0o0000200)
 O_NOCTTY   :: u32(0o0000400)
 O_TRUNC    :: u32(0o0001000)
 O_APPEND   :: u32(0o0002000)
 O_NONBLOCK :: u32(0o0004000)
+O_DIRECTORY :: u32(0o0040000) // Linux ARM64 arch/arm64/include/uapi/asm/fcntl.h
+O_NOFOLLOW  :: u32(0o0100000) // Linux ARM64 arch/arm64/include/uapi/asm/fcntl.h
 O_CLOEXEC  :: u32(0o2000000)
 
 // fcntl commands & flags.
@@ -117,10 +127,32 @@ POLLERR :: i16(0x0008)
 POLLHUP :: i16(0x0010)
 
 // Stat mode masks.
-S_IFMT  :: u32(0o170000)
-S_IFDIR :: u32(0o040000)
-S_IFREG :: u32(0o100000)
-S_IFLNK :: u32(0o120000)
+S_IFMT   :: u32(0o170000)
+S_IFCHR  :: u32(0o020000)
+S_IFDIR  :: u32(0o040000)
+S_IFREG  :: u32(0o100000)
+S_IFLNK  :: u32(0o120000)
+S_IFSOCK :: u32(0o140000)
+
+// Linux capability & prctl constants (include/uapi/linux/capability.h, prctl.h).
+PR_CAPBSET_DROP          :: uintptr(24)
+PR_CAP_AMBIENT           :: uintptr(47)
+PR_CAP_AMBIENT_CLEAR_ALL :: uintptr(4)
+LINUX_CAPABILITY_VERSION_3 :: u32(0x20080522)
+
+CAP_SYS_MODULE   :: u32(16)
+CAP_SYS_RAWIO    :: u32(17)
+CAP_SYS_CHROOT   :: u32(18)
+CAP_SYS_PTRACE   :: u32(19)
+CAP_SYS_ADMIN    :: u32(21)
+CAP_SYS_BOOT     :: u32(22)
+CAP_SYS_TIME     :: u32(25)
+CAP_MKNOD        :: u32(27)
+CAP_MAC_OVERRIDE :: u32(32)
+CAP_MAC_ADMIN    :: u32(33)
+CAP_SYSLOG       :: u32(34)
+CAP_PERFMON      :: u32(38)
+CAP_BPF          :: u32(39)
 
 // TTY / PTY ioctl requests (Linux asm-generic/ioctls.h).
 TCGETS     :: uintptr(0x5401)
@@ -216,8 +248,20 @@ EROFS        :: 30
 EPIPE        :: 32
 ENAMETOOLONG :: 36
 ENOSYS       :: 38
+ELOOP        :: 40
 
 // Linux ARM64 kernel ABI structs.
+
+Cap_User_Header :: struct {
+	version: u32,
+	pid:     i32,
+}
+
+Cap_User_Data :: struct {
+	effective:   u32,
+	permitted:   u32,
+	inheritable: u32,
+}
 
 Timespec :: struct {
 	tv_sec:  i64,
@@ -349,6 +393,10 @@ sys_open :: proc "contextless" (path: cstring, flags: u32, mode: u32 = 0) -> i32
 	return i32(intrinsics.syscall(SYS_openat, AT_FDCWD, uintptr(rawptr(path)), uintptr(flags), uintptr(mode)))
 }
 
+sys_openat :: proc "contextless" (dirfd: i32, path: cstring, flags: u32, mode: u32 = 0) -> i32 {
+	return i32(intrinsics.syscall(SYS_openat, uintptr(dirfd), uintptr(rawptr(path)), uintptr(flags), uintptr(mode)))
+}
+
 sys_close :: proc "contextless" (fd: i32) -> int {
 	return int(intrinsics.syscall(SYS_close, uintptr(fd)))
 }
@@ -365,8 +413,28 @@ sys_lstat :: proc "contextless" (path: cstring, st: ^Stat) -> int {
 	return int(intrinsics.syscall(SYS_fstatat, AT_FDCWD, uintptr(rawptr(path)), uintptr(st), AT_SYMLINK_NOFOLLOW))
 }
 
+sys_fstatat :: proc "contextless" (dirfd: i32, path: cstring, st: ^Stat, flags: uintptr = 0) -> int {
+	return int(intrinsics.syscall(SYS_fstatat, uintptr(dirfd), uintptr(rawptr(path)), uintptr(st), flags))
+}
+
+sys_fstat :: proc "contextless" (fd: i32, st: ^Stat) -> int {
+	return int(intrinsics.syscall(SYS_fstat, uintptr(fd), uintptr(st)))
+}
+
 sys_mkdir :: proc "contextless" (path: cstring, mode: u32) -> int {
 	return int(intrinsics.syscall(SYS_mkdirat, AT_FDCWD, uintptr(rawptr(path)), uintptr(mode)))
+}
+
+sys_mkdirat :: proc "contextless" (dirfd: i32, path: cstring, mode: u32) -> int {
+	return int(intrinsics.syscall(SYS_mkdirat, uintptr(dirfd), uintptr(rawptr(path)), uintptr(mode)))
+}
+
+sys_mknodat :: proc "contextless" (dirfd: i32, path: cstring, mode: u32, dev: u64) -> int {
+	return int(intrinsics.syscall(SYS_mknodat, uintptr(dirfd), uintptr(rawptr(path)), uintptr(mode), uintptr(dev)))
+}
+
+sys_unlinkat :: proc "contextless" (dirfd: i32, path: cstring, flags: uintptr = 0) -> int {
+	return int(intrinsics.syscall(SYS_unlinkat, uintptr(dirfd), uintptr(rawptr(path)), flags))
 }
 
 sys_unlink :: proc "contextless" (path: cstring) -> int {
@@ -381,8 +449,16 @@ sys_symlink :: proc "contextless" (target, linkpath: cstring) -> int {
 	return int(intrinsics.syscall(SYS_symlinkat, uintptr(rawptr(target)), AT_FDCWD, uintptr(rawptr(linkpath))))
 }
 
+sys_symlinkat :: proc "contextless" (target: cstring, newdirfd: i32, linkpath: cstring) -> int {
+	return int(intrinsics.syscall(SYS_symlinkat, uintptr(rawptr(target)), uintptr(newdirfd), uintptr(rawptr(linkpath))))
+}
+
 sys_readlink :: proc "contextless" (path: cstring, buf: rawptr, bufsiz: int) -> int {
 	return int(intrinsics.syscall(SYS_readlinkat, AT_FDCWD, uintptr(rawptr(path)), uintptr(buf), uintptr(bufsiz)))
+}
+
+sys_readlinkat :: proc "contextless" (dirfd: i32, path: cstring, buf: rawptr, bufsiz: int) -> int {
+	return int(intrinsics.syscall(SYS_readlinkat, uintptr(dirfd), uintptr(rawptr(path)), uintptr(buf), uintptr(bufsiz)))
 }
 
 sys_chmod :: proc "contextless" (path: cstring, mode: u32) -> int {
@@ -395,6 +471,14 @@ sys_chown :: proc "contextless" (path: cstring, uid, gid: u32) -> int {
 
 sys_lchown :: proc "contextless" (path: cstring, uid, gid: u32) -> int {
 	return int(intrinsics.syscall(SYS_fchownat, AT_FDCWD, uintptr(rawptr(path)), uintptr(uid), uintptr(gid), AT_SYMLINK_NOFOLLOW))
+}
+
+sys_fchmodat :: proc "contextless" (dirfd: i32, path: cstring, mode: u32, flags: uintptr = 0) -> int {
+	return int(intrinsics.syscall(SYS_fchmodat, uintptr(dirfd), uintptr(rawptr(path)), uintptr(mode), flags))
+}
+
+sys_fchownat :: proc "contextless" (dirfd: i32, path: cstring, uid, gid: u32, flags: uintptr = 0) -> int {
+	return int(intrinsics.syscall(SYS_fchownat, uintptr(dirfd), uintptr(rawptr(path)), uintptr(uid), uintptr(gid), flags))
 }
 
 sys_getdents64 :: proc "contextless" (fd: i32, buf: rawptr, count: int) -> int {
@@ -415,6 +499,10 @@ sys_fchdir :: proc "contextless" (fd: i32) -> int {
 
 sys_chroot :: proc "contextless" (path: cstring) -> int {
 	return int(intrinsics.syscall(SYS_chroot, uintptr(rawptr(path))))
+}
+
+sys_pivot_root :: proc "contextless" (new_root, put_old: cstring) -> int {
+	return int(intrinsics.syscall(SYS_pivot_root, uintptr(rawptr(new_root)), uintptr(rawptr(put_old))))
 }
 
 sys_mount :: proc "contextless" (source, target, fstype: cstring, flags: uintptr, data: cstring) -> int {
@@ -477,6 +565,33 @@ sys_sethostname :: proc "contextless" (name: rawptr, length: int) -> int {
 
 sys_setgroups :: proc "contextless" (size: int, list: rawptr) -> int {
 	return int(intrinsics.syscall(SYS_setgroups, uintptr(size), uintptr(list)))
+}
+
+sys_umask :: proc "contextless" (mask: u32) -> u32 {
+	return u32(intrinsics.syscall(SYS_umask, uintptr(mask)))
+}
+
+sys_prctl :: proc "contextless" (option: uintptr, arg2: uintptr = 0, arg3: uintptr = 0, arg4: uintptr = 0, arg5: uintptr = 0) -> int {
+	return int(intrinsics.syscall(SYS_prctl, option, arg2, arg3, arg4, arg5))
+}
+
+sys_capget :: proc "contextless" (hdr: ^Cap_User_Header, data: [^]Cap_User_Data) -> int {
+	return int(intrinsics.syscall(SYS_capget, uintptr(hdr), uintptr(data)))
+}
+
+sys_capset :: proc "contextless" (hdr: ^Cap_User_Header, data: [^]Cap_User_Data) -> int {
+	return int(intrinsics.syscall(SYS_capset, uintptr(hdr), uintptr(data)))
+}
+
+linux_makedev :: proc "contextless" (maj, min: u32) -> u64 {
+	return (u64(maj & 0xFFF) << 8) |
+		(u64(min & 0xFF)) |
+		(u64(min & 0xFFFF_FF00) << 12) |
+		(u64(maj & 0xFFFF_F000) << 32)
+}
+
+is_reg_mode :: proc "contextless" (mode: u32) -> bool {
+	return (mode & S_IFMT) == S_IFREG
 }
 
 sys_setgid :: proc "contextless" (gid: u32) -> int {

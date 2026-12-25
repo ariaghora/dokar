@@ -75,9 +75,10 @@ docker_sock_close_all :: proc "contextless" (tbl: ^Docker_Sock_Table) {
 	}
 }
 
-// Creates parent directories, unlinks any stale socket, binds & listens on AF_UNIX SOCK_STREAM
-// at `path` (chmod 0666 so non-root container processes like Traefik can connect).
-docker_sock_setup :: proc "contextless" (tbl: ^Docker_Sock_Table, path: cstring) -> bool {
+// Creates parent directories symlink-safely (openat with O_NOFOLLOW | O_DIRECTORY),
+// unlinks any stale socket without following leaf symlinks, and binds & listens on
+// AF_UNIX SOCK_STREAM at `path` with mode 0600 owned by owner_uid:owner_gid.
+docker_sock_setup :: proc "contextless" (tbl: ^Docker_Sock_Table, path: cstring, owner_uid: u32, owner_gid: u32) -> bool {
 	if path == nil {
 		return false
 	}
@@ -86,48 +87,99 @@ docker_sock_setup :: proc "contextless" (tbl: ^Docker_Sock_Table, path: cstring)
 		return false
 	}
 
-	// Ensure parent directories exist (e.g. /var/run).
-	dir_buf: [128]u8
-	copy_bytes(dir_buf[:], pb)
-	dir_buf[len(pb)] = 0
-	last_slash := -1
-	for i := len(pb) - 1; i > 0; i -= 1 {
-		if dir_buf[i] == '/' {
-			last_slash = i
-			break
-		}
+	root_fd := sys_open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+	if root_fd < 0 {
+		return false
 	}
-	if last_slash > 0 {
-		for i := 1; i <= last_slash; i += 1 {
-			if dir_buf[i] == '/' && dir_buf[i - 1] != '/' {
-				dir_buf[i] = 0
-				_ = sys_mkdir(cstring(&dir_buf[0]), 0o755)
-				dir_buf[i] = '/'
+	defer _ = sys_close(root_fd)
+
+	// Standard Debian/Ubuntu/Alpine images ship /var/run -> /run. Allow strictly that
+	// distro-standard alias if verified inside root_fd, while rejecting arbitrary symlinks.
+	eff_path := pb
+	rewritten: [128]u8
+	if has_prefix(pb, "/var/run/") {
+		if vfd := sys_openat(root_fd, "var", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC); vfd >= 0 {
+			rst: Stat
+			if sys_fstatat(vfd, "run", &rst, AT_SYMLINK_NOFOLLOW) == 0 && (rst.st_mode & S_IFMT) == S_IFLNK {
+				lbuf: [32]u8
+				ln := sys_readlinkat(vfd, "run", &lbuf[0], len(lbuf))
+				if ln > 0 {
+					lt := lbuf[:ln]
+					if bytes_eq(lt, transmute([]u8)string("/run")) || bytes_eq(lt, transmute([]u8)string("../run")) {
+						p := append_str(rewritten[:], 0, "/run/")
+						p = append_bytes(rewritten[:], p, pb[9:])
+						if p < len(rewritten) {
+							rewritten[p] = 0
+							eff_path = rewritten[:p]
+						}
+					}
+				}
 			}
+			_ = sys_close(vfd)
 		}
 	}
 
-	_ = sys_unlink(path)
+	parent_fd, leaf, werr := walk_create_dirs_nofollow(root_fd, eff_path, false)
+	if werr != 0 || parent_fd < 0 || len(leaf) == 0 || len(leaf) >= 104 {
+		return false
+	}
+	defer _ = sys_close(parent_fd)
+
+	leaf_buf: [108]u8
+	copy_bytes(leaf_buf[:], leaf)
+	leaf_buf[len(leaf)] = 0
+	leaf_c := cstring(&leaf_buf[0])
+
+	// Only unlink a stale socket entry (never follow or delete arbitrary non-socket files).
+	ex_st: Stat
+	if sys_fstatat(parent_fd, leaf_c, &ex_st, AT_SYMLINK_NOFOLLOW) == 0 {
+		if (ex_st.st_mode & S_IFMT) != S_IFSOCK {
+			return false
+		}
+		_ = sys_unlinkat(parent_fd, leaf_c, 0)
+	}
 
 	lfd := sys_socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0)
 	if lfd < 0 {
 		return false
 	}
 
-	addr: Sockaddr_Un
-	addr.sun_family = AF_UNIX
-	copy_bytes(addr.sun_path[:], pb)
-	addr.sun_path[len(pb)] = 0
-	addr_len := u32(2 + len(pb) + 1)
-
-	if sys_bind(lfd, &addr, addr_len) != 0 {
+	// Bind relative to the verified parent_fd directory to eliminate path TOCTOU,
+	// and create with umask 0177 so the socket is 0600 from creation (zero 0666 window).
+	old_cwd := sys_open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+	if old_cwd < 0 {
 		_ = sys_close(lfd)
 		return false
 	}
-	_ = sys_chmod(path, 0o666)
+	defer {
+		_ = sys_fchdir(old_cwd)
+		_ = sys_close(old_cwd)
+	}
+	if sys_fchdir(parent_fd) != 0 {
+		_ = sys_close(lfd)
+		return false
+	}
+
+	addr: Sockaddr_Un
+	addr.sun_family = AF_UNIX
+	addr.sun_path[0] = '.'
+	addr.sun_path[1] = '/'
+	copy_bytes(addr.sun_path[2:], leaf)
+	addr.sun_path[2 + len(leaf)] = 0
+	addr_len := u32(2 + 2 + len(leaf) + 1)
+
+	old_umask := sys_umask(0o177)
+	if sys_bind(lfd, &addr, addr_len) != 0 {
+		_ = sys_umask(old_umask)
+		_ = sys_close(lfd)
+		return false
+	}
+	_ = sys_umask(old_umask)
+	_ = sys_fchownat(parent_fd, leaf_c, owner_uid, owner_gid, AT_SYMLINK_NOFOLLOW)
+	_ = sys_fchmodat(parent_fd, leaf_c, 0o600, 0)
 	if sys_listen(lfd, 32) != 0 {
 		_ = sys_close(lfd)
-		_ = sys_unlink(path)
+		_ = sys_unlinkat(parent_fd, leaf_c, 0)
 		return false
 	}
 

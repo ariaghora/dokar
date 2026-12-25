@@ -1,6 +1,6 @@
 package guest
 
-MAX_CFG_BYTES    :: 32768
+MAX_CFG_BYTES    :: 65536
 MAX_ARGS         :: 256
 MAX_ENVS         :: 256
 MAX_BIND_MOUNTS  :: 8
@@ -127,12 +127,28 @@ parse_run_config :: proc "contextless" (path: cstring, cfg: ^Run_Config) -> bool
 			if -n == EINTR {
 				continue
 			}
-			break
+			_ = sys_close(fd)
+			return false
 		}
 		if n == 0 {
 			break
 		}
 		total += n
+	}
+	// Fail closed if /dokar.cfg exceeded MAX_CFG_BYTES - 1 (truncation would drop trailing entries).
+	if total == MAX_CFG_BYTES - 1 {
+		probe: [1]u8
+		for {
+			extra := sys_read(fd, &probe[0], 1)
+			if extra < 0 && -extra == EINTR {
+				continue
+			}
+			if extra != 0 {
+				_ = sys_close(fd)
+				return false
+			}
+			break
+		}
 	}
 	_ = sys_close(fd)
 	cfg.raw[total] = 0
