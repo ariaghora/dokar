@@ -1412,3 +1412,91 @@ test_progress_push_rendering_tty_pipe_and_json :: proc(t: ^testing.T) {
 		testing.expect(t, strings.contains(txt, `"event":"push_complete"`), "json push_complete")
 	}
 }
+
+@(test)
+test_oci_cli_security_sha512_rejected_and_diff_id_enforced :: proc(t: ^testing.T) {
+	// 1. Login server parser rejects userinfo and non-HTTP schemes, strips default ports.
+	{
+		s, h, k, ok := oci.parse_login_server("https://user:pass@ghcr.io/v2/")
+		defer { delete(s); delete(h); delete(k) }
+		testing.expect(t, !ok, "login server must reject embedded userinfo")
+	}
+	{
+		s, h, k, ok := oci.parse_login_server("file:///etc/passwd")
+		defer { delete(s); delete(h); delete(k) }
+		testing.expect(t, !ok, "login server must reject file:// scheme")
+	}
+	{
+		s, h, k, ok := oci.parse_login_server("HTTPS://GHCR.IO:443/v2/")
+		defer { delete(s); delete(h); delete(k) }
+		testing.expect(t, ok, "login server accepts uppercase HTTPS with :443")
+		testing.expect_value(t, s, "https")
+		testing.expect_value(t, h, "ghcr.io")
+		testing.expect_value(t, k, "ghcr.io")
+	}
+
+	// 2. sha512: image references are rejected cleanly at parse time.
+	sha512_ref := "alpine@sha512:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	ref, rerr := oci.parse_image_ref(sha512_ref)
+	defer oci.destroy_image_ref(&ref)
+	testing.expect_value(t, rerr, oci.Ref_Error.Invalid_Digest)
+
+	// 3. pull_and_materialize rejects an image whose config.rootfs.diff_ids do not match uncompressed tar SHA-256.
+	l0_tar := make([dynamic]u8)
+	defer delete(l0_tar)
+	cli_append_ustar_file(&l0_tar, "etc/hi.txt", transmute([]u8)string("hi\n"), 0o644)
+	eof: [1024]u8
+	append(&l0_tar, ..eof[:])
+
+	l0_gz := make([dynamic]u8)
+	defer delete(l0_gz)
+	testing.expect(t, deflate.compress_gzip(&l0_gz, l0_tar[:]) == nil, "compress layer")
+	l0_dig := cli_sha256_digest(l0_gz[:])
+	defer delete(l0_dig)
+
+	// Deliberately put wrong diff_id (compressed blob digest instead of uncompressed tar digest).
+	cfg_json := fmt.aprintf(
+		`{{"architecture":"arm64","os":"linux","config":{{"Cmd":["/bin/sh"]}},"rootfs":{{"type":"layers","diff_ids":["%s"]}}}}`,
+		l0_dig,
+	)
+	defer delete(cfg_json)
+	cfg_bytes := transmute([]u8)cfg_json
+	cfg_dig := cli_sha256_digest(cfg_bytes)
+	defer delete(cfg_dig)
+
+	man_json := fmt.aprintf(
+		`{{"schemaVersion":2,"mediaType":"%s","config":{{"mediaType":"%s","digest":"%s","size":%d}},"layers":[{{"mediaType":"application/vnd.oci.image.layer.v1.tar+gzip","digest":"%s","size":%d}}]}}`,
+		oci.MEDIA_TYPE_OCI_MANIFEST, oci.MEDIA_TYPE_OCI_CONFIG, cfg_dig, len(cfg_bytes), l0_dig, len(l0_gz),
+	)
+	defer delete(man_json)
+	man_dig := cli_sha256_digest(transmute([]u8)man_json)
+	defer delete(man_dig)
+
+	blobs := [2]CLI_Mock_Blob{
+		{digest = cfg_dig, data = cfg_bytes},
+		{digest = l0_dig, data = l0_gz[:]},
+	}
+	reg := InMem_Registry{manifest = man_json, manifest_dg = man_dig, blobs = blobs[:]}
+
+	home_dir := fmt.aprintf("/tmp/dokar_oci_cli_sec_%d", os.get_pid())
+	defer { _ = os.remove_all(home_dir); delete(home_dir) }
+	_ = os.make_directory_all(home_dir)
+	store_dir := resolve_oci_store_dir(Env_Paths{dokar_home = home_dir})
+	defer delete(store_dir)
+	store, serr := oci.store_open(store_dir)
+	testing.expect_value(t, serr, oci.OCI_Error.None)
+	defer oci.store_close(&store)
+
+	pull_opts := oci.Pull_Options{
+		client = oci.HTTP_Client{
+			user_data        = &reg,
+			request          = inmem_http_request,
+			download_to_file = inmem_http_download,
+		},
+		disable_docker_config = true,
+	}
+	pulled, rres, perr := pull_and_materialize(&store, "example.io/bad/diffid:v1", pull_opts, ext2.OCI_Build_Options{min_size_mib = 4})
+	defer oci.pulled_image_destroy(&pulled)
+	defer oci.rootfs_result_destroy(&rres)
+	testing.expect_value(t, perr, oci.OCI_Error.Digest_Mismatch)
+}
