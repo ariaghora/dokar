@@ -82,6 +82,17 @@ same_origin_url :: proc(a_url, b_url: string, scratch: mem.Allocator) -> bool {
 }
 
 @(private)
+upload_url_allowed :: proc(base_scheme: string, target_url: string, scratch: mem.Allocator) -> bool {
+	orig, ok := parse_url_origin(target_url, scratch)
+	if !ok do return false
+	defer url_origin_destroy(&orig, scratch)
+	if base_scheme == "https" && orig.scheme != "https" {
+		return false
+	}
+	return true
+}
+
+@(private)
 push_single_blob :: proc(
 	client: HTTP_Client,
 	scheme: string,
@@ -100,6 +111,7 @@ push_single_blob :: proc(
 	progress_userdata: rawptr,
 	a: mem.Allocator,
 ) -> (uploaded: bool, err: OCI_Error) {
+	allow_http := scheme == "http"
 	// 1. Check whether the blob already exists on the remote registry (HEAD /v2/<repo>/blobs/<digest>).
 	emit_progress(progress_cb, progress_userdata, Progress_Event{
 		phase       = .Blob_Check,
@@ -115,6 +127,7 @@ push_single_blob :: proc(
 		method          = "HEAD",
 		url             = head_url,
 		timeout_seconds = timeout_sec,
+		insecure_http   = allow_http,
 	}, auth, basic_auth, timeout_sec, a, progress_cb, progress_userdata)
 	if herr != .None {
 		return false, herr
@@ -155,6 +168,7 @@ push_single_blob :: proc(
 		method          = "POST",
 		url             = init_url,
 		timeout_seconds = timeout_sec,
+		insecure_http   = allow_http,
 	}, auth, basic_auth, timeout_sec, a, progress_cb, progress_userdata)
 	if perr != .None {
 		return false, perr
@@ -174,7 +188,7 @@ push_single_blob :: proc(
 		return false, .Unexpected_Status
 	}
 	upload_url, rok := resolve_redirect_url(init_url, loc_hdr, a)
-	if !rok {
+	if !rok || !upload_url_allowed(scheme, upload_url, a) {
 		return false, .HTTP_Failed
 	}
 
@@ -206,6 +220,7 @@ push_single_blob :: proc(
 			timeout_seconds   = timeout_sec,
 			progress_cb       = blob_upload_http_progress_cb if progress_cb != nil else nil,
 			progress_userdata = rawptr(&bridge) if progress_cb != nil else nil,
+			insecure_http     = allow_http,
 		}, auth, basic_auth, timeout_sec, a, progress_cb, progress_userdata, nil, same_orig)
 		if paerr != .None {
 			return false, paerr
@@ -218,9 +233,11 @@ push_single_blob :: proc(
 			return false, .Unexpected_Status
 		} else {
 			if next_loc, has_next := http_header_get(patch_resp.headers[:], "Location"); has_next && len(strings.trim_space(next_loc)) > 0 {
-				if resolved_next, ok2 := resolve_redirect_url(upload_url, next_loc, a); ok2 {
-					upload_url = resolved_next
+				resolved_next, ok2 := resolve_redirect_url(upload_url, next_loc, a)
+				if !ok2 || !upload_url_allowed(scheme, resolved_next, a) {
+					return false, .HTTP_Failed
 				}
+				upload_url = resolved_next
 			}
 
 			// Finalize upload with empty PUT <location>?digest=<digest>.
@@ -232,6 +249,7 @@ push_single_blob :: proc(
 				url             = final_url,
 				headers         = put_hdrs[:],
 				timeout_seconds = timeout_sec,
+				insecure_http   = allow_http,
 			}, auth, basic_auth, timeout_sec, a, progress_cb, progress_userdata, nil, put_same_orig)
 			if puerr != .None {
 				return false, puerr
@@ -254,6 +272,7 @@ push_single_blob :: proc(
 			url             = final_url,
 			headers         = put_hdrs[:],
 			timeout_seconds = timeout_sec,
+			insecure_http   = allow_http,
 		}
 		if blob_size > 0 {
 			put_req.upload_file_path = blob_path
@@ -398,6 +417,7 @@ push_image :: proc(
 	basic_auth := ""
 	creds_username := ""
 	creds_id_token := ""
+	creds_password := ""
 	if !opts.disable_docker_config {
 		creds, found := resolve_registry_credentials(ref.registry, Auth_Options{
 			config_path        = opts.docker_config_path,
@@ -411,8 +431,14 @@ push_image :: proc(
 				basic_auth = ba
 			}
 			creds_username = creds.username
+			creds_password = creds.password
 			creds_id_token = creds.identity_token
 		}
+	}
+	defer {
+		if len(basic_auth) > 0 do mem.zero_explicit(raw_data(basic_auth), len(basic_auth))
+		if len(creds_password) > 0 do mem.zero_explicit(raw_data(creds_password), len(creds_password))
+		if len(creds_id_token) > 0 do mem.zero_explicit(raw_data(creds_id_token), len(creds_id_token))
 	}
 
 	auth := Shared_Auth_State{
@@ -533,6 +559,7 @@ push_image :: proc(
 		headers         = man_hdrs[:],
 		body            = manifest_bytes,
 		timeout_seconds = timeout_sec,
+		insecure_http   = scheme == "http",
 	}, &auth, basic_auth, timeout_sec, a, opts.progress_cb, opts.progress_userdata)
 	if merr != .None {
 		return {}, merr

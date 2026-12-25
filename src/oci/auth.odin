@@ -960,12 +960,14 @@ verify_registry_login :: proc(
 	timeout := opts.timeout_seconds if opts.timeout_seconds > 0 else i64(30)
 
 	v2_url := fmt.aprintf("%s://%s/v2/", scheme, host, allocator = a)
+	allow_http := scheme == "http"
 
 	// 1. Probe /v2/ unauthenticated to discover challenge (Bearer or Basic).
 	probe_resp, herr := client.request(client.user_data, HTTP_Request{
 		method          = "GET",
 		url             = v2_url,
 		timeout_seconds = timeout,
+		insecure_http   = allow_http,
 	}, a)
 	if herr != .None {
 		return .HTTP_Failed
@@ -1007,6 +1009,8 @@ verify_registry_login :: proc(
 			a,
 			nil,
 			username,
+			"",
+			allow_http,
 		)
 		if terr != .None {
 			return terr
@@ -1018,6 +1022,7 @@ verify_registry_login :: proc(
 			url             = v2_url,
 			headers         = hdrs[:],
 			timeout_seconds = timeout,
+			insecure_http   = allow_http,
 		}, a)
 		if aherr != .None {
 			return .HTTP_Failed
@@ -1040,6 +1045,7 @@ verify_registry_login :: proc(
 			url             = v2_url,
 			headers         = hdrs[:],
 			timeout_seconds = timeout,
+			insecure_http   = allow_http,
 		}, a)
 		if aherr != .None {
 			return .HTTP_Failed

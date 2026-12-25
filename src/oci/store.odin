@@ -1525,6 +1525,7 @@ registry_request_with_auth :: proc(
 					cancel_flag,
 					eff_user,
 					eff_id_tok,
+					base_req.insecure_http,
 				)
 				if terr != .None {
 					return {}, terr
@@ -1609,6 +1610,7 @@ registry_get_with_auth :: proc(
 	progress_cb: Progress_Proc = nil,
 	progress_userdata: rawptr = nil,
 	cancel_flag: ^bool = nil,
+	insecure_http := false,
 ) -> (
 	resp: HTTP_Response,
 	err: OCI_Error,
@@ -1625,6 +1627,7 @@ registry_get_with_auth :: proc(
 		headers         = hdr_slice,
 		timeout_seconds = timeout_seconds,
 		cancel_flag     = cancel_flag,
+		insecure_http   = insecure_http,
 	}, auth, basic_auth, timeout_seconds, allocator, progress_cb, progress_userdata, cancel_flag)
 }
 
@@ -1763,6 +1766,7 @@ ensure_blob_present :: proc(
 			progress_userdata = rawptr(&bridge) if progress_cb != nil else nil,
 			expected_size     = expected_sz,
 			cancel_flag       = cancel_flag,
+			insecure_http     = scheme == "http",
 		}, tmp_path, scratch_alloc)
 		if herr != .None {
 			return "", false, 0, .HTTP_Failed
@@ -1799,6 +1803,7 @@ ensure_blob_present :: proc(
 					cancel_flag,
 					eff_user,
 					eff_id_tok,
+					scheme == "http",
 				)
 				if terr != .None {
 					return "", false, 0, terr
@@ -2080,7 +2085,7 @@ pull_image :: proc(
 		detail        = "manifest",
 	})
 
-	man_resp, merr := registry_get_with_auth(main_client, man_url, ACCEPT_MANIFEST_HEADER, &auth, basic_auth, timeout_sec, a, opts.progress_cb, opts.progress_userdata)
+	man_resp, merr := registry_get_with_auth(main_client, man_url, ACCEPT_MANIFEST_HEADER, &auth, basic_auth, timeout_sec, a, opts.progress_cb, opts.progress_userdata, nil, opts.insecure_http)
 	if merr != .None {
 		return {}, merr
 	}
@@ -2128,7 +2133,7 @@ pull_image :: proc(
 		})
 
 		plat_url := fmt.aprintf("%s://%s/v2/%s/manifests/%s", scheme, ref.registry, ref.repository, selected.digest, allocator = a)
-		plat_resp, plerr := registry_get_with_auth(main_client, plat_url, ACCEPT_SINGLE_MANIFEST_HEADER, &auth, basic_auth, timeout_sec, a, opts.progress_cb, opts.progress_userdata)
+		plat_resp, plerr := registry_get_with_auth(main_client, plat_url, ACCEPT_SINGLE_MANIFEST_HEADER, &auth, basic_auth, timeout_sec, a, opts.progress_cb, opts.progress_userdata, nil, opts.insecure_http)
 		if plerr != .None {
 			return {}, plerr
 		}

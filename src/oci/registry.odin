@@ -280,6 +280,7 @@ fetch_bearer_token :: proc(
 	cancel_flag: ^bool = nil,
 	account := "",
 	identity_token := "",
+	insecure_http := false,
 ) -> (
 	token: string,
 	err: OCI_Error,
@@ -290,6 +291,14 @@ fetch_bearer_token :: proc(
 	a := mem.dynamic_arena_allocator(&arena)
 
 	if len(ch.realm) == 0 {
+		return "", .Auth_Challenge_Malformed
+	}
+	realm_orig, realm_ok := parse_url_origin(ch.realm, a)
+	if !realm_ok {
+		return "", .Auth_Challenge_Malformed
+	}
+	// Refuse https -> http downgrade on WWW-Authenticate realm URLs.
+	if !insecure_http && realm_orig.scheme != "https" {
 		return "", .Auth_Challenge_Malformed
 	}
 
@@ -309,16 +318,24 @@ fetch_bearer_token :: proc(
 			strings.write_string(&fb, url_query_encode(ch.scope, a))
 		}
 		form_str := strings.to_string(fb)
+		defer if len(form_str) > 0 {
+			mem.zero_explicit(raw_data(form_str), len(form_str))
+		}
 		post_hdrs := [1]HTTP_Header{{name = "Content-Type", value = "application/x-www-form-urlencoded"}}
 		presp, pherr := client.request(client.user_data, HTTP_Request{
-			method          = "POST",
-			url             = ch.realm,
-			headers         = post_hdrs[:],
-			body            = transmute([]u8)form_str,
-			timeout_seconds = timeout_seconds,
-			cancel_flag     = cancel_flag,
+			method                   = "POST",
+			url                      = ch.realm,
+			headers                  = post_hdrs[:],
+			body                     = transmute([]u8)form_str,
+			timeout_seconds          = timeout_seconds,
+			cancel_flag              = cancel_flag,
+			insecure_http            = insecure_http,
+			forbid_cross_origin_body = true,
 		}, a)
 		if pherr == .None && presp.status_code == 200 {
+			defer if len(presp.body) > 0 {
+				mem.zero_explicit(raw_data(presp.body[:]), len(presp.body))
+			}
 			parsed: Token_Response_JSON
 			if json.unmarshal(presp.body[:], &parsed, .JSON, a) == nil {
 				tok := parsed.token if len(parsed.token) > 0 else parsed.access_token
@@ -366,9 +383,13 @@ fetch_bearer_token :: proc(
 		headers         = hdr_slice,
 		timeout_seconds = timeout_seconds,
 		cancel_flag     = cancel_flag,
+		insecure_http   = insecure_http,
 	}, a)
 	if herr != .None {
 		return "", .HTTP_Failed
+	}
+	defer if len(resp.body) > 0 {
+		mem.zero_explicit(raw_data(resp.body[:]), len(resp.body))
 	}
 
 	if resp.status_code != 200 {
