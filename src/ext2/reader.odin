@@ -834,12 +834,13 @@ reader_extract_subpath :: proc(reader: ^Ext2_Reader, subpath: string, allocator:
 		return {}, false
 	}
 
-	vfs_init(&tree, allocator)
+	res: VFS_Tree
+	vfs_init(&res, allocator)
 	defer if !ok {
-		vfs_destroy(&tree)
+		vfs_destroy(&res)
 	}
 
-	root_node := &tree.nodes[tree.root_id]
+	root_node := &res.nodes[res.root_id]
 	root_node.mode = root_raw.mode & 0o7777
 	root_node.uid = root_raw.uid
 	root_node.gid = root_raw.gid
@@ -848,13 +849,13 @@ reader_extract_subpath :: proc(reader: ^Ext2_Reader, subpath: string, allocator:
 
 	ino_map := make(map[u32]u32, 128, allocator)
 	defer delete(ino_map)
-	ino_map[start_ino] = tree.root_id
+	ino_map[start_ino] = res.root_id
 
-	if !reader_walk_dir(reader, &tree, start_ino, tree.root_id, &ino_map, 0, skip_file_data, deferred_tag) {
+	if !reader_walk_dir(reader, &res, start_ino, res.root_id, &ino_map, 0, skip_file_data, deferred_tag) {
 		return {}, false
 	}
 
-	return tree, true
+	return res, true
 }
 
 // Reads a complete ext2 (or ext4-compat) disk image from memory into a VFS_Tree.
