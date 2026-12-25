@@ -35,13 +35,19 @@ Options:
                              (default: ${DOKAR_KERNEL_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/dokar/kernel})
   --credentials <file>       Apple signing & notarization credentials file
                              (default: ${DOKAR_APPLE_CREDENTIALS:-${XDG_CONFIG_HOME:-$HOME/.config}/dokar/apple-credentials})
+  --keychain-profile <name>  Use an `xcrun notarytool store-credentials` keychain profile
+                             instead of reading an App Store Connect API key from disk
+                             (default: ${NOTARY_KEYCHAIN_PROFILE:-})
   --output-dir <dir>         Base release output directory
                              (default: ${DOKAR_RELEASE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/dokar/releases})
   -h, --help                 Show this help message
 
-Credentials file format (0600 permissions recommended):
+Credentials file format (0600 permissions required):
   APPLE_SIGNING_IDENTITY=Developer ID Application: <Name> (<TEAM_ID>)
   APPLE_TEAM_ID=<TEAM_ID>
+  # Either configure a notarytool keychain profile:
+  # NOTARY_KEYCHAIN_PROFILE=<profile-name>
+  # Or provide App Store Connect API key credentials (.p8 must also be 0600/0400):
   APP_STORE_CONNECT_API_KEY_ID=<KEY_ID>
   APP_STORE_CONNECT_API_ISSUER_ID=<ISSUER_UUID>
   # Optional (defaults to $HOME/.appstoreconnect/private_keys/AuthKey_<KEY_ID>.p8):
@@ -50,6 +56,7 @@ EOF
 }
 
 credentials="${DOKAR_APPLE_CREDENTIALS:-${XDG_CONFIG_HOME:-$HOME/.config}/dokar/apple-credentials}"
+keychain_profile="${NOTARY_KEYCHAIN_PROFILE:-}"
 if [ -n "${DOKAR_KERNEL_CACHE:-}" ]; then
     kernel_cache_dir="${DOKAR_KERNEL_CACHE}"
 elif [ -n "${XDG_CACHE_HOME:-}" ]; then
@@ -57,7 +64,7 @@ elif [ -n "${XDG_CACHE_HOME:-}" ]; then
 else
     kernel_cache_dir="${HOME}/.cache/dokar/kernel"
 fi
-if [ -n "${DOKAR_RELEASE_DIR:-}" ]; then
+if [ "${DOKAR_RELEASE_DIR+set}" = "set" ]; then
     releases="${DOKAR_RELEASE_DIR}"
 elif [ -n "${XDG_CACHE_HOME:-}" ]; then
     releases="$(strip_trailing_slashes "${XDG_CACHE_HOME}")/dokar/releases"
@@ -103,6 +110,18 @@ while [ "$#" -gt 0 ]; do
             credentials="${1#--credentials=}"
             shift
             ;;
+        --keychain-profile)
+            if [ "$#" -lt 2 ]; then
+                echo "release-app.sh: --keychain-profile requires a profile name" >&2
+                exit 2
+            fi
+            keychain_profile="$2"
+            shift 2
+            ;;
+        --keychain-profile=*)
+            keychain_profile="${1#--keychain-profile=}"
+            shift
+            ;;
         --output-dir)
             if [ "$#" -lt 2 ]; then
                 echo "release-app.sh: --output-dir requires a directory path" >&2
@@ -127,6 +146,63 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 
+validate_target_dir() {
+    local opt_name="$1"
+    local dir_val="$2"
+    if [ -z "${dir_val}" ]; then
+        echo "release-app.sh: ${opt_name} cannot be empty" >&2
+        exit 2
+    fi
+    case "${dir_val}" in
+        -*)
+            echo "release-app.sh: ${opt_name} cannot start with '-': ${dir_val}" >&2
+            exit 2
+            ;;
+        .|..|../*|*/..|*/../*)
+            echo "release-app.sh: ${opt_name} contains unsafe path component: ${dir_val}" >&2
+            exit 2
+            ;;
+    esac
+    local stripped
+    stripped="$(strip_trailing_slashes "${dir_val}")"
+    if [ -z "${stripped}" ] || [ "${stripped}" = "/" ]; then
+        echo "release-app.sh: ${opt_name} cannot resolve to '/': ${dir_val}" >&2
+        exit 2
+    fi
+}
+
+assert_mode_0600() {
+    local path="$1"
+    local label="$2"
+    local mode=""
+    if mode="$(stat -L -f '%Lp' "$path" 2>/dev/null)"; then
+        :
+    elif mode="$(stat -L -c '%a' "$path" 2>/dev/null)"; then
+        :
+    else
+        echo "release-app.sh: failed to inspect permissions on ${label}" >&2
+        exit 1
+    fi
+    case "$mode" in
+        600|0600|400|0400) ;;
+        *)
+            echo "release-app.sh: ${label} has insecure permissions (${mode}); expected 0600 (not group/world readable)" >&2
+            exit 1
+            ;;
+    esac
+}
+
+validate_target_dir "--kernel-cache-dir" "${kernel_cache_dir}"
+validate_target_dir "--output-dir" "${releases}"
+if [ -n "$keychain_profile" ]; then
+    case "$keychain_profile" in
+        -*)
+            echo "release-app.sh: --keychain-profile cannot start with '-'" >&2
+            exit 2
+            ;;
+    esac
+fi
+
 kernel_cache_dir="$(strip_trailing_slashes "${kernel_cache_dir}")"
 releases="$(strip_trailing_slashes "${releases}")"
 
@@ -134,11 +210,6 @@ releases="$(strip_trailing_slashes "${releases}")"
 # 1. Load & validate Apple Developer ID / App Store Connect credentials
 #    (never print or log secret values, keys, or credential file contents)
 # -----------------------------------------------------------------------------
-if [ ! -f "$credentials" ]; then
-    echo "release-app.sh: $credentials is missing. It holds the Developer ID identity and App Store Connect API credentials that sign and notarize Dokar.app." >&2
-    exit 1
-fi
-
 trim_cred_value() {
     local v="$1"
     v="${v%$'\r'}"
@@ -149,36 +220,60 @@ trim_cred_value() {
     printf '%s' "$v"
 }
 
-identity=""
-team=""
+identity="${APPLE_SIGNING_IDENTITY:-}"
+team="${APPLE_TEAM_ID:-}"
 key_id=""
 issuer=""
 cred_key_path=""
+cred_keychain_profile=""
 
-while IFS= read -r raw_line || [ -n "$raw_line" ]; do
-    line="${raw_line%$'\r'}"
-    case "$line" in
-        ""|\#*) continue ;;
-    esac
-    line="${line#export }"
-    case "$line" in
-        *=*)
-            name="${line%%=*}"
-            value="$(trim_cred_value "${line#*=}")"
-            case "$name" in
-                APPLE_SIGNING_IDENTITY) identity="$value" ;;
-                APPLE_TEAM_ID) team="$value" ;;
-                APP_STORE_CONNECT_API_KEY_ID) key_id="$value" ;;
-                APP_STORE_CONNECT_API_ISSUER_ID) issuer="$value" ;;
-                APP_STORE_CONNECT_API_KEY_PATH) cred_key_path="$value" ;;
-                *) ;;
-            esac
+if [ -f "$credentials" ]; then
+    assert_mode_0600 "$credentials" "credentials file ($credentials)"
+    while IFS= read -r raw_line || [ -n "$raw_line" ]; do
+        line="${raw_line%$'\r'}"
+        case "$line" in
+            ""|\#*) continue ;;
+        esac
+        line="${line#export }"
+        case "$line" in
+            *=*)
+                name="${line%%=*}"
+                value="$(trim_cred_value "${line#*=}")"
+                case "$name" in
+                    APPLE_SIGNING_IDENTITY) identity="$value" ;;
+                    APPLE_TEAM_ID) team="$value" ;;
+                    APP_STORE_CONNECT_API_KEY_ID) key_id="$value" ;;
+                    APP_STORE_CONNECT_API_ISSUER_ID) issuer="$value" ;;
+                    APP_STORE_CONNECT_API_KEY_PATH) cred_key_path="$value" ;;
+                    NOTARY_KEYCHAIN_PROFILE) cred_keychain_profile="$value" ;;
+                    *) ;;
+                esac
+                ;;
+        esac
+    done < "$credentials"
+elif [ -z "$keychain_profile" ] || [ -z "$identity" ] || [ -z "$team" ]; then
+    echo "release-app.sh: $credentials is missing. It holds the Developer ID identity and App Store Connect credentials (or pass --keychain-profile with APPLE_SIGNING_IDENTITY and APPLE_TEAM_ID)." >&2
+    exit 1
+fi
+
+if [ -z "$keychain_profile" ] && [ -n "$cred_keychain_profile" ]; then
+    keychain_profile="$cred_keychain_profile"
+fi
+if [ -n "$keychain_profile" ]; then
+    case "$keychain_profile" in
+        -*)
+            echo "release-app.sh: --keychain-profile cannot start with '-'" >&2
+            exit 2
             ;;
     esac
-done < "$credentials"
+fi
 
 missing=""
-for var_name in APPLE_SIGNING_IDENTITY APPLE_TEAM_ID APP_STORE_CONNECT_API_KEY_ID APP_STORE_CONNECT_API_ISSUER_ID; do
+required_vars="APPLE_SIGNING_IDENTITY APPLE_TEAM_ID"
+if [ -z "$keychain_profile" ]; then
+    required_vars="$required_vars APP_STORE_CONNECT_API_KEY_ID APP_STORE_CONNECT_API_ISSUER_ID"
+fi
+for var_name in $required_vars; do
     case "$var_name" in
         APPLE_SIGNING_IDENTITY) val="$identity" ;;
         APPLE_TEAM_ID) val="$team" ;;
@@ -190,7 +285,7 @@ for var_name in APPLE_SIGNING_IDENTITY APPLE_TEAM_ID APP_STORE_CONNECT_API_KEY_I
     fi
 done
 if [ -n "$missing" ]; then
-    echo "release-app.sh: $credentials names no value for:$missing" >&2
+    echo "release-app.sh: missing required signing/notarization setting(s):$missing" >&2
     exit 1
 fi
 
@@ -202,17 +297,21 @@ case "$identity" in
         ;;
 esac
 
-if [ -n "${APP_STORE_CONNECT_API_KEY_PATH:-}" ]; then
-    key="${APP_STORE_CONNECT_API_KEY_PATH}"
-elif [ -n "$cred_key_path" ]; then
-    key="$cred_key_path"
-else
-    key="$HOME/.appstoreconnect/private_keys/AuthKey_${key_id}.p8"
-fi
+key=""
+if [ -z "$keychain_profile" ]; then
+    if [ -n "${APP_STORE_CONNECT_API_KEY_PATH:-}" ]; then
+        key="${APP_STORE_CONNECT_API_KEY_PATH}"
+    elif [ -n "$cred_key_path" ]; then
+        key="$cred_key_path"
+    else
+        key="$HOME/.appstoreconnect/private_keys/AuthKey_${key_id}.p8"
+    fi
 
-if [ ! -f "$key" ]; then
-    echo "release-app.sh: the App Store Connect API private key (.p8) does not exist at the configured path." >&2
-    exit 1
+    if [ ! -f "$key" ]; then
+        echo "release-app.sh: the App Store Connect API private key (.p8) does not exist at the configured path." >&2
+        exit 1
+    fi
+    assert_mode_0600 "$key" "App Store Connect API private key (.p8)"
 fi
 
 if ! security find-identity -v -p codesigning | grep -qF "\"$identity\""; then
@@ -314,10 +413,20 @@ fi
 built_on="$(date -u +%Y-%m-%d)"
 min_macos="${DOKAR_MIN_MACOS:-15.0}"
 
-work="${releases}/.work.$$"
-rm -rf "${work:?}"
-mkdir -p "${work}"
-trap 'rm -rf "${work:?}"' EXIT INT TERM
+mkdir -p "${releases}"
+releases="$(CDPATH= cd -- "${releases}" && pwd)"
+validate_target_dir "--output-dir" "${releases}"
+work="$(mktemp -d "${releases}/.work.XXXXXX")"
+terminal_stage=""
+cleanup() {
+    if [ -n "${work:-}" ] && [ -d "${work}" ]; then
+        rm -rf -- "${work}"
+    fi
+    if [ -n "${terminal_stage:-}" ] && [ -e "${terminal_stage}" ]; then
+        rm -f -- "${terminal_stage}"
+    fi
+}
+trap cleanup EXIT INT TERM
 
 # -----------------------------------------------------------------------------
 # 5. Build Odin CLI, static ARM64 Linux /init (0-module initramfs), and Go GUI
@@ -378,13 +487,16 @@ holds_terminal_library() { [ -f "$1" ] && [ "$(shasum -a 256 "$1" | cut -d' ' -f
 if ! holds_terminal_library "${terminal_library}"; then
     echo "release-app.sh: downloading ${terminal_name} (SHA-256 verified)..." >&2
     mkdir -p "${terminal_cache}"
-    curl --fail --silent --show-error --location --output "${terminal_library}.$$" "${terminal_url}" >&2
-    if ! holds_terminal_library "${terminal_library}.$$"; then
-        rm -f "${terminal_library}.$$"
+    terminal_stage="$(mktemp "${terminal_cache}/.${terminal_name}.tmp.XXXXXX")"
+    curl --fail --silent --show-error --location --output "${terminal_stage}" "${terminal_url}" >&2
+    if ! holds_terminal_library "${terminal_stage}"; then
+        rm -f -- "${terminal_stage}"
+        terminal_stage=""
         echo "release-app.sh: ${terminal_url} does not hold the SHA-256 ${terminal_sha} that mygo-plugin.json names" >&2
         exit 1
     fi
-    mv "${terminal_library}.$$" "${terminal_library}"
+    mv -f -- "${terminal_stage}" "${terminal_library}"
+    terminal_stage=""
 fi
 
 cp "${terminal_library}" "${app}/Contents/Resources/${terminal_name}"
@@ -516,15 +628,21 @@ echo "release-app.sh: verified Hardened Runtime libghostty-vt load (${loaded_lib
 # -----------------------------------------------------------------------------
 notarize() {
     local file="$1" result submission status
+    local -a notary_auth
+    if [ -n "$keychain_profile" ]; then
+        notary_auth=(--keychain-profile "$keychain_profile")
+    else
+        notary_auth=(--key "$key" --key-id "$key_id" --issuer "$issuer")
+    fi
     echo "release-app.sh: sending $(basename "$file") to Apple's notary service and waiting for its verdict..." >&2
-    result="$(xcrun notarytool submit "$file" --key "$key" --key-id "$key_id" --issuer "$issuer" --wait --output-format json)" || {
+    result="$(xcrun notarytool submit "$file" "${notary_auth[@]}" --wait --output-format json)" || {
         echo "release-app.sh: notarytool failed for $file: $result" >&2
         exit 1
     }
     read -r submission status < <(python3 -I -c 'import json, sys; r = json.load(sys.stdin); print(r["id"], r["status"])' <<< "$result")
     if [ "$status" != "Accepted" ]; then
         echo "release-app.sh: Apple's notary service answered '$status' for $file (submission $submission). Its log:" >&2
-        xcrun notarytool log "$submission" --key "$key" --key-id "$key_id" --issuer "$issuer" >&2
+        xcrun notarytool log "$submission" "${notary_auth[@]}" >&2
         exit 1
     fi
     echo "release-app.sh: Apple accepted $(basename "$file") (submission $submission)" >&2
@@ -556,7 +674,14 @@ xcrun stapler validate "${image}" >&2
 spctl --assess --type open --context context:primary-signature --verbose=4 "${image}" >&2
 
 release="${releases}/${name}"
-rm -rf "${release:?}"
+case "${name}" in
+    ""|-*|*/*|*..*)
+        echo "release-app.sh: refusing unsafe release directory name: ${name}" >&2
+        exit 1
+        ;;
+esac
+validate_target_dir "release directory" "${release}"
+rm -rf -- "${release:?}"
 mkdir -p "${release}"
 mv "${app}" "${release}/Dokar.app"
 mv "${image}" "${release}/${dmg_name}"

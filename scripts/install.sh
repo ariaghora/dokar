@@ -61,8 +61,8 @@ EOF
 }
 
 # Defaults (overridable via env vars or CLI flags)
-BIN_DIR="${DOKAR_BIN_DIR:-${HOME}/.local/bin}"
-APP_DIR="${DOKAR_APP_DIR:-${HOME}/Applications}"
+BIN_DIR="${DOKAR_BIN_DIR-${HOME}/.local/bin}"
+APP_DIR="${DOKAR_APP_DIR-${HOME}/Applications}"
 if [ -n "${DOKAR_HOME:-}" ]; then
     DATA_DIR="${DOKAR_HOME}"
 elif [ -n "${XDG_DATA_HOME:-}" ]; then
@@ -210,19 +210,60 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 
-if [ -z "${BIN_DIR}" ]; then
-    echo "error: --bin-dir cannot be empty" >&2
-    exit 2
-fi
-if [ -z "${DATA_DIR}" ]; then
-    echo "error: --data-dir cannot be empty" >&2
-    exit 2
-fi
+validate_target_dir() {
+    opt_name="$1"
+    dir_val="$2"
+    if [ -z "${dir_val}" ]; then
+        echo "error: ${opt_name} cannot be empty" >&2
+        exit 2
+    fi
+    case "${dir_val}" in
+        -*)
+            echo "error: ${opt_name} cannot start with '-': ${dir_val}" >&2
+            exit 2
+            ;;
+        .|..|../*|*/..|*/../*)
+            echo "error: ${opt_name} contains unsafe path component: ${dir_val}" >&2
+            exit 2
+            ;;
+    esac
+    stripped="$(strip_trailing_slashes "${dir_val}")"
+    if [ -z "${stripped}" ] || [ "${stripped}" = "/" ]; then
+        echo "error: ${opt_name} cannot resolve to '/': ${dir_val}" >&2
+        exit 2
+    fi
+}
+
+assert_dokar_app_path() {
+    p="$1"
+    case "${p}" in
+        ""|"/"|"/Dokar.app"|-*|*/Dokar.app/*)
+            echo "error: refusing unsafe Dokar.app target path: ${p}" >&2
+            exit 2
+            ;;
+        */Dokar.app) ;;
+        *)
+            echo "error: refusing unexpected Dokar.app target path: ${p}" >&2
+            exit 2
+            ;;
+    esac
+}
+
+validate_target_dir "--bin-dir" "${BIN_DIR}"
+validate_target_dir "--data-dir" "${DATA_DIR}"
+validate_target_dir "--app-dir" "${APP_DIR}"
+validate_target_dir "--kernel-cache-dir" "${KERNEL_CACHE_DIR}"
 
 BIN_DIR="$(strip_trailing_slashes "${BIN_DIR}")"
 DATA_DIR="$(strip_trailing_slashes "${DATA_DIR}")"
 APP_DIR="$(strip_trailing_slashes "${APP_DIR}")"
 KERNEL_CACHE_DIR="$(strip_trailing_slashes "${KERNEL_CACHE_DIR}")"
+
+HOME_NORM="$(strip_trailing_slashes "${HOME:-}")"
+if [ -n "${HOME_NORM}" ] && [ "${DATA_DIR}" = "${HOME_NORM}" ]; then
+    echo "error: --data-dir cannot be HOME (${HOME_NORM})" >&2
+    exit 2
+fi
 
 is_monolithic_kernel_dir() {
     kdir="$1"
@@ -270,9 +311,10 @@ fi
 # -----------------------------------------------------------------------------
 if [ "${UNINSTALL_APP}" -eq 1 ] && [ "${UNINSTALL}" -eq 0 ]; then
     app_path="${APP_DIR}/Dokar.app"
+    assert_dokar_app_path "${app_path}"
     removed_any=0
-    if [ -e "${app_path}" ]; then
-        rm -rf "${app_path}"
+    if [ -e "${app_path}" ] || [ -L "${app_path}" ]; then
+        rm -rf -- "${app_path:?}"
         echo "Removed: ${app_path}"
         removed_any=1
     fi
@@ -298,9 +340,11 @@ fi
 if [ "${UNINSTALL}" -eq 1 ]; then
     removed=0
 
-    if [ -e "${APP_DIR}/Dokar.app" ]; then
-        rm -rf "${APP_DIR}/Dokar.app"
-        echo "Removed: ${APP_DIR}/Dokar.app"
+    app_path="${APP_DIR}/Dokar.app"
+    assert_dokar_app_path "${app_path}"
+    if [ -e "${app_path}" ] || [ -L "${app_path}" ]; then
+        rm -rf -- "${app_path:?}"
+        echo "Removed: ${app_path}"
         removed=1
     fi
 
@@ -438,16 +482,32 @@ fi
 TMP_WORK="$(mktemp -d "$(strip_trailing_slashes "${TMPDIR:-/tmp}")/dokar-install.XXXXXX")"
 BIN_STAGE=""
 INITRD_STAGE=""
+TERMINAL_STAGE=""
+APP_STAGE_DIR=""
+LINK_STAGE_DIR=""
+SHIM_STAGE_DIR=""
 
 cleanup() {
     if [ -n "${TMP_WORK}" ] && [ -d "${TMP_WORK}" ]; then
-        rm -rf "${TMP_WORK}"
+        rm -rf -- "${TMP_WORK}"
     fi
     if [ -n "${BIN_STAGE}" ] && [ -e "${BIN_STAGE}" ]; then
-        rm -f "${BIN_STAGE}"
+        rm -f -- "${BIN_STAGE}"
     fi
     if [ -n "${INITRD_STAGE}" ] && [ -e "${INITRD_STAGE}" ]; then
-        rm -f "${INITRD_STAGE}"
+        rm -f -- "${INITRD_STAGE}"
+    fi
+    if [ -n "${TERMINAL_STAGE}" ] && [ -e "${TERMINAL_STAGE}" ]; then
+        rm -f -- "${TERMINAL_STAGE}"
+    fi
+    if [ -n "${APP_STAGE_DIR}" ] && [ -d "${APP_STAGE_DIR}" ]; then
+        rm -rf -- "${APP_STAGE_DIR}"
+    fi
+    if [ -n "${LINK_STAGE_DIR}" ] && [ -d "${LINK_STAGE_DIR}" ]; then
+        rm -rf -- "${LINK_STAGE_DIR}"
+    fi
+    if [ -n "${SHIM_STAGE_DIR}" ] && [ -d "${SHIM_STAGE_DIR}" ]; then
+        rm -rf -- "${SHIM_STAGE_DIR}"
     fi
 }
 trap cleanup EXIT INT TERM
@@ -646,13 +706,16 @@ print(files[0]["name"], files[0]["sha256"], files[0]["url"])' "${terminal_plugin
     if [ ! -f "${terminal_library}" ] || [ "$(shasum -a 256 "${terminal_library}" | cut -d' ' -f1)" != "${terminal_sha}" ]; then
         echo "Fetching ${terminal_name} (SHA-256 verified)..."
         mkdir -p "${terminal_cache}"
-        curl --fail --silent --show-error --location --output "${terminal_library}.$$" "${terminal_url}"
-        if [ "$(shasum -a 256 "${terminal_library}.$$" | cut -d' ' -f1)" != "${terminal_sha}" ]; then
-            rm -f "${terminal_library}.$$"
+        TERMINAL_STAGE="$(mktemp "${terminal_cache}/.${terminal_name}.tmp.XXXXXX")"
+        curl --fail --silent --show-error --location --output "${TERMINAL_STAGE}" "${terminal_url}"
+        if [ "$(shasum -a 256 "${TERMINAL_STAGE}" | cut -d' ' -f1)" != "${terminal_sha}" ]; then
+            rm -f -- "${TERMINAL_STAGE}"
+            TERMINAL_STAGE=""
             echo "error: ${terminal_url} does not match expected SHA-256 ${terminal_sha}" >&2
             exit 1
         fi
-        mv "${terminal_library}.$$" "${terminal_library}"
+        mv -f -- "${TERMINAL_STAGE}" "${terminal_library}"
+        TERMINAL_STAGE=""
     fi
     cp "${terminal_library}" "${app_stage}/Contents/Resources/${terminal_name}"
     chmod 755 "${app_stage}/Contents/Resources/${terminal_name}"
@@ -758,21 +821,26 @@ PLIST
 
     mkdir -p "${APP_DIR}"
     APP_DIR="$(CDPATH= cd -- "${APP_DIR}" && pwd)"
+    validate_target_dir "--app-dir" "${APP_DIR}"
     app_dest="${APP_DIR}/Dokar.app"
-    app_tmp="${APP_DIR}/.Dokar.app.tmp.$$"
-    rm -rf "${app_tmp}"
-    cp -Rp "${app_stage}" "${app_tmp}"
+    assert_dokar_app_path "${app_dest}"
+    APP_STAGE_DIR="$(mktemp -d "${APP_DIR}/.Dokar.app.stage.XXXXXX")"
+    app_tmp="${APP_STAGE_DIR}/Dokar.app"
+    cp -Rp -- "${app_stage}" "${app_tmp}"
     codesign --verify "${app_tmp}/Contents/Helpers/dokar"
     codesign --verify "${app_tmp}"
-    rm -rf "${app_dest}"
-    mv "${app_tmp}" "${app_dest}"
+    rm -rf -- "${app_dest:?}"
+    mv -- "${app_tmp}" "${app_dest}"
+    rm -rf -- "${APP_STAGE_DIR}"
+    APP_STAGE_DIR=""
 
     # Single source of truth: symlink ${BIN_DIR}/dokar -> Dokar.app/Contents/Helpers/dokar
     mkdir -p "${BIN_DIR}"
-    link_stage="${BIN_DIR}/.dokar.link.tmp.$$"
-    rm -f "${link_stage}"
-    ln -s "${app_dest}/Contents/Helpers/dokar" "${link_stage}"
-    mv -f "${link_stage}" "${BIN_DIR}/dokar"
+    LINK_STAGE_DIR="$(mktemp -d "${BIN_DIR}/.dokar.link.stage.XXXXXX")"
+    ln -s -- "${app_dest}/Contents/Helpers/dokar" "${LINK_STAGE_DIR}/dokar"
+    mv -f -- "${LINK_STAGE_DIR}/dokar" "${BIN_DIR}/dokar"
+    rmdir -- "${LINK_STAGE_DIR}"
+    LINK_STAGE_DIR=""
 
     # Remove stale legacy guest runtime copies from ${DATA_DIR} for every asset
     # now bundled inside Dokar.app/Contents/Resources/guest so upgrades never
@@ -812,8 +880,11 @@ fi
 # -----------------------------------------------------------------------------
 if [ "${DOCKER_SHIM}" -eq 1 ]; then
     shim_path="${BIN_DIR}/docker"
-    rm -f "${shim_path}"
-    ln -s dokar "${shim_path}"
+    SHIM_STAGE_DIR="$(mktemp -d "${BIN_DIR}/.docker.shim.stage.XXXXXX")"
+    ln -s dokar "${SHIM_STAGE_DIR}/docker"
+    mv -f -- "${SHIM_STAGE_DIR}/docker" "${shim_path}"
+    rmdir -- "${SHIM_STAGE_DIR}"
+    SHIM_STAGE_DIR=""
     echo "Installed docker shim: ${shim_path} -> dokar"
 fi
 
