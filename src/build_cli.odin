@@ -1337,21 +1337,95 @@ evaluate_build_boot_result :: proc(res: vmm.Boot_Result, allocator := context.al
 }
 
 @(private = "file")
+build_write_all_fd :: proc(fd: posix.FD, data: []u8) -> bool {
+	off := 0
+	for off < len(data) {
+		rem := len(data) - off
+		n := posix.write(fd, raw_data(data[off:]), uint(rem))
+		if n < 0 {
+			if posix.errno() == .EINTR {
+				continue
+			}
+			return false
+		}
+		if n == 0 {
+			return false
+		}
+		off += int(n)
+	}
+	return true
+}
+
+// Creates a dedicated 0700 directory for a subprocess RUN spec/result pair and returns
+// an open O_DIRECTORY|O_NOFOLLOW dirfd alongside the spec/result paths.
+@(private)
+prepare_build_run_subproc_dir :: proc(
+	base_tmp_dir: string,
+	seq: u64,
+	allocator: mem.Allocator,
+) -> (run_dir: string, dir_fd: posix.FD, spec_name: string, spec_path: string, res_path: string, ok: bool) {
+	tmp_dir := base_tmp_dir if len(base_tmp_dir) > 0 else "/tmp"
+	if !os.is_dir(tmp_dir) {
+		_ = os.make_directory_all(tmp_dir)
+	}
+	pid := os.get_pid()
+	trimmed := strings.trim_right(tmp_dir, "/")
+	run_dir = fmt.aprintf("%s/dokar-run-%d-%d", trimmed, pid, seq, allocator = allocator)
+	crun_dir := strings.clone_to_cstring(run_dir, context.temp_allocator)
+	if posix.mkdir(crun_dir, transmute(posix.mode_t)u16(0o700)) != .OK {
+		delete(run_dir, allocator)
+		return "", -1, "", "", "", false
+	}
+	dir_fd = posix.open(crun_dir, {.DIRECTORY, .NOFOLLOW, .CLOEXEC})
+	if dir_fd < 0 {
+		_ = os.remove_all(run_dir)
+		delete(run_dir, allocator)
+		return "", -1, "", "", "", false
+	}
+	_ = posix.fchmod(dir_fd, transmute(posix.mode_t)u16(0o700))
+	spec_name = fmt.aprintf("dokar-run-spec-%d-%d.json", pid, seq, allocator = allocator)
+	spec_path = fmt.aprintf("%s/%s", run_dir, spec_name, allocator = allocator)
+	res_path = fmt.aprintf("%s/dokar-run-res-%d-%d.json", run_dir, pid, seq, allocator = allocator)
+	return run_dir, dir_fd, spec_name, spec_path, res_path, true
+}
+
+// Atomically creates a 0600 file inside `dir_fd` using O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC.
+@(private)
+write_private_run_spec_file :: proc(dir_fd: posix.FD, file_name: string, data: []u8) -> bool {
+	if dir_fd < 0 || len(file_name) == 0 {
+		return false
+	}
+	cname := strings.clone_to_cstring(file_name, context.temp_allocator)
+	fd := posix.openat(dir_fd, cname, {.WRONLY, .CREAT, .EXCL, .NOFOLLOW, .CLOEXEC}, transmute(posix.mode_t)u16(0o600))
+	if fd < 0 {
+		return false
+	}
+	wok := build_write_all_fd(fd, data)
+	_ = posix.fchmod(fd, transmute(posix.mode_t)u16(0o600))
+	posix.close(fd)
+	if !wok {
+		_ = posix.unlinkat(dir_fd, cname, {})
+		return false
+	}
+	return true
+}
+
+@(private = "file")
 build_microvm_run_step_subprocess :: proc(
 	vm: ^Build_VM_Ctx,
 	req: build.Run_Step_Request,
 	allocator: mem.Allocator,
 ) -> build.Run_Step_Result {
 	tmp_dir := vm.run_tmp_dir if len(vm.run_tmp_dir) > 0 else "/tmp"
-	if !os.is_dir(tmp_dir) {
-		_ = os.make_directory_all(tmp_dir)
-	}
 	seq := sync.atomic_add(&vm.subproc_seq, 1) + 1
-	spec_path := fmt.aprintf("%s/dokar-run-spec-%d-%d.json", strings.trim_right(tmp_dir, "/"), os.get_pid(), seq, allocator = allocator)
-	res_path := fmt.aprintf("%s/dokar-run-res-%d-%d.json", strings.trim_right(tmp_dir, "/"), os.get_pid(), seq, allocator = allocator)
+	run_dir, dir_fd, spec_name, spec_path, res_path, dir_ok := prepare_build_run_subproc_dir(tmp_dir, seq, allocator)
+	if !dir_ok {
+		return build.Run_Step_Result{exit_code = 1, err_msg = strings.clone("failed to create private _build-run directory", allocator), ok = false}
+	}
 	defer {
-		_ = os.remove(spec_path)
-		_ = os.remove(res_path)
+		_ = os.remove_all(run_dir)
+		delete(run_dir, allocator)
+		delete(spec_name, allocator)
 		delete(spec_path, allocator)
 		delete(res_path, allocator)
 	}
@@ -1396,10 +1470,13 @@ build_microvm_run_step_subprocess :: proc(
 	}
 	spec_json, merr := json.marshal(spec, {}, allocator)
 	if merr != nil {
+		posix.close(dir_fd)
 		return build.Run_Step_Result{exit_code = 1, err_msg = strings.clone("failed to marshal _build-run spec", allocator), ok = false}
 	}
 	defer delete(spec_json, allocator)
-	if os.write_entire_file(spec_path, spec_json) != nil {
+	wrote_spec := write_private_run_spec_file(dir_fd, spec_name, spec_json)
+	posix.close(dir_fd)
+	if !wrote_spec {
 		return build.Run_Step_Result{exit_code = 1, err_msg = strings.clone("failed to write _build-run spec", allocator), ok = false}
 	}
 
@@ -1656,7 +1733,13 @@ cmd_build_run_internal :: proc(args: []string) -> int {
 		err_msg   = step_res.err_msg,
 	}
 	if out_bytes, merr := json.marshal(out_payload, {}, a); merr == nil {
-		_ = os.write_entire_file(spec.result_path, out_bytes)
+		cres := strings.clone_to_cstring(spec.result_path, a)
+		rfd := posix.open(cres, {.WRONLY, .CREAT, .EXCL, .NOFOLLOW, .CLOEXEC}, transmute(posix.mode_t)u16(0o600))
+		if rfd >= 0 {
+			_ = build_write_all_fd(rfd, out_bytes)
+			_ = posix.fchmod(rfd, transmute(posix.mode_t)u16(0o600))
+			posix.close(rfd)
+		}
 	}
 	return 0 if step_res.ok else 1
 }
