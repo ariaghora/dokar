@@ -27,6 +27,14 @@ Guest_Mem :: struct {
 	size:     u64,
 }
 
+// Overflow-safe GPA addition (rejects u64 wrap-around).
+gpa_add :: proc(base: u64, off: u64) -> (u64, bool) {
+	if off > max(u64) - base {
+		return 0, false
+	}
+	return base + off, true
+}
+
 // Translates a guest physical range [gpa, gpa + length) into a host byte slice.
 // Strictly rejects any address outside mapped guest RAM or u64 overflow.
 gpa_to_slice :: proc(gmem: Guest_Mem, gpa: u64, length: u64) -> ([]u8, bool) {
@@ -88,7 +96,11 @@ write_u16_le :: proc(gmem: Guest_Mem, gpa: u64, val: u16) -> bool {
 
 @(private)
 read_desc :: proc(gmem: Guest_Mem, table_gpa: u64, idx: u16) -> (addr: u64, length: u32, flags: u16, next: u16, ok: bool) {
-	s, sok := gpa_to_slice(gmem, table_gpa + u64(idx) * DESC_SIZE, DESC_SIZE)
+	desc_gpa, gok := gpa_add(table_gpa, u64(idx) * DESC_SIZE)
+	if !gok {
+		return 0, 0, 0, 0, false
+	}
+	s, sok := gpa_to_slice(gmem, desc_gpa, DESC_SIZE)
 	if !sok {
 		return 0, 0, 0, 0, false
 	}
@@ -107,7 +119,11 @@ queue_pop :: proc(q: ^Queue, gmem: Guest_Mem, event_idx: bool) -> (has_item: boo
 		return false, true
 	}
 
-	avail_idx, ok := read_u16_le(gmem, q.avail_gpa + 2)
+	avail_idx_gpa, aok := gpa_add(q.avail_gpa, 2)
+	if !aok {
+		return false, false
+	}
+	avail_idx, ok := read_u16_le(gmem, avail_idx_gpa)
 	if !ok {
 		return false, false
 	}
@@ -118,7 +134,12 @@ queue_pop :: proc(q: ^Queue, gmem: Guest_Mem, event_idx: bool) -> (has_item: boo
 	}
 
 	ring_slot := u64(q.last_avail_idx & (q.size - 1))
-	head_idx, hok := read_u16_le(gmem, q.avail_gpa + 4 + ring_slot * 2)
+	ring_gpa, rok := gpa_add(q.avail_gpa, 4 + ring_slot * 2)
+	if !rok {
+		q.last_avail_idx += 1
+		return true, false
+	}
+	head_idx, hok := read_u16_le(gmem, ring_gpa)
 	if !hok || head_idx >= q.size {
 		q.last_avail_idx += 1
 		return true, false
@@ -128,8 +149,9 @@ queue_pop :: proc(q: ^Queue, gmem: Guest_Mem, event_idx: bool) -> (has_item: boo
 
 	// Publish avail_event so the guest driver knows when to kick again.
 	if event_idx {
-		avail_event_gpa := q.used_gpa + 4 + u64(q.size) * USED_ELEM_SIZE
-		_ = write_u16_le(gmem, avail_event_gpa, q.last_avail_idx)
+		if avail_event_gpa, eok := gpa_add(q.used_gpa, 4 + u64(q.size) * USED_ELEM_SIZE); eok {
+			_ = write_u16_le(gmem, avail_event_gpa, q.last_avail_idx)
+		}
 		sync.atomic_thread_fence(.Release)
 	}
 
@@ -196,7 +218,10 @@ queue_push_used :: proc(q: ^Queue, gmem: Guest_Mem, head_idx: u16, written_len: 
 		return false
 	}
 	slot := u64(q.last_used_idx & (q.size - 1))
-	elem_gpa := q.used_gpa + 4 + slot * USED_ELEM_SIZE
+	elem_gpa, gok := gpa_add(q.used_gpa, 4 + slot * USED_ELEM_SIZE)
+	if !gok {
+		return false
+	}
 	s, ok := gpa_to_slice(gmem, elem_gpa, USED_ELEM_SIZE)
 	if !ok {
 		return false
@@ -206,7 +231,11 @@ queue_push_used :: proc(q: ^Queue, gmem: Guest_Mem, head_idx: u16, written_len: 
 
 	sync.atomic_thread_fence(.Release)
 	q.last_used_idx += 1
-	return write_u16_le(gmem, q.used_gpa + 2, q.last_used_idx)
+	used_idx_gpa, uok := gpa_add(q.used_gpa, 2)
+	if !uok {
+		return false
+	}
+	return write_u16_le(gmem, used_idx_gpa, q.last_used_idx)
 }
 
 // VirtIO 1.2 §2.7.7.2: vring_need_event(event_idx, new_idx, old_idx)
@@ -223,7 +252,10 @@ queue_needs_irq :: proc(q: ^Queue, gmem: Guest_Mem, old_used_idx: u16, event_idx
 	sync.atomic_thread_fence(.Seq_Cst)
 
 	if event_idx {
-		used_event_gpa := q.avail_gpa + 4 + u64(q.size) * 2
+		used_event_gpa, gok := gpa_add(q.avail_gpa, 4 + u64(q.size) * 2)
+		if !gok {
+			return true
+		}
 		used_event, ok := read_u16_le(gmem, used_event_gpa)
 		if !ok {
 			return true

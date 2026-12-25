@@ -514,7 +514,7 @@ balloon_process_pfn_queue :: proc(b: ^Balloon_Device, queue_idx: int, is_inflate
 		return
 	}
 	q := &b.transport.queues[queue_idx]
-	if !q.ready {
+	if !q.ready || q.size == 0 {
 		return
 	}
 	if is_inflate {
@@ -526,8 +526,9 @@ balloon_process_pfn_queue :: proc(b: ^Balloon_Device, queue_idx: int, is_inflate
 	event_idx := mmio_has_feature(&b.transport, VIRTIO_RING_F_EVENT_IDX)
 	old_used := q.last_used_idx
 	ready_cnt := 0
+	max_chains := int(q.size)
 
-	for {
+	for drained := 0; drained < max_chains; drained += 1 {
 		has_item, valid := queue_pop(q, gmem, event_idx)
 		if !has_item {
 			break
@@ -737,7 +738,7 @@ balloon_process_stats :: proc(b: ^Balloon_Device, queue_idx: int, gmem: Guest_Me
 		return
 	}
 	q := &b.transport.queues[queue_idx]
-	if !q.ready {
+	if !q.ready || q.size == 0 {
 		return
 	}
 	if count_empty_kick {
@@ -746,8 +747,9 @@ balloon_process_stats :: proc(b: ^Balloon_Device, queue_idx: int, gmem: Guest_Me
 	event_idx := mmio_has_feature(&b.transport, VIRTIO_RING_F_EVENT_IDX)
 	old_used := q.last_used_idx
 	popped_any := false
+	max_chains := int(q.size)
 
-	for {
+	for drained := 0; drained < max_chains; drained += 1 {
 		has_item, valid := queue_pop(q, gmem, event_idx)
 		if !has_item {
 			break
@@ -839,14 +841,15 @@ balloon_process_reporting :: proc(b: ^Balloon_Device, queue_idx: int, gmem: Gues
 		return
 	}
 	q := &b.transport.queues[queue_idx]
-	if !q.ready {
+	if !q.ready || q.size == 0 {
 		return
 	}
 	b.stats.reporting_kicks += 1
 	event_idx := mmio_has_feature(&b.transport, VIRTIO_RING_F_EVENT_IDX)
 	old_used := q.last_used_idx
+	max_chains := int(q.size)
 
-	for {
+	for drained := 0; drained < max_chains; drained += 1 {
 		has_item, valid := queue_pop(q, gmem, event_idx)
 		if !has_item {
 			break

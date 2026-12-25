@@ -36,7 +36,8 @@ VIRTIO_BLK_S_UNSUPP :: u8(2)
 BLK_SECTOR_SIZE :: u64(512)
 BLK_QUEUE_SIZE  :: u16(256)
 BLK_MAX_SEGS    :: MAX_CHAIN_DESCS - 2
-BLK_MAX_SEG_SZ  :: u32(1 << 20) // 1 MiB
+BLK_MAX_SEG_SZ    :: u32(1 << 20) // 1 MiB
+BLK_MAX_REQ_BYTES :: u64(BLK_MAX_SEGS) * u64(BLK_MAX_SEG_SZ) // 126 MiB; prevents u32 used-len wrap
 BLK_ID_STRING   :: "dokar-blk0"
 
 Blk_Stats :: struct {
@@ -115,7 +116,7 @@ blk_open :: proc(
 	no_fsync: bool = false,
 ) -> bool {
 	cpath := strings.clone_to_cstring(path, context.temp_allocator)
-	oflags: posix.O_Flags = {} if read_only else {.RDWR}
+	oflags: posix.O_Flags = {.CLOEXEC} if read_only else {.RDWR, .CLOEXEC}
 	fd := posix.open(cpath, oflags)
 	if fd < 0 {
 		return false
@@ -209,14 +210,15 @@ do_pwritev_all :: proc(fd: posix.FD, iov: []posix.iovec, total: u64, offset: u64
 // most one coalesced SPI completion interrupt. Zero heap allocations.
 blk_process_queue :: proc(b: ^Blk_Device, gmem: Guest_Mem) {
 	q := &b.transport.queues[0]
-	if !q.ready {
+	if !q.ready || q.size == 0 {
 		return
 	}
 	b.stats.kicks += 1
 	event_idx := mmio_has_feature(&b.transport, VIRTIO_RING_F_EVENT_IDX)
 	old_used := q.last_used_idx
+	max_chains := int(q.size)
 
-	for {
+	for drained := 0; drained < max_chains; drained += 1 {
 		has_item, valid := queue_pop(q, gmem, event_idx)
 		if !has_item {
 			break
@@ -278,6 +280,10 @@ blk_process_queue :: proc(b: ^Blk_Device, gmem: Guest_Mem) {
 				seg_len := u64(q.chain.lens[i])
 				if seg_len == 0 {
 					continue
+				}
+				if total_bytes > BLK_MAX_REQ_BYTES || seg_len > BLK_MAX_REQ_BYTES - total_bytes {
+					segs_ok = false
+					break
 				}
 				seg, sok := gpa_to_slice(gmem, q.chain.addrs[i], seg_len)
 				if !sok {

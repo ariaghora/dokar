@@ -1,6 +1,7 @@
 package virtio
 
 import "core:encoding/endian"
+import "core:sync"
 
 // VirtIO 1.2 MMIO v2 register offsets (Section 4.2.2)
 MMIO_MAGIC_VALUE         :: u64(0x000)
@@ -117,7 +118,7 @@ mmio_reset :: proc(t: ^MMIO_Transport) {
 	t.device_features_sel = 0
 	t.driver_features_sel = 0
 	t.queue_sel = 0
-	t.status = 0
+	sync.atomic_store(&t.status, 0)
 	t.interrupt_status = 0
 	for i in u32(0) ..< t.num_queues {
 		queue_reset(&t.queues[i], t.queue_max_sizes[i])
@@ -196,7 +197,9 @@ mmio_read :: proc(t: ^MMIO_Transport, offset: u64, access_bytes: u64) -> u64 {
 mmio_write :: proc(t: ^MMIO_Transport, offset: u64, value: u64, access_bytes: u64) -> (kicked_queue: int, did_kick: bool) {
 	if offset >= MMIO_CONFIG_SPACE {
 		cfg_off := offset - MMIO_CONFIG_SPACE
-		if cfg_off >= u64(t.config_len) {
+		// VirtIO device config space is read-only except virtio-balloon's
+		// `actual` field [4..8) (VirtIO 1.2 §5.5.4).
+		if t.device_id != VIRTIO_ID_BALLOON || cfg_off < BALLOON_CFG_ACTUAL || cfg_off >= u64(t.config_len) {
 			return 0, false
 		}
 		n := min(access_bytes, u64(t.config_len) - cfg_off)
@@ -237,7 +240,7 @@ mmio_write :: proc(t: ^MMIO_Transport, offset: u64, value: u64, access_bytes: u6
 	case MMIO_QUEUE_NUM:
 		if t.queue_sel < t.num_queues {
 			q := &t.queues[t.queue_sel]
-			if v > 0 && v <= u32(q.max_size) && (v & (v - 1)) == 0 {
+			if !q.ready && v > 0 && v <= u32(q.max_size) && (v & (v - 1)) == 0 {
 				q.size = u16(v)
 			}
 		}
@@ -266,36 +269,48 @@ mmio_write :: proc(t: ^MMIO_Transport, offset: u64, value: u64, access_bytes: u6
 		if (new_status & STATUS_FEATURES_OK) != 0 && (t.driver_features & VIRTIO_F_VERSION_1) == 0 {
 			new_status &= ~STATUS_FEATURES_OK
 		}
-		t.status = new_status
+		sync.atomic_store(&t.status, new_status)
 	case MMIO_QUEUE_DESC_LOW:
 		if t.queue_sel < t.num_queues {
 			q := &t.queues[t.queue_sel]
-			q.desc_gpa = (q.desc_gpa & 0xFFFF_FFFF_0000_0000) | u64(v)
+			if !q.ready {
+				q.desc_gpa = (q.desc_gpa & 0xFFFF_FFFF_0000_0000) | u64(v)
+			}
 		}
 	case MMIO_QUEUE_DESC_HIGH:
 		if t.queue_sel < t.num_queues {
 			q := &t.queues[t.queue_sel]
-			q.desc_gpa = (q.desc_gpa & 0xFFFF_FFFF) | (u64(v) << 32)
+			if !q.ready {
+				q.desc_gpa = (q.desc_gpa & 0xFFFF_FFFF) | (u64(v) << 32)
+			}
 		}
 	case MMIO_QUEUE_DRIVER_LOW:
 		if t.queue_sel < t.num_queues {
 			q := &t.queues[t.queue_sel]
-			q.avail_gpa = (q.avail_gpa & 0xFFFF_FFFF_0000_0000) | u64(v)
+			if !q.ready {
+				q.avail_gpa = (q.avail_gpa & 0xFFFF_FFFF_0000_0000) | u64(v)
+			}
 		}
 	case MMIO_QUEUE_DRIVER_HIGH:
 		if t.queue_sel < t.num_queues {
 			q := &t.queues[t.queue_sel]
-			q.avail_gpa = (q.avail_gpa & 0xFFFF_FFFF) | (u64(v) << 32)
+			if !q.ready {
+				q.avail_gpa = (q.avail_gpa & 0xFFFF_FFFF) | (u64(v) << 32)
+			}
 		}
 	case MMIO_QUEUE_DEVICE_LOW:
 		if t.queue_sel < t.num_queues {
 			q := &t.queues[t.queue_sel]
-			q.used_gpa = (q.used_gpa & 0xFFFF_FFFF_0000_0000) | u64(v)
+			if !q.ready {
+				q.used_gpa = (q.used_gpa & 0xFFFF_FFFF_0000_0000) | u64(v)
+			}
 		}
 	case MMIO_QUEUE_DEVICE_HIGH:
 		if t.queue_sel < t.num_queues {
 			q := &t.queues[t.queue_sel]
-			q.used_gpa = (q.used_gpa & 0xFFFF_FFFF) | (u64(v) << 32)
+			if !q.ready {
+				q.used_gpa = (q.used_gpa & 0xFFFF_FFFF) | (u64(v) << 32)
+			}
 		}
 	}
 	return 0, false
