@@ -6,8 +6,10 @@ import "core:os"
 import "core:strings"
 import "core:sync"
 import "core:testing"
+import "core:thread"
 import "core:time"
 
+import "../device"
 import "../oci"
 import "../vmm"
 
@@ -828,5 +830,430 @@ test_container_health_state_filter_status_and_events :: proc(t: ^testing.T) {
 		testing.expect(t, ok2, "parse exact health_status filter")
 		testing.expect(t, event_matches_filters(evs[0], fs_exact), "matches exact healthy")
 		testing.expect(t, !event_matches_filters(evs[1], fs_exact), "does not match unhealthy")
+	}
+}
+
+@(test)
+test_security_http_smuggling_and_chunked_meta_caps :: proc(t: ^testing.T) {
+	// 1. Reject Content-Length + Transfer-Encoding smuggling
+	{
+		raw := "POST /v1.44/containers/create HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+		_, _, st := parse_http_request(transmute([]u8)raw)
+		testing.expect_value(t, st, HTTP_Parse_Status.Bad_Request)
+	}
+
+	// 2. Reject duplicate conflicting Content-Length headers
+	{
+		raw := "POST /_ping HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\nContent-Length: 10\r\n\r\n1234567890"
+		_, _, st := parse_http_request(transmute([]u8)raw)
+		testing.expect_value(t, st, HTTP_Parse_Status.Bad_Request)
+	}
+
+	// 3. Accept identical duplicate Content-Length headers
+	{
+		raw := "POST /_ping HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\nhello"
+		req, cons, st := parse_http_request(transmute([]u8)raw)
+		defer destroy_http_request(&req)
+		testing.expect_value(t, st, HTTP_Parse_Status.Ready)
+		testing.expect_value(t, cons, len(raw))
+		testing.expect_value(t, string(req.body), "hello")
+	}
+
+	// 4. Reject non-strict Content-Length values (+N, -N, comma, hex, empty, trailing junk)
+	bad_cls := [6]string{"+5", "-5", "5, 5", "0x5", "", "5abc"}
+	for cl in bad_cls {
+		raw := fmt.aprintf("POST /_ping HTTP/1.1\r\nHost: localhost\r\nContent-Length: %s\r\n\r\nhello", cl)
+		defer delete(raw)
+		_, _, st := parse_http_request(transmute([]u8)raw)
+		testing.expect_value(t, st, HTTP_Parse_Status.Bad_Request)
+	}
+
+	// 5. Reject whitespace before colon in header name
+	{
+		raw := "POST /_ping HTTP/1.1\r\nHost: localhost\r\nContent-Length : 5\r\n\r\nhello"
+		_, _, st := parse_http_request(transmute([]u8)raw)
+		testing.expect_value(t, st, HTTP_Parse_Status.Bad_Request)
+	}
+
+	// 6. Reject multi-encoding / non-chunked / duplicate Transfer-Encoding headers
+	bad_tes := [5]string{
+		"Transfer-Encoding: gzip, chunked\r\n",
+		"Transfer-Encoding: chunked, chunked\r\n",
+		"Transfer-Encoding: identity\r\n",
+		"Transfer-Encoding: xchunked\r\n",
+		"Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n",
+	}
+	for te in bad_tes {
+		raw := fmt.aprintf("POST /_ping HTTP/1.1\r\nHost: localhost\r\n%s\r\n0\r\n\r\n", te)
+		defer delete(raw)
+		_, _, st := parse_http_request(transmute([]u8)raw)
+		testing.expect_value(t, st, HTTP_Parse_Status.Bad_Request)
+	}
+
+	// 7. Accept exact case-insensitive trimmed Transfer-Encoding: chunked
+	{
+		raw := "POST /_ping HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding:   ChUnKeD  \r\n\r\n3\r\nabc\r\n0\r\n\r\n"
+		req, _, st := parse_http_request(transmute([]u8)raw)
+		defer destroy_http_request(&req)
+		testing.expect_value(t, st, HTTP_Parse_Status.Ready)
+		testing.expect_value(t, string(req.body), "abc")
+	}
+
+	// 8. Reject non-strict chunk size hex (+5, -1, 0x5)
+	for csz in ([3]string{"+5", "-1", "0x5"}) {
+		raw := fmt.aprintf("POST /_ping HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n%s\r\nhello\r\n0\r\n\r\n", csz)
+		defer delete(raw)
+		_, _, st := parse_http_request(transmute([]u8)raw)
+		testing.expect_value(t, st, HTTP_Parse_Status.Bad_Request)
+	}
+
+	// 9. Reject chunk size line exceeding HTTP_MAX_CHUNK_META_BYTES (with and without CRLF)
+	{
+		ext := strings.repeat("a", HTTP_MAX_CHUNK_META_BYTES + 32)
+		defer delete(ext)
+		raw_unterm := fmt.aprintf("POST /_ping HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n1;%s", ext)
+		defer delete(raw_unterm)
+		_, _, st1 := parse_http_request(transmute([]u8)raw_unterm)
+		testing.expect_value(t, st1, HTTP_Parse_Status.Bad_Request)
+
+		raw_term := fmt.aprintf("POST /_ping HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n1;%s\r\nx\r\n0\r\n\r\n", ext)
+		defer delete(raw_term)
+		_, _, st2 := parse_http_request(transmute([]u8)raw_term)
+		testing.expect_value(t, st2, HTTP_Parse_Status.Bad_Request)
+	}
+
+	// 10. Reject chunked trailer bytes exceeding HTTP_MAX_CHUNK_META_BYTES (with and without CRLF)
+	{
+		tr := strings.repeat("b", HTTP_MAX_CHUNK_META_BYTES + 32)
+		defer delete(tr)
+		raw_unterm := fmt.aprintf("POST /_ping HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX-Big: %s", tr)
+		defer delete(raw_unterm)
+		_, _, st1 := parse_http_request(transmute([]u8)raw_unterm)
+		testing.expect_value(t, st1, HTTP_Parse_Status.Bad_Request)
+
+		raw_term := fmt.aprintf("POST /_ping HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX-Big: %s\r\n\r\n", tr)
+		defer delete(raw_term)
+		_, _, st2 := parse_http_request(transmute([]u8)raw_term)
+		testing.expect_value(t, st2, HTTP_Parse_Status.Bad_Request)
+	}
+}
+
+@(test)
+test_security_filters_json_size_and_depth_limits :: proc(t: ^testing.T) {
+	// 1. Oversized filters JSON (> FILTERS_MAX_BYTES) rejected
+	{
+		pad := strings.repeat("x", FILTERS_MAX_BYTES)
+		defer delete(pad)
+		oversized := fmt.aprintf(`{"label":["%s"]}`, pad)
+		defer delete(oversized)
+		fs, ok := parse_filters_json(oversized)
+		defer destroy_filter_set(&fs)
+		testing.expect(t, !ok, "oversized filters JSON rejected")
+	}
+
+	// 2. Deeply nested JSON (> FILTERS_MAX_DEPTH = 8) rejected before json.parse
+	{
+		deep_arr := "[[[[[[[[[1]]]]]]]]]"
+		fs1, ok1 := parse_filters_json(deep_arr)
+		defer destroy_filter_set(&fs1)
+		testing.expect(t, !ok1, "deeply nested array rejected")
+
+		deep_obj := `{"a":{"b":{"c":{"d":{"e":{"f":{"g":{"h":{"i":1}}}}}}}}}`
+		fs2, ok2 := parse_filters_json(deep_obj)
+		defer destroy_filter_set(&fs2)
+		testing.expect(t, !ok2, "deeply nested object rejected")
+	}
+
+	// 3. Braces/brackets inside JSON string values do not trip depth check
+	{
+		quoted := `{"label":["rule=Host({{{{{{{{{{[[[[[[[[[\"\"]"]}`
+		fs, ok := parse_filters_json(quoted)
+		defer destroy_filter_set(&fs)
+		testing.expect(t, ok, "braces inside string literal accepted")
+		testing.expect_value(t, len(fs.entries), 1)
+	}
+
+	// 4. End-to-end HTTP 400 on /containers/json and /events with deep filters
+	root := setup_fixture_home(t)
+	defer {
+		_ = os.remove_all(root)
+		delete(root)
+	}
+	cfg := Config{dokar_home = root, read_only = true, alive_fn = always_alive}
+	{
+		sl, _, _, raw := exec_raw_req(t, cfg, "GET /v1.44/containers/json?filters=%5B%5B%5B%5B%5B%5B%5B%5B%5B1%5D%5D%5D%5D%5D%5D%5D%5D%5D HTTP/1.1\r\nHost: localhost\r\n\r\n")
+		defer delete(raw)
+		testing.expect_value(t, sl, "HTTP/1.1 400 Bad Request")
+	}
+	{
+		sl, _, _, raw := exec_raw_req(t, cfg, "GET /v1.44/events?filters=%5B%5B%5B%5B%5B%5B%5B%5B%5B1%5D%5D%5D%5D%5D%5D%5D%5D%5D HTTP/1.1\r\nHost: localhost\r\n\r\n")
+		defer delete(raw)
+		testing.expect_value(t, sl, "HTTP/1.1 400 Bad Request")
+	}
+}
+
+@(test)
+test_security_redaction_preserves_discovery_metadata :: proc(t: ^testing.T) {
+	root := fmt.aprintf("/tmp/dokar_redact_test_%d_%d", os.get_pid(), time.tick_now()._nsec)
+	defer {
+		_ = os.remove_all(root)
+		delete(root)
+	}
+	cdir := fmt.aprintf("%s/run/containers", root)
+	defer delete(cdir)
+	_ = os.make_directory_all(cdir)
+
+	c_json := `{
+  "id": "feedface1234",
+  "name": "secret-api",
+  "pid": 9876,
+  "image": "myapp:latest",
+  "command": "server --port 8080",
+  "created_unix": 1700000200,
+  "ports": ["127.0.0.1:8080->80/tcp"],
+  "mounts": [
+    {"type": "bind", "source": "/Users/alice/secrets", "destination": "/app/config", "read_only": true},
+    {"type": "volume", "name": "pgdata", "source": "/Users/alice/.local/share/dokar/volumes/pgdata", "destination": "/var/lib/postgresql/data", "read_only": false}
+  ],
+  "network_mode": "bridge",
+  "status": "running",
+  "env": ["DB_PASSWORD=supersecret", "API_KEY=tok_123"],
+  "network_ip": "10.0.2.15",
+  "network_gateway": "10.0.2.2",
+  "network_mac": "52:54:00:12:34:56",
+  "labels": {"traefik.enable": "true", "traefik.http.routers.api.rule": "Host(` + "`api.localhost`" + `)"},
+  "health": {"status": "healthy", "failing_streak": 0, "log": []}
+}`
+	c_path := fmt.aprintf("%s/feedface1234.json", cdir)
+	defer delete(c_path)
+	_ = os.write_entire_file(c_path, transmute([]u8)c_json)
+
+	// Default config: expose_sensitive == false (redacted by default)
+	cfg := Config{dokar_home = root, read_only = true, alive_fn = always_alive}
+
+	// 1. Inspect response redacts Env, Mounts[].Source, and State.Pid while keeping Traefik/discovery metadata
+	{
+		sl, _, body, raw := exec_raw_req(t, cfg, "GET /v1.44/containers/feedface1234/json HTTP/1.1\r\nHost: localhost\r\n\r\n")
+		defer delete(raw)
+		testing.expect_value(t, sl, "HTTP/1.1 200 OK")
+		testing.expect(t, !strings.contains(body, "supersecret"), "Env secret must not appear in inspect JSON")
+		testing.expect(t, !strings.contains(body, "tok_123"), "API_KEY must not appear in inspect JSON")
+		testing.expect(t, !strings.contains(body, "/Users/alice"), "Host mount paths must not appear in inspect JSON")
+
+		v, jerr := json.parse(transmute([]u8)body, parse_integers = true)
+		testing.expect_value(t, jerr, json.Error.None)
+		defer json.destroy_value(v)
+		obj := v.(json.Object)
+		testing.expect_value(t, obj["Name"].(json.String), "/secret-api")
+		testing.expect_value(t, obj["State"].(json.Object)["Pid"].(json.Integer), 0)
+		testing.expect_value(t, obj["State"].(json.Object)["Health"].(json.Object)["Status"].(json.String), "healthy")
+		cfg_obj := obj["Config"].(json.Object)
+		testing.expect_value(t, len(cfg_obj["Env"].(json.Array)), 0)
+		testing.expect_value(t, cfg_obj["Labels"].(json.Object)["traefik.enable"].(json.String), "true")
+		testing.expect_value(t, obj["NetworkSettings"].(json.Object)["IPAddress"].(json.String), "10.0.2.15")
+		_, has_port := obj["HostConfig"].(json.Object)["PortBindings"].(json.Object)["80/tcp"]
+		testing.expect(t, has_port, "PortBindings preserved")
+
+		mounts := obj["Mounts"].(json.Array)
+		testing.expect_value(t, len(mounts), 2)
+		m0 := mounts[0].(json.Object)
+		testing.expect_value(t, m0["Type"].(json.String), "bind")
+		testing.expect_value(t, m0["Source"].(json.String), "")
+		testing.expect_value(t, m0["Destination"].(json.String), "/app/config")
+		testing.expect_value(t, m0["Mode"].(json.String), "ro")
+		testing.expect_value(t, m0["RW"].(json.Boolean), false)
+		testing.expect_value(t, m0["Propagation"].(json.String), "rprivate")
+
+		m1 := mounts[1].(json.Object)
+		testing.expect_value(t, m1["Type"].(json.String), "volume")
+		testing.expect_value(t, m1["Name"].(json.String), "pgdata")
+		testing.expect_value(t, m1["Source"].(json.String), "")
+		testing.expect_value(t, m1["Destination"].(json.String), "/var/lib/postgresql/data")
+		testing.expect_value(t, m1["Mode"].(json.String), "rw")
+		testing.expect_value(t, m1["RW"].(json.Boolean), true)
+	}
+
+	// 2. List response also redacts Mounts[].Source while keeping Labels, Ports, NetworkSettings, Health Status
+	{
+		sl, _, body, raw := exec_raw_req(t, cfg, "GET /v1.44/containers/json HTTP/1.1\r\nHost: localhost\r\n\r\n")
+		defer delete(raw)
+		testing.expect_value(t, sl, "HTTP/1.1 200 OK")
+		testing.expect(t, !strings.contains(body, "/Users/alice"), "Host mount paths must not appear in list JSON")
+		v, jerr := json.parse(transmute([]u8)body)
+		testing.expect_value(t, jerr, json.Error.None)
+		defer json.destroy_value(v)
+		c0 := v.(json.Array)[0].(json.Object)
+		testing.expect_value(t, c0["Labels"].(json.Object)["traefik.enable"].(json.String), "true")
+		testing.expect(t, strings.contains(c0["Status"].(json.String), "(healthy)"), "health status preserved")
+		testing.expect_value(t, c0["Mounts"].(json.Array)[0].(json.Object)["Source"].(json.String), "")
+		testing.expect_value(t, c0["Mounts"].(json.Array)[0].(json.Object)["Destination"].(json.String), "/app/config")
+	}
+}
+
+@(test)
+test_security_bridge_buffer_cap_events_data_dup_open_and_cancel :: proc(t: ^testing.T) {
+	root := fmt.aprintf("/tmp/dokar_bridge_sec_%d_%d", os.get_pid(), time.tick_now()._nsec)
+	defer {
+		_ = os.remove_all(root)
+		delete(root)
+	}
+	cdir := fmt.aprintf("%s/run/containers", root)
+	defer delete(cdir)
+	_ = os.make_directory_all(cdir)
+
+	// Part 1: Duplicate conn_id, per-connection buffer cap, and rejecting .Docker_Data during /events
+	{
+		Rec :: struct {
+			mu:       sync.Mutex,
+			data_10:  [dynamic]u8,
+			data_30:  [dynamic]u8,
+			closed_20: bool,
+			closed_30: bool,
+		}
+		rec := Rec{
+			data_10 = make([dynamic]u8, 0, 256),
+			data_30 = make([dynamic]u8, 0, 256),
+		}
+		defer {
+			delete(rec.data_10)
+			delete(rec.data_30)
+		}
+		rec_send :: proc(
+			ctx: rawptr,
+			msg_type: vmm.Exec_Msg_Type,
+			conn_id: u32,
+			payload: []u8,
+			cancel_fn: vmm.Docker_Sock_Cancel_Fn = nil,
+			cancel_ctx: rawptr = nil,
+		) -> bool {
+			r := (^Rec)(ctx)
+			sync.mutex_lock(&r.mu)
+			defer sync.mutex_unlock(&r.mu)
+			if msg_type == .Docker_Data {
+				if conn_id == 10 do append(&r.data_10, ..payload)
+				if conn_id == 30 do append(&r.data_30, ..payload)
+			} else if msg_type == .Docker_Close {
+				if conn_id == 20 do r.closed_20 = true
+				if conn_id == 30 do r.closed_30 = true
+			}
+			return true
+		}
+
+		srv: Server
+		server_init(&srv, Config{dokar_home = root, read_only = true, alive_fn = always_alive, events_poll_ms = 30})
+		defer server_destroy(&srv)
+		h := server_handler(&srv)
+
+		// (a) Duplicate active conn_id on .Docker_Open must be rejected without creating a second slot
+		h.on_frame(h.ctx, .Docker_Open, 10, nil, rec_send, &rec)
+		h.on_frame(h.ctx, .Docker_Open, 10, nil, rec_send, &rec)
+		active_10 := 0
+		sync.mutex_lock(&srv.mu)
+		for i in 0 ..< MAX_CONNS {
+			if srv.conns[i] != nil && srv.conns[i].conn_id == 10 {
+				active_10 += 1
+			}
+		}
+		sync.mutex_unlock(&srv.mu)
+		testing.expect_value(t, active_10, 1)
+		ping_req := "GET /_ping HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+		h.on_frame(h.ctx, .Docker_Data, 10, transmute([]u8)ping_req, rec_send, &rec)
+
+		// (b) Per-connection buffer cap on len(c.in_buf) + len(local) closes conn_id 20 cleanly
+		h.on_frame(h.ctx, .Docker_Open, 20, nil, rec_send, &rec)
+		// Send a valid header declaring 4 MiB body, then push > CONN_MAX_BUFFERED_BYTES in chunks
+		hdr_20 := fmt.aprintf("POST /_ping HTTP/1.1\r\nHost: localhost\r\nContent-Length: %d\r\n\r\n", HTTP_MAX_BODY_BYTES)
+		defer delete(hdr_20)
+		h.on_frame(h.ctx, .Docker_Data, 20, transmute([]u8)hdr_20, rec_send, &rec)
+		chunk := make([]u8, 256 * 1024)
+		defer delete(chunk)
+		for i in 0 ..< 18 { // 4.5 MiB > CONN_MAX_BUFFERED_BYTES (4 MiB + 64 KiB)
+			_ = i
+			h.on_frame(h.ctx, .Docker_Data, 20, chunk, rec_send, &rec)
+		}
+
+		// (c) Reject incoming .Docker_Data while streaming /events on conn_id 30
+		h.on_frame(h.ctx, .Docker_Open, 30, nil, rec_send, &rec)
+		ev_req := "GET /v1.44/events HTTP/1.1\r\nHost: localhost\r\n\r\n"
+		h.on_frame(h.ctx, .Docker_Data, 30, transmute([]u8)ev_req, rec_send, &rec)
+		for i := 0; i < 100; i += 1 {
+			sync.mutex_lock(&rec.mu)
+			has_hdr := strings.contains(string(rec.data_30[:]), "Transfer-Encoding: chunked")
+			sync.mutex_unlock(&rec.mu)
+			if has_hdr do break
+			time.sleep(5 * time.Millisecond)
+		}
+		h.on_frame(h.ctx, .Docker_Data, 30, transmute([]u8)string("unexpected-data-while-streaming"), rec_send, &rec)
+
+		// Wait for conn 10, 20, 30 to complete
+		for i := 0; i < 100; i += 1 {
+			sync.mutex_lock(&rec.mu)
+			done_all := strings.contains(string(rec.data_10[:]), "\r\n\r\nOK") && rec.closed_20 && rec.closed_30
+			sync.mutex_unlock(&rec.mu)
+			if done_all do break
+			time.sleep(10 * time.Millisecond)
+		}
+
+		sync.mutex_lock(&rec.mu)
+		got_10 := strings.contains(string(rec.data_10[:]), "\r\n\r\nOK")
+		got_20_close := rec.closed_20
+		got_30_close := rec.closed_30
+		sync.mutex_unlock(&rec.mu)
+		testing.expect(t, got_10, "conn 10 still served /_ping after duplicate open rejection")
+		testing.expect(t, got_20_close, "conn 20 closed on exceeding per-connection buffer cap")
+		testing.expect(t, got_30_close, "conn 30 closed when .Docker_Data arrived during /events streaming")
+	}
+
+	// Part 2: Stalled UART2 RX cancellation via real vmm.Exec_Bridge (must not deadlock server_close)
+	{
+		uart2: device.PL011
+		uart_mu: sync.Mutex
+		wake_req := false
+		guest_ready := false // intentionally false so UART2 RX never drains!
+		bridge: vmm.Exec_Bridge
+		device.pl011_init(&uart2, vmm.exec_uart_on_tx, &bridge)
+
+		srv: Server
+		server_init(&srv, Config{dokar_home = root, read_only = true, alive_fn = always_alive})
+		defer server_destroy(&srv)
+		h := server_handler(&srv)
+
+		ok_start := vmm.exec_bridge_start(&bridge, "", &uart2, &uart_mu, 0, &wake_req, &guest_ready, false, h)
+		testing.expect(t, ok_start, "exec_bridge_start docker-only bridge succeeds")
+		defer vmm.exec_bridge_stop(&bridge)
+
+		// Saturate bridge.docker_rx_buf to trigger backpressure wait in exec_bridge_docker_send
+		sync.mutex_lock(&bridge.docker_rx_mu)
+		resize(&bridge.docker_rx_buf, vmm.DOCKER_BRIDGE_MAX_QUEUED + 64)
+		bridge.docker_rx_off = 0
+		sync.mutex_unlock(&bridge.docker_rx_mu)
+
+		h.on_frame(h.ctx, .Docker_Open, 40, nil, vmm.exec_bridge_docker_send, &bridge)
+		req40 := "GET /_ping HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+		h.on_frame(h.ctx, .Docker_Data, 40, transmute([]u8)req40, vmm.exec_bridge_docker_send, &bridge)
+		time.sleep(25 * time.Millisecond)
+
+		// Close server while bridge is still running and UART2 RX is completely stalled.
+		// Without cancellation support in exec_bridge_docker_send, server_close would deadlock forever.
+		Close_Job :: struct {
+			srv:  ^Server,
+			done: bool,
+		}
+		job := Close_Job{srv = &srv}
+		th := thread.create(proc(th: ^thread.Thread) {
+			j := (^Close_Job)(th.data)
+			server_close(j.srv)
+			sync.atomic_store(&j.done, true)
+		})
+		th.data = &job
+		thread.start(th)
+
+		start_t := time.tick_now()
+		for !sync.atomic_load(&job.done) && time.duration_milliseconds(time.tick_since(start_t)) < 1500 {
+			time.sleep(5 * time.Millisecond)
+		}
+		testing.expect(t, sync.atomic_load(&job.done), "server_close must not deadlock on stalled UART2 RX")
+		thread.join(th)
+		thread.destroy(th)
 	}
 }

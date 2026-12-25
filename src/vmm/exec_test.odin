@@ -1011,3 +1011,314 @@ test_exec_proto_pids_roundtrip_and_bridge_isolation :: proc(t: ^testing.T) {
 		testing.expect(t, elapsed_ms >= 30 && elapsed_ms < 500, "timeout stays tightly bounded")
 	}
 }
+
+@(test)
+test_exec_bridge_socket_permissions_and_peer_uid_enforcement :: proc(t: ^testing.T) {
+	base_dir := fmt.aprintf("/tmp/dokar_exec_perm_test_%d_%d", os.get_pid(), time.tick_now()._nsec)
+	exec_dir := fmt.aprintf("%s/run/exec", base_dir)
+	sock_path := fmt.aprintf("%s/cid123.sock", exec_dir)
+	defer {
+		_ = os.remove_all(base_dir)
+		delete(sock_path)
+		delete(exec_dir)
+		delete(base_dir)
+	}
+
+	// Pre-create exec_dir with permissive 0755 mode; exec_bridge_start must tighten it to 0700.
+	_ = os.make_directory_all(exec_dir)
+	cdir := strings.clone_to_cstring(exec_dir)
+	defer delete(cdir)
+	_ = posix.chmod(cdir, {.IRUSR, .IWUSR, .IXUSR, .IRGRP, .IXGRP, .IROTH, .IXOTH})
+
+	uart2: device.PL011
+	uart_mu: sync.Mutex
+	wake_req := false
+	guest_ready := true
+	bridge: Exec_Bridge
+	device.pl011_init(&uart2, exec_uart_on_tx, &bridge)
+
+	ok_start := exec_bridge_start(&bridge, sock_path, &uart2, &uart_mu, 0, &wake_req, &guest_ready, false)
+	testing.expect(t, ok_start, "exec_bridge_start succeeds")
+	if !ok_start do return
+	defer exec_bridge_stop(&bridge)
+
+	// 1. Verify exec_dir is 0700 and socket file is 0600
+	dir_st: posix.stat_t
+	testing.expect(t, posix.lstat(cdir, &dir_st) == .OK, "lstat exec_dir")
+	testing.expect_value(t, u16(transmute(u16)dir_st.st_mode) & 0o777, u16(0o700))
+
+	csock := strings.clone_to_cstring(sock_path)
+	defer delete(csock)
+	sock_st: posix.stat_t
+	testing.expect(t, posix.lstat(csock, &sock_st) == .OK, "lstat sock_path")
+	testing.expect_value(t, u16(transmute(u16)sock_st.st_mode) & 0o777, u16(0o600))
+
+	// 2. Verify exec_bridge_peer_authorized rejects non-socket FD (pipe) and accepts same-UID Unix socket
+	pfd: [2]posix.FD
+	testing.expect(t, posix.pipe(&pfd) == .OK, "create pipe")
+	testing.expect(t, !exec_bridge_peer_authorized(pfd[0]), "non-socket FD fails getpeereid check")
+	posix.close(pfd[0])
+	posix.close(pfd[1])
+
+	// 3. Simulate unauthorized peer UID via peer_auth_fn -> accept() must immediately close socket
+	deny_peer :: proc(_: posix.FD) -> bool { return false }
+	sync.atomic_store(&bridge.peer_auth_fn, deny_peer)
+
+	bad_fd := connect_test_unix_socket(sock_path)
+	testing.expect(t, bad_fd >= 0, "connect unauthorized test client")
+	if bad_fd >= 0 {
+		defer posix.close(bad_fd)
+		// Bridge should close the peer immediately without reading frames
+		p := posix.pollfd{fd = bad_fd, events = {.IN}}
+		pr := posix.poll(&p, 1, 1000)
+		testing.expect(t, pr > 0, "unauthorized client observes close/EOF promptly")
+		buf: [16]u8
+		nr := posix.read(bad_fd, &buf[0], len(buf))
+		testing.expect(t, nr <= 0, "unauthorized connection closed by bridge")
+	}
+
+	// 4. Restore default real getpeereid check -> same-UID client connects and sends Start cleanly
+	sync.atomic_store(&bridge.peer_auth_fn, nil)
+	good_fd := connect_test_unix_socket(sock_path)
+	testing.expect(t, good_fd >= 0, "connect authorized same-UID client")
+	if good_fd >= 0 {
+		defer posix.close(good_fd)
+		testing.expect(t, exec_bridge_peer_authorized(good_fd), "same-UID Unix socket passes real getpeereid check")
+		pl := make([dynamic]u8); defer delete(pl)
+		wire := make([dynamic]u8); defer delete(wire)
+		_ = exec_encode_start_payload(&pl, Exec_Start_Request{argv = {"/bin/true"}})
+		_ = exec_encode_frame(&wire, .Start, pl[:])
+		_ = posix.write(good_fd, raw_data(wire[:]), c.size_t(len(wire)))
+
+		gp: Exec_Frame_Parser
+		exec_parser_init(&gp)
+		defer exec_parser_destroy(&gp)
+		frames := drain_uart_rx_frames(&uart2, &uart_mu, &gp, 1, 1000)
+		defer {
+			for f in frames do delete(f.payload)
+			delete(frames)
+		}
+		testing.expect_value(t, len(frames), 1)
+		if len(frames) == 1 {
+			testing.expect_value(t, frames[0].msg_type, Exec_Msg_Type.Start)
+		}
+	}
+}
+
+@(test)
+test_exec_bridge_client_frame_type_allowlist :: proc(t: ^testing.T) {
+	// 1. Direct allowlist matrix check
+	allowed := [7]Exec_Msg_Type{.Start, .Stdin, .Stdin_EOF, .Winch, .Signal, .Pids_Req, .Snapshot_Create}
+	for mt in allowed {
+		testing.expect(t, exec_client_msg_type_allowed(mt), "expected host-client frame type allowed")
+	}
+	blocked := [12]Exec_Msg_Type{
+		.None, .Set_Time, .Docker_Open, .Docker_Data, .Docker_EOF, .Docker_Close,
+		.Stdout, .Stderr, .Exit, .Error, .Pids_Resp, .Snapshot_Result,
+	}
+	for mt in blocked {
+		testing.expect(t, !exec_client_msg_type_allowed(mt), "expected non-client frame type rejected")
+	}
+
+	// 2. End-to-end bridge test: .Set_Time and .Docker_Open from exec.sock are rejected and never forwarded to UART2
+	sock_path := fmt.aprintf("/tmp/dokar_exec_allowlist_%d_%d.sock", os.get_pid(), time.tick_now()._nsec)
+	defer {
+		_ = os.remove(sock_path)
+		delete(sock_path)
+	}
+	uart2: device.PL011
+	uart_mu: sync.Mutex
+	wake_req := false
+	guest_ready := true
+	bridge: Exec_Bridge
+	device.pl011_init(&uart2, exec_uart_on_tx, &bridge)
+
+	testing.expect(t, exec_bridge_start(&bridge, sock_path, &uart2, &uart_mu, 0, &wake_req, &guest_ready, false))
+	defer exec_bridge_stop(&bridge)
+
+	// Send .Set_Time from exec.sock client -> must be closed without forwarding to guest
+	{
+		cfd := connect_test_unix_socket(sock_path)
+		testing.expect(t, cfd >= 0, "connect client for Set_Time")
+		defer if cfd >= 0 do posix.close(cfd)
+		wire := make([dynamic]u8); defer delete(wire)
+		_ = exec_encode_set_time(&wire, 1700000000, 0, 1)
+		_ = posix.write(cfd, raw_data(wire[:]), c.size_t(len(wire)))
+		p := posix.pollfd{fd = cfd, events = {.IN}}
+		pr := posix.poll(&p, 1, 1000)
+		testing.expect(t, pr > 0, "Set_Time client closed promptly")
+		buf: [16]u8
+		testing.expect(t, posix.read(cfd, &buf[0], len(buf)) <= 0, "Set_Time client got EOF")
+	}
+
+	// Send .Docker_Open from exec.sock client -> must be closed without forwarding to guest
+	{
+		cfd := connect_test_unix_socket(sock_path)
+		testing.expect(t, cfd >= 0, "connect client for Docker_Open")
+		defer if cfd >= 0 do posix.close(cfd)
+		wire := make([dynamic]u8); defer delete(wire)
+		_ = exec_encode_frame(&wire, .Docker_Open, nil, 0, 99)
+		_ = posix.write(cfd, raw_data(wire[:]), c.size_t(len(wire)))
+		p := posix.pollfd{fd = cfd, events = {.IN}}
+		pr := posix.poll(&p, 1, 1000)
+		testing.expect(t, pr > 0, "Docker_Open client closed promptly")
+		buf: [16]u8
+		testing.expect(t, posix.read(cfd, &buf[0], len(buf)) <= 0, "Docker_Open client got EOF")
+	}
+
+	// Verify zero bytes leaked into UART2 RX from the rejected frames
+	time.sleep(20 * time.Millisecond)
+	sync.mutex_lock(&uart_mu)
+	rx_empty := (device.pl011_read(&uart2, device.PL011_FR) & u64(device.PL011_FR_RXFE)) != 0
+	sync.mutex_unlock(&uart_mu)
+	testing.expect(t, rx_empty, "rejected frames must never be forwarded to guest UART2 RX")
+}
+
+@(test)
+test_exec_bridge_docker_send_cancellation_when_stalled :: proc(t: ^testing.T) {
+	uart2: device.PL011
+	uart_mu: sync.Mutex
+	wake_req := false
+	guest_ready := false // stalled UART2 RX
+	bridge: Exec_Bridge
+	device.pl011_init(&uart2, exec_uart_on_tx, &bridge)
+
+	noop_on_frame :: proc(_: rawptr, _: Exec_Msg_Type, _: u32, _: []u8, _: Docker_Sock_Send_Fn, _: rawptr) {}
+	dh := Docker_Sock_Handler{on_frame = noop_on_frame}
+	testing.expect(t, exec_bridge_start(&bridge, "", &uart2, &uart_mu, 0, &wake_req, &guest_ready, false, dh))
+	defer exec_bridge_stop(&bridge)
+
+	// Fill docker_rx_buf so exec_bridge_docker_send blocks in backpressure wait
+	sync.mutex_lock(&bridge.docker_rx_mu)
+	resize(&bridge.docker_rx_buf, DOCKER_BRIDGE_MAX_QUEUED + 16)
+	bridge.docker_rx_off = 0
+	sync.mutex_unlock(&bridge.docker_rx_mu)
+
+	Cancel_State :: struct {
+		bridge:    ^Exec_Bridge,
+		cancelled: bool,
+		done:      bool,
+		result:    bool,
+	}
+	st := Cancel_State{bridge = &bridge}
+	check_cancel :: proc(ctx: rawptr) -> bool {
+		s := (^Cancel_State)(ctx)
+		return sync.atomic_load(&s.cancelled)
+	}
+	th := thread.create(proc(th: ^thread.Thread) {
+		s := (^Cancel_State)(th.data)
+		payload := transmute([]u8)string("blocked-response")
+		s.result = exec_bridge_docker_send(s.bridge, .Docker_Data, 7, payload, check_cancel, s)
+		sync.atomic_store(&s.done, true)
+	})
+	th.data = &st
+	thread.start(th)
+
+	time.sleep(20 * time.Millisecond)
+	testing.expect(t, !sync.atomic_load(&st.done), "send should be waiting on full queue before cancel")
+	sync.atomic_store(&st.cancelled, true)
+
+	start_t := time.tick_now()
+	for !sync.atomic_load(&st.done) && time.duration_milliseconds(time.tick_since(start_t)) < 1000 {
+		time.sleep(5 * time.Millisecond)
+	}
+	testing.expect(t, sync.atomic_load(&st.done), "exec_bridge_docker_send returned promptly on cancel")
+	testing.expect(t, !st.result, "cancelled exec_bridge_docker_send returned false")
+	thread.join(th)
+	thread.destroy(th)
+}
+
+@(test)
+test_exec_bridge_tx_ring_overrun_resync_without_teardown :: proc(t: ^testing.T) {
+	// 1. Verify exec_uart_on_tx detects overrun cleanly without overwriting buffered bytes
+	b := Exec_Bridge{
+		wake_pipe = {-1, -1},
+		tx_ring   = make([]u8, 64),
+		started   = true,
+	}
+	defer delete(b.tx_ring)
+
+	for i in 0 ..< 64 {
+		exec_uart_on_tx(&b, u8(i))
+	}
+	testing.expect_value(t, b.tx_count, 64)
+	testing.expect(t, !b.tx_overrun, "exact fill is not an overrun")
+	testing.expect_value(t, b.tx_dropped_bytes, u64(0))
+
+	for i in 0 ..< 10 {
+		exec_uart_on_tx(&b, u8(0xAA + i))
+	}
+	testing.expect_value(t, b.tx_count, 64)
+	testing.expect(t, b.tx_overrun, "overflow sets tx_overrun")
+	testing.expect_value(t, b.tx_dropped_bytes, u64(10))
+	testing.expect_value(t, b.tx_ring[0], u8(0))
+	testing.expect_value(t, b.tx_ring[63], u8(63))
+
+	// 2. Verify exec_bridge_process_tx_bytes drops truncated mid-frame bytes and resyncs
+	//    without corrupting framing or tearing down unrelated active sessions.
+	rt := new(Exec_Bridge_Runtime)
+	defer free(rt)
+	for i in 0 ..< EXEC_MAX_SESSIONS {
+		rt.slots[i].fd = -1
+	}
+	rt.slots[0] = Exec_Bridge_Slot{state = .Active, fd = -1, session_id = 1, started = true}
+	rt.slots[1] = Exec_Bridge_Slot{state = .Active, fd = -1, session_id = 2, started = true}
+
+	// Burst 1: complete frame for sid=1 + truncated partial frame for sid=2, followed by overrun
+	burst1 := make([dynamic]u8); defer delete(burst1)
+	_ = exec_encode_frame(&burst1, .Stdout, transmute([]u8)string("before-1"), 0, 1)
+	trunc_frame := make([dynamic]u8); defer delete(trunc_frame)
+	_ = exec_encode_frame(&trunc_frame, .Stdout, transmute([]u8)string("THIS-PARTIAL-FRAME-MUST-BE-DROPPED"), 0, 2)
+	append(&burst1, ..trunc_frame[:EXEC_HEADER_SIZE + 8]) // cut off mid-payload
+
+	exec_bridge_process_tx_bytes(&b, rt, burst1[:], true)
+	testing.expect(t, rt.guest_resyncing, "bridge enters resync mode after overrun")
+	testing.expect(t, !rt.slots[0].guest_exited, "session 1 must not be torn down on overrun")
+	testing.expect(t, !rt.slots[1].guest_exited, "session 2 must not be torn down on overrun")
+
+	// Burst 2: orphaned tail bytes + decoy 'DE' magic + valid frames for both sessions
+	burst2 := make([dynamic]u8); defer delete(burst2)
+	append(&burst2, 'X', 'Y', 'Z', 'D', 'E', 0xFF, 0x00, 1, 0, 0, 0, 5, 0, 0, 0) // invalid msg_type decoy
+	_ = exec_encode_frame(&burst2, .Stdout, transmute([]u8)string("wrong-sid"), 0, 99999) // unknown sid decoy
+	_ = exec_encode_frame(&burst2, .Stdout, transmute([]u8)string("after-1"), 0, 1)
+	_ = exec_encode_exit(&burst2, 0, 1)
+	_ = exec_encode_frame(&burst2, .Stdout, transmute([]u8)string("after-2"), 0, 2)
+	_ = exec_encode_exit(&burst2, 0, 2)
+
+	exec_bridge_process_tx_bytes(&b, rt, burst2[:], false)
+	testing.expect(t, !rt.guest_resyncing, "bridge resynced cleanly onto valid frame boundary")
+
+	// Helper to decode all frames queued in slot_out_buf[idx]
+	collect_slot_output :: proc(rt: ^Exec_Bridge_Runtime, idx: int) -> (stdout: string, exit_code: i32, saw_err: bool) {
+		p: Exec_Frame_Parser
+		exec_parser_init(&p)
+		defer exec_parser_destroy(&p)
+		out := make([dynamic]u8)
+		ec: i32 = -1
+		data := rt.slot_out_buf[idx][rt.slots[idx].out_head : rt.slots[idx].out_head + rt.slots[idx].out_count]
+		for pos := 0; pos < len(data); {
+			cons, f, st := exec_parser_feed(&p, data[pos:])
+			if cons <= 0 || st == .Protocol_Error do break
+			pos += cons
+			if st == .Frame_Ready {
+				if f.msg_type == .Stdout do append(&out, ..f.payload)
+				else if f.msg_type == .Exit do ec, _ = exec_decode_exit(f.payload)
+				else if f.msg_type == .Error do saw_err = true
+			}
+		}
+		return string(out[:]), ec, saw_err
+	}
+
+	out1, ec1, err1 := collect_slot_output(rt, 0)
+	defer delete(out1)
+	out2, ec2, err2 := collect_slot_output(rt, 1)
+	defer delete(out2)
+
+	testing.expect_value(t, out1, "before-1after-1")
+	testing.expect_value(t, ec1, i32(0))
+	testing.expect(t, !err1, "session 1 received no protocol mismatch error")
+
+	testing.expect_value(t, out2, "after-2")
+	testing.expect_value(t, ec2, i32(0))
+	testing.expect(t, !err2, "session 2 received no protocol mismatch error and no corrupted partial frame")
+}
