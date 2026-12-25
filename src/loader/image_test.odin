@@ -1,5 +1,6 @@
 package loader
 
+import "core:compress/deflate"
 import "core:encoding/endian"
 import "core:testing"
 
@@ -75,4 +76,35 @@ test_align_up :: proc(t: ^testing.T) {
 	testing.expect_value(t, align_up(1, 0x4000), u64(0x4000))
 	testing.expect_value(t, align_up(0x4000, 0x4000), u64(0x4000))
 	testing.expect_value(t, align_up(0x4001, 0x4000), u64(0x8000))
+	// L-2: Overflow-safe align_up near max(u64) must not wrap to 0.
+	testing.expect_value(t, align_up(max(u64) - 8, 0x4000), max(u64))
+}
+
+@(test)
+test_security_l2_gzip_bomb_output_cap :: proc(t: ^testing.T) {
+	// Build a valid 128 KiB ARM64 kernel image filled with zeros (high gzip ratio).
+	raw := make([]u8, 128 * 1024)
+	defer delete(raw)
+	hdr_bytes := make_valid_header(0, 128 * 1024, 0x0A)
+	copy(raw[:ARM64_HEADER_SIZE], hdr_bytes[:])
+
+	gz := make([dynamic]u8)
+	defer delete(gz)
+	cerr := deflate.compress_gzip(&gz, raw)
+	testing.expect(t, cerr == nil && len(gz) < 4096, "compress_gzip test kernel")
+	if cerr != nil {
+		return
+	}
+
+	// 1. Decompression exceeding cap must fail with Decompressed_Too_Large and 0 leaks.
+	img_over, _, owned_over, err_over := prepare_kernel_image(gz[:], context.allocator, 32 * 1024)
+	testing.expect_value(t, err_over, Error.Decompressed_Too_Large)
+	testing.expect(t, !owned_over && img_over == nil, "rejected bomb must not return buffer")
+
+	// 2. Decompression within cap succeeds cleanly.
+	img_ok, hdr_ok, owned_ok, err_ok := prepare_kernel_image(gz[:], context.allocator, 256 * 1024)
+	defer if owned_ok { delete(img_ok) }
+	testing.expect_value(t, err_ok, Error.None)
+	testing.expect_value(t, len(img_ok), len(raw))
+	testing.expect_value(t, hdr_ok.magic, ARM64_IMAGE_MAGIC)
 }
