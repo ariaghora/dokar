@@ -887,19 +887,21 @@ lookup_docker_config_basic_auth :: proc(
 
 @(private)
 acquire_config_lock :: proc(path: string, create_parent: bool, scratch: mem.Allocator) -> (fd: posix.FD, ok: bool) {
+	sync.mutex_lock(&g_auth_config_mu)
 	if slash := strings.last_index_byte(path, '/'); slash > 0 {
 		parent := path[:slash]
 		if !os.is_dir(parent) {
 			if !create_parent {
+				sync.mutex_unlock(&g_auth_config_mu)
 				return -1, false
 			}
-			if merr := os.make_directory_all(parent); merr != nil {
+			if merr := os.make_directory_all(parent); merr != nil && !os.is_dir(parent) {
+				sync.mutex_unlock(&g_auth_config_mu)
 				return -1, false
 			}
 			_ = os.chmod(parent, {.Read_User, .Write_User, .Execute_User})
 		}
 	}
-	sync.mutex_lock(&g_auth_config_mu)
 	lock_path := fmt.aprintf("%s.lock", path, allocator = scratch)
 	clock := strings.clone_to_cstring(lock_path, scratch)
 	lfd := posix.open(clock, {.RDWR, .CREAT, .NOFOLLOW, .CLOEXEC}, posix.mode_t{.IRUSR, .IWUSR})
@@ -932,7 +934,7 @@ write_config_file_atomic_0600 :: proc(path: string, data: []u8, scratch: mem.All
 	if slash := strings.last_index_byte(path, '/'); slash > 0 {
 		parent := path[:slash]
 		if !os.is_dir(parent) {
-			if merr := os.make_directory_all(parent); merr != nil {
+			if merr := os.make_directory_all(parent); merr != nil && !os.is_dir(parent) {
 				return .Store_IO_Failed
 			}
 			_ = os.chmod(parent, {.Read_User, .Write_User, .Execute_User})
