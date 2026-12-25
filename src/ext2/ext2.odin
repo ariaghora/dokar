@@ -443,7 +443,7 @@ inode_slice :: proc(b: ^Builder, ino: u32) -> []u8 {
 }
 
 @(private)
-normalize_path :: proc(raw: string) -> string {
+normalize_path :: proc(raw: string) -> (norm: string, ok: bool) {
 	p := raw
 	for {
 		if strings.has_prefix(p, "./") {
@@ -456,9 +456,28 @@ normalize_path :: proc(raw: string) -> string {
 	}
 	p = strings.trim_right(p, "/")
 	if p == "." {
-		return ""
+		return "", true
 	}
-	return p
+	rest := p
+	for len(rest) > 0 {
+		slash := strings.index_byte(rest, '/')
+		seg := rest
+		if slash >= 0 {
+			seg = rest[:slash]
+			rest = rest[slash + 1:]
+		} else {
+			rest = ""
+		}
+		if seg == ".." || seg == "." || len(seg) == 0 {
+			return "", false
+		}
+		for i in 0 ..< len(seg) {
+			if seg[i] == 0 {
+				return "", false
+			}
+		}
+	}
+	return p, true
 }
 
 @(private)
@@ -521,12 +540,16 @@ write_inode_data :: proc(b: ^Builder, ino: u32, data: []u8) -> (sector_blocks: u
 	if len(data) == 0 {
 		return 0, true
 	}
-
-	num_data_blks := (u32(len(data)) + BLOCK_SIZE - 1) / BLOCK_SIZE
-	max_supported := DIRECT_BLOCKS + PTRS_PER_BLOCK + PTRS_PER_BLOCK * PTRS_PER_BLOCK
-	if num_data_blks > max_supported {
+	if u64(len(data)) > u64(max(u32)) {
 		return 0, false
 	}
+
+	num_data_blks_u64 := (u64(len(data)) + u64(BLOCK_SIZE) - 1) / u64(BLOCK_SIZE)
+	max_supported := u64(DIRECT_BLOCKS) + u64(PTRS_PER_BLOCK) + u64(PTRS_PER_BLOCK) * u64(PTRS_PER_BLOCK)
+	if num_data_blks_u64 > max_supported {
+		return 0, false
+	}
+	num_data_blks := u32(num_data_blks_u64)
 
 	total_4k_blks: u32 = 0
 	s_ind_blk: u32 = 0
@@ -681,7 +704,10 @@ write_inode_data :: proc(b: ^Builder, ino: u32, data: []u8) -> (sector_blocks: u
 // Ensures a directory exists at path (creating intermediate parents if needed)
 // and updates its metadata.
 add_dir :: proc(b: ^Builder, raw_path: string, perm: u16 = 0o755, uid: u16 = 0, gid: u16 = 0, mtime: u32 = 0) -> (u32, bool) {
-	norm := normalize_path(raw_path)
+	norm, nok := normalize_path(raw_path)
+	if !nok {
+		return 0, false
+	}
 	if ino, exists := b.path_to_ino[norm]; exists {
 		m := &b.inodes[ino - 1]
 		m.mode = S_IFDIR | (perm & 0o7777)
@@ -729,8 +755,11 @@ ensure_dir :: proc(b: ^Builder, norm_path: string) -> (u32, bool) {
 }
 
 add_file :: proc(b: ^Builder, raw_path: string, data: []u8, perm: u16 = 0o644, uid: u16 = 0, gid: u16 = 0, mtime: u32 = 0) -> (u32, bool) {
-	norm := normalize_path(raw_path)
-	if len(norm) == 0 {
+	if u64(len(data)) > u64(max(u32)) {
+		return 0, false
+	}
+	norm, nok := normalize_path(raw_path)
+	if !nok || len(norm) == 0 {
 		return 0, false
 	}
 	parent_path, name := split_parent_name(norm)
@@ -769,8 +798,11 @@ add_file :: proc(b: ^Builder, raw_path: string, data: []u8, perm: u16 = 0o644, u
 }
 
 add_symlink :: proc(b: ^Builder, raw_path: string, target: string, uid: u16 = 0, gid: u16 = 0, mtime: u32 = 0) -> (u32, bool) {
-	norm := normalize_path(raw_path)
-	if len(norm) == 0 {
+	if u64(len(target)) > u64(max(u32)) {
+		return 0, false
+	}
+	norm, nok := normalize_path(raw_path)
+	if !nok || len(norm) == 0 {
 		return 0, false
 	}
 	parent_path, name := split_parent_name(norm)
@@ -818,9 +850,9 @@ add_symlink :: proc(b: ^Builder, raw_path: string, target: string, uid: u16 = 0,
 }
 
 add_hardlink :: proc(b: ^Builder, raw_path: string, raw_target: string) -> bool {
-	norm := normalize_path(raw_path)
-	target_norm := normalize_path(raw_target)
-	if len(norm) == 0 {
+	norm, nok := normalize_path(raw_path)
+	target_norm, tnok := normalize_path(raw_target)
+	if !nok || !tnok || len(norm) == 0 {
 		return false
 	}
 	target_ino, ok := b.path_to_ino[target_norm]
@@ -879,6 +911,9 @@ add_dir_under :: proc(b: ^Builder, parent_ino: u32, name: string, perm: u16, uid
 
 @(private)
 add_file_under :: proc(b: ^Builder, parent_ino: u32, name: string, data: []u8, perm: u16, uid: u16, gid: u16, mtime: u32) -> (u32, bool) {
+	if u64(len(data)) > u64(max(u32)) {
+		return 0, false
+	}
 	ino, iok := alloc_inode(b, false)
 	if !iok {
 		return 0, false
@@ -904,6 +939,9 @@ add_file_under :: proc(b: ^Builder, parent_ino: u32, name: string, data: []u8, p
 
 @(private)
 add_symlink_under :: proc(b: ^Builder, parent_ino: u32, name: string, target: string, uid: u16, gid: u16, mtime: u32) -> (u32, bool) {
+	if u64(len(target)) > u64(max(u32)) {
+		return 0, false
+	}
 	ino, iok := alloc_inode(b, false)
 	if !iok {
 		return 0, false

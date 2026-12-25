@@ -18,6 +18,9 @@ EXT4_EXTENTS_FL :: u32(0x0008_0000)
 EXT4_EXTENT_MAGIC :: u16(0xF30A)
 
 @(private = "file")
+EXT4_MAX_EXTENT_DEPTH :: u16(5)
+
+@(private = "file")
 EXT2_XATTR_MAGIC :: u32(0xEA02_0000)
 
 @(private = "file")
@@ -25,6 +28,9 @@ EXT2_XATTR_INDEX_TRUSTED :: u8(4)
 
 @(private = "file")
 READER_CACHE_SLOTS :: 64
+
+// Default maximum bytes read into host RAM for a single ext2/ext4 inode (512 MiB).
+DEFAULT_MAX_INODE_READ_BYTES :: u64(512 * 1024 * 1024)
 
 @(private = "file")
 Ext2_Reader :: struct {
@@ -42,6 +48,7 @@ Ext2_Reader :: struct {
 	num_groups:       u32,
 	gdt_offset:       u64,
 	desc_size:        u32,
+	max_file_bytes:   u64,
 	cache_tags:       [READER_CACHE_SLOTS]u32,
 	cache_valid:      [READER_CACHE_SLOTS]bool,
 	cache_buf:        []u8, // READER_CACHE_SLOTS * block_size (only allocated in file mode)
@@ -91,10 +98,10 @@ reader_read_block_cached :: proc(r: ^Ext2_Reader, blk: u32) -> (slice: []u8, ok:
 		return nil, false
 	}
 	off := u64(blk) * u64(r.block_size)
-	end := off + u64(r.block_size)
-	if end > r.file_size {
+	if off > r.file_size || u64(r.block_size) > r.file_size - off {
 		return nil, false
 	}
+	end := off + u64(r.block_size)
 	if !r.is_file_backed {
 		return r.img[int(off):int(end)], true
 	}
@@ -118,10 +125,10 @@ reader_read_block_into :: proc(r: ^Ext2_Reader, blk: u32, dst: []u8) -> bool {
 		return false
 	}
 	off := u64(blk) * u64(r.block_size)
-	end := off + u64(len(dst))
-	if end > r.file_size {
+	if off > r.file_size || u64(len(dst)) > r.file_size - off {
 		return false
 	}
+	end := off + u64(len(dst))
 	if !r.is_file_backed {
 		copy(dst, r.img[int(off) : int(end)])
 		return true
@@ -138,7 +145,7 @@ reader_read_block_into :: proc(r: ^Ext2_Reader, blk: u32, dst: []u8) -> bool {
 // Reads an arbitrary byte range `[off, off+len(dst))` using the block cache (for GDT / inode table metadata).
 @(private = "file")
 reader_read_meta_bytes :: proc(r: ^Ext2_Reader, off: u64, dst: []u8) -> bool {
-	if off + u64(len(dst)) > r.file_size {
+	if off > r.file_size || u64(len(dst)) > r.file_size - off {
 		return false
 	}
 	if !r.is_file_backed {
@@ -238,6 +245,9 @@ reader_read_inode :: proc(r: ^Ext2_Reader, ino: u32) -> (out: Ext2_Inode_Raw, ok
 		return {}, false
 	}
 	itbl_blk, _ := endian.get_u32(gdesc_raw[8:12], .Little)
+	if itbl_blk == 0 || itbl_blk >= r.total_blocks {
+		return {}, false
+	}
 	ino_off := u64(itbl_blk) * u64(r.block_size) + u64(idx_in_group) * u64(r.inode_size)
 
 	read_sz := int(min(r.inode_size, u32(512)))
@@ -291,7 +301,7 @@ reader_read_inode :: proc(r: ^Ext2_Reader, ino: u32) -> (out: Ext2_Inode_Raw, ok
 }
 
 @(private = "file")
-reader_read_extent_node :: proc(r: ^Ext2_Reader, node_bytes: []u8, out: []u8) -> bool {
+reader_read_extent_node :: proc(r: ^Ext2_Reader, node_bytes: []u8, out: []u8, expected_depth: int = -1) -> bool {
 	if len(node_bytes) < 12 {
 		return false
 	}
@@ -301,6 +311,12 @@ reader_read_extent_node :: proc(r: ^Ext2_Reader, node_bytes: []u8, out: []u8) ->
 	}
 	entries, _ := endian.get_u16(node_bytes[2:4], .Little)
 	depth, _ := endian.get_u16(node_bytes[6:8], .Little)
+	if depth > EXT4_MAX_EXTENT_DEPTH {
+		return false
+	}
+	if expected_depth >= 0 && int(depth) != expected_depth {
+		return false
+	}
 
 	if depth == 0 {
 		for i in 0 ..< int(entries) {
@@ -317,13 +333,21 @@ reader_read_extent_node :: proc(r: ^Ext2_Reader, node_bytes: []u8, out: []u8) ->
 				continue
 			}
 			phys_start := (u64(ee_start_hi) << 32) | u64(ee_start_lo)
-			for b in u32(0) ..< u32(ee_len_raw) {
-				logical_off := u64(ee_block + b) * u64(r.block_size)
+			for b in u64(0) ..< u64(ee_len_raw) {
+				logical_blk := u64(ee_block) + b
+				if logical_blk > u64(len(out)) / u64(r.block_size) {
+					break
+				}
+				logical_off := logical_blk * u64(r.block_size)
 				if logical_off >= u64(len(out)) {
 					break
 				}
+				phys_blk := phys_start + b
+				if phys_blk == 0 || phys_blk >= u64(r.total_blocks) {
+					return false
+				}
 				to_copy := min(int(r.block_size), len(out) - int(logical_off))
-				if !reader_read_block_into(r, u32(phys_start + u64(b)), out[int(logical_off) : int(logical_off) + to_copy]) {
+				if !reader_read_block_into(r, u32(phys_blk), out[int(logical_off) : int(logical_off) + to_copy]) {
 					return false
 				}
 			}
@@ -339,12 +363,16 @@ reader_read_extent_node :: proc(r: ^Ext2_Reader, node_bytes: []u8, out: []u8) ->
 		ei_leaf_lo, _ := endian.get_u32(node_bytes[off + 4 : off + 8], .Little)
 		ei_leaf_hi, _ := endian.get_u16(node_bytes[off + 8 : off + 10], .Little)
 		leaf_blk := (u64(ei_leaf_hi) << 32) | u64(ei_leaf_lo)
+		if leaf_blk == 0 || leaf_blk >= u64(r.total_blocks) {
+			return false
+		}
+		next_depth := int(depth) - 1
 		if !r.is_file_backed {
 			blk_slice, bok := reader_read_block_cached(r, u32(leaf_blk))
 			if !bok {
 				return false
 			}
-			if !reader_read_extent_node(r, blk_slice, out) {
+			if !reader_read_extent_node(r, blk_slice, out, next_depth) {
 				return false
 			}
 		} else {
@@ -353,7 +381,7 @@ reader_read_extent_node :: proc(r: ^Ext2_Reader, node_bytes: []u8, out: []u8) ->
 				delete(blk_copy, r.allocator)
 				return false
 			}
-			ok := reader_read_extent_node(r, blk_copy, out)
+			ok := reader_read_extent_node(r, blk_copy, out, next_depth)
 			delete(blk_copy, r.allocator)
 			if !ok {
 				return false
@@ -428,7 +456,7 @@ reader_read_inode_data :: proc(r: ^Ext2_Reader, ino: ^Ext2_Inode_Raw, allocator:
 	if ino.size == 0 {
 		return nil, true
 	}
-	if ino.size > r.file_size {
+	if ino.size > r.file_size || ino.size > r.max_file_bytes || ino.size > u64(max(int)) {
 		return nil, false
 	}
 	out := make([]u8, int(ino.size), allocator)
@@ -437,7 +465,7 @@ reader_read_inode_data :: proc(r: ^Ext2_Reader, ino: ^Ext2_Inode_Raw, allocator:
 	}
 
 	if (ino.flags & EXT4_EXTENTS_FL) != 0 {
-		if !reader_read_extent_node(r, ino.block_raw[:], out) {
+		if !reader_read_extent_node(r, ino.block_raw[:], out, -1) {
 			return nil, false
 		}
 		return out, true
@@ -517,11 +545,19 @@ reader_walk_dir :: proc(
 			pos += int(rec_len)
 			continue
 		}
+		if 8 + name_len > int(rec_len) {
+			return false
+		}
 		name := string(dir_bytes[pos + 8 : pos + 8 + name_len])
 		pos += int(rec_len)
 
 		if name == "." || name == ".." {
 			continue
+		}
+		for i in 0 ..< len(name) {
+			if name[i] == '/' || name[i] == 0 {
+				return false
+			}
 		}
 		// Skip ext2/ext4 auto-generated lost+found at root.
 		if dir_ino == EXT2_ROOT_INO && name == "lost+found" {
@@ -697,6 +733,7 @@ reader_parse_superblock :: proc(
 	fd: posix.FD,
 	is_file_backed: bool,
 	allocator: mem.Allocator,
+	max_file_bytes: u64 = DEFAULT_MAX_INODE_READ_BYTES,
 ) -> (reader: Ext2_Reader, ok: bool) {
 	if len(sb) < 1024 || file_size < 2048 {
 		return {}, false
@@ -720,19 +757,28 @@ reader_parse_superblock :: proc(
 	inode_size := u32(128)
 	if rev_level >= 1 {
 		sz, _ := endian.get_u16(sb[88:90], .Little)
-		if sz >= 128 {
-			inode_size = u32(sz)
-		}
+		inode_size = u32(sz)
+	}
+	if inode_size < 128 || inode_size > block_size || (inode_size & (inode_size - 1)) != 0 {
+		return {}, false
 	}
 	if blocks_per_group == 0 || inodes_per_group == 0 || total_blocks == 0 || total_inodes == 0 {
 		return {}, false
 	}
-	num_groups := (total_blocks - first_data_block + blocks_per_group - 1) / blocks_per_group
-	if num_groups == 0 {
+	if first_data_block >= total_blocks {
 		return {}, false
 	}
+	num_groups_u64 := (u64(total_blocks - first_data_block) + u64(blocks_per_group) - 1) / u64(blocks_per_group)
+	if num_groups_u64 == 0 || num_groups_u64 > u64(max(u32)) {
+		return {}, false
+	}
+	num_groups := u32(num_groups_u64)
 
-	gdt_blk := first_data_block + 1
+	gdt_blk := u64(first_data_block) + 1
+	gdt_offset := gdt_blk * u64(block_size)
+	if gdt_offset >= file_size {
+		return {}, false
+	}
 	desc_size := u32(32)
 	incompat_feat, _ := endian.get_u32(sb[96:100], .Little)
 	if (incompat_feat & 0x80) != 0 { // EXT4_FEATURE_INCOMPAT_64BIT
@@ -740,6 +786,12 @@ reader_parse_superblock :: proc(
 		if ds >= 32 {
 			desc_size = u32(ds)
 		}
+	}
+	if desc_size < 32 || desc_size > block_size || (desc_size & (desc_size - 1)) != 0 {
+		return {}, false
+	}
+	if u64(num_groups) * u64(desc_size) > file_size - gdt_offset {
+		return {}, false
 	}
 
 	reader = Ext2_Reader{
@@ -755,8 +807,9 @@ reader_parse_superblock :: proc(
 		inode_size       = inode_size,
 		first_data_block = first_data_block,
 		num_groups       = num_groups,
-		gdt_offset       = u64(gdt_blk) * u64(block_size),
+		gdt_offset       = gdt_offset,
 		desc_size        = desc_size,
+		max_file_bytes   = max_file_bytes,
 		allocator        = allocator,
 	}
 	if is_file_backed {
@@ -805,16 +858,25 @@ reader_extract_subpath :: proc(reader: ^Ext2_Reader, subpath: string, allocator:
 }
 
 // Reads a complete ext2 (or ext4-compat) disk image from memory into a VFS_Tree.
-read_ext2_to_vfs :: proc(img: []u8, allocator := context.allocator) -> (tree: VFS_Tree, ok: bool) {
-	return read_ext2_subpath_bytes_to_vfs(img, "", allocator)
+read_ext2_to_vfs :: proc(
+	img: []u8,
+	allocator := context.allocator,
+	max_file_bytes := DEFAULT_MAX_INODE_READ_BYTES,
+) -> (tree: VFS_Tree, ok: bool) {
+	return read_ext2_subpath_bytes_to_vfs(img, "", allocator, max_file_bytes)
 }
 
 // Reads a directory subtree (e.g. "upper") from an in-memory ext2/ext4 image into a VFS_Tree.
-read_ext2_subpath_bytes_to_vfs :: proc(img: []u8, subpath: string, allocator := context.allocator) -> (tree: VFS_Tree, ok: bool) {
+read_ext2_subpath_bytes_to_vfs :: proc(
+	img: []u8,
+	subpath: string,
+	allocator := context.allocator,
+	max_file_bytes := DEFAULT_MAX_INODE_READ_BYTES,
+) -> (tree: VFS_Tree, ok: bool) {
 	if len(img) < 2048 {
 		return {}, false
 	}
-	reader, rok := reader_parse_superblock(img[1024:2048], u64(len(img)), img, -1, false, allocator)
+	reader, rok := reader_parse_superblock(img[1024:2048], u64(len(img)), img, -1, false, allocator, max_file_bytes)
 	if !rok {
 		return {}, false
 	}
@@ -822,8 +884,12 @@ read_ext2_subpath_bytes_to_vfs :: proc(img: []u8, subpath: string, allocator := 
 }
 
 // Reads a complete ext2/ext4 disk image from `path` using sparse pread (never loads whole file into RAM).
-read_ext2_file_to_vfs :: proc(path: string, allocator := context.allocator) -> (tree: VFS_Tree, ok: bool) {
-	return read_ext2_subpath_to_vfs(path, "", allocator)
+read_ext2_file_to_vfs :: proc(
+	path: string,
+	allocator := context.allocator,
+	max_file_bytes := DEFAULT_MAX_INODE_READ_BYTES,
+) -> (tree: VFS_Tree, ok: bool) {
+	return read_ext2_subpath_to_vfs(path, "", allocator, false, 0, max_file_bytes)
 }
 
 // Reads only `subpath` (e.g. "upper" for OverlayFS upperdir) from an ext2/ext4 image on disk
@@ -834,6 +900,7 @@ read_ext2_subpath_to_vfs :: proc(
 	allocator := context.allocator,
 	skip_file_data := false,
 	deferred_tag := u32(0),
+	max_file_bytes := DEFAULT_MAX_INODE_READ_BYTES,
 ) -> (tree: VFS_Tree, ok: bool) {
 	cpath := strings.clone_to_cstring(path, allocator)
 	defer delete(cpath, allocator)
@@ -855,7 +922,7 @@ read_ext2_subpath_to_vfs :: proc(
 	if mapped_ptr != nil && mapped_ptr != posix.MAP_FAILED {
 		defer _ = posix.munmap(mapped_ptr, c.size_t(st.st_size))
 		mapped := ([^]u8)(mapped_ptr)[:int(st.st_size)]
-		reader, rok := reader_parse_superblock(mapped[1024:2048], u64(st.st_size), mapped, -1, false, allocator)
+		reader, rok := reader_parse_superblock(mapped[1024:2048], u64(st.st_size), mapped, -1, false, allocator, max_file_bytes)
 		if !rok {
 			return {}, false
 		}
@@ -867,7 +934,7 @@ read_ext2_subpath_to_vfs :: proc(
 		return {}, false
 	}
 
-	reader, rok := reader_parse_superblock(sb[:], u64(st.st_size), nil, fd, true, allocator)
+	reader, rok := reader_parse_superblock(sb[:], u64(st.st_size), nil, fd, true, allocator, max_file_bytes)
 	if !rok {
 		return {}, false
 	}
@@ -916,6 +983,7 @@ vfs_hydrate_nodes_from_ext2 :: proc(
 	target_tag: u32,
 	node_ids: []u32 = nil,
 	allocator := context.allocator,
+	max_file_bytes := DEFAULT_MAX_INODE_READ_BYTES,
 ) -> bool {
 	if tree == nil || target_tag == 0 || len(ext2_path) == 0 {
 		return false
@@ -937,7 +1005,7 @@ vfs_hydrate_nodes_from_ext2 :: proc(
 	if mapped_ptr != nil && mapped_ptr != posix.MAP_FAILED {
 		defer _ = posix.munmap(mapped_ptr, c.size_t(st.st_size))
 		mapped := ([^]u8)(mapped_ptr)[:int(st.st_size)]
-		reader, rok := reader_parse_superblock(mapped[1024:2048], u64(st.st_size), mapped, -1, false, allocator)
+		reader, rok := reader_parse_superblock(mapped[1024:2048], u64(st.st_size), mapped, -1, false, allocator, max_file_bytes)
 		if !rok {
 			return false
 		}
@@ -961,7 +1029,7 @@ vfs_hydrate_nodes_from_ext2 :: proc(
 	if !pread_exact(fd, sb[:], 1024) {
 		return false
 	}
-	reader, rok := reader_parse_superblock(sb[:], u64(st.st_size), nil, fd, true, allocator)
+	reader, rok := reader_parse_superblock(sb[:], u64(st.st_size), nil, fd, true, allocator, max_file_bytes)
 	if !rok {
 		return false
 	}

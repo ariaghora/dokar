@@ -346,7 +346,15 @@ tar_stream_handle_header :: proc(p: ^Tar_Stream_Parser) -> bool {
 	typeflag := hdr[156]
 	size := parse_tar_octal(hdr[124:136])
 	if p.pax.has_size && typeflag != 'x' && typeflag != 'g' && typeflag != 'L' && typeflag != 'K' {
+		if p.pax.size < 0 {
+			p.state = .Failed
+			return false
+		}
 		size = u64(p.pax.size)
+	}
+	if size > u64(max(i64) - 512) {
+		p.state = .Failed
+		return false
 	}
 	pad := (512 - (size & 511)) & 511
 

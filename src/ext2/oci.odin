@@ -92,19 +92,20 @@ detect_layer_encoding :: proc(data: []u8) -> Layer_Encoding {
 decompress_layer_bytes :: proc(
 	data: []u8,
 	allocator := context.allocator,
+	max_out_bytes := DEFAULT_MAX_DECOMPRESS_BYTES,
 ) -> (out: []u8, encoding: Layer_Encoding, owned: bool, ok: bool) {
 	encoding = detect_layer_encoding(data)
 	switch encoding {
 	case .Raw:
 		return data, .Raw, false, true
 	case .Gzip:
-		gz_out, gok := gzip_decompress(data, allocator)
+		gz_out, gok := gzip_decompress(data, allocator, max_out_bytes)
 		if !gok {
 			return nil, .Gzip, false, false
 		}
 		return gz_out, .Gzip, true, true
 	case .Zstd:
-		z_out, zok := decompress_zstd(data, allocator)
+		z_out, zok := decompress_zstd(data, allocator, max_out_bytes)
 		if !zok {
 			return nil, .Zstd, false, false
 		}
@@ -1131,7 +1132,7 @@ tar_cursor_next :: proc(c: ^Tar_Cursor) -> (entry: Tar_Entry_View, has_more: boo
 		c.gnu_longlink = ""
 	}
 
-	for c.pos + 512 <= len(c.tar_data) {
+	for len(c.tar_data) - c.pos >= 512 {
 		hdr := c.tar_data[c.pos : c.pos + 512]
 		c.pos += 512
 		if is_zero_block(hdr) {
@@ -1139,16 +1140,30 @@ tar_cursor_next :: proc(c: ^Tar_Cursor) -> (entry: Tar_Entry_View, has_more: boo
 		}
 
 		typeflag := hdr[156]
-		size := int(parse_tar_octal(hdr[124:136]))
+		raw_size := parse_tar_octal(hdr[124:136])
 		if c.pax.has_size && typeflag != 'x' && typeflag != 'g' && typeflag != 'L' && typeflag != 'K' {
-			size = int(c.pax.size)
+			if c.pax.size < 0 {
+				return entry, false, false
+			}
+			raw_size = u64(c.pax.size)
 		}
-		if size < 0 || c.pos + size > len(c.tar_data) {
+		if raw_size > u64(max(int) - 511) {
+			return entry, false, false
+		}
+		size := int(raw_size)
+		if size > len(c.tar_data) - c.pos {
+			return entry, false, false
+		}
+		if (typeflag == 'x' || typeflag == 'g' || typeflag == 'L' || typeflag == 'K') && size > TAR_MAX_META_SIZE {
 			return entry, false, false
 		}
 		payload := c.tar_data[c.pos : c.pos + size]
 		padded := (size + 511) & ~int(511)
-		c.pos += padded
+		if padded > len(c.tar_data) - c.pos {
+			c.pos = len(c.tar_data)
+		} else {
+			c.pos += padded
+		}
 
 		switch typeflag {
 		case 'x':

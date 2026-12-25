@@ -551,13 +551,16 @@ zstd_decode_literals :: proc(
 			regen_size = int(b0 >> 4) | (int(blk[1]) << 4) | (int(blk[2]) << 12)
 			hdr_len = 3
 		}
+		if regen_size > ZSTD_MAX_BLOCK_SIZE {
+			return nil, 0, false
+		}
 		if lit_type == 0 {
-			if hdr_len + regen_size > len(blk) {
+			if hdr_len > len(blk) || regen_size > len(blk) - hdr_len {
 				return nil, 0, false
 			}
 			return blk[hdr_len : hdr_len + regen_size], hdr_len + regen_size, true
 		} else {
-			if hdr_len + 1 > len(blk) {
+			if hdr_len >= len(blk) {
 				return nil, 0, false
 			}
 			val := blk[hdr_len]
@@ -713,9 +716,12 @@ zstd_decode_compressed_block :: proc(
 	st: ^Zstd_Frame_State,
 	frame_start: int,
 	window_size: u64,
+	max_out_bytes: int,
 	lit_buf: ^[dynamic]u8,
 	out: ^[dynamic]u8,
 ) -> bool {
+	block_start := len(out)
+	block_max_out := int(min(u64(ZSTD_MAX_BLOCK_SIZE), window_size))
 	literals, lit_used, lok := zstd_decode_literals(blk, st, lit_buf)
 	if !lok || lit_used > len(blk) {
 		return false
@@ -749,6 +755,9 @@ zstd_decode_compressed_block :: proc(
 	}
 
 	if num_seq == 0 {
+		if len(literals) > block_max_out || len(literals) > max_out_bytes - len(out) {
+			return false
+		}
 		append(out, ..literals)
 		return true
 	}
@@ -883,7 +892,10 @@ zstd_decode_compressed_block :: proc(
 		}
 
 		// Copy literals.
-		if lit_pos + lit_len > len(literals) {
+		if lit_len < 0 || lit_len > len(literals) - lit_pos {
+			return false
+		}
+		if lit_len > block_max_out - (len(out) - block_start) || lit_len > max_out_bytes - len(out) {
 			return false
 		}
 		if lit_len > 0 {
@@ -894,6 +906,9 @@ zstd_decode_compressed_block :: proc(
 		// Copy match (supports overlapping distance < match_len).
 		produced := len(out) - frame_start
 		if offset == 0 || int(offset) > produced || (window_size > 0 && u64(offset) > window_size) {
+			return false
+		}
+		if match_len < 0 || match_len > block_max_out - (len(out) - block_start) || match_len > max_out_bytes - len(out) {
 			return false
 		}
 		if match_len > 0 {
@@ -914,6 +929,10 @@ zstd_decode_compressed_block :: proc(
 		return false
 	}
 	if lit_pos < len(literals) {
+		rem_lits := len(literals) - lit_pos
+		if rem_lits > block_max_out - (len(out) - block_start) || rem_lits > max_out_bytes - len(out) {
+			return false
+		}
 		append(out, ..literals[lit_pos:])
 	}
 	return true
@@ -921,19 +940,24 @@ zstd_decode_compressed_block :: proc(
 
 // Decompresses one or more RFC 8878 Zstandard frames (including skippable frames)
 // into a newly allocated byte slice. Caller owns the returned slice.
-decompress_zstd :: proc(src: []u8, allocator := context.allocator) -> (out: []u8, ok: bool) {
-	if len(src) < 4 {
+decompress_zstd :: proc(
+	src: []u8,
+	allocator := context.allocator,
+	max_out_bytes := DEFAULT_MAX_DECOMPRESS_BYTES,
+) -> (out: []u8, ok: bool) {
+	if max_out_bytes < 0 || len(src) < 4 {
 		return nil, false
 	}
 
-	buf := make([dynamic]u8, 0, max(len(src) * 2, 1024), allocator)
+	init_cap := min(max(len(src) * 2, 1024), max_out_bytes)
+	buf := make([dynamic]u8, 0, init_cap, allocator)
 	lit_buf := make([dynamic]u8, 0, 4096, allocator)
 	defer delete(lit_buf)
 
 	pos := 0
 	decoded_any := false
 	for pos < len(src) {
-		if pos + 4 > len(src) {
+		if 4 > len(src) - pos {
 			delete(buf)
 			return nil, false
 		}
@@ -942,13 +966,13 @@ decompress_zstd :: proc(src: []u8, allocator := context.allocator) -> (out: []u8
 
 		// Skippable frame: 0x184D2A50..0x184D2A5F
 		if magic >= ZSTD_SKIPPABLE_MAGIC_MIN && magic <= ZSTD_SKIPPABLE_MAGIC_MAX {
-			if pos + 4 > len(src) {
+			if 4 > len(src) - pos {
 				delete(buf)
 				return nil, false
 			}
 			skip_len, _ := endian.get_u32(src[pos : pos + 4], .Little)
 			pos += 4
-			if pos + int(skip_len) > len(src) {
+			if u64(skip_len) > u64(len(src) - pos) {
 				delete(buf)
 				return nil, false
 			}
@@ -998,7 +1022,7 @@ decompress_zstd :: proc(src: []u8, allocator := context.allocator) -> (out: []u8
 
 		dict_sizes := [4]int{0, 1, 2, 4}
 		dict_size := dict_sizes[dict_flag]
-		if pos + dict_size > len(src) {
+		if dict_size > len(src) - pos {
 			delete(buf)
 			return nil, false
 		}
@@ -1024,7 +1048,7 @@ decompress_zstd :: proc(src: []u8, allocator := context.allocator) -> (out: []u8
 		case 3:
 			fcs_size = 8
 		}
-		if pos + fcs_size > len(src) {
+		if fcs_size > len(src) - pos {
 			delete(buf)
 			return nil, false
 		}
@@ -1046,18 +1070,29 @@ decompress_zstd :: proc(src: []u8, allocator := context.allocator) -> (out: []u8
 		pos += fcs_size
 		if single_seg {
 			window_size = fcs
+			if window_size > ZSTD_MAX_WINDOW_SIZE {
+				delete(buf)
+				return nil, false
+			}
 		}
-		if has_fcs && fcs <= 256 * 1024 * 1024 {
-			reserve(&buf, len(buf) + int(fcs))
+		if has_fcs {
+			if fcs > u64(max_out_bytes - len(buf)) {
+				delete(buf)
+				return nil, false
+			}
+			if fcs <= 256 * 1024 * 1024 {
+				reserve(&buf, len(buf) + int(fcs))
+			}
 		}
 
 		frame_start := len(buf)
+		block_max_size := int(min(u64(ZSTD_MAX_BLOCK_SIZE), window_size))
 		st := Zstd_Frame_State{
 			rep_offsets = {1, 4, 8},
 		}
 
 		for {
-			if pos + 3 > len(src) {
+			if 3 > len(src) - pos {
 				delete(buf)
 				return nil, false
 			}
@@ -1069,14 +1104,14 @@ decompress_zstd :: proc(src: []u8, allocator := context.allocator) -> (out: []u8
 
 			switch blk_type {
 			case 0: // Raw_Block
-				if blk_size > ZSTD_MAX_BLOCK_SIZE || pos + blk_size > len(src) {
+				if blk_size > block_max_size || blk_size > len(src) - pos || blk_size > max_out_bytes - len(buf) {
 					delete(buf)
 					return nil, false
 				}
 				append(&buf, ..src[pos : pos + blk_size])
 				pos += blk_size
 			case 1: // RLE_Block
-				if blk_size > ZSTD_MAX_BLOCK_SIZE || pos + 1 > len(src) {
+				if blk_size > block_max_size || 1 > len(src) - pos || blk_size > max_out_bytes - len(buf) {
 					delete(buf)
 					return nil, false
 				}
@@ -1088,11 +1123,11 @@ decompress_zstd :: proc(src: []u8, allocator := context.allocator) -> (out: []u8
 					buf[old_len + k] = b
 				}
 			case 2: // Compressed_Block
-				if pos + blk_size > len(src) {
+				if blk_size > ZSTD_MAX_BLOCK_SIZE || blk_size > len(src) - pos {
 					delete(buf)
 					return nil, false
 				}
-				if !zstd_decode_compressed_block(src[pos : pos + blk_size], &st, frame_start, window_size, &lit_buf, &buf) {
+				if !zstd_decode_compressed_block(src[pos : pos + blk_size], &st, frame_start, window_size, max_out_bytes, &lit_buf, &buf) {
 					delete(buf)
 					return nil, false
 				}
@@ -1113,7 +1148,7 @@ decompress_zstd :: proc(src: []u8, allocator := context.allocator) -> (out: []u8
 		}
 
 		if has_checksum {
-			if pos + 4 > len(src) {
+			if 4 > len(src) - pos {
 				delete(buf)
 				return nil, false
 			}

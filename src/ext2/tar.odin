@@ -4,11 +4,17 @@ import "core:strconv"
 import "core:strings"
 
 @(private)
+TAR_MAX_META_SIZE :: 1024 * 1024 // 1 MiB ceiling for PAX / GNU LongName / LongLink metadata
+
+@(private)
 parse_tar_octal :: proc(field: []u8) -> u64 {
 	// Handle GNU base-256 binary encoding (high bit set)
 	if len(field) > 0 && (field[0] & 0x80) != 0 {
 		v: u64 = u64(field[0] & 0x7F)
 		for i in 1 ..< len(field) {
+			if v > (max(u64) >> 8) {
+				return max(u64)
+			}
 			v = (v << 8) | u64(field[i])
 		}
 		return v
@@ -72,6 +78,9 @@ pax_overrides_clear :: proc(p: ^Pax_Overrides, allocator := context.allocator) {
 
 @(private)
 parse_pax_records :: proc(data: []u8, pax: ^Pax_Overrides, allocator := context.allocator) {
+	if len(data) > TAR_MAX_META_SIZE {
+		return
+	}
 	pos := 0
 	for pos < len(data) {
 		// Format: "<decimal_len> <key>=<value>\n"
@@ -83,7 +92,7 @@ parse_pax_records :: proc(data: []u8, pax: ^Pax_Overrides, allocator := context.
 			break
 		}
 		rec_len, ok := strconv.parse_int(string(data[pos:sp]))
-		if !ok || rec_len <= 0 || pos + rec_len > len(data) {
+		if !ok || rec_len <= (sp - pos) + 1 || rec_len > len(data) - pos {
 			break
 		}
 		rec := string(data[sp + 1 : pos + rec_len])
@@ -145,7 +154,7 @@ unpack_tar_bytes :: proc(b: ^Builder, archive_bytes: []u8, allocator := context.
 	}
 
 	pos := 0
-	for pos + 512 <= len(tar_data) {
+	for len(tar_data) - pos >= 512 {
 		hdr := tar_data[pos : pos + 512]
 		pos += 512
 		if is_zero_block(hdr) {
@@ -153,16 +162,30 @@ unpack_tar_bytes :: proc(b: ^Builder, archive_bytes: []u8, allocator := context.
 		}
 
 		typeflag := hdr[156]
-		size := int(parse_tar_octal(hdr[124:136]))
+		raw_size := parse_tar_octal(hdr[124:136])
 		if pax.has_size && typeflag != 'x' && typeflag != 'g' && typeflag != 'L' && typeflag != 'K' {
-			size = int(pax.size)
+			if pax.size < 0 {
+				return stats, false
+			}
+			raw_size = u64(pax.size)
 		}
-		if size < 0 || pos + size > len(tar_data) {
+		if raw_size > u64(max(int) - 511) {
+			return stats, false
+		}
+		size := int(raw_size)
+		if size > len(tar_data) - pos {
+			return stats, false
+		}
+		if (typeflag == 'x' || typeflag == 'g' || typeflag == 'L' || typeflag == 'K') && size > TAR_MAX_META_SIZE {
 			return stats, false
 		}
 		payload := tar_data[pos : pos + size]
 		padded := (size + 511) & ~int(511)
-		pos += padded
+		if padded > len(tar_data) - pos {
+			pos = len(tar_data)
+		} else {
+			pos += padded
+		}
 
 		switch typeflag {
 		case 'x':

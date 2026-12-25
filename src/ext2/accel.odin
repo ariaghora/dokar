@@ -31,6 +31,9 @@ Z_DEFAULT_STRATEGY :: c.int(0)
 // staying within ~10% of default size — ideal for local OCI `dokar build` layers.
 GZIP_DEFAULT_LEVEL :: Z_BEST_SPEED
 
+// Default maximum decompressed byte ceiling (4 GiB) for single-shot gzip / zstd decoders.
+DEFAULT_MAX_DECOMPRESS_BYTES :: int(4 * 1024 * 1024 * 1024)
+
 @(private = "file")
 Z_MAX_CHUNK :: int(0x4000_0000) // 1 GiB safe uInt chunk ceiling
 
@@ -139,8 +142,9 @@ gzip_compress :: proc(
 gzip_decompress :: proc(
 	src: []u8,
 	allocator := context.allocator,
+	max_out_bytes := DEFAULT_MAX_DECOMPRESS_BYTES,
 ) -> (out: []u8, ok: bool) {
-	if len(src) < 10 || src[0] != 0x1F || src[1] != 0x8B {
+	if max_out_bytes < 0 || len(src) < 10 || src[0] != 0x1F || src[1] != 0x8B {
 		return nil, false
 	}
 
@@ -150,6 +154,8 @@ gzip_decompress :: proc(
 		return nil, false
 	}
 	defer _ = inflateEnd(&zs)
+
+	cap_limit := max_out_bytes + 1 if max_out_bytes < max(int) else max(int)
 
 	// Hint initial capacity from gzip ISIZE trailer (last 4 bytes mod 2^32) clamped sensibly.
 	init_cap := max(len(src) * 3, 4096)
@@ -161,6 +167,9 @@ gzip_decompress :: proc(
 		if int(isize) > init_cap && int(isize) <= min(len(src) * 32, 256 * 1024 * 1024) {
 			init_cap = int(isize)
 		}
+	}
+	if init_cap > cap_limit {
+		init_cap = cap_limit
 	}
 
 	buf := make([dynamic]u8, 0, init_cap, allocator)
@@ -177,13 +186,23 @@ gzip_decompress :: proc(
 			in_off += chunk
 		}
 
-		// Ensure at least 64 KiB of spare output capacity per inflate call.
+		// Ensure spare output capacity per inflate call without exceeding cap_limit.
 		cur_len := len(buf)
-		if cap(buf) - cur_len < 65536 {
-			new_cap := max(cap(buf) * 2, cur_len + 65536)
+		if cur_len > max_out_bytes {
+			return nil, false
+		}
+		max_step := cap_limit - cur_len
+		if max_step <= 0 {
+			return nil, false
+		}
+		want_spare := min(65536, max_step)
+		if cap(buf) - cur_len < want_spare {
+			doubled := cap(buf) * 2 if cap(buf) <= cap_limit / 2 else cap_limit
+			min_need := cur_len + want_spare
+			new_cap := min(max(doubled, min_need), cap_limit)
 			reserve(&buf, new_cap)
 		}
-		avail_out := min(cap(buf) - cur_len, Z_MAX_CHUNK)
+		avail_out := min(cap(buf) - cur_len, min(Z_MAX_CHUNK, max_step))
 		resize(&buf, cur_len + avail_out)
 
 		zs.next_out = raw_data(buf[cur_len:])
@@ -192,6 +211,9 @@ gzip_decompress :: proc(
 		ret := inflate(&zs, Z_NO_FLUSH)
 		produced := avail_out - int(zs.avail_out)
 		resize(&buf, cur_len + produced)
+		if len(buf) > max_out_bytes {
+			return nil, false
+		}
 
 		if ret == Z_STREAM_END {
 			// Check for concatenated gzip member immediately following this member.
@@ -201,7 +223,7 @@ gzip_decompress :: proc(
 			}
 			// Recompute exact byte offset of next unread input byte.
 			next_pos := in_off - int(zs.avail_in)
-			if next_pos + 2 <= len(src) && src[next_pos] == 0x1F && src[next_pos + 1] == 0x8B {
+			if next_pos >= 0 && 2 <= len(src) - next_pos && src[next_pos] == 0x1F && src[next_pos + 1] == 0x8B {
 				if inflateReset(&zs) != Z_OK {
 					return nil, false
 				}

@@ -330,7 +330,10 @@ read_symlink_via_inode :: proc(img: []u8, ino: u32, allocator := context.allocat
 
 @(private)
 resolve_ext2_path :: proc(img: []u8, path: string) -> (ino: u32, ft: u8, found: bool) {
-	norm := normalize_path(path)
+	norm, nok := normalize_path(path)
+	if !nok {
+		return 0, 0, false
+	}
 	if len(norm) == 0 {
 		return EXT2_ROOT_INO, FT_DIR, true
 	}
