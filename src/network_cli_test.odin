@@ -426,3 +426,53 @@ test_container_network_state_endpoint_collision_and_inspect_type_network :: proc
 	defer destroy_container_record(&loaded_a2)
 	testing.expect(t, lok_a2 && loaded_a2.network_ip == "172.28.0.77" && loaded_a2.network_mac == "02:42:ac:1c:00:4d", "updated IP/MAC persisted")
 }
+
+@(test)
+test_security_collect_live_peer_ips_rejects_arbitrary_sock_unlink_and_symlinks :: proc(t: ^testing.T) {
+	base := fmt.aprintf("/tmp/dokar-netcli-sec-%d-%d", posix.getpid(), time.tick_now()._nsec)
+	defer {
+		_ = os.remove_all(base)
+		delete(base)
+	}
+	ndir := join_dir_file(base, "networks")
+	defer delete(ndir)
+	rec, cerr, cok := create_network_in_dir(ndir, "secnet", "", "", "")
+	defer destroy_network_record(&rec)
+	defer delete(cerr)
+	testing.expect(t, cok, "create network secnet")
+
+	pdir := network_peers_dir(ndir, "secnet")
+	defer delete(pdir)
+
+	// Victim file outside peers_dir must NOT be deleted when pruning a forged dead-PID .peer file.
+	victim := join_dir_file(base, "victim.sock")
+	defer delete(victim)
+	_ = os.write_entire_file(victim, transmute([]u8)string("precious"))
+
+	evil_peer := join_dir_file(pdir, "dead99990001.peer")
+	defer delete(evil_peer)
+	evil_body := fmt.aprintf("id=dead99990001\npid=999999\nip=172.25.0.50\nmac=02:42:ac:19:00:32\nsock=%s\n", victim)
+	defer delete(evil_body)
+	_ = os.write_entire_file(evil_peer, transmute([]u8)evil_body)
+
+	// Symlink .peer file must be ignored via O_NOFOLLOW.
+	real_peer := join_dir_file(base, "external.peer")
+	sym_peer := join_dir_file(pdir, "sym00000001.peer")
+	defer delete(real_peer)
+	defer delete(sym_peer)
+	_ = os.write_entire_file(real_peer, transmute([]u8)fmt.tprintf("id=sym00000001\npid=%d\nip=172.25.0.60\nmac=02:42:ac:19:00:3c\n", posix.getpid()))
+	rc, _ := strings.clone_to_cstring(real_peer)
+	sc, _ := strings.clone_to_cstring(sym_peer)
+	defer delete(rc)
+	defer delete(sc)
+	_ = posix.symlink(rc, sc)
+
+	dead_fn :: proc(pid: i32) -> bool {
+		return pid == i32(posix.getpid())
+	}
+	ips := collect_live_peer_ips(pdir, "", dead_fn)
+	defer delete(ips)
+
+	testing.expect(t, os.is_file(victim), "collect_live_peer_ips must not delete arbitrary sock= outside peers_dir")
+	testing.expect_value(t, len(ips), 0)
+}

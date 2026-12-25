@@ -1065,3 +1065,24 @@ test_subcommand_help_errors_hints_and_clean_normal_output :: proc(t: ^testing.T)
 	testing.expect(t, strings.contains(df_docker, "Usage: docker system df "), "system df usage uses docker")
 	testing.expect(t, strings.contains(df_docker, "Show dokar disk usage"), "system df description keeps dokar identity")
 }
+
+@(test)
+test_parse_run_args_no_host_gateway_flag :: proc(t: ^testing.T) {
+	mock_lookup_env :: proc(_: string, _ := context.allocator) -> (string, bool) {
+		return "", false
+	}
+
+	o_def, ok_def := parse_run_args_with_env([]string{"alpine", "true"}, mock_lookup_env)
+	defer destroy_run_cli_options(&o_def)
+	testing.expect(t, ok_def, "default run args parse")
+	testing.expect(t, !o_def.no_host_gateway, "host gateway enabled by default on dokar run")
+
+	o_blk, ok_blk := parse_run_args_with_env([]string{"--no-host-gateway", "alpine", "true"}, mock_lookup_env)
+	defer destroy_run_cli_options(&o_blk)
+	testing.expect(t, ok_blk, "--no-host-gateway parses cleanly")
+	testing.expect(t, o_blk.no_host_gateway, "--no-host-gateway enables block_host_loopback")
+
+	o_bad, ok_bad := parse_run_args_with_env([]string{"--no-host-gateway=yes", "alpine", "true"}, mock_lookup_env)
+	defer destroy_run_cli_options(&o_bad)
+	testing.expect(t, !ok_bad, "--no-host-gateway rejects unexpected =value")
+}

@@ -345,7 +345,7 @@ test_udp_nat_loopback_echo_and_dns_forwarder :: proc(t: ^testing.T) {
 	rx: [FRAME_BUF_SIZE]u8
 
 	msg := "hello-udp-nat-loopback"
-	n := build_udp_frame(tx[:], DEFAULT_GATEWAY_MAC, DEFAULT_GUEST_MAC, DEFAULT_GUEST_IP, {127, 0, 0, 1}, 40001, echo_port, transmute([]u8)msg, 20)
+	n := build_udp_frame(tx[:], DEFAULT_GATEWAY_MAC, DEFAULT_GUEST_MAC, DEFAULT_GUEST_IP, DEFAULT_GATEWAY_IP, 40001, echo_port, transmute([]u8)msg, 20)
 	stack_push_tx_frame(s, tx[:n])
 
 	srv_buf: [512]u8
@@ -368,7 +368,7 @@ test_udp_nat_loopback_echo_and_dns_forwarder :: proc(t: ^testing.T) {
 		ip, ipay, iok := parse_ipv4(epay)
 		udp, upay, uok := parse_udp(ip.src_ip, ip.dst_ip, ipay)
 		testing.expect(t, eok && iok && uok, "valid Eth/IPv4/UDP reply")
-		testing.expect_value(t, ip.src_ip, [4]u8{127, 0, 0, 1})
+		testing.expect_value(t, ip.src_ip, DEFAULT_GATEWAY_IP)
 		testing.expect_value(t, ip.dst_ip, DEFAULT_GUEST_IP)
 		testing.expect_value(t, udp.src_port, echo_port)
 		testing.expect_value(t, udp.dst_port, u16(40001))
@@ -425,7 +425,7 @@ test_tcp_nat_outbound_loopback_echo_and_rst :: proc(t: ^testing.T) {
 	guest_port := u16(45001)
 	guest_seq := u32(0x1000_0000)
 
-	n := build_tcp_frame(tx[:], DEFAULT_GATEWAY_MAC, DEFAULT_GUEST_MAC, DEFAULT_GUEST_IP, {127, 0, 0, 1}, guest_port, srv_port, guest_seq, 0, TCP_SYN, 32768, TCP_MSS, nil, 30)
+	n := build_tcp_frame(tx[:], DEFAULT_GATEWAY_MAC, DEFAULT_GUEST_MAC, DEFAULT_GUEST_IP, DEFAULT_GATEWAY_IP, guest_port, srv_port, guest_seq, 0, TCP_SYN, 32768, TCP_MSS, nil, 30)
 	stack_push_tx_frame(s, tx[:n])
 	guest_seq += 1
 
@@ -469,7 +469,7 @@ test_tcp_nat_outbound_loopback_echo_and_rst :: proc(t: ^testing.T) {
 	}
 
 	payload := "dokar-outbound-tcp-data-12345"
-	n = build_tcp_frame(tx[:], DEFAULT_GATEWAY_MAC, DEFAULT_GUEST_MAC, DEFAULT_GUEST_IP, {127, 0, 0, 1}, guest_port, srv_port, guest_seq, srv_seq, TCP_ACK | TCP_PSH, 32768, 0, transmute([]u8)payload, 31)
+	n = build_tcp_frame(tx[:], DEFAULT_GATEWAY_MAC, DEFAULT_GUEST_MAC, DEFAULT_GUEST_IP, DEFAULT_GATEWAY_IP, guest_port, srv_port, guest_seq, srv_seq, TCP_ACK | TCP_PSH, 32768, 0, transmute([]u8)payload, 31)
 	stack_push_tx_frame(s, tx[:n])
 	guest_seq += u32(len(payload))
 
@@ -507,7 +507,7 @@ test_tcp_nat_outbound_loopback_echo_and_rst :: proc(t: ^testing.T) {
 	}
 	testing.expect_value(t, string(echoed[:echoed_len]), payload)
 
-	n = build_tcp_frame(tx[:], DEFAULT_GATEWAY_MAC, DEFAULT_GUEST_MAC, DEFAULT_GUEST_IP, {127, 0, 0, 1}, guest_port, srv_port, guest_seq, srv_seq, TCP_FIN | TCP_ACK, 32768, 0, nil, 32)
+	n = build_tcp_frame(tx[:], DEFAULT_GATEWAY_MAC, DEFAULT_GUEST_MAC, DEFAULT_GUEST_IP, DEFAULT_GATEWAY_IP, guest_port, srv_port, guest_seq, srv_seq, TCP_FIN | TCP_ACK, 32768, 0, nil, 32)
 	stack_push_tx_frame(s, tx[:n])
 	guest_seq += 1
 
@@ -521,7 +521,7 @@ test_tcp_nat_outbound_loopback_echo_and_rst :: proc(t: ^testing.T) {
 	if cok {
 		posix.close(tmp_fd)
 	}
-	n = build_tcp_frame(tx[:], DEFAULT_GATEWAY_MAC, DEFAULT_GUEST_MAC, DEFAULT_GUEST_IP, {127, 0, 0, 1}, 45099, closed_port, 0x2000, 0, TCP_SYN, 32768, TCP_MSS, nil, 33)
+	n = build_tcp_frame(tx[:], DEFAULT_GATEWAY_MAC, DEFAULT_GUEST_MAC, DEFAULT_GUEST_IP, DEFAULT_GATEWAY_IP, 45099, closed_port, 0x2000, 0, TCP_SYN, 32768, TCP_MSS, nil, 33)
 	stack_push_tx_frame(s, tx[:n])
 
 	got_rst := false
@@ -701,7 +701,7 @@ test_tcp_multi_segment_mss_and_full_teardown :: proc(t: ^testing.T) {
 	guest_seq := u32(0x3000_0000)
 
 	// Connect
-	n := build_tcp_frame(tx[:], DEFAULT_GATEWAY_MAC, DEFAULT_GUEST_MAC, DEFAULT_GUEST_IP, {127, 0, 0, 1}, guest_port, srv_port, guest_seq, 0, TCP_SYN, 16384, TCP_MSS, nil, 60)
+	n := build_tcp_frame(tx[:], DEFAULT_GATEWAY_MAC, DEFAULT_GUEST_MAC, DEFAULT_GUEST_IP, DEFAULT_GATEWAY_IP, guest_port, srv_port, guest_seq, 0, TCP_SYN, 16384, TCP_MSS, nil, 60)
 	stack_push_tx_frame(s, tx[:n])
 	guest_seq += 1
 
@@ -743,7 +743,7 @@ test_tcp_multi_segment_mss_and_full_teardown :: proc(t: ^testing.T) {
 	}
 
 	// Complete 3-way handshake
-	n = build_tcp_frame(tx[:], DEFAULT_GATEWAY_MAC, DEFAULT_GUEST_MAC, DEFAULT_GUEST_IP, {127, 0, 0, 1}, guest_port, srv_port, guest_seq, srv_seq, TCP_ACK, 16384, 0, nil, 61)
+	n = build_tcp_frame(tx[:], DEFAULT_GATEWAY_MAC, DEFAULT_GUEST_MAC, DEFAULT_GUEST_IP, DEFAULT_GATEWAY_IP, guest_port, srv_port, guest_seq, srv_seq, TCP_ACK, 16384, 0, nil, 61)
 	stack_push_tx_frame(s, tx[:n])
 
 	// Host sends 4096 bytes (> 2 * MSS) -> must arrive segmented <= 1460 bytes per segment
@@ -784,7 +784,7 @@ test_tcp_multi_segment_mss_and_full_teardown :: proc(t: ^testing.T) {
 		}
 		// Guest ACKs received bytes to keep window open
 		if got_len > 0 {
-			n = build_tcp_frame(tx[:], DEFAULT_GATEWAY_MAC, DEFAULT_GUEST_MAC, DEFAULT_GUEST_IP, {127, 0, 0, 1}, guest_port, srv_port, guest_seq, srv_seq, TCP_ACK, 16384, 0, nil, 62)
+			n = build_tcp_frame(tx[:], DEFAULT_GATEWAY_MAC, DEFAULT_GUEST_MAC, DEFAULT_GUEST_IP, DEFAULT_GATEWAY_IP, guest_port, srv_port, guest_seq, srv_seq, TCP_ACK, 16384, 0, nil, 62)
 			stack_push_tx_frame(s, tx[:n])
 		}
 		if got_len >= BIG_LEN {
@@ -821,7 +821,7 @@ test_tcp_multi_segment_mss_and_full_teardown :: proc(t: ^testing.T) {
 	}
 	testing.expect(t, got_fin, "host close must emit FIN|ACK to guest")
 
-	n = build_tcp_frame(tx[:], DEFAULT_GATEWAY_MAC, DEFAULT_GUEST_MAC, DEFAULT_GUEST_IP, {127, 0, 0, 1}, guest_port, srv_port, guest_seq, srv_seq, TCP_FIN | TCP_ACK, 16384, 0, nil, 63)
+	n = build_tcp_frame(tx[:], DEFAULT_GATEWAY_MAC, DEFAULT_GUEST_MAC, DEFAULT_GUEST_IP, DEFAULT_GATEWAY_IP, guest_port, srv_port, guest_seq, srv_seq, TCP_FIN | TCP_ACK, 16384, 0, nil, 63)
 	stack_push_tx_frame(s, tx[:n])
 
 	// Verify all TCP flow slots are cleanly closed
@@ -2356,4 +2356,473 @@ test_dns_upstream_failover_refusal_timeout_multihop_and_retries :: proc(t: ^test
 	testing.expect_value(t, cips[0], [4]u8{10, 50, 0, 53})
 	testing.expect_value(t, cips[1], [4]u8{192, 168, 1, 1})
 	testing.expect_value(t, cips[2], [4]u8{1, 1, 1, 1})
+}
+
+// =============================================================================
+// Security Hardening Regression Tests (Network H-1, H-4, M-2, M-3, M-4, M-5, L-1, L-2)
+// =============================================================================
+
+@(test)
+test_security_egress_blocking_and_build_block_host_loopback :: proc(t: ^testing.T) {
+	udp_fd, udp_port, uok := test_bind_udp_loopback()
+	testing.expect(t, uok, "bind host loopback UDP server")
+	if !uok do return
+	defer posix.close(udp_fd)
+
+	tcp_fd, tcp_port, tok := test_bind_tcp_loopback()
+	testing.expect(t, tok, "bind host loopback TCP server")
+	if !tok do return
+	defer posix.close(tcp_fd)
+
+	// 1. Default run/compose stack (block_host_loopback = false) MUST unconditionally
+	//    block direct 127.0.0.0/8, 0.0.0.0/8, and 169.254.0.0/16 across TCP, UDP, and ICMP.
+	s := new(Stack)
+	defer free(s)
+	stack_init(s, Stack_Config{upstream_dns_ip = {127, 0, 0, 1}, upstream_dns_port = 53})
+	defer stack_destroy(s)
+
+	tx: [FRAME_BUF_SIZE]u8
+	rx: [FRAME_BUF_SIZE]u8
+	blocked_ips := [?][4]u8{
+		{127, 0, 0, 1},
+		{127, 10, 20, 30},
+		{0, 0, 0, 0},
+		{0, 0, 0, 1},
+		{169, 254, 169, 254},
+	}
+
+	for bip, idx in blocked_ips {
+		// TCP SYN -> immediate RST|ACK, zero TCP flows allocated
+		n := build_tcp_frame(tx[:], DEFAULT_GATEWAY_MAC, DEFAULT_GUEST_MAC, DEFAULT_GUEST_IP, bip, u16(48000 + idx), tcp_port, 0x1000, 0, TCP_SYN, 32768, TCP_MSS, nil, u16(100 + idx))
+		stack_push_tx_frame(s, tx[:n])
+		rl, got := stack_pop_rx_frame(s, rx[:])
+		testing.expect(t, got, "blocked TCP egress must immediately emit RST")
+		if got {
+			_, epay, _ := parse_eth(rx[:rl])
+			ip, ipay, _ := parse_ipv4(epay)
+			tcp, _, pok := parse_tcp(ip.src_ip, ip.dst_ip, ipay)
+			testing.expect(t, pok && (tcp.flags & TCP_RST) != 0, "blocked TCP egress must be RST")
+		}
+		testing.expect_value(t, s.active_tcp_flows, 0)
+
+		// UDP -> silently dropped, zero UDP flows allocated
+		n = build_udp_frame(tx[:], DEFAULT_GATEWAY_MAC, DEFAULT_GUEST_MAC, DEFAULT_GUEST_IP, bip, u16(49000 + idx), udp_port, transmute([]u8)string("probe"), u16(200 + idx))
+		stack_push_tx_frame(s, tx[:n])
+
+		// ICMP Echo -> dropped, zero ICMP flows allocated
+		n = build_icmp_frame(tx[:], DEFAULT_GATEWAY_MAC, DEFAULT_GUEST_MAC, DEFAULT_GUEST_IP, bip, ICMP_ECHO_REQUEST, 0, u16(10 + idx), 1, transmute([]u8)string("p"), u16(300 + idx))
+		stack_push_tx_frame(s, tx[:n])
+	}
+
+	// Verify zero UDP or ICMP flows were created and host loopback sockets received nothing.
+	for i in 0 ..< MAX_UDP_FLOWS {
+		testing.expect(t, !s.udp_flows.active[i], "no UDP flow may be allocated for blocked egress")
+	}
+	for i in 0 ..< MAX_ICMP_FLOWS {
+		testing.expect(t, !s.icmp_flows.active[i], "no ICMP flow may be allocated for blocked egress")
+	}
+	pfd_u := posix.pollfd{fd = udp_fd, events = {.IN}}
+	testing.expect_value(t, int(posix.poll(&pfd_u, 1, 20)), 0)
+	pfd_t := posix.pollfd{fd = tcp_fd, events = {.IN}}
+	testing.expect_value(t, int(posix.poll(&pfd_t, 1, 20)), 0)
+
+	// 2. Build / --no-host-gateway stack (block_host_loopback = true):
+	//    gateway_ip -> 127.0.0.1 TCP/UDP NAT and host.docker.internal/host.dokar.internal DNS synthesis MUST be disabled.
+	sb := new(Stack)
+	defer free(sb)
+	stack_init(sb, Stack_Config{
+		upstream_dns_ip     = {127, 0, 0, 1},
+		upstream_dns_port   = 53,
+		block_host_loopback = true,
+	})
+	defer stack_destroy(sb)
+
+	// TCP to gateway_ip -> RST|ACK, no host connect
+	n := build_tcp_frame(tx[:], DEFAULT_GATEWAY_MAC, DEFAULT_GUEST_MAC, DEFAULT_GUEST_IP, DEFAULT_GATEWAY_IP, 48100, tcp_port, 0x2000, 0, TCP_SYN, 32768, TCP_MSS, nil, 401)
+	stack_push_tx_frame(sb, tx[:n])
+	rl, got := stack_pop_rx_frame(sb, rx[:])
+	testing.expect(t, got, "blocked gateway TCP must emit RST")
+	if got {
+		_, epay, _ := parse_eth(rx[:rl])
+		ip, ipay, _ := parse_ipv4(epay)
+		tcp, _, pok := parse_tcp(ip.src_ip, ip.dst_ip, ipay)
+		testing.expect(t, pok && (tcp.flags & TCP_RST) != 0, "blocked gateway TCP must be RST")
+	}
+	testing.expect_value(t, sb.active_tcp_flows, 0)
+	testing.expect_value(t, int(posix.poll(&pfd_t, 1, 20)), 0)
+
+	// UDP to gateway_ip -> dropped, no host datagram
+	n = build_udp_frame(tx[:], DEFAULT_GATEWAY_MAC, DEFAULT_GUEST_MAC, DEFAULT_GUEST_IP, DEFAULT_GATEWAY_IP, 49100, udp_port, transmute([]u8)string("blocked-gw"), 402)
+	stack_push_tx_frame(sb, tx[:n])
+	testing.expect_value(t, int(posix.poll(&pfd_u, 1, 20)), 0)
+
+	// host.docker.internal & host.dokar.internal NOT synthesized locally when block_host_loopback = true
+	_, matched_docker := lookup_local_dns_host(sb, "host.docker.internal")
+	_, matched_dokar := lookup_local_dns_host(sb, "host.dokar.internal")
+	testing.expect(t, !matched_docker, "host.docker.internal must not resolve locally when block_host_loopback=true")
+	testing.expect(t, !matched_dokar, "host.dokar.internal must not resolve locally when block_host_loopback=true")
+
+	qbuf: [256]u8
+	qlen := test_build_dns_query(qbuf[:], 0x5151, "host.docker.internal", DNS_TYPE_A)
+	n = build_udp_frame(tx[:], DEFAULT_GATEWAY_MAC, DEFAULT_GUEST_MAC, DEFAULT_GUEST_IP, DEFAULT_DNS_IP, 55100, 53, qbuf[:qlen], 403)
+	stack_push_tx_frame(sb, tx[:n])
+	testing.expect_value(t, sb.stats.dns_local_replies, u64(0))
+}
+
+@(test)
+test_security_ipv4_fragment_drop_and_random_seeds :: proc(t: ^testing.T) {
+	// L-1: IPv4 fragments (MF bit or non-zero fragment offset) must be dropped and counted.
+	s := new(Stack)
+	defer free(s)
+	stack_init(s)
+	defer stack_destroy(s)
+
+	tx: [FRAME_BUF_SIZE]u8
+	n := build_udp_frame(tx[:], DEFAULT_GATEWAY_MAC, DEFAULT_GUEST_MAC, DEFAULT_GUEST_IP, DEFAULT_DNS_IP, 53000, 53, transmute([]u8)string("frag"), 1)
+
+	// Helper to patch IPv4 flags_off and recompute IPv4 header checksum.
+	patch_flags_off :: proc(frame: []u8, flags_off: u16) {
+		ip_hdr := frame[ETH_HDR_LEN : ETH_HDR_LEN + IPV4_MIN_HDR_LEN]
+		endian.put_u16(ip_hdr[6:8], .Big, flags_off)
+		ip_hdr[10] = 0
+		ip_hdr[11] = 0
+		csum := ipv4_checksum(ip_hdr)
+		endian.put_u16(ip_hdr[10:12], .Big, csum)
+	}
+
+	// DF bit (0x4000) is valid (not fragmented).
+	patch_flags_off(tx[:n], 0x4000)
+	_, _, ok_df := parse_ipv4(tx[ETH_HDR_LEN:n])
+	testing.expect(t, ok_df, "DF-only IPv4 packet must parse")
+
+	// MF bit (0x2000) must be rejected.
+	patch_flags_off(tx[:n], 0x2000)
+	_, _, ok_mf := parse_ipv4(tx[ETH_HDR_LEN:n])
+	testing.expect(t, !ok_mf, "MF-fragmented IPv4 packet must be rejected")
+	stack_push_tx_frame(s, tx[:n])
+	testing.expect_value(t, s.stats.malformed_dropped, u64(1))
+
+	// Non-zero fragment offset (0x0008) must be rejected.
+	patch_flags_off(tx[:n], 0x0008)
+	_, _, ok_off := parse_ipv4(tx[ETH_HDR_LEN:n])
+	testing.expect(t, !ok_off, "offset-fragmented IPv4 packet must be rejected")
+	stack_push_tx_frame(s, tx[:n])
+	testing.expect_value(t, s.stats.malformed_dropped, u64(2))
+
+	// L-2: ISN and IP ID counters must be randomly seeded (not deterministic 0x4100_0000 / 0).
+	s2 := new(Stack)
+	defer free(s2)
+	stack_init(s2)
+	defer stack_destroy(s2)
+	testing.expect(t, s.tcp_isn_counter != 0x4100_0000 || s2.tcp_isn_counter != 0x4100_0000, "tcp_isn_counter must be randomly seeded")
+	testing.expect(t, s.tcp_isn_counter != s2.tcp_isn_counter, "distinct stacks must get distinct ISN seeds")
+}
+
+@(test)
+test_security_udp_reply_source_validation :: proc(t: ^testing.T) {
+	// M-4: UDP replies from an unexpected IP/port must be dropped, while legitimate target replies pass.
+	echo_fd, echo_port, ok1 := test_bind_udp_loopback()
+	rogue_fd, _, ok2 := test_bind_udp_loopback()
+	testing.expect(t, ok1 && ok2, "bind echo and rogue UDP sockets")
+	if !ok1 || !ok2 {
+		if ok1 do posix.close(echo_fd)
+		if ok2 do posix.close(rogue_fd)
+		return
+	}
+	defer posix.close(echo_fd)
+	defer posix.close(rogue_fd)
+
+	s := new(Stack)
+	defer free(s)
+	stack_init(s)
+	defer stack_destroy(s)
+
+	tx: [FRAME_BUF_SIZE]u8
+	rx: [FRAME_BUF_SIZE]u8
+	n := build_udp_frame(tx[:], DEFAULT_GATEWAY_MAC, DEFAULT_GUEST_MAC, DEFAULT_GUEST_IP, DEFAULT_GATEWAY_IP, 41234, echo_port, transmute([]u8)string("legit-req"), 1)
+	stack_push_tx_frame(s, tx[:n])
+
+	// Receive legitimate packet at echo_fd so we learn the NAT socket's host ephemeral address.
+	srv_buf: [256]u8
+	nat_peer: posix.sockaddr_in
+	plen := posix.socklen_t(size_of(nat_peer))
+	pfd := posix.pollfd{fd = echo_fd, events = {.IN}}
+	_ = posix.poll(&pfd, 1, 200)
+	rn := posix.recvfrom(echo_fd, &srv_buf[0], len(srv_buf), {}, (^posix.sockaddr)(&nat_peer), &plen)
+	testing.expect_value(t, int(rn), len("legit-req"))
+	if rn <= 0 do return
+
+	// Rogue UDP socket injects a spoofed reply to the NAT socket's ephemeral port -> MUST be dropped!
+	spoof := "SPOOFED-PAYLOAD"
+	_ = posix.sendto(rogue_fd, raw_data(transmute([]u8)spoof), c.size_t(len(spoof)), {}, (^posix.sockaddr)(&nat_peer), plen)
+	_ = stack_poll(s, 50)
+	_, got_spoof := stack_pop_rx_frame(s, rx[:])
+	testing.expect(t, !got_spoof, "UDP reply from mismatched peer port must be dropped")
+
+	// Legitimate echo server replies -> MUST be delivered!
+	good := "LEGIT-REPLY"
+	_ = posix.sendto(echo_fd, raw_data(transmute([]u8)good), c.size_t(len(good)), {}, (^posix.sockaddr)(&nat_peer), plen)
+	_ = stack_poll(s, 100)
+	rl, got_good := stack_pop_rx_frame(s, rx[:])
+	testing.expect(t, got_good, "legitimate UDP reply must be delivered")
+	if got_good {
+		_, epay, _ := parse_eth(rx[:rl])
+		ip, ipay, _ := parse_ipv4(epay)
+		_, upay, uok := parse_udp(ip.src_ip, ip.dst_ip, ipay)
+		testing.expect(t, uok && string(upay) == good, "legitimate UDP reply payload intact")
+	}
+}
+
+@(test)
+test_security_tcp_flow_budget_isolation_and_eviction_rst :: proc(t: ^testing.T) {
+	// M-5: Inbound port-forward floods must not evict outbound flows or established inbound flows;
+	//      outbound eviction must emit TCP RST to the guest.
+	s := new(Stack)
+	defer free(s)
+	stack_init(s)
+	defer stack_destroy(s)
+
+	// 1. Place an established outbound flow in slot 0.
+	s.tcp_flows.state[0] = .Established
+	s.tcp_flows.fd[0] = -1
+	s.tcp_flows.guest_ip[0] = DEFAULT_GUEST_IP
+	s.tcp_flows.guest_port[0] = 40000
+	s.tcp_flows.dst_ip[0] = {93, 184, 216, 34}
+	s.tcp_flows.dst_port[0] = 443
+	s.tcp_flows.snd_nxt[0] = 1000
+	s.tcp_flows.rcv_nxt[0] = 2000
+	s.tcp_flows.last_active_ns[0] = 10
+	s.active_tcp_flows = 1
+
+	// Fill all MAX_INBOUND_TCP_FLOWS inbound slots.
+	for k in 0 ..< MAX_INBOUND_TCP_FLOWS {
+		in_slot := tcp_alloc_inbound_slot(s)
+		testing.expect(t, in_slot >= MAX_OUTBOUND_TCP_FLOWS && in_slot < MAX_TCP_FLOWS, "inbound slot in dedicated inbound range")
+		if in_slot >= 0 {
+			tcp_set_state(s, in_slot, .Established)
+			s.tcp_flows.last_active_ns[in_slot] = i64(100 + k)
+		}
+	}
+
+	// One more inbound allocation MUST fail (-1) without evicting outbound slot 0 or any inbound slot.
+	overflow_in := tcp_alloc_inbound_slot(s)
+	testing.expect_value(t, overflow_in, -1)
+	testing.expect_value(t, s.tcp_flows.state[0], TCP_State.Established)
+	testing.expect_value(t, s.tcp_flows.guest_port[0], u16(40000))
+
+	// 2. Fill remaining outbound slots (1 ..< MAX_OUTBOUND_TCP_FLOWS), with slot 0 having oldest timestamp.
+	for k in 1 ..< MAX_OUTBOUND_TCP_FLOWS {
+		out_slot := tcp_alloc_outbound_slot(s)
+		testing.expect_value(t, out_slot, k)
+		tcp_set_state(s, out_slot, .Established)
+		s.tcp_flows.last_active_ns[out_slot] = i64(1000 + k)
+	}
+
+	// Next outbound alloc evicts oldest outbound slot (slot 0) and MUST emit TCP_RST|TCP_ACK to guest.
+	evicted := tcp_alloc_outbound_slot(s)
+	testing.expect_value(t, evicted, 0)
+	rx: [FRAME_BUF_SIZE]u8
+	rl, got_rst := stack_pop_rx_frame(s, rx[:])
+	testing.expect(t, got_rst, "evicting an active outbound TCP flow must emit TCP RST to guest")
+	if got_rst {
+		_, epay, _ := parse_eth(rx[:rl])
+		ip, ipay, _ := parse_ipv4(epay)
+		tcp, _, pok := parse_tcp(ip.src_ip, ip.dst_ip, ipay)
+		testing.expect(t, pok && (tcp.flags & TCP_RST) != 0 && tcp.dst_port == 40000, "eviction RST matches evicted flow")
+	}
+}
+
+@(test)
+test_security_peer_switch_hardening_and_anti_spoofing :: proc(t: ^testing.T) {
+	base := fmt.aprintf("/tmp/dokar-sw-sec-%d-%d", posix.getpid(), time.tick_now()._nsec)
+	defer {
+		_ = os.remove_all(base)
+		delete(base)
+	}
+	_ = os.make_directory_all(base)
+
+	// 1. switch_init rejects symlink peers_dir and non-0700 (0755) peers_dir.
+	real_dir := fmt.aprintf("%s/real", base)
+	link_dir := fmt.aprintf("%s/link", base)
+	wide_dir := fmt.aprintf("%s/wide", base)
+	defer {
+		delete(real_dir)
+		delete(link_dir)
+		delete(wide_dir)
+	}
+	_ = os.make_directory_all(real_dir)
+	_ = os.make_directory_all(wide_dir)
+	{
+		rbuf: [256]u8
+		lbuf: [256]u8
+		wbuf: [256]u8
+		copy(rbuf[:len(real_dir)], transmute([]u8)real_dir)
+		copy(lbuf[:len(link_dir)], transmute([]u8)link_dir)
+		copy(wbuf[:len(wide_dir)], transmute([]u8)wide_dir)
+		_ = posix.chmod(cstring(&rbuf[0]), {.IRUSR, .IWUSR, .IXUSR})
+		_ = posix.symlink(cstring(&rbuf[0]), cstring(&lbuf[0]))
+		_ = posix.chmod(cstring(&wbuf[0]), {.IRUSR, .IWUSR, .IXUSR, .IRGRP, .IXGRP, .IROTH, .IXOTH})
+
+		sw_bad: Peer_Switch
+		testing.expect(t, !switch_init(&sw_bad, Switch_Config{
+			enabled      = true,
+			peers_dir    = link_dir,
+			network_id   = "secnet",
+			container_id = "aaaa11110001",
+		}, {172, 24, 0, 2}, {0x02, 0x42, 172, 24, 0, 2}), "switch_init must reject symlink peers_dir")
+		testing.expect(t, !switch_init(&sw_bad, Switch_Config{
+			enabled      = true,
+			peers_dir    = wide_dir,
+			network_id   = "secnet",
+			container_id = "aaaa11110001",
+		}, {172, 24, 0, 2}, {0x02, 0x42, 172, 24, 0, 2}), "switch_init must reject 0755 peers_dir")
+	}
+
+	// 2. Normal 0700 switch_init creates 0700 peers_dir, 0600 .peer, 0600 .sock, and strips \r/\n in name/alias.
+	peers_dir := fmt.aprintf("%s/peers", base)
+	defer delete(peers_dir)
+
+	gw_ip := [4]u8{172, 24, 0, 1}
+	gw_mac := [6]u8{0x52, 0x55, 172, 24, 0, 1}
+	ip_a := [4]u8{172, 24, 0, 2}
+	mac_a := [6]u8{0x02, 0x42, 172, 24, 0, 2}
+	ip_b := [4]u8{172, 24, 0, 3}
+	mac_b := [6]u8{0x02, 0x42, 172, 24, 0, 3}
+
+	sa := new(Stack)
+	sb := new(Stack)
+	defer {
+		stack_destroy(sa)
+		stack_destroy(sb)
+		free(sa)
+		free(sb)
+	}
+
+	stack_init(sa, Stack_Config{
+		gateway_ip  = gw_ip,
+		guest_ip    = ip_a,
+		dns_ip      = gw_ip,
+		netmask     = {255, 255, 255, 0},
+		gateway_mac = gw_mac,
+		guest_mac   = mac_a,
+		switch_cfg  = Switch_Config{
+			enabled        = true,
+			peers_dir      = peers_dir,
+			network_id     = "secnet000001",
+			container_id   = "aaaa00000001",
+			container_name = "web\nsock=/tmp/injected.sock\r",
+			aliases        = []string{"api\nid=evil"},
+		},
+	})
+	stack_init(sb, Stack_Config{
+		gateway_ip  = gw_ip,
+		guest_ip    = ip_b,
+		dns_ip      = gw_ip,
+		netmask     = {255, 255, 255, 0},
+		gateway_mac = gw_mac,
+		guest_mac   = mac_b,
+		switch_cfg  = Switch_Config{
+			enabled        = true,
+			peers_dir      = peers_dir,
+			network_id     = "secnet000001",
+			container_id   = "bbbb00000002",
+			container_name = "db",
+		},
+	})
+	testing.expect(t, sa.peer_switch.enabled && sb.peer_switch.enabled, "hardened peer switches initialized")
+
+	// Check 0700 dir, 0600 .peer, 0600 .sock permissions.
+	testing.expect(t, switch_verify_secure_dir(cstring(&sa.peer_switch.peers_dir[0])), "peers_dir must be 0700")
+	st_peer: posix.stat_t
+	st_sock: posix.stat_t
+	testing.expect(t, posix.lstat(cstring(&sa.peer_switch.self_peer_path[0]), &st_peer) == .OK, "stat .peer")
+	testing.expect(t, (st_peer.st_mode & {.IRGRP, .IWGRP, .IXGRP, .IROTH, .IWOTH, .IXOTH}) == {}, ".peer must be 0600")
+	testing.expect(t, posix.lstat(cstring(&sa.peer_switch.self_sock_path[0]), &st_sock) == .OK, "stat .sock")
+	testing.expect(t, (st_sock.st_mode & {.IRGRP, .IWGRP, .IXGRP, .IROTH, .IWOTH, .IXOTH}) == {}, ".sock must be 0600")
+
+	// Verify newline injection did not create a fake sock= line.
+	peer_raw, rerr := os.read_entire_file(string(sa.peer_switch.self_peer_path[:sa.peer_switch.self_peer_path_len]), context.allocator)
+	testing.expect(t, rerr == nil, "read sanitized .peer")
+	if rerr == nil {
+		defer delete(peer_raw)
+		testing.expect(t, !bytes_contains_fold(peer_raw, "\nsock=/tmp/injected.sock"), "newline injection must be stripped")
+		testing.expect(t, !bytes_contains_fold(peer_raw, "\nid=evil"), "alias newline injection must be stripped")
+	}
+
+	// 3. Dead-PID .peer with arbitrary sock= target outside peers_dir must NOT unlink victim file!
+	victim := fmt.aprintf("%s/victim.txt", base)
+	defer delete(victim)
+	_ = os.write_entire_file(victim, transmute([]u8)string("do-not-delete"))
+	evil_peer := fmt.aprintf("%s/evil00000099.peer", peers_dir)
+	defer delete(evil_peer)
+	evil_meta := fmt.aprintf("id=evil00000099\npid=999999\nip=172.24.0.99\nmac=02:42:ac:18:00:63\nsock=%s\n", victim)
+	defer delete(evil_meta)
+	_ = os.write_entire_file(evil_peer, transmute([]u8)evil_meta)
+
+	switch_refresh_peers(&sa.peer_switch)
+	testing.expect(t, os.is_file(victim), "switch_refresh_peers must NOT unlink arbitrary sock= target")
+
+	// 4. Long peers_dir falls back to a per-UID 0700 directory (never /tmp/dk-<tag>).
+	long_peers := fmt.aprintf("%s/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/peers", base)
+	defer delete(long_peers)
+	sw_long: Peer_Switch
+	long_ok := switch_init(&sw_long, Switch_Config{
+		enabled      = true,
+		peers_dir    = long_peers,
+		network_id   = "longnet12345",
+		container_id = "cccc00000003",
+	}, {172, 24, 0, 4}, {0x02, 0x42, 172, 24, 0, 4})
+	defer switch_destroy(&sw_long)
+	testing.expect(t, long_ok, "long peers_dir must succeed using per-UID 0700 fallback dir")
+	if long_ok {
+		fb_sock := sw_long.self_sock_path[:sw_long.self_sock_path_len]
+		testing.expect(t, !bytes_has_prefix(fb_sock, "/tmp/dk-longnet12345/"), "must not use predictable /tmp/dk-<net_tag> dir")
+		testing.expect(t, sw_long.fallback_dir_len > 0 && switch_verify_secure_dir(cstring(&sw_long.fallback_dir[0])), "fallback dir must be verified 0700")
+	}
+
+	// 5. M-3: MAC locking & egress anti-spoofing (MAC, ARP, IPv4) and RX sender validation.
+	switch_refresh_peers(&sa.peer_switch)
+	switch_refresh_peers(&sb.peer_switch)
+	tx: [FRAME_BUF_SIZE]u8
+	rx: [FRAME_BUF_SIZE]u8
+	spoof_mac := [6]u8{0x02, 0x99, 0x99, 0x99, 0x99, 0x99}
+	spoof_ip := [4]u8{172, 24, 0, 99}
+
+	// 5a. Spoofed Ethernet src_mac does NOT mutate guest_mac and is dropped.
+	n := build_udp_frame(tx[:], mac_b, spoof_mac, ip_a, ip_b, 41000, 5432, transmute([]u8)string("spoof-mac"), 1)
+	stack_push_tx_frame(sa, tx[:n])
+	testing.expect_value(t, sa.guest_mac, mac_a)
+	_ = stack_poll(sb, 30)
+	_, got_b := stack_pop_rx_frame(sb, rx[:])
+	testing.expect(t, !got_b, "frame with spoofed Ethernet src_mac must be dropped")
+
+	// 5b. Spoofed ARP spa is dropped.
+	n = build_arp_frame(tx[:], BROADCAST_MAC, mac_a, ARP_OP_REQUEST, mac_a, spoof_ip, {}, ip_b)
+	stack_push_tx_frame(sa, tx[:n])
+	_ = stack_poll(sb, 30)
+	_, got_b = stack_pop_rx_frame(sb, rx[:])
+	testing.expect(t, !got_b, "ARP with spoofed spa must be dropped")
+
+	// 5c. Spoofed IPv4 src_ip is dropped.
+	n = build_udp_frame(tx[:], mac_b, mac_a, spoof_ip, ip_b, 41000, 5432, transmute([]u8)string("spoof-ip"), 2)
+	stack_push_tx_frame(sa, tx[:n])
+	_ = stack_poll(sb, 30)
+	_, got_b = stack_pop_rx_frame(sb, rx[:])
+	testing.expect(t, !got_b, "IPv4 packet with spoofed src_ip must be dropped")
+
+	// 5d. Rogue unregistered Unix socket sending a frame pretending to be peer A -> dropped by switch_poll_rx!
+	rogue_fd := posix.socket(.UNIX, .DGRAM)
+	testing.expect(t, rogue_fd >= 0, "create rogue unix dgram socket")
+	if rogue_fd >= 0 {
+		defer posix.close(rogue_fd)
+		n = build_udp_frame(tx[:], mac_b, mac_a, ip_a, ip_b, 41000, 5432, transmute([]u8)string("rogue-rx"), 3)
+		b_addr, b_len, bok := switch_make_sockaddr_un(sb.peer_switch.self_sock_path[:sb.peer_switch.self_sock_path_len])
+		testing.expect(t, bok, "make peer B sockaddr_un")
+		if bok {
+			_ = posix.sendto(rogue_fd, &tx[0], c.size_t(n), {}, (^posix.sockaddr)(&b_addr), b_len)
+			_ = stack_poll(sb, 30)
+			_, got_rogue := stack_pop_rx_frame(sb, rx[:])
+			testing.expect(t, !got_rogue, "unregistered Unix socket sender must be dropped by switch_poll_rx")
+		}
+	}
 }
