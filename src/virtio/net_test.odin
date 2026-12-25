@@ -279,7 +279,9 @@ test_virtio_net_end_to_end_loopback_udp_echo :: proc(t: ^testing.T) {
 	put_desc(ram, RX_DESC, 0, GPA_BASE + RX_BUF_OFF, 2048, VRING_DESC_F_WRITE, 0)
 	put_avail(ram, RX_AVAIL, QSIZE, 0, 0, 1)
 
-	// Put single-descriptor TX buffer: 12-byte virtio_net_hdr_v1 + UDP frame to 127.0.0.1:<srv_port>
+	// Put single-descriptor TX buffer: 12-byte virtio_net_hdr_v1 + UDP frame to 10.0.2.2:<srv_port>
+	// (host gateway NATs 10.0.2.2 -> host 127.0.0.1 under default block_host_loopback == false;
+	// direct 127.0.0.0/8 egress from the guest is intentionally blocked).
 	TX_BUF_OFF :: 0x9000
 	for i in 0 ..< VIRTIO_NET_HDR_SIZE {
 		ram[TX_BUF_OFF + i] = 0
@@ -290,7 +292,7 @@ test_virtio_net_end_to_end_loopback_udp_echo :: proc(t: ^testing.T) {
 		net.DEFAULT_GATEWAY_MAC,
 		net.DEFAULT_GUEST_MAC,
 		net.DEFAULT_GUEST_IP,
-		{127, 0, 0, 1},
+		net.DEFAULT_GATEWAY_IP,
 		42000,
 		srv_port,
 		transmute([]u8)msg,
@@ -332,6 +334,7 @@ test_virtio_net_end_to_end_loopback_udp_echo :: proc(t: ^testing.T) {
 	ip, ipay, iok := net.parse_ipv4(epay)
 	udp, upay, uok := net.parse_udp(ip.src_ip, ip.dst_ip, ipay)
 	testing.expect(t, eok && iok && uok, "valid echoed UDP frame in guest RAM")
+	testing.expect_value(t, ip.src_ip, net.DEFAULT_GATEWAY_IP)
 	testing.expect_value(t, string(upay), msg)
 	testing.expect_value(t, udp.dst_port, u16(42000))
 }
