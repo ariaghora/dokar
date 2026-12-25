@@ -110,6 +110,11 @@ handle_icmp :: proc(s: ^Stack, ip_hdr: IPv4_Header, raw_icmp: []u8) {
 		return
 	}
 
+	// Unconditionally block direct guest ICMP egress to 127.0.0.0/8, 0.0.0.0/8, 169.254.0.0/16.
+	if is_blocked_egress_ip(ip_hdr.dst_ip) {
+		return
+	}
+
 	// External ICMP proxy via unprivileged SOCK_DGRAM IPPROTO_ICMP
 	now_ns := monotonic_ns()
 	slot := icmp_find_or_alloc(s, ip_hdr.src_ip, ip_hdr.dst_ip, hdr.id, now_ns)
@@ -142,7 +147,20 @@ icmp_poll_ready :: proc(s: ^Stack, slot: int, now_ns: i64) -> int {
 		plen := posix.socklen_t(size_of(peer))
 		rn := posix.recvfrom(s.icmp_flows.fd[slot], &buf[0], len(buf), {}, (^posix.sockaddr)(&peer), &plen)
 		if rn <= 0 {
+			if rn < 0 && posix.errno() == .EINTR {
+				continue
+			}
 			break
+		}
+		raw_ip := u32(peer.sin_addr.s_addr)
+		peer_ip := [4]u8{
+			u8((raw_ip >> 24) & 0xFF),
+			u8((raw_ip >> 16) & 0xFF),
+			u8((raw_ip >> 8) & 0xFF),
+			u8(raw_ip & 0xFF),
+		}
+		if peer_ip != s.icmp_flows.dst_ip[slot] {
+			continue
 		}
 		s.icmp_flows.last_active_ns[slot] = now_ns
 

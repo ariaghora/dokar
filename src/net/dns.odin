@@ -254,7 +254,7 @@ lookup_local_dns_host :: proc(s: ^Stack, qname: string) -> (ip: [4]u8, matched: 
 			return s.extra_hosts[i].ip, true
 		}
 	}
-	if is_local_host_dns_name(h) {
+	if !s.block_host_loopback && is_local_host_dns_name(h) {
 		return s.gateway_ip, true
 	}
 	return {}, false
@@ -356,7 +356,7 @@ handle_local_dns :: proc(s: ^Stack, ip_hdr: IPv4_Header, udp_hdr: UDP_Header, pa
 		}
 	}
 	if ans_count == 0 {
-		if is_local_host_dns_name(h) {
+		if !s.block_host_loopback && is_local_host_dns_name(h) {
 			ans_ips[0] = s.gateway_ip
 			ans_count = 1
 		} else {
@@ -831,7 +831,10 @@ parse_resolv_conf :: proc(data: []u8, cfg: ^DNS_Upstream_Config) {
 when ODIN_OS == .Darwin {
 	// Runs `/usr/sbin/scutil --dns` via posix_spawn (avoiding fork() COW duplication
 	// of multi-GiB guest RAM) and captures stdout into a caller-supplied stack buffer
-	// with zero heap allocations.
+	// with a bounded poll timeout and EINTR-safe read/waitpid. Zero heap allocations.
+	@(private = "file")
+	SCUTIL_TIMEOUT_NS :: i64(2 * 1_000_000_000)
+
 	@(private = "file")
 	run_scutil_dns_stack :: proc(out_buf: []u8) -> (n: int, ok: bool) {
 		pipe_fds: [2]posix.FD
@@ -860,21 +863,89 @@ when ODIN_OS == .Darwin {
 			posix.close(pipe_fds[0])
 			return 0, false
 		}
+		set_nonblocking(pipe_fds[0])
 
+		deadline_ns := monotonic_ns() + SCUTIL_TIMEOUT_NS
+		timed_out := false
 		total := 0
 		for total < len(out_buf) {
-			rem := len(out_buf) - total
-			r := posix.read(pipe_fds[0], &out_buf[total], uint(rem))
-			if r <= 0 {
+			now_ns := monotonic_ns()
+			rem_ns := deadline_ns - now_ns
+			if rem_ns <= 0 {
+				timed_out = true
 				break
 			}
-			total += int(r)
+			rem_ms := c.int((rem_ns + 999_999) / 1_000_000)
+			if rem_ms < 1 {
+				rem_ms = 1
+			}
+			pfd := posix.pollfd{fd = pipe_fds[0], events = {.IN}}
+			pr := posix.poll(&pfd, 1, rem_ms)
+			if pr < 0 {
+				if posix.errno() == .EINTR {
+					continue
+				}
+				break
+			}
+			if pr == 0 {
+				timed_out = true
+				break
+			}
+			rem := len(out_buf) - total
+			r := posix.read(pipe_fds[0], &out_buf[total], uint(rem))
+			if r > 0 {
+				total += int(r)
+				continue
+			}
+			if r == 0 {
+				break
+			}
+			err := posix.errno()
+			if err == .EINTR || err == .EAGAIN || err == .EWOULDBLOCK {
+				continue
+			}
+			break
 		}
 		posix.close(pipe_fds[0])
 
-		status: c.int
-		_ = posix.waitpid(pid, &status, {})
-		return total, (status == 0 && total > 0)
+		if timed_out {
+			_ = posix.kill(pid, .SIGKILL)
+		}
+
+		status: c.int = -1
+		wait_deadline := monotonic_ns() + i64(250_000_000)
+		reaped := false
+		for {
+			wp := posix.waitpid(pid, &status, {.NOHANG})
+			if wp == pid {
+				reaped = true
+				break
+			}
+			if wp < 0 {
+				if posix.errno() == .EINTR {
+					continue
+				}
+				break
+			}
+			if monotonic_ns() >= wait_deadline {
+				_ = posix.kill(pid, .SIGKILL)
+				// Final blocking reap retrying EINTR after SIGKILL.
+				for {
+					bwp := posix.waitpid(pid, &status, {})
+					if bwp == pid {
+						reaped = true
+						break
+					}
+					if bwp < 0 && posix.errno() == .EINTR {
+						continue
+					}
+					break
+				}
+				break
+			}
+			_ = posix.poll(nil, 0, 5)
+		}
+		return total, (!timed_out && reaped && status == 0 && total > 0)
 	}
 }
 
@@ -897,7 +968,14 @@ detect_upstream_dns_config :: proc() -> DNS_Upstream_Config {
 		if fd >= 0 {
 			defer posix.close(fd)
 			buf: [4096]u8
-			n := posix.read(fd, &buf[0], len(buf))
+			n: int
+			for {
+				n = int(posix.read(fd, &buf[0], len(buf)))
+				if n < 0 && posix.errno() == .EINTR {
+					continue
+				}
+				break
+			}
 			if n > 0 {
 				parse_resolv_conf(buf[:n], &cfg)
 			}

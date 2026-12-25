@@ -26,6 +26,8 @@ UDP_Flow :: struct {
 	guest_port:     u16,
 	dst_ip:         [4]u8,
 	dst_port:       u16,
+	target_ip:      [4]u8,
+	target_port:    u16,
 	last_active_ns: i64,
 }
 
@@ -52,6 +54,8 @@ udp_close_slot :: proc(s: ^Stack, i: int) {
 		s.udp_flows.is_dns[i] = false
 		s.udp_flows.dns_txid[i] = 0
 		s.udp_flows.fd[i] = -1
+		s.udp_flows.target_ip[i] = {}
+		s.udp_flows.target_port[i] = 0
 		dns_set_pending(s, i, false)
 		s.dns_failover.connected[i] = false
 		s.dns_failover.candidate_count[i] = 0
@@ -118,6 +122,8 @@ udp_find_or_alloc :: proc(
 	s.udp_flows.guest_port[slot] = guest_port
 	s.udp_flows.dst_ip[slot] = dst_ip
 	s.udp_flows.dst_port[slot] = dst_port
+	s.udp_flows.target_ip[slot] = {}
+	s.udp_flows.target_port[slot] = 0
 	s.udp_flows.last_active_ns[slot] = now_ns
 	dns_set_pending(s, slot, false)
 	s.dns_failover.connected[slot] = false
@@ -335,6 +341,12 @@ handle_udp :: proc(s: ^Stack, ip_hdr: IPv4_Header, raw_udp: []u8, skip_csum := f
 		}
 	}
 
+	if !is_dns {
+		if is_blocked_egress_ip(ip_hdr.dst_ip) || (ip_hdr.dst_ip == s.gateway_ip && s.block_host_loopback) {
+			return
+		}
+	}
+
 	dns_txid: u16 = 0
 	if is_dns && len(payload) >= 2 {
 		dns_txid = (u16(payload[0]) << 8) | u16(payload[1])
@@ -356,6 +368,8 @@ handle_udp :: proc(s: ^Stack, ip_hdr: IPv4_Header, raw_udp: []u8, skip_csum := f
 		target_ip = {127, 0, 0, 1}
 	}
 
+	s.udp_flows.target_ip[slot] = target_ip
+	s.udp_flows.target_port[slot] = target_port
 	sa := make_sockaddr_in(target_ip, target_port)
 	ptr: rawptr = raw_data(payload) if len(payload) > 0 else nil
 	sent := posix.sendto(
@@ -479,6 +493,8 @@ handle_dns_forward :: proc(s: ^Stack, slot: int, payload: []u8) {
 			s.dns_failover.connected[slot] = false
 		}
 		dns_set_pending(s, slot, false)
+		s.udp_flows.target_ip[slot] = cands[0]
+		s.udp_flows.target_port[slot] = cports[0]
 		sa := make_sockaddr_in(cands[0], cports[0])
 		ptr: rawptr = raw_data(payload) if len(payload) > 0 else nil
 		if posix.sendto(s.udp_flows.fd[slot], ptr, c.size_t(len(payload)), {}, (^posix.sockaddr)(&sa), size_of(sa)) >= 0 {
@@ -582,19 +598,20 @@ udp_poll_ready :: proc(s: ^Stack, slot: int, now_ns: i64) -> int {
 			break
 		}
 		rn: int
+		peer: posix.sockaddr_in
+		used_connected := is_dns && s.dns_failover.connected[slot]
 		if is_dns && s.dns_failover.connected[slot] {
 			rn = int(posix.recv(s.udp_flows.fd[slot], &buf[0], len(buf), {}))
 		} else {
-			peer: posix.sockaddr_in
 			plen := posix.socklen_t(size_of(peer))
 			rn = int(posix.recvfrom(s.udp_flows.fd[slot], &buf[0], len(buf), {}, (^posix.sockaddr)(&peer), &plen))
 		}
 		if rn < 0 {
+			err := posix.errno()
+			if err == .EINTR {
+				continue
+			}
 			if is_dns {
-				err := posix.errno()
-				if err == .EINTR {
-					continue
-				}
 				if err != .EAGAIN && err != .EWOULDBLOCK {
 					// Asynchronous ICMP Port/Host/Net Unreachable on connected DNS socket:
 					// fail over immediately to the next upstream candidate.
@@ -608,6 +625,19 @@ udp_poll_ready :: proc(s: ^Stack, slot: int, now_ns: i64) -> int {
 				}
 			}
 			break
+		}
+		if !used_connected {
+			raw_ip := u32(peer.sin_addr.s_addr)
+			peer_ip := [4]u8{
+				u8((raw_ip >> 24) & 0xFF),
+				u8((raw_ip >> 16) & 0xFF),
+				u8((raw_ip >> 8) & 0xFF),
+				u8(raw_ip & 0xFF),
+			}
+			peer_port := u16(peer.sin_port)
+			if peer_ip != s.udp_flows.target_ip[slot] || peer_port != s.udp_flows.target_port[slot] {
+				continue
+			}
 		}
 		s.udp_flows.last_active_ns[slot] = now_ns
 		if is_dns {

@@ -188,10 +188,10 @@ tcp_find_flow :: proc(s: ^Stack, guest_ip: [4]u8, guest_port: u16, dst_ip: [4]u8
 }
 
 @(private)
-tcp_alloc_slot :: proc(s: ^Stack) -> int {
+tcp_alloc_outbound_slot :: proc(s: ^Stack) -> int {
 	oldest_slot := -1
 	oldest_ns := max(i64)
-	for i in 0 ..< MAX_TCP_FLOWS {
+	for i in 0 ..< MAX_OUTBOUND_TCP_FLOWS {
 		if s.tcp_flows.state[i] == .Closed {
 			return i
 		}
@@ -201,9 +201,22 @@ tcp_alloc_slot :: proc(s: ^Stack) -> int {
 		}
 	}
 	if oldest_slot >= 0 {
+		_ = tcp_emit_flow(s, oldest_slot, TCP_RST | TCP_ACK, 0, nil)
 		tcp_close_slot(s, oldest_slot)
 	}
 	return oldest_slot
+}
+
+// Allocates a dedicated inbound port-forward TCP slot without touching outbound flows.
+// Refuses new inbound accepts when the inbound budget is exhausted instead of evicting active flows.
+@(private)
+tcp_alloc_inbound_slot :: proc(s: ^Stack) -> int {
+	for i in MAX_OUTBOUND_TCP_FLOWS ..< MAX_TCP_FLOWS {
+		if s.tcp_flows.state[i] == .Closed {
+			return i
+		}
+	}
+	return -1
 }
 
 @(private)
@@ -262,7 +275,7 @@ tcp_tx_flush :: proc(s: ^Stack, i: int) -> bool {
 
 @(private)
 tcp_next_isn :: proc(s: ^Stack) -> u32 {
-	s.tcp_isn_counter += 64000
+	s.tcp_isn_counter += 64000 + (seed_net_rand_u32() & 0xFFFF)
 	return s.tcp_isn_counter
 }
 
@@ -332,7 +345,14 @@ handle_tcp :: proc(s: ^Stack, ip_hdr: IPv4_Header, raw_tcp: []u8, skip_csum := f
 			return
 		}
 
-		slot = tcp_alloc_slot(s)
+		// Unconditionally block direct guest egress to 127.0.0.0/8, 0.0.0.0/8, 169.254.0.0/16,
+		// and block gateway_ip -> host loopback NAT when block_host_loopback is enabled.
+		if is_blocked_egress_ip(ip_hdr.dst_ip) || (ip_hdr.dst_ip == s.gateway_ip && s.block_host_loopback) {
+			_ = tcp_emit(s, ip_hdr.dst_ip, ip_hdr.src_ip, hdr.dst_port, hdr.src_port, 0, hdr.seq + 1, TCP_RST | TCP_ACK, 0, 0, nil)
+			return
+		}
+
+		slot = tcp_alloc_outbound_slot(s)
 		if slot < 0 {
 			_ = tcp_emit(s, ip_hdr.dst_ip, ip_hdr.src_ip, hdr.dst_port, hdr.src_port, 0, hdr.seq + 1, TCP_RST | TCP_ACK, 0, 0, nil)
 			return
@@ -734,20 +754,31 @@ port_forward_accept :: proc(s: ^Stack, pf_slot: int, now_ns: i64) -> int {
 		set_nonblocking(cfd)
 		set_tcp_socket_opts(cfd)
 
-		slot := tcp_alloc_slot(s)
+		slot := tcp_alloc_inbound_slot(s)
 		if slot < 0 {
 			posix.close(cfd)
 			break
 		}
 
 		peer_port := u16(peer.sin_port)
-		// Avoid 4-tuple collision on ephemeral peer port
+		// Guarantee a unique 4-tuple ephemeral peer port across all active TCP flows.
 		if peer_port == 0 || tcp_find_flow(s, s.guest_ip, s.port_forwards.guest_port[pf_slot], s.gateway_ip, peer_port) >= 0 {
-			s.pf_port_counter += 1
-			if s.pf_port_counter < 49152 {
-				s.pf_port_counter = 49152
+			found_port := false
+			for _ in 0 ..< 16384 {
+				s.pf_port_counter += 1
+				if s.pf_port_counter < 49152 {
+					s.pf_port_counter = 49152
+				}
+				if tcp_find_flow(s, s.guest_ip, s.port_forwards.guest_port[pf_slot], s.gateway_ip, s.pf_port_counter) < 0 {
+					peer_port = s.pf_port_counter
+					found_port = true
+					break
+				}
 			}
-			peer_port = s.pf_port_counter
+			if !found_port {
+				posix.close(cfd)
+				break
+			}
 		}
 
 		isn := tcp_next_isn(s)

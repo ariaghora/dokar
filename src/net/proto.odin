@@ -235,10 +235,15 @@ parse_ipv4 :: proc(data: []u8) -> (hdr: IPv4_Header, payload: []u8, ok: bool) {
 	if !verify_ipv4_checksum(data[:ihl]) {
 		return {}, nil, false
 	}
+	flags_off, _ := endian.get_u16(data[6:8], .Big)
+	// Reject IPv4 fragments (MF bit 0x2000 or non-zero fragment offset 0x1FFF).
+	if (flags_off & 0x3FFF) != 0 {
+		return {}, nil, false
+	}
 	hdr.ihl = u8(ihl)
 	hdr.total_len = total_len
 	hdr.id, _ = endian.get_u16(data[4:6], .Big)
-	hdr.flags_off, _ = endian.get_u16(data[6:8], .Big)
+	hdr.flags_off = flags_off
 	hdr.ttl = data[8]
 	hdr.proto = data[9]
 	hdr.checksum, _ = endian.get_u16(data[10:12], .Big)

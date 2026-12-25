@@ -4,12 +4,24 @@ import "core:c"
 import "core:sys/posix"
 import "core:time"
 
+when ODIN_OS == .Darwin {
+	foreign import libsystem_netrand "system:System.framework"
+
+	@(private = "file")
+	@(default_calling_convention = "c")
+	foreign libsystem_netrand {
+		arc4random_buf :: proc(buf: rawptr, nbytes: c.size_t) ---
+	}
+}
+
 FRAME_BUF_SIZE    :: 2048
 RX_RING_CAP       :: 1024
 RX_RING_MASK      :: RX_RING_CAP - 1
 MAX_UDP_FLOWS     :: 128
 MAX_ICMP_FLOWS    :: 32
-MAX_TCP_FLOWS     :: 128
+MAX_OUTBOUND_TCP_FLOWS :: 128
+MAX_INBOUND_TCP_FLOWS  :: 64
+MAX_TCP_FLOWS          :: MAX_OUTBOUND_TCP_FLOWS + MAX_INBOUND_TCP_FLOWS
 MAX_PORT_FORWARDS :: 32
 TCP_TX_BUF_SIZE   :: 131072
 MAX_POLL_FDS      :: MAX_UDP_FLOWS + MAX_ICMP_FLOWS + MAX_TCP_FLOWS + MAX_PORT_FORWARDS + 1
@@ -66,6 +78,7 @@ Stack_Config :: struct {
 	upstream_dns_port:         u16,
 	dns_refresh_ttl_ns:        i64,
 	dns_failover_timeout_ns:   i64,
+	block_host_loopback:       bool,
 	switch_cfg:                Switch_Config,
 }
 
@@ -119,6 +132,7 @@ Stack :: struct {
 	ip_id_counter:     u16,
 	tcp_isn_counter:   u32,
 	pf_port_counter:   u16,
+	block_host_loopback: bool,
 	active_tcp_flows:  int,
 	tx_batch_active:   bool,
 	rx_csum_offload:   bool,
@@ -198,6 +212,37 @@ rx_ring_commit_gso :: proc(r: ^RX_Ring, gslot: u32, length: u32, flags: u8, gso_
 	r.gso_size[idx] = gso_size
 	r.gso_tail += 1
 	r.tail += 1
+}
+
+@(private)
+seed_net_rand_u32 :: proc() -> u32 {
+	val: u32
+	when ODIN_OS == .Darwin {
+		arc4random_buf(&val, size_of(val))
+	} else {
+		t := u64(monotonic_ns()) ~ (u64(posix.getpid()) << 32)
+		val = u32(t ~ (t >> 32))
+	}
+	return val
+}
+
+@(private)
+seed_net_rand_u16 :: proc() -> u16 {
+	val: u16
+	when ODIN_OS == .Darwin {
+		arc4random_buf(&val, size_of(val))
+	} else {
+		val = u16(seed_net_rand_u32())
+	}
+	return val
+}
+
+// Unconditionally blocks direct guest egress to host loopback (127.0.0.0/8),
+// "this network" (0.0.0.0/8, which routes to localhost on BSD/macOS), and
+// link-local / metadata addresses (169.254.0.0/16).
+@(private)
+is_blocked_egress_ip :: #force_inline proc(ip: [4]u8) -> bool {
+	return ip[0] == 127 || ip[0] == 0 || (ip[0] == 169 && ip[1] == 254)
 }
 
 @(private)
@@ -349,8 +394,10 @@ stack_init :: proc(s: ^Stack, cfg: Stack_Config = {}) {
 		s.upstream_dns_resolved = false
 	}
 	s.upstream_dns_port = cfg.upstream_dns_port if cfg.upstream_dns_port != 0 else 53
-	s.tcp_isn_counter = 0x4100_0000
-	s.pf_port_counter = 49152
+	s.block_host_loopback = cfg.block_host_loopback
+	s.ip_id_counter = seed_net_rand_u16()
+	s.tcp_isn_counter = seed_net_rand_u32()
+	s.pf_port_counter = 49152 + (seed_net_rand_u16() % 16384)
 	s.active_tcp_flows = 0
 	s.tx_batch_active = false
 	s.rx_csum_offload = false
@@ -493,7 +540,7 @@ handle_arp :: proc(s: ^Stack, data: []u8) {
 	if arp.htype != 1 || arp.ptype != ETH_TYPE_IPV4 || arp.hlen != 6 || arp.plen != 4 {
 		return
 	}
-	if (arp.sha[0] & 1) == 0 && arp.sha != {} {
+	if !s.peer_switch.enabled && (arp.sha[0] & 1) == 0 && arp.sha != {} {
 		s.guest_mac = arp.sha
 	}
 	if arp.oper != ARP_OP_REQUEST {
@@ -538,8 +585,8 @@ stack_push_tx_frame_ex :: proc(s: ^Stack, eth_frame: []u8, skip_l4_csum: bool) {
 		s.stats.malformed_dropped += 1
 		return
 	}
-	// Learn unicast guest MAC from incoming frames
-	if (eth.src_mac[0] & 1) == 0 && eth.src_mac != {} {
+	// Learn unicast guest MAC from incoming frames (disabled when peer switch locks endpoint identity).
+	if !s.peer_switch.enabled && (eth.src_mac[0] & 1) == 0 && eth.src_mac != {} {
 		s.guest_mac = eth.src_mac
 	}
 
