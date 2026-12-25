@@ -2,6 +2,7 @@ package snapshot
 
 import "base:intrinsics"
 import "core:c"
+import "core:crypto/sha2"
 import "core:encoding/json"
 import "core:fmt"
 import "core:os"
@@ -9,6 +10,9 @@ import "core:slice"
 import "core:sync"
 import "core:strings"
 import "core:sys/posix"
+
+MAX_META_SNAP_BYTES :: 4 * 1024 * 1024 // 4 MiB ceiling for meta.snap
+MAX_INFO_JSON_BYTES :: 1 * 1024 * 1024 // 1 MiB ceiling for info.json
 
 when ODIN_OS == .Darwin {
 	foreign import libsystem_snap_store "system:System.framework"
@@ -138,6 +142,55 @@ is_valid_snapshot_key :: proc(key: string) -> bool {
 }
 
 @(private)
+read_file_bounded :: proc(path: string, max_bytes: int, allocator := context.allocator) -> ([]u8, bool) {
+	if len(path) == 0 || max_bytes <= 0 {
+		return nil, false
+	}
+	cpath := strings.clone_to_cstring(path, allocator)
+	defer delete(cpath, allocator)
+
+	fd := posix.open(cpath, {.CLOEXEC})
+	if fd < 0 {
+		return nil, false
+	}
+	defer posix.close(fd)
+
+	st: posix.stat_t
+	if posix.fstat(fd, &st) != .OK || !posix.S_ISREG(st.st_mode) {
+		return nil, false
+	}
+	if st.st_size < 0 || st.st_size > posix.off_t(max_bytes) {
+		return nil, false
+	}
+
+	buf := make([]u8, int(st.st_size) + 1, allocator)
+	total := 0
+	for total < len(buf) {
+		rem := len(buf) - total
+		n := posix.read(fd, raw_data(buf[total:]), c.size_t(rem))
+		if n < 0 {
+			if posix.errno() == .EINTR {
+				continue
+			}
+			delete(buf, allocator)
+			return nil, false
+		}
+		if n == 0 {
+			break
+		}
+		total += int(n)
+	}
+	if total > max_bytes {
+		delete(buf, allocator)
+		return nil, false
+	}
+	exact := make([]u8, total, allocator)
+	copy(exact, buf[:total])
+	delete(buf, allocator)
+	return exact, true
+}
+
+@(private)
 ensure_dir_all :: proc(dir: string) -> bool {
 	if len(dir) == 0 {
 		return false
@@ -153,12 +206,25 @@ ensure_dir_all :: proc(dir: string) -> bool {
 		if trimmed[i] == '/' {
 			sub := trimmed[:i]
 			if !os.is_dir(sub) {
-				_ = os.make_directory(sub)
+				cbuf: [1024]u8
+				if csub, ok := path_to_cstr_buf(cbuf[:], sub); ok {
+					_ = posix.mkdir(csub, {.IRUSR, .IWUSR, .IXUSR})
+				} else {
+					_ = os.make_directory(sub)
+				}
 			}
 		}
 	}
+	cbuf: [1024]u8
 	if !os.is_dir(trimmed) {
-		_ = os.make_directory(trimmed)
+		if cdir, ok := path_to_cstr_buf(cbuf[:], trimmed); ok {
+			_ = posix.mkdir(cdir, {.IRUSR, .IWUSR, .IXUSR})
+		} else {
+			_ = os.make_directory(trimmed)
+		}
+	}
+	if cdir, ok := path_to_cstr_buf(cbuf[:], trimmed); ok {
+		_ = posix.chmod(cdir, {.IRUSR, .IWUSR, .IXUSR})
 	}
 	return os.is_dir(trimmed)
 }
@@ -172,6 +238,7 @@ copy_or_clone_file :: proc(src_path, dst_path: string, allocator := context.allo
 
 	when ODIN_OS == .Darwin {
 		if clonefile(src_c, dst_c, 0) == 0 {
+			_ = posix.chmod(dst_c, {.IRUSR, .IWUSR})
 			return true
 		}
 	}
@@ -182,7 +249,7 @@ copy_or_clone_file :: proc(src_path, dst_path: string, allocator := context.allo
 	}
 	defer posix.close(sfd)
 
-	dfd := posix.open(dst_c, {.WRONLY, .CREAT, .TRUNC, .CLOEXEC}, {.IRUSR, .IWUSR, .IRGRP, .IROTH})
+	dfd := posix.open(dst_c, {.WRONLY, .CREAT, .TRUNC, .CLOEXEC}, {.IRUSR, .IWUSR})
 	if dfd < 0 {
 		return false
 	}
@@ -242,6 +309,9 @@ snapshot_disk_usage_bytes :: proc(snapshots_dir, key: string, allocator := conte
 }
 
 snapshot_rootfs_path :: proc(snapshots_dir, key: string, allocator := context.allocator) -> string {
+	if len(snapshots_dir) == 0 || !is_valid_snapshot_key(key) {
+		return ""
+	}
 	return fmt.aprintf("%s/%s/rootfs.img", snapshots_dir, key, allocator = allocator)
 }
 
@@ -281,8 +351,8 @@ load_snapshot_info :: proc(
 	info_path := fmt.aprintf("%s/%s/info.json", snapshots_dir, key, allocator = allocator)
 	defer delete(info_path, allocator)
 
-	raw, rerr := os.read_entire_file(info_path, allocator)
-	if rerr != nil {
+	raw, rok := read_file_bounded(info_path, MAX_INFO_JSON_BYTES, allocator)
+	if !rok {
 		return false
 	}
 	defer delete(raw, allocator)
@@ -376,7 +446,9 @@ save_snapshot_bundle :: proc(
 	final_dir := fmt.aprintf("%s/%s", snapshots_dir, key, allocator = allocator)
 	defer delete(final_dir, allocator)
 
-	if os.make_directory(stage_dir) != nil {
+	stage_mk_c := strings.clone_to_cstring(stage_dir, allocator)
+	defer delete(stage_mk_c, allocator)
+	if posix.mkdir(stage_mk_c, {.IRUSR, .IWUSR, .IXUSR}) != .OK {
 		return .IO_Error
 	}
 	committed := false
@@ -408,6 +480,7 @@ save_snapshot_bundle :: proc(
 	meta.header.page_size = PAGE_SIZE
 	meta.header.ram_size = u64(len(ram))
 	meta.header.nonzero_pages = written_pages if written_pages == nonzero_pages else nonzero_pages
+	meta.header.mem_checksum = sha256_bytes(ram)
 
 	encoded, eerr := encode_snapshot_meta(meta, allocator)
 	if eerr != .None {
@@ -420,7 +493,7 @@ save_snapshot_bundle :: proc(
 	meta_cpath := strings.clone_to_cstring(meta_path, allocator)
 	defer delete(meta_cpath, allocator)
 
-	mfd := posix.open(meta_cpath, {.WRONLY, .CREAT, .TRUNC, .CLOEXEC}, {.IRUSR, .IWUSR, .IRGRP, .IROTH})
+	mfd := posix.open(meta_cpath, {.WRONLY, .CREAT, .TRUNC, .CLOEXEC}, {.IRUSR, .IWUSR})
 	if mfd < 0 {
 		return .IO_Error
 	}
@@ -456,7 +529,7 @@ save_snapshot_bundle :: proc(
 		info_cpath := strings.clone_to_cstring(info_path, allocator)
 		defer delete(info_cpath, allocator)
 
-		ifd := posix.open(info_cpath, {.WRONLY, .CREAT, .TRUNC, .CLOEXEC}, {.IRUSR, .IWUSR, .IRGRP, .IROTH})
+		ifd := posix.open(info_cpath, {.WRONLY, .CREAT, .TRUNC, .CLOEXEC}, {.IRUSR, .IWUSR})
 		if ifd < 0 {
 			return .IO_Error
 		}
@@ -512,7 +585,7 @@ save_sparse_memory :: proc(path: string, ram: []u8, nonzero_bitmap: []u64) -> (n
 		return 0, .Invalid_Argument
 	}
 
-	fd := posix.open(cpath, {.WRONLY, .CREAT, .TRUNC, .CLOEXEC}, {.IRUSR, .IWUSR, .IRGRP, .IROTH})
+	fd := posix.open(cpath, {.WRONLY, .CREAT, .TRUNC, .CLOEXEC}, {.IRUSR, .IWUSR})
 	if fd < 0 {
 		return 0, .IO_Error
 	}
@@ -547,7 +620,7 @@ save_sparse_memory :: proc(path: string, ram: []u8, nonzero_bitmap: []u64) -> (n
 // Maps a sparse mem.raw snapshot file with MAP_PRIVATE so untouched pages are
 // demand-paged zero-copy from the host page cache and guest writes trigger
 // hardware Copy-on-Write without modifying mem.raw on disk. Zero heap allocations.
-map_snapshot_memory :: proc(path: string, expected_size: u64 = 0) -> (mapped: Mapped_Memory, err: Snapshot_Error) {
+map_snapshot_memory :: proc(path: string, expected_size: u64 = 0, expected_sha256: ^[32]u8 = nil) -> (mapped: Mapped_Memory, err: Snapshot_Error) {
 	cpath_buf: [1024]u8
 	cpath, ok := path_to_cstr_buf(cpath_buf[:], path)
 	if !ok {
@@ -562,7 +635,7 @@ map_snapshot_memory :: proc(path: string, expected_size: u64 = 0) -> (mapped: Ma
 	defer posix.close(fd)
 
 	st: posix.stat_t
-	if posix.fstat(fd, &st) != .OK || st.st_size <= 0 {
+	if posix.fstat(fd, &st) != .OK || !posix.S_ISREG(st.st_mode) || st.st_size <= 0 {
 		return {}, .IO_Error
 	}
 	file_size := u64(st.st_size)
@@ -571,6 +644,33 @@ map_snapshot_memory :: proc(path: string, expected_size: u64 = 0) -> (mapped: Ma
 	}
 	if file_size % PAGE_SIZE != 0 {
 		return {}, .Corrupt_Header
+	}
+
+	if expected_sha256 != nil {
+		ctx: sha2.Context_256
+		sha2.init_256(&ctx)
+		chunk: [64 * 1024]u8
+		total_read: u64 = 0
+		for total_read < file_size {
+			want := min(u64(len(chunk)), file_size - total_read)
+			n := posix.read(fd, &chunk[0], c.size_t(want))
+			if n < 0 {
+				if posix.errno() == .EINTR {
+					continue
+				}
+				return {}, .IO_Error
+			}
+			if n == 0 {
+				return {}, .Truncated
+			}
+			sha2.update(&ctx, chunk[:n])
+			total_read += u64(n)
+		}
+		digest: [32]u8
+		sha2.final(&ctx, digest[:])
+		if digest != expected_sha256^ {
+			return {}, .Checksum_Mismatch
+		}
 	}
 
 	ptr := posix.mmap(nil, c.size_t(file_size), {.READ, .WRITE}, {.PRIVATE}, fd, 0)
@@ -617,8 +717,8 @@ load_snapshot_meta :: proc(
 	meta_path := fmt.aprintf("%s/%s/meta.snap", snapshots_dir, key, allocator = allocator)
 	defer delete(meta_path, allocator)
 
-	raw, rerr := os.read_entire_file(meta_path, allocator)
-	if rerr != nil {
+	raw, rok := read_file_bounded(meta_path, MAX_META_SNAP_BYTES, allocator)
+	if !rok {
 		return .IO_Error
 	}
 	defer delete(raw, allocator)
@@ -645,7 +745,7 @@ load_snapshot :: proc(
 	mem_path := fmt.aprintf("%s/%s/mem.raw", snapshots_dir, key, allocator = allocator)
 	defer delete(mem_path, allocator)
 
-	mapped, merr := map_snapshot_memory(mem_path, out_meta.header.ram_size)
+	mapped, merr := map_snapshot_memory(mem_path, out_meta.header.ram_size, &out_meta.header.mem_checksum)
 	if merr != .None {
 		snapshot_meta_destroy(out_meta, allocator)
 		out_meta^ = {}

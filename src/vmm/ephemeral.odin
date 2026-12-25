@@ -134,15 +134,29 @@ ensure_dir_all :: proc(dir: string) -> bool {
 	if len(trimmed) == 0 {
 		return os.is_dir("/")
 	}
+	cbuf: [MAX_CLEANUP_PATH]u8
 	for i := 1; i < len(trimmed); i += 1 {
 		if trimmed[i] == '/' {
 			sub := trimmed[:i]
 			if !os.is_dir(sub) {
-				_ = os.make_directory(sub)
+				if len(sub) < len(cbuf) {
+					copy(cbuf[:len(sub)], sub)
+					cbuf[len(sub)] = 0
+					_ = posix.mkdir(cstring(&cbuf[0]), {.IRUSR, .IWUSR, .IXUSR})
+				} else {
+					_ = os.make_directory(sub)
+				}
 			}
 		}
 	}
-	if !os.is_dir(trimmed) {
+	if len(trimmed) < len(cbuf) {
+		copy(cbuf[:len(trimmed)], trimmed)
+		cbuf[len(trimmed)] = 0
+		if !os.is_dir(trimmed) {
+			_ = posix.mkdir(cstring(&cbuf[0]), {.IRUSR, .IWUSR, .IXUSR})
+		}
+		_ = posix.chmod(cstring(&cbuf[0]), {.IRUSR, .IWUSR, .IXUSR})
+	} else if !os.is_dir(trimmed) {
 		_ = os.make_directory(trimmed)
 	}
 	return os.is_dir(trimmed)
@@ -181,6 +195,9 @@ ephemeral_prepare_with :: proc(
 			}
 			dst_cstr := strings.clone_to_cstring(dst_path, context.temp_allocator)
 			rc := clone_fn(src_cstr, dst_cstr, 0)
+			if rc == 0 {
+				_ = posix.chmod(dst_cstr, {.IRUSR, .IWUSR})
+			}
 			delete(dst_cstr, context.temp_allocator)
 
 			if rc == 0 {
@@ -247,6 +264,9 @@ clone_rootfs_to_path_with :: proc(
 			src_cstr := strings.clone_to_cstring(src_path, context.temp_allocator)
 			dst_cstr := strings.clone_to_cstring(dst_path, context.temp_allocator)
 			rc := clone_fn(src_cstr, dst_cstr, 0)
+			if rc == 0 {
+				_ = posix.chmod(dst_cstr, {.IRUSR, .IWUSR})
+			}
 			delete(src_cstr, context.temp_allocator)
 			delete(dst_cstr, context.temp_allocator)
 

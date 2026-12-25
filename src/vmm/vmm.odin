@@ -66,8 +66,10 @@ VIRTIO_BLK1_SPI_IRQ      :: VIRTIO_SPI_BASE + u32(VIRTIO_BLK1_SLOT)             
 GIC_RDIST_BASE   :: u64(0x0A00_0000)
 RAM_BASE         :: u64(0x4000_0000)
 
-PAGE_SIZE      :: u64(16 * 1024) // Apple Silicon 16 KiB host/guest page granule
-DTB_SLOT_SIZE  :: u64(2 * 1024 * 1024)
+PAGE_SIZE         :: u64(16 * 1024) // Apple Silicon 16 KiB host/guest page granule
+DTB_SLOT_SIZE     :: u64(2 * 1024 * 1024)
+MAX_GUEST_MEM_MIB :: u64(256 * 1024) // 256 GiB upper bound
+MAX_RUN_CFG_BYTES :: 65536           // Must match guest.MAX_CFG_BYTES (64 KiB)
 
 // ARM64 PSTATE / CPSR initial value: EL1h (0b0101) with D, A, I, F masked (0x3C0)
 ARM64_CPSR_EL1H_DAIF :: u64(0x3C5)
@@ -77,6 +79,7 @@ EC_WFI_WFE    :: u64(0x01)
 EC_HVC64      :: u64(0x16)
 EC_SMC64      :: u64(0x17)
 EC_SYSREG     :: u64(0x18)
+EC_INST_ABORT :: u64(0x20)
 EC_DATA_ABORT :: u64(0x24)
 
 // SMCCC / PSCI function IDs
@@ -276,7 +279,6 @@ Serial_Tracker :: struct {
 	has_tee_fd:       bool,
 	tee_fd:           posix.FD,
 	ts_writer:        ^Log_Timestamp_Writer,
-	snap_ready_flag:  ^bool,
 	total_bytes:      u64,
 	tx_buf:           [256]u8,
 	tx_len:           int,
@@ -479,14 +481,10 @@ serial_on_tx :: proc(ctx: rawptr, ch: u8) {
 	}
 	st.total_bytes += 1
 
-	// Track current line for init marker detection
-	if (!st.has_init_marker && len(st.marker) > 0) || st.snap_ready_flag != nil {
+	// Track current line for init marker detection only (control markers like
+	// DOKAR_SNAP_READY are accepted strictly on UART1 ctrl_fd, never app stdout).
+	if !st.has_init_marker && len(st.marker) > 0 {
 		if ch == '\n' || ch == '\r' {
-			if st.snap_ready_flag != nil {
-				if string(st.line_buf[:st.line_len]) == "DOKAR_SNAP_READY" {
-					sync.atomic_store(st.snap_ready_flag, true)
-				}
-			}
 			st.line_len = 0
 		} else if st.line_len < len(st.line_buf) {
 			st.line_buf[st.line_len] = ch
@@ -520,9 +518,11 @@ uart_on_irq :: proc(ctx: rawptr, level: bool) {
 
 @(private)
 Balloon_HV_Reclaim_Ctx :: struct {
-	ram_ptr:  rawptr,
-	ram_base: u64,
-	ram_size: u64,
+	ram_ptr:             rawptr,
+	ram_base:            u64,
+	ram_size:            u64,
+	reclaim_in_progress: i32,
+	reclaim_seq:         u64,
 }
 
 // Reclaims an aligned 16 KiB guest RAM range back to macOS physical RAM.
@@ -547,11 +547,15 @@ vmm_balloon_hv_reclaim :: proc(ctx: rawptr, ptr: rawptr, length: u64) -> bool {
 		return false
 	}
 	ipa := hv.IPA(c_ctx.ram_base + off)
+	_ = sync.atomic_add(&c_ctx.reclaim_in_progress, 1)
+	_ = sync.atomic_add(&c_ctx.reclaim_seq, 1)
 	prot_ok := hv.hv_vm_protect(ipa, c.size_t(length), hv.Memory_Flags(0)) == .Success
 	madv_ok := virtio.balloon_madvise_reclaim(ptr, length)
 	if prot_ok {
 		_ = hv.hv_vm_protect(ipa, c.size_t(length), hv.MEMORY_RWX)
 	}
+	_ = sync.atomic_add(&c_ctx.reclaim_seq, 1)
+	_ = sync.atomic_sub(&c_ctx.reclaim_in_progress, 1)
 	return prot_ok && madv_ok
 }
 
@@ -591,13 +595,31 @@ build_run_cfg_payload :: proc(
 	allocator := context.allocator,
 	wall_sec: i64 = -1,
 	wall_nsec: i64 = 0,
-) -> []u8 {
+) -> (payload: []u8, ok: bool) {
+	has_nul :: proc(s: string) -> bool {
+		for b in transmute([]u8)s {
+			if b == 0 {
+				return true
+			}
+		}
+		return false
+	}
+
 	buf := make([dynamic]u8, 0, 1024, allocator)
+	ok = false
+	defer if !ok {
+		delete(buf)
+	}
+	valid := true
 	append_rec := proc(buf: ^[dynamic]u8, s: string) {
 		append(buf, ..transmute([]u8)s)
 		append(buf, 0)
 	}
-	append_kv := proc(buf: ^[dynamic]u8, prefix, val: string) {
+	append_kv := proc(buf: ^[dynamic]u8, prefix, val: string, valid: ^bool) {
+		if has_nul(val) {
+			valid^ = false
+			return
+		}
 		append(buf, ..transmute([]u8)prefix)
 		append(buf, ..transmute([]u8)val)
 		append(buf, 0)
@@ -656,13 +678,13 @@ build_run_cfg_payload :: proc(
 	append_rec(&buf, fmt.bprintf(tmp[:], "ROWS=%d", rows))
 	append_rec(&buf, fmt.bprintf(tmp[:], "COLS=%d", cols))
 	if len(cfg.workdir) > 0 {
-		append_kv(&buf, "WORKDIR=", cfg.workdir)
+		append_kv(&buf, "WORKDIR=", cfg.workdir, &valid)
 	}
 	if len(cfg.hostname) > 0 {
-		append_kv(&buf, "HOSTNAME=", cfg.hostname)
+		append_kv(&buf, "HOSTNAME=", cfg.hostname, &valid)
 	}
 	if len(cfg.user_spec) > 0 {
-		append_kv(&buf, "USER=", cfg.user_spec)
+		append_kv(&buf, "USER=", cfg.user_spec, &valid)
 	} else {
 		if cfg.has_uid {
 			append_rec(&buf, fmt.bprintf(tmp[:], "UID=%d", cfg.uid))
@@ -672,17 +694,21 @@ build_run_cfg_payload :: proc(
 		}
 	}
 	for env_kv in cfg.envs {
-		append_kv(&buf, "ENV=", env_kv)
+		append_kv(&buf, "ENV=", env_kv, &valid)
 	}
 	fs_idx := 0
 	for m in cfg.mounts {
 		switch m.kind {
 		case .Docker_Sock:
 			if len(m.guest_path) > 0 {
-				append_kv(&buf, "DOCKER_SOCK=", m.guest_path)
+				append_kv(&buf, "DOCKER_SOCK=", m.guest_path, &valid)
 			}
 			continue
 		case .Bind, .Volume:
+		}
+		if has_nul(m.guest_path) {
+			valid = false
+			break
 		}
 		if fs_idx >= MAX_BIND_MOUNTS {
 			break
@@ -708,6 +734,10 @@ build_run_cfg_payload :: proc(
 		if i >= MAX_EXTRA_HOSTS || len(eh.hostname) == 0 {
 			break
 		}
+		if has_nul(eh.hostname) {
+			valid = false
+			break
+		}
 		ip_buf: [24]u8
 		ip_str := fmt.bprintf(ip_buf[:], "%d.%d.%d.%d", eh.ip[0], eh.ip[1], eh.ip[2], eh.ip[3])
 		append(&buf, ..transmute([]u8)string("HOST="))
@@ -718,6 +748,10 @@ build_run_cfg_payload :: proc(
 	}
 	for tm, i in cfg.tmpfs_mounts {
 		if i >= MAX_TMPFS_MOUNTS || len(tm.guest_path) == 0 {
+			break
+		}
+		if has_nul(tm.data_opts) || has_nul(tm.guest_path) {
+			valid = false
 			break
 		}
 		flags: u32 = 0
@@ -738,12 +772,16 @@ build_run_cfg_payload :: proc(
 		append(&buf, 0)
 	}
 	if cfg.has_entrypoint && len(cfg.entrypoint) > 0 {
-		append_kv(&buf, "ARG=", cfg.entrypoint)
+		append_kv(&buf, "ARG=", cfg.entrypoint, &valid)
 	}
 	for arg in cfg.command {
-		append_kv(&buf, "ARG=", arg)
+		append_kv(&buf, "ARG=", arg, &valid)
 	}
-	return buf[:]
+	if !valid || len(buf) > MAX_RUN_CFG_BYTES - 1 {
+		return nil, false
+	}
+	ok = true
+	return buf[:], true
 }
 
 virtio_fs_mmio_base :: proc(fs_idx: int) -> u64 {
@@ -860,6 +898,10 @@ run_vcpu_loop :: proc(rt: ^VM_Runtime, v: ^VCPU_State) -> Stop_Reason {
 	is_primary := v.vcpu_idx == 0
 	err_buf: [256]u8
 	vtimer_masked_pending := false
+	last_reclaim_fault_pc: u64 = 0
+	last_reclaim_fault_ipa: u64 = 0
+	last_reclaim_fault_seq: u64 = 0
+	reclaim_fault_retries: int = 0
 
 	run_loop: for {
 		if sync.atomic_load(&rt.smp.shutdown) {
@@ -940,6 +982,37 @@ run_vcpu_loop :: proc(rt: ^VM_Runtime, v: ^VCPU_State) -> Stop_Reason {
 			iss := esr & 0x01FF_FFFF
 
 			switch ec {
+			case EC_INST_ABORT:
+				ipa := u64(exit_info.exception.physical_address)
+				pc: u64
+				_ = hv.hv_vcpu_get_reg(vcpu, .PC, &pc)
+				if rt.has_balloon && rt.balloon_reclaim_ctx != nil &&
+				   ipa >= RAM_BASE && ipa < RAM_BASE + rt.guest_mem.size {
+					bctx := rt.balloon_reclaim_ctx
+					in_prog := sync.atomic_load(&bctx.reclaim_in_progress) > 0
+					seq := sync.atomic_load(&bctx.reclaim_seq)
+					if in_prog {
+						for sync.atomic_load(&bctx.reclaim_in_progress) > 0 && !sync.atomic_load(&rt.smp.shutdown) {
+							time.sleep(50 * time.Microsecond)
+						}
+						continue run_loop
+					}
+					if seq > 0 && !(pc == last_reclaim_fault_pc && ipa == last_reclaim_fault_ipa && seq == last_reclaim_fault_seq && reclaim_fault_retries >= 2) {
+						if pc == last_reclaim_fault_pc && ipa == last_reclaim_fault_ipa && seq == last_reclaim_fault_seq {
+							reclaim_fault_retries += 1
+						} else {
+							last_reclaim_fault_pc = pc
+							last_reclaim_fault_ipa = ipa
+							last_reclaim_fault_seq = seq
+							reclaim_fault_retries = 1
+						}
+						continue run_loop
+					}
+				}
+				msg := fmt.bprintf(err_buf[:], "vCPU %d instruction abort at PC=0x%x IPA=0x%x ESR=0x%x", v.vcpu_idx, pc, ipa, esr)
+				smp_request_shutdown(rt, v.vcpu_idx, .Error, msg)
+				return .Error
+
 			case EC_DATA_ABORT:
 				isv := (iss >> 24) & 1
 				sas := (iss >> 22) & 3
@@ -949,6 +1022,36 @@ run_vcpu_loop :: proc(rt: ^VM_Runtime, v: ^VCPU_State) -> Stop_Reason {
 				wnr := (iss >> 6) & 1
 				access_bytes := u64(1) << sas
 				ipa := u64(exit_info.exception.physical_address)
+
+				// Tolerate transient Stage-2 faults inside guest RAM during an active
+				// SMP virtio-balloon hv_vm_protect(0)/madvise/MEMORY_RWX reclaim window.
+				if rt.has_balloon && rt.balloon_reclaim_ctx != nil &&
+				   ipa >= RAM_BASE && ipa < RAM_BASE + rt.guest_mem.size {
+					bctx := rt.balloon_reclaim_ctx
+					in_prog := sync.atomic_load(&bctx.reclaim_in_progress) > 0
+					seq := sync.atomic_load(&bctx.reclaim_seq)
+					if in_prog {
+						for sync.atomic_load(&bctx.reclaim_in_progress) > 0 && !sync.atomic_load(&rt.smp.shutdown) {
+							time.sleep(50 * time.Microsecond)
+						}
+						continue run_loop
+					}
+					if seq > 0 {
+						pc: u64
+						_ = hv.hv_vcpu_get_reg(vcpu, .PC, &pc)
+						if !(pc == last_reclaim_fault_pc && ipa == last_reclaim_fault_ipa && seq == last_reclaim_fault_seq && reclaim_fault_retries >= 2) {
+							if pc == last_reclaim_fault_pc && ipa == last_reclaim_fault_ipa && seq == last_reclaim_fault_seq {
+								reclaim_fault_retries += 1
+							} else {
+								last_reclaim_fault_pc = pc
+								last_reclaim_fault_ipa = ipa
+								last_reclaim_fault_seq = seq
+								reclaim_fault_retries = 1
+							}
+							continue run_loop
+						}
+					}
+				}
 
 				if isv == 0 {
 					pc: u64
@@ -1160,9 +1263,9 @@ boot :: proc(cfg: Boot_Config) -> (res: Boot_Result) {
 	t_total_start := time.tick_now()
 
 	mem_mib := cfg.mem_mib
-	if mem_mib < 32 {
+	if mem_mib < 32 || mem_mib > MAX_GUEST_MEM_MIB {
 		res.stop_reason = .Error
-		res.err_msg = "guest memory must be at least 32 MiB"
+		res.err_msg = "guest memory must be between 32 MiB and 262144 MiB"
 		return
 	}
 	vcpu_count := cfg.vcpu_count
@@ -1539,11 +1642,12 @@ boot :: proc(cfg: Boot_Config) -> (res: Boot_Result) {
 	fdt_off := ram_size - DTB_SLOT_SIZE
 	fdt_gpa := RAM_BASE + fdt_off
 
-	if kernel_off + effective_ksize > fdt_off {
+	if kernel_off > fdt_off || effective_ksize > fdt_off - kernel_off {
 		res.stop_reason = .Error
 		res.err_msg = fmt.tprintf("guest RAM (%d MiB) too small for kernel image (%d MiB effective)", mem_mib, (effective_ksize + 1024*1024 - 1) / (1024*1024))
 		return
 	}
+	kernel_end := kernel_off + effective_ksize
 	copy(guest_ram[kernel_off:], kernel_img)
 	res.kernel_size = len(kernel_img)
 
@@ -1558,8 +1662,8 @@ boot :: proc(cfg: Boot_Config) -> (res: Boot_Result) {
 		}
 		defer delete(initrd_bytes)
 
-		initrd_off := loader.align_up(kernel_off + effective_ksize, 0x20_0000)
-		if initrd_off + u64(len(initrd_bytes)) > fdt_off {
+		initrd_off := loader.align_up(kernel_end, 0x20_0000)
+		if initrd_off < kernel_end || initrd_off > fdt_off || u64(len(initrd_bytes)) > fdt_off - initrd_off {
 			res.stop_reason = .Error
 			res.err_msg = fmt.tprintf("guest RAM (%d MiB) too small for kernel + initrd", mem_mib)
 			return
@@ -1571,16 +1675,19 @@ boot :: proc(cfg: Boot_Config) -> (res: Boot_Result) {
 
 		// In run mode, concatenate an in-RAM CPIO archive containing /dokar.cfg.
 		if cfg.run_mode {
-			cfg_arena_buf: [64 * 1024]u8
-			cfg_arena: mem.Arena
-			mem.arena_init(&cfg_arena, cfg_arena_buf[:])
-			cfg_alloc := mem.arena_allocator(&cfg_arena)
+			cfg_payload, cfg_ok := build_run_cfg_payload(cfg, use_tty, term_rows, term_cols, context.allocator)
+			if !cfg_ok {
+				res.stop_reason = .Error
+				res.err_msg = "invalid run config payload (embedded NUL byte or exceeds 64 KiB limit)"
+				return
+			}
+			defer delete(cfg_payload)
+			cfg_cpio := cpio.pack_single_file("dokar.cfg", cfg_payload, 0o600, context.allocator)
+			defer delete(cfg_cpio)
 
-			cfg_payload := build_run_cfg_payload(cfg, use_tty, term_rows, term_cols, cfg_alloc)
-			cfg_cpio := cpio.pack_single_file("dokar.cfg", cfg_payload, 0o600, cfg_alloc)
-
-			aligned_end := loader.align_up(initrd_end - RAM_BASE, 4)
-			if aligned_end + u64(len(cfg_cpio)) > fdt_off {
+			initrd_end_off := initrd_end - RAM_BASE
+			aligned_end := loader.align_up(initrd_end_off, 4)
+			if aligned_end < initrd_end_off || aligned_end > fdt_off || u64(len(cfg_cpio)) > fdt_off - aligned_end {
 				res.stop_reason = .Error
 				res.err_msg = "guest RAM too small for run config initrd overlay"
 				return
@@ -1666,10 +1773,10 @@ boot :: proc(cfg: Boot_Config) -> (res: Boot_Result) {
 	has_tee_fd := false
 	if len(cfg.console_log_path) > 0 {
 		if slash := strings.last_index_byte(cfg.console_log_path, '/'); slash > 0 {
-			_ = os.make_directory_all(cfg.console_log_path[:slash])
+			_ = ensure_dir_all(cfg.console_log_path[:slash])
 		}
 		cpath := strings.clone_to_cstring(cfg.console_log_path)
-		fd := posix.open(cpath, {.WRONLY, .CREAT, .APPEND, .CLOEXEC}, {.IRUSR, .IWUSR, .IRGRP, .IROTH})
+		fd := posix.open(cpath, {.WRONLY, .CREAT, .APPEND, .CLOEXEC}, {.IRUSR, .IWUSR})
 		delete(cpath)
 		if fd >= 0 {
 			tee_fd = fd
@@ -1689,7 +1796,7 @@ boot :: proc(cfg: Boot_Config) -> (res: Boot_Result) {
 	}
 	if len(eff_ts_path) > 0 {
 		if slash := strings.last_index_byte(eff_ts_path, '/'); slash > 0 {
-			_ = os.make_directory_all(eff_ts_path[:slash])
+			_ = ensure_dir_all(eff_ts_path[:slash])
 		}
 		_ = log_ts_writer_open(&ts_writer, eff_ts_path)
 	}
@@ -1705,7 +1812,6 @@ boot :: proc(cfg: Boot_Config) -> (res: Boot_Result) {
 		has_tee_fd      = has_tee_fd,
 		tee_fd          = tee_fd,
 		ts_writer       = &ts_writer if ts_writer.active else nil,
-		snap_ready_flag = &rt.snap_ready_pending if cfg.snapshot_on_ready else nil,
 	}
 	guest_ready := false
 	ctrl_tracker := Ctrl_Tracker{
@@ -1800,6 +1906,7 @@ boot :: proc(cfg: Boot_Config) -> (res: Boot_Result) {
 	rt.has_balloon = has_balloon
 	rt.balloon_dev = &balloon_dev
 	rt.balloon_mu = &balloon_mu
+	rt.balloon_reclaim_ctx = &balloon_reclaim_ctx if has_balloon else nil
 	rt.mount_count = mount_count
 	rt.fs_devs = &fs_devs
 	rt.wake_requested = &wake_requested

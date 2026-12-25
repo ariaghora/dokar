@@ -4,7 +4,7 @@ import "core:crypto/sha2"
 import "core:encoding/endian"
 
 SNAPSHOT_MAGIC      :: [8]u8{'D', 'O', 'K', 'A', 'R', 'S', 'N', 'P'}
-SNAPSHOT_VERSION    :: u32(3)
+SNAPSHOT_VERSION    :: u32(4)
 MAX_SNAPSHOT_VCPUS  :: 16
 NUM_GP_REGS         :: 35
 NUM_SIMD_REGS       :: 32
@@ -29,7 +29,7 @@ VIRTIO_QUEUE_SNAP_WIRE_SIZE  :: 40
 VIRTIO_MMIO_SNAP_WIRE_SIZE   :: 56 + MAX_SNAP_VIRTIO_QUEUES * VIRTIO_QUEUE_SNAP_WIRE_SIZE
 DEVICE_META_HEADER_WIRE_SIZE :: 160
 
-SNAPSHOT_HEADER_WIRE_SIZE :: 120
+SNAPSHOT_HEADER_WIRE_SIZE :: 152
 VCPU_SNAPSHOT_WIRE_SIZE   :: 16 + NUM_GP_REGS * 8 + NUM_SIMD_REGS * 16 + 8 + MAX_SYS_REGS * 16 + MAX_ICC_REGS * 16
 DEVICE_META_WIRE_SIZE     :: DEVICE_META_HEADER_WIRE_SIZE + 3 * PL011_SNAP_WIRE_SIZE + 3 * VIRTIO_MMIO_SNAP_WIRE_SIZE
 
@@ -154,6 +154,7 @@ Snapshot_Header :: struct {
 	device_meta_size: u32,
 	payload_size:     u64,
 	payload_checksum: [32]u8,
+	mem_checksum:     [32]u8,
 	header_checksum:  [32]u8,
 }
 
@@ -440,9 +441,10 @@ encode_snapshot_meta :: proc(meta: ^Snapshot_Meta, allocator := context.allocato
 	endian.put_u32(buf[44:48], .Little, hdr.device_meta_size)
 	endian.put_u64(buf[48:56], .Little, hdr.payload_size)
 	copy(buf[56:88], hdr.payload_checksum[:])
+	copy(buf[88:120], hdr.mem_checksum[:])
 
-	hdr.header_checksum = sha256_bytes(buf[0:88])
-	copy(buf[88:120], hdr.header_checksum[:])
+	hdr.header_checksum = sha256_bytes(buf[0:120])
+	copy(buf[120:152], hdr.header_checksum[:])
 
 	return buf, .None
 }
@@ -468,8 +470,8 @@ decode_snapshot_meta :: proc(data: []u8, out: ^Snapshot_Meta, allocator := conte
 	if hdr.version != SNAPSHOT_VERSION {
 		return .Unsupported_Version
 	}
-	copy(hdr.header_checksum[:], data[88:120])
-	expected_hdr_hash := sha256_bytes(data[0:88])
+	copy(hdr.header_checksum[:], data[120:152])
+	expected_hdr_hash := sha256_bytes(data[0:120])
 	if hdr.header_checksum != expected_hdr_hash {
 		return .Checksum_Mismatch
 	}
@@ -483,6 +485,7 @@ decode_snapshot_meta :: proc(data: []u8, out: ^Snapshot_Meta, allocator := conte
 	hdr.device_meta_size, _ = endian.get_u32(data[44:48], .Little)
 	hdr.payload_size, _ = endian.get_u64(data[48:56], .Little)
 	copy(hdr.payload_checksum[:], data[56:88])
+	copy(hdr.mem_checksum[:], data[88:120])
 
 	if hdr.header_size != SNAPSHOT_HEADER_WIRE_SIZE ||
 	   hdr.page_size != PAGE_SIZE ||
@@ -518,7 +521,27 @@ decode_snapshot_meta :: proc(data: []u8, out: ^Snapshot_Meta, allocator := conte
 			out^ = {}
 			return err
 		}
+		if out.vcpus[i].vcpu_idx != i {
+			out^ = {}
+			return .Corrupt_Header
+		}
+		for j in u32(0) ..< out.vcpus[i].sys_reg_count {
+			if !is_allowed_sys_reg(out.vcpus[i].sys_regs[j].id) {
+				out^ = {}
+				return .Corrupt_Header
+			}
+		}
+		for j in u32(0) ..< out.vcpus[i].icc_reg_count {
+			if !is_allowed_icc_reg(out.vcpus[i].icc_regs[j].id) {
+				out^ = {}
+				return .Corrupt_Header
+			}
+		}
 		pos += VCPU_SNAPSHOT_WIRE_SIZE
+	}
+	if out.vcpus[0].online == 0 {
+		out^ = {}
+		return .Corrupt_Header
 	}
 	if err := read_device_meta_wire(payload[pos : pos + DEVICE_META_WIRE_SIZE], &out.device_meta); err != .None {
 		out^ = {}

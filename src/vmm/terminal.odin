@@ -88,9 +88,8 @@ restore_term_on_signal :: proc "c" (sig: posix.Signal) {
 			return
 		}
 	}
-	if g_active_term.active {
+	if sync.atomic_exchange(&g_active_term.active, false) {
 		_ = posix.tcsetattr(g_active_term.fd, .TCSANOW, &g_active_term.saved)
-		g_active_term.active = false
 	}
 	if sync.atomic_exchange(&g_cleanup_path_active, false) {
 		_ = posix.unlink(cstring(&g_cleanup_path_buf[0]))
@@ -110,7 +109,7 @@ restore_term_on_signal :: proc "c" (sig: posix.Signal) {
 
 @(private)
 sync_signal_handlers :: proc() {
-	if g_active_term.active ||
+	if sync.atomic_load(&g_active_term.active) ||
 		sync.atomic_load(&g_cleanup_path_active) ||
 		sync.atomic_load(&g_extra_cleanup_path_active) ||
 		sync.atomic_load(&g_exec_sock_cleanup_active) ||
@@ -155,17 +154,22 @@ term_enter_raw :: proc(tg: ^Term_Guard) -> bool {
 	if posix.tcsetattr(posix.STDIN_FILENO, .TCSANOW, &raw) != .OK {
 		return false
 	}
+	// Write fd and saved termios BEFORE publishing active=true atomically so an
+	// asynchronous signal handler can never observe active=true with stale saved state.
 	tg.active = true
-	g_active_term = tg^
+	sync.atomic_store(&g_active_term.active, false)
+	g_active_term.fd = tg.fd
+	g_active_term.saved = tg.saved
+	sync.atomic_store(&g_active_term.active, true)
 	sync_signal_handlers()
 	return true
 }
 
 term_restore :: proc(tg: ^Term_Guard) {
 	if tg.active {
+		_ = sync.atomic_exchange(&g_active_term.active, false)
 		_ = posix.tcsetattr(tg.fd, .TCSANOW, &tg.saved)
 		tg.active = false
-		g_active_term.active = false
 		sync_signal_handlers()
 	}
 }
@@ -476,7 +480,7 @@ log_ts_writer_open :: proc(w: ^Log_Timestamp_Writer, path: string) -> bool {
 	path_buf: [1024]u8
 	copy(path_buf[:len(path)], path)
 	path_buf[len(path)] = 0
-	fd := posix.open(cstring(&path_buf[0]), {.WRONLY, .CREAT, .APPEND, .CLOEXEC}, {.IRUSR, .IWUSR, .IRGRP, .IROTH})
+	fd := posix.open(cstring(&path_buf[0]), {.WRONLY, .CREAT, .APPEND, .CLOEXEC}, {.IRUSR, .IWUSR})
 	if fd < 0 {
 		return false
 	}

@@ -88,7 +88,7 @@ stats_snapshot_write_atomic_cstr :: proc(stats_cstr: cstring, tmp_cstr: cstring,
 	buf: [STATS_SNAPSHOT_SIZE]u8
 	stats_snapshot_encode(snap, &buf)
 
-	fd := posix.open(tmp_cstr, {.WRONLY, .CREAT, .TRUNC, .CLOEXEC}, {.IRUSR, .IWUSR, .IRGRP, .IROTH})
+	fd := posix.open(tmp_cstr, {.WRONLY, .CREAT, .TRUNC, .CLOEXEC}, {.IRUSR, .IWUSR})
 	if fd < 0 {
 		return false
 	}

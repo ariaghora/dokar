@@ -54,7 +54,8 @@ test_build_run_cfg_payload_encodes_docker_runtime_fields :: proc(t: ^testing.T) 
 		command        = cmd[:],
 	}
 
-	payload := build_run_cfg_payload(cfg, false, 24, 80, context.allocator, 1_766_367_844, 123_456_789)
+	payload, ok1 := build_run_cfg_payload(cfg, false, 24, 80, context.allocator, 1_766_367_844, 123_456_789)
+	testing.expect(t, ok1, "build_run_cfg_payload succeeds")
 	defer delete(payload)
 
 	recs := split_nul_records(payload)
@@ -97,7 +98,8 @@ test_build_run_cfg_payload_encodes_docker_runtime_fields :: proc(t: ^testing.T) 
 		has_entrypoint = true,
 		command        = cmd2[:],
 	}
-	payload2 := build_run_cfg_payload(cfg2, true, 40, 120, context.allocator, 0, 0)
+	payload2, ok2 := build_run_cfg_payload(cfg2, true, 40, 120, context.allocator, 0, 0)
+	testing.expect(t, ok2, "build_run_cfg_payload2 succeeds")
 	defer delete(payload2)
 
 	recs2 := split_nul_records(payload2)
@@ -334,7 +336,8 @@ test_build_run_cfg_payload_encodes_bind_mounts :: proc(t: ^testing.T) {
 		command    = cmd[:],
 	}
 
-	payload := build_run_cfg_payload(cfg, false, 24, 80)
+	payload, ok := build_run_cfg_payload(cfg, false, 24, 80)
+	testing.expect(t, ok, "build_run_cfg_payload bind mounts succeeds")
 	defer delete(payload)
 
 	recs := split_nul_records(payload)
@@ -578,7 +581,8 @@ test_build_run_cfg_payload_emits_named_user_spec :: proc(t: ^testing.T) {
 		user_spec = "nobody:nogroup",
 		command   = {"id"},
 	}
-	payload := build_run_cfg_payload(cfg, false, 24, 80)
+	payload, ok := build_run_cfg_payload(cfg, false, 24, 80)
+	testing.expect(t, ok, "build_run_cfg_payload named user succeeds")
 	defer delete(payload)
 	s := string(payload)
 	testing.expect(t, strings.contains(s, "USER=nobody:nogroup\x00"), "USER= record emitted for named user spec")
@@ -603,7 +607,8 @@ test_build_run_cfg_payload_emits_extra_hosts_and_tmpfs :: proc(t: ^testing.T) {
 		command      = {"/bin/true"},
 	}
 
-	payload := build_run_cfg_payload(cfg, false, 24, 80)
+	payload, ok := build_run_cfg_payload(cfg, false, 24, 80)
+	testing.expect(t, ok, "build_run_cfg_payload extra hosts/tmpfs succeeds")
 	defer delete(payload)
 
 	recs := split_nul_records(payload)
@@ -673,7 +678,8 @@ test_build_run_cfg_payload_encodes_custom_network_ip_and_dns :: proc(t: ^testing
 		},
 		command = cmd[:],
 	}
-	payload := build_run_cfg_payload(cfg, false, 24, 80, context.allocator, 1_766_367_844, 500)
+	payload, ok := build_run_cfg_payload(cfg, false, 24, 80, context.allocator, 1_766_367_844, 500)
+	testing.expect(t, ok, "build_run_cfg_payload custom net succeeds")
 	defer delete(payload)
 
 	recs := split_nul_records(payload)
@@ -711,7 +717,8 @@ test_build_run_cfg_payload_wall_clock_seeding_and_64bit_range :: proc(t: ^testin
 
 	// Default path uses current host UTC wall-clock time via time.now().
 	before_sec := time.to_unix_seconds(time.now())
-	payload := build_run_cfg_payload(cfg, false, 24, 80)
+	payload, ok := build_run_cfg_payload(cfg, false, 24, 80)
+	testing.expect(t, ok, "build_run_cfg_payload wall clock succeeds")
 	defer delete(payload)
 	after_sec := time.to_unix_seconds(time.now())
 
@@ -735,7 +742,8 @@ test_build_run_cfg_payload_wall_clock_seeding_and_64bit_range :: proc(t: ^testin
 	testing.expect(t, got_nsec >= 0 && got_nsec < 1_000_000_000, "default TIME_NSEC is within [0, 1e9)")
 
 	// 64-bit post-2038 timestamp (year 2100 = 4_102_444_800 > max(i32)) & invalid nsec clamping.
-	p64 := build_run_cfg_payload(cfg, false, 24, 80, context.allocator, 4_102_444_800, 1_500_000_000)
+	p64, ok64 := build_run_cfg_payload(cfg, false, 24, 80, context.allocator, 4_102_444_800, 1_500_000_000)
+	testing.expect(t, ok64, "build_run_cfg_payload 64-bit time succeeds")
 	defer delete(p64)
 	recs64 := split_nul_records(p64)
 	defer delete(recs64)
@@ -951,11 +959,12 @@ test_mmio_bus_fdt_and_cfg_for_dual_blk_overlay_upper :: proc(t: ^testing.T) {
 	}
 	testing.expect(t, idx_blk0 >= 0 && idx_blk1 > idx_blk0, "blk0 must precede blk1 in FDT device order")
 
-	payload := build_run_cfg_payload(Boot_Config{
+	payload, ok := build_run_cfg_payload(Boot_Config{
 		rootfs_path       = "/tmp/base.img",
 		upper_rootfs_path = "/tmp/upper.img",
 		command           = {"/bin/sh", "-c", "echo hi"},
 	}, false, 24, 80, context.allocator, 1_766_367_844, 0)
+	testing.expect(t, ok, "build_run_cfg_payload dual blk succeeds")
 	defer delete(payload)
 
 	recs := split_nul_records(payload)

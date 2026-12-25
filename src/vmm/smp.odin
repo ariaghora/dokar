@@ -111,9 +111,10 @@ VM_Runtime :: struct {
 	net_mu:         ^sync.Mutex,
 	net_pump:       ^Net_Pump,
 
-	has_balloon:    bool,
-	balloon_dev:    ^virtio.Balloon_Device,
-	balloon_mu:     ^sync.Mutex,
+	has_balloon:         bool,
+	balloon_dev:         ^virtio.Balloon_Device,
+	balloon_mu:          ^sync.Mutex,
+	balloon_reclaim_ctx: ^Balloon_HV_Reclaim_Ctx,
 
 	mount_count:    int,
 	fs_devs:        ^[MAX_BIND_MOUNTS]^virtio.FS_Device,

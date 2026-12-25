@@ -1,10 +1,51 @@
 package loader
 
-import "core:compress/deflate"
+import "core:c"
 import "core:encoding/endian"
 
-ARM64_IMAGE_MAGIC :: u32(0x644d5241) // "ARM\x64" little-endian
-ARM64_HEADER_SIZE :: 64
+foreign import libz_loader "system:z"
+
+@(private = "file")
+Z_NO_FLUSH   :: c.int(0)
+@(private = "file")
+Z_OK         :: c.int(0)
+@(private = "file")
+Z_STREAM_END :: c.int(1)
+@(private = "file")
+Z_BUF_ERROR  :: c.int(-5)
+@(private = "file")
+Z_MAX_CHUNK  :: int(0x4000_0000)
+
+@(private = "file")
+Z_Stream :: struct {
+	next_in:   [^]u8,
+	avail_in:  c.uint,
+	total_in:  c.ulong,
+	next_out:  [^]u8,
+	avail_out: c.uint,
+	total_out: c.ulong,
+	msg:       cstring,
+	state:     rawptr,
+	zalloc:    rawptr,
+	zfree:     rawptr,
+	opaque:    rawptr,
+	data_type: c.int,
+	adler:     c.ulong,
+	reserved:  c.ulong,
+}
+
+@(default_calling_convention = "c")
+foreign libz_loader {
+	zlibVersion   :: proc() -> cstring ---
+	inflateInit2_ :: proc(strm: ^Z_Stream, windowBits: c.int, version: cstring, stream_size: c.int) -> c.int ---
+	inflate       :: proc(strm: ^Z_Stream, flush: c.int) -> c.int ---
+	inflateReset  :: proc(strm: ^Z_Stream) -> c.int ---
+	inflateEnd    :: proc(strm: ^Z_Stream) -> c.int ---
+}
+
+ARM64_IMAGE_MAGIC             :: u32(0x644d5241) // "ARM\x64" little-endian
+ARM64_HEADER_SIZE             :: 64
+MAX_KERNEL_DECOMPRESSED_BYTES :: 256 * 1024 * 1024 // 256 MiB gzip bomb ceiling
 
 Page_Size :: enum u8 {
 	Unspecified = 0,
@@ -34,6 +75,7 @@ Error :: enum {
 	Unsupported_Zboot_Compression,
 	Corrupt_Zboot_Header,
 	Gzip_Decompress_Failed,
+	Decompressed_Too_Large,
 }
 
 parse_arm64_header :: proc(data: []u8) -> (hdr: Image_Header, err: Error) {
@@ -88,12 +130,100 @@ is_efi_zboot :: proc(data: []u8) -> bool {
 		data[4] == 'z' && data[5] == 'i' && data[6] == 'm' && data[7] == 'g'
 }
 
+// Streaming gzip decompression with hard output byte cap to prevent gzip-bomb OOM.
+@(private)
+decompress_gzip_bounded :: proc(
+	src: []u8,
+	max_out_bytes: int,
+	allocator := context.allocator,
+) -> (out: []u8, err: Error) {
+	if max_out_bytes <= 0 || len(src) < 10 || !is_gzip(src) {
+		return nil, .Gzip_Decompress_Failed
+	}
+
+	zs: Z_Stream
+	if inflateInit2_(&zs, 15 + 32, zlibVersion(), size_of(Z_Stream)) != Z_OK {
+		return nil, .Gzip_Decompress_Failed
+	}
+	defer _ = inflateEnd(&zs)
+
+	cap_limit := max_out_bytes + 1 if max_out_bytes < max(int) else max(int)
+	init_cap := min(max(len(src) * 3, 4096), cap_limit)
+	buf := make([dynamic]u8, 0, init_cap, allocator)
+	ok := false
+	defer if !ok {
+		delete(buf)
+	}
+
+	in_off := 0
+	for {
+		if zs.avail_in == 0 && in_off < len(src) {
+			chunk := min(len(src) - in_off, Z_MAX_CHUNK)
+			zs.next_in = raw_data(src[in_off:])
+			zs.avail_in = c.uint(chunk)
+			in_off += chunk
+		}
+
+		cur_len := len(buf)
+		if cur_len > max_out_bytes {
+			return nil, .Decompressed_Too_Large
+		}
+		max_step := cap_limit - cur_len
+		if max_step <= 0 {
+			return nil, .Decompressed_Too_Large
+		}
+		want_spare := min(65536, max_step)
+		if cap(buf) - cur_len < want_spare {
+			doubled := cap(buf) * 2 if cap(buf) <= cap_limit / 2 else cap_limit
+			new_cap := min(max(doubled, cur_len + want_spare), cap_limit)
+			if reserve(&buf, new_cap) != nil {
+				return nil, .Gzip_Decompress_Failed
+			}
+		}
+
+		avail_out := min(cap(buf) - cur_len, min(max_step, Z_MAX_CHUNK))
+		resize(&buf, cur_len + avail_out)
+		zs.next_out = raw_data(buf[cur_len:])
+		zs.avail_out = c.uint(avail_out)
+
+		ret := inflate(&zs, Z_NO_FLUSH)
+		produced := avail_out - int(zs.avail_out)
+		resize(&buf, cur_len + produced)
+
+		if len(buf) > max_out_bytes {
+			return nil, .Decompressed_Too_Large
+		}
+
+		if ret == Z_STREAM_END {
+			if zs.avail_in > 0 || in_off < len(src) {
+				if inflateReset(&zs) != Z_OK {
+					return nil, .Gzip_Decompress_Failed
+				}
+				continue
+			}
+			break
+		}
+		if ret != Z_OK {
+			if ret == Z_BUF_ERROR && zs.avail_in == 0 && in_off >= len(src) {
+				return nil, .Gzip_Decompress_Failed
+			}
+			if ret != Z_BUF_ERROR {
+				return nil, .Gzip_Decompress_Failed
+			}
+		}
+	}
+
+	ok = true
+	return buf[:], .None
+}
+
 // Prepares raw ARM64 kernel Image bytes from either an uncompressed Image,
 // a raw gzip-compressed Image.gz, or a Linux EFI zboot (MZ..zimg) vmlinuz.
 // If decompressed, `owned` is true and the caller owns `image` (allocated with `allocator`).
 prepare_kernel_image :: proc(
 	raw: []u8,
 	allocator := context.allocator,
+	max_decompressed_bytes := MAX_KERNEL_DECOMPRESSED_BYTES,
 ) -> (
 	image: []u8,
 	hdr: Image_Header,
@@ -101,15 +231,13 @@ prepare_kernel_image :: proc(
 	err: Error,
 ) {
 	if is_gzip(raw) {
-		buf := make([dynamic]u8, 0, len(raw) * 3, allocator)
-		if gerr := deflate.decompress_gzip(&buf, raw, allocator = allocator); gerr != nil {
-			delete(buf)
-			return nil, {}, false, .Gzip_Decompress_Failed
+		decompressed, gerr := decompress_gzip_bounded(raw, max_decompressed_bytes, allocator)
+		if gerr != .None {
+			return nil, {}, false, gerr
 		}
-		decompressed := buf[:]
 		h, herr := parse_arm64_header(decompressed)
 		if herr != .None {
-			delete(buf)
+			delete(decompressed, allocator)
 			return nil, {}, false, herr
 		}
 		return decompressed, h, true, .None
@@ -126,15 +254,13 @@ prepare_kernel_image :: proc(
 			return nil, {}, false, .Unsupported_Zboot_Compression
 		}
 		payload := raw[payload_off:payload_off + payload_len]
-		buf := make([dynamic]u8, 0, int(payload_len) * 3, allocator)
-		if gerr := deflate.decompress_gzip(&buf, payload, allocator = allocator); gerr != nil {
-			delete(buf)
-			return nil, {}, false, .Gzip_Decompress_Failed
+		decompressed, gerr := decompress_gzip_bounded(payload, max_decompressed_bytes, allocator)
+		if gerr != .None {
+			return nil, {}, false, gerr
 		}
-		decompressed := buf[:]
 		h, herr := parse_arm64_header(decompressed)
 		if herr != .None {
-			delete(buf)
+			delete(decompressed, allocator)
 			return nil, {}, false, herr
 		}
 		return decompressed, h, true, .None
@@ -152,7 +278,12 @@ effective_image_size :: proc(hdr: Image_Header, file_len: int) -> u64 {
 	sz := max(hdr.image_size, u64(file_len))
 	// Ensure at least a 2 MiB alignment margin if image_size was 0 (legacy kernel).
 	if hdr.image_size == 0 {
-		sz += 16 * 1024 * 1024
+		margin := u64(16 * 1024 * 1024)
+		if sz <= max(u64) - margin {
+			sz += margin
+		} else {
+			sz = max(u64)
+		}
 	}
 	return sz
 }
@@ -160,6 +291,9 @@ effective_image_size :: proc(hdr: Image_Header, file_len: int) -> u64 {
 align_up :: proc(val: u64, align: u64) -> u64 {
 	if align <= 1 {
 		return val
+	}
+	if val > max(u64) - (align - 1) {
+		return max(u64)
 	}
 	return (val + align - 1) & ~(align - 1)
 }

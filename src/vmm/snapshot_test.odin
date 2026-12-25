@@ -100,7 +100,7 @@ test_virtio_mmio_snapshot_capture_and_restore_preserves_queues :: proc(t: ^testi
 
 	restored: virtio.MMIO_Transport
 	virtio.mmio_init(&restored, virtio.VIRTIO_ID_NET, features, qsizes[:])
-	restore_virtio_mmio_snapshot(&restored, &snap)
+	testing.expect(t, restore_virtio_mmio_snapshot(&restored, &snap), "restore_virtio_mmio_snapshot succeeds")
 
 	testing.expect_value(t, restored.driver_features, tr.driver_features)
 	testing.expect_value(t, restored.status, tr.status)
@@ -180,7 +180,8 @@ test_snapshot_ipc_proto_roundtrip_and_cfg_snap_idle :: proc(t: ^testing.T) {
 		enable_net         = true,
 		snapshot_idle_mode = true,
 	}
-	cfg_payload := build_run_cfg_payload(cfg, false, 24, 80)
+	cfg_payload, cfg_ok := build_run_cfg_payload(cfg, false, 24, 80)
+	testing.expect(t, cfg_ok, "build_run_cfg_payload succeeds")
 	defer delete(cfg_payload)
 	recs := split_nul_records(cfg_payload)
 	defer delete(recs)
@@ -269,7 +270,7 @@ test_virtio_balloon_snapshot_capture_and_restore_preserves_4_queues_and_stats_bu
 	restored: virtio.Balloon_Device
 	virtio.balloon_init(&restored, 128 * 1024 * 1024)
 	defer virtio.balloon_destroy(&restored)
-	restore_virtio_mmio_snapshot(&restored.transport, &snap)
+	testing.expect(t, restore_virtio_mmio_snapshot(&restored.transport, &snap), "restore balloon mmio snapshot")
 	virtio.balloon_restore_state(&restored, b.target_pages, b.actual_pages, b.has_stats_buf, b.stats_head_idx)
 
 	testing.expect_value(t, restored.transport.driver_features, b.transport.driver_features)

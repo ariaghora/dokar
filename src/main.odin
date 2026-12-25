@@ -2905,6 +2905,9 @@ cmd_run_internal :: proc(args: []string, detached_ctx: Detached_Run_Ctx) -> int 
 	}
 	docker_sock_handler := docker_api.server_handler(&docker_api_srv) if has_docker_sock else vmm.Docker_Sock_Handler{}
 
+	trusted_snapshots_dir := resolve_snapshots_dir(env, context.allocator)
+	defer delete(trusted_snapshots_dir)
+
 	cfg := vmm.Boot_Config{
 		kernel_path      = resolved_kernel,
 		initrd_path      = resolved_initrd,
@@ -2938,6 +2941,7 @@ cmd_run_internal :: proc(args: []string, detached_ctx: Detached_Run_Ctx) -> int 
 		command        = cfg_command,
 		exec_sock_path = exec_sock_path,
 		stats_path     = stats_path,
+		snapshot_dir   = trusted_snapshots_dir,
 		on_ports_bound      = on_run_ports_bound,
 		on_ports_bound_data = &ports_ctx,
 		docker_sock_handler = docker_sock_handler,

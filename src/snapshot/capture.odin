@@ -93,6 +93,27 @@ is_core_sys_reg :: proc(id: u16) -> bool {
 	return false
 }
 
+is_allowed_sys_reg :: proc(id: u16) -> bool {
+	if is_core_sys_reg(id) {
+		return true
+	}
+	for reg in SNAPSHOT_OPTIONAL_SYS_REGS {
+		if u16(reg) == id {
+			return true
+		}
+	}
+	return false
+}
+
+is_allowed_icc_reg :: proc(id: u16) -> bool {
+	for reg in SNAPSHOT_ICC_REGS {
+		if u16(reg) == id {
+			return true
+		}
+	}
+	return false
+}
+
 // Captures complete architectural state of one vCPU (must be called on owning thread).
 // Zero heap allocations.
 capture_vcpu_state :: proc(vcpu: hv.VCPU, out: ^VCPU_Snapshot, vcpu_idx: u32 = 0, online: bool = true) -> Snapshot_Error {
@@ -175,6 +196,17 @@ capture_vcpu_state :: proc(vcpu: hv.VCPU, out: ^VCPU_Snapshot, vcpu_idx: u32 = 0
 restore_vcpu_state :: proc(vcpu: hv.VCPU, snap: ^VCPU_Snapshot, vtimer_delta: u64 = 0) -> Snapshot_Error {
 	if snap == nil || snap.sys_reg_count > MAX_SYS_REGS || snap.icc_reg_count > MAX_ICC_REGS {
 		return .Invalid_Argument
+	}
+	// Strictly allowlist system and ICC register IDs before writing any register.
+	for i in u32(0) ..< snap.sys_reg_count {
+		if !is_allowed_sys_reg(snap.sys_regs[i].id) {
+			return .Corrupt_Header
+		}
+	}
+	for i in u32(0) ..< snap.icc_reg_count {
+		if !is_allowed_icc_reg(snap.icc_regs[i].id) {
+			return .Corrupt_Header
+		}
 	}
 
 	for i in u32(0) ..< snap.sys_reg_count {

@@ -110,20 +110,41 @@ capture_virtio_mmio_snapshot :: proc(
 	return out
 }
 
-restore_virtio_mmio_snapshot :: proc(t: ^virtio.MMIO_Transport, s: ^snapshot.Virtio_MMIO_Snapshot) {
+restore_virtio_mmio_snapshot :: proc(t: ^virtio.MMIO_Transport, s: ^snapshot.Virtio_MMIO_Snapshot) -> bool {
 	if t == nil || s == nil || s.present == 0 {
-		return
+		return false
 	}
+	if s.device_id != t.device_id {
+		return false
+	}
+	if s.num_queues > t.num_queues || s.num_queues > snapshot.MAX_SNAP_VIRTIO_QUEUES {
+		return false
+	}
+
+	qcnt := min(t.num_queues, min(s.num_queues, snapshot.MAX_SNAP_VIRTIO_QUEUES))
+	for i in u32(0) ..< qcnt {
+		sq := &s.queues[i]
+		q := &t.queues[i]
+		if sq.ready != 0 {
+			if sq.size == 0 || sq.size > q.max_size || (sq.size & (sq.size - 1)) != 0 {
+				return false
+			}
+		} else if sq.size != 0 {
+			if sq.size > q.max_size || (sq.size & (sq.size - 1)) != 0 {
+				return false
+			}
+		}
+	}
+
 	t.driver_features = s.driver_features & t.device_features
 	t.device_features_sel = s.device_features_sel
 	t.driver_features_sel = s.driver_features_sel
 	t.queue_sel = s.queue_sel
-	t.status = s.status
+	sync.atomic_store(&t.status, s.status)
 	t.interrupt_status = s.interrupt_status
 	t.config_generation = s.config_generation
 	t.irq_level = s.irq_level != 0
 
-	qcnt := min(t.num_queues, min(s.num_queues, snapshot.MAX_SNAP_VIRTIO_QUEUES))
 	for i in u32(0) ..< qcnt {
 		sq := &s.queues[i]
 		q := &t.queues[i]
@@ -135,6 +156,7 @@ restore_virtio_mmio_snapshot :: proc(t: ^virtio.MMIO_Transport, s: ^snapshot.Vir
 		q.last_avail_idx = sq.last_avail_idx
 		q.last_used_idx = sq.last_used_idx
 	}
+	return true
 }
 
 // =============================================================================
@@ -269,6 +291,34 @@ vmm_capture_live_snapshot :: proc(
 }
 
 // Called from Exec_Bridge thread when a CLI process requests a live snapshot of this running container.
+// Resolves the host VMM's trusted snapshots root directory so IPC clients cannot redirect
+// snapshot writes to arbitrary host paths.
+@(private)
+vmm_resolve_trusted_snapshots_dir :: proc(rt: ^VM_Runtime, allocator := context.allocator) -> (dir: string, owned: bool) {
+	if rt != nil && len(rt.snap_dir) > 0 {
+		return strings.trim_right(rt.snap_dir, "/"), false
+	}
+	if dh, ok := os.lookup_env("DOKAR_HOME", allocator); ok {
+		defer delete(dh, allocator)
+		if len(dh) > 0 {
+			return fmt.aprintf("%s/snapshots", strings.trim_right(dh, "/"), allocator = allocator), true
+		}
+	}
+	if xdg, ok := os.lookup_env("XDG_DATA_HOME", allocator); ok {
+		defer delete(xdg, allocator)
+		if len(xdg) > 0 {
+			return fmt.aprintf("%s/dokar/snapshots", strings.trim_right(xdg, "/"), allocator = allocator), true
+		}
+	}
+	if home, ok := os.lookup_env("HOME", allocator); ok {
+		defer delete(home, allocator)
+		if len(home) > 0 {
+			return fmt.aprintf("%s/.local/share/dokar/snapshots", strings.trim_right(home, "/"), allocator = allocator), true
+		}
+	}
+	return "", false
+}
+
 @(private)
 vmm_handle_snapshot_ipc :: proc(ctx: rawptr, req_payload: []u8, resp_payload: ^[dynamic]u8) {
 	rt := (^VM_Runtime)(ctx)
@@ -289,6 +339,31 @@ vmm_handle_snapshot_ipc :: proc(ctx: rawptr, req_payload: []u8, resp_payload: ^[
 		return
 	}
 	defer destroy_snapshot_ipc_request(&req)
+
+	if !snapshot.is_valid_snapshot_key(req.snapshot_name) {
+		_ = exec_encode_snapshot_res_payload(resp_payload, Snapshot_IPC_Result{
+			ok      = false,
+			err_msg = "invalid snapshot name",
+		})
+		return
+	}
+
+	trusted_dir, trusted_owned := vmm_resolve_trusted_snapshots_dir(rt)
+	defer if trusted_owned { delete(trusted_dir) }
+	if len(trusted_dir) == 0 {
+		_ = exec_encode_snapshot_res_payload(resp_payload, Snapshot_IPC_Result{
+			ok      = false,
+			err_msg = "trusted snapshots directory unavailable",
+		})
+		return
+	}
+	if len(req.snapshots_dir) > 0 && strings.trim_right(req.snapshots_dir, "/") != trusted_dir {
+		_ = exec_encode_snapshot_res_payload(resp_payload, Snapshot_IPC_Result{
+			ok      = false,
+			err_msg = "snapshot directory outside trusted snapshots root",
+		})
+		return
+	}
 
 	sync.mutex_lock(&rt.live_snap_mu)
 	rt.live_snap_req = req
@@ -326,14 +401,27 @@ vmm_service_live_snapshot_request :: proc(rt: ^VM_Runtime) {
 	req := rt.live_snap_req
 	sync.mutex_unlock(&rt.live_snap_mu)
 
-	info := snapshot.Snapshot_Info{
-		name         = req.snapshot_name,
-		source       = req.source,
-		source_kind  = "container",
-		image        = req.image,
-		created_unix = time.to_unix_seconds(time.now()),
+	trusted_dir, trusted_owned := vmm_resolve_trusted_snapshots_dir(rt)
+	defer if trusted_owned { delete(trusted_dir) }
+
+	nz: u64 = 0
+	disk: u64 = 0
+	emsg := ""
+	ok := false
+	if len(trusted_dir) == 0 {
+		emsg = "trusted snapshots directory unavailable"
+	} else if len(req.snapshots_dir) > 0 && strings.trim_right(req.snapshots_dir, "/") != trusted_dir {
+		emsg = "snapshot directory outside trusted snapshots root"
+	} else {
+		info := snapshot.Snapshot_Info{
+			name         = req.snapshot_name,
+			source       = req.source,
+			source_kind  = "container",
+			image        = req.image,
+			created_unix = time.to_unix_seconds(time.now()),
+		}
+		nz, disk, emsg, ok = vmm_capture_live_snapshot(rt, trusted_dir, req.snapshot_name, &info)
 	}
-	nz, disk, emsg, ok := vmm_capture_live_snapshot(rt, req.snapshots_dir, req.snapshot_name, &info)
 
 	sync.mutex_lock(&rt.live_snap_mu)
 	rt.live_snap_res = Snapshot_IPC_Result{
@@ -945,9 +1033,33 @@ restore_from_snapshot :: proc(cfg: Restore_Config) -> (res: Boot_Result) {
 		res.err_msg = fmt.tprintf("snapshot '%s' has unsupported vCPU count %d", cfg.snapshot_name, vcpu_count)
 		return
 	}
+	if meta.vcpus[0].online == 0 {
+		res.stop_reason = .Error
+		res.err_msg = fmt.tprintf("snapshot '%s' has offline primary vCPU 0", cfg.snapshot_name)
+		return
+	}
+	for i in u32(0) ..< vcpu_count {
+		if meta.vcpus[i].vcpu_idx != i {
+			res.stop_reason = .Error
+			res.err_msg = fmt.tprintf("snapshot '%s' has mismatched vCPU index at slot %d", cfg.snapshot_name, i)
+			return
+		}
+	}
+	min_ram := u64(32 * 1024 * 1024)
+	max_ram := MAX_GUEST_MEM_MIB * 1024 * 1024
+	if ram_size < min_ram || ram_size > max_ram || (ram_size % PAGE_SIZE) != 0 || ram_size != mapped_mem.size || ram_size > max(u64) - RAM_BASE {
+		res.stop_reason = .Error
+		res.err_msg = fmt.tprintf("snapshot '%s' has invalid RAM size %d", cfg.snapshot_name, ram_size)
+		return
+	}
 	if dm.ram_base != RAM_BASE {
 		res.stop_reason = .Error
 		res.err_msg = fmt.tprintf("snapshot '%s' has incompatible RAM base 0x%x", cfg.snapshot_name, dm.ram_base)
+		return
+	}
+	if dm.dtb_gpa != 0 && (dm.dtb_gpa < RAM_BASE || dm.dtb_gpa >= RAM_BASE + ram_size) {
+		res.stop_reason = .Error
+		res.err_msg = fmt.tprintf("snapshot '%s' has out-of-bounds DTB GPA 0x%x", cfg.snapshot_name, dm.dtb_gpa)
 		return
 	}
 
@@ -990,6 +1102,27 @@ restore_from_snapshot :: proc(cfg: Restore_Config) -> (res: Boot_Result) {
 
 	gic_dist_base := dm.gic_dist_base if dm.gic_dist_base != 0 else loader.align_up(GIC_DIST_BASE, u64(max(dist_align, 1)))
 	gic_rdist_base := dm.gic_rdist_base if dm.gic_rdist_base != 0 else loader.align_up(GIC_RDIST_BASE, u64(max(rdist_align, 1)))
+
+	dist_a := u64(max(dist_align, 1))
+	rdist_a := u64(max(rdist_align, 1))
+	dist_sz := u64(dist_size)
+	rdist_sz := u64(rdist_reg_size)
+	gic_valid := (gic_dist_base % dist_a == 0) &&
+		(gic_rdist_base % rdist_a == 0) &&
+		(dist_sz <= RAM_BASE) && (gic_dist_base <= RAM_BASE - dist_sz) &&
+		(rdist_sz <= RAM_BASE) && (gic_rdist_base <= RAM_BASE - rdist_sz)
+	if gic_valid {
+		dist_end := gic_dist_base + dist_sz
+		rdist_end := gic_rdist_base + rdist_sz
+		if gic_dist_base < rdist_end && gic_rdist_base < dist_end {
+			gic_valid = false
+		}
+	}
+	if !gic_valid {
+		res.stop_reason = .Error
+		res.err_msg = fmt.tprintf("snapshot '%s' has invalid GIC base addresses (dist=0x%x rdist=0x%x)", cfg.snapshot_name, gic_dist_base, gic_rdist_base)
+		return
+	}
 
 	gic_cfg := hv.hv_gic_config_create()
 	if gic_cfg == nil {
@@ -1128,7 +1261,12 @@ restore_from_snapshot :: proc(cfg: Restore_Config) -> (res: Boot_Result) {
 			res.err_msg = fmt.tprintf("restored rootfs size (%d) does not match snapshot (%d)", blk_dev.image_size, dm.blk_image_size)
 			return
 		}
-		restore_virtio_mmio_snapshot(&blk_dev.transport, &dm.virtio_blk)
+		if !restore_virtio_mmio_snapshot(&blk_dev.transport, &dm.virtio_blk) {
+			virtio.blk_destroy(&blk_dev)
+			res.stop_reason = .Error
+			res.err_msg = fmt.tprintf("snapshot '%s' has invalid virtio-blk MMIO state", cfg.snapshot_name)
+			return
+		}
 	}
 	defer if has_blk { virtio.blk_destroy(&blk_dev) }
 
@@ -1166,7 +1304,11 @@ restore_from_snapshot :: proc(cfg: Restore_Config) -> (res: Boot_Result) {
 		mac := dm.net_mac if dm.net_mac != {} else net.DEFAULT_GUEST_MAC
 		mtu := dm.net_mtu if dm.net_mtu >= 68 else virtio.NET_DEFAULT_MTU
 		virtio.net_init(&net_dev, net_stack, mac, mtu, uart_on_irq, &net_irq_ctx)
-		restore_virtio_mmio_snapshot(&net_dev.transport, &dm.virtio_net)
+		if !restore_virtio_mmio_snapshot(&net_dev.transport, &dm.virtio_net) {
+			res.stop_reason = .Error
+			res.err_msg = fmt.tprintf("snapshot '%s' has invalid virtio-net MMIO state", cfg.snapshot_name)
+			return
+		}
 	}
 
 	balloon_dev: virtio.Balloon_Device
@@ -1176,11 +1318,19 @@ restore_from_snapshot :: proc(cfg: Restore_Config) -> (res: Boot_Result) {
 		virtio.balloon_init(&balloon_dev, ram_size, uart_on_irq, &balloon_irq_ctx)
 		balloon_dev.reclaim_fn = vmm_balloon_hv_reclaim
 		balloon_dev.reclaim_ctx = &balloon_reclaim_ctx
-		restore_virtio_mmio_snapshot(&balloon_dev.transport, &dm.virtio_balloon)
+		if !restore_virtio_mmio_snapshot(&balloon_dev.transport, &dm.virtio_balloon) {
+			virtio.balloon_destroy(&balloon_dev)
+			res.stop_reason = .Error
+			res.err_msg = fmt.tprintf("snapshot '%s' has invalid virtio-balloon MMIO state", cfg.snapshot_name)
+			return
+		}
+		max_bpages := u32(min(ram_size >> virtio.BALLOON_GUEST_PAGE_SHIFT, u64(max(u32))))
+		clamped_target := min(dm.balloon_target_pages, max_bpages)
+		clamped_actual := min(dm.balloon_actual_pages, max_bpages)
 		virtio.balloon_restore_state(
 			&balloon_dev,
-			dm.balloon_target_pages,
-			dm.balloon_actual_pages,
+			clamped_target,
+			clamped_actual,
 			dm.balloon_has_stats_buf != 0,
 			dm.balloon_stats_head_idx,
 		)
@@ -1194,10 +1344,10 @@ restore_from_snapshot :: proc(cfg: Restore_Config) -> (res: Boot_Result) {
 	has_tee_fd := false
 	if len(cfg.console_log_path) > 0 {
 		if slash := strings.last_index_byte(cfg.console_log_path, '/'); slash > 0 {
-			_ = os.make_directory_all(cfg.console_log_path[:slash])
+			_ = ensure_dir_all(cfg.console_log_path[:slash])
 		}
 		cpath := strings.clone_to_cstring(cfg.console_log_path)
-		fd := posix.open(cpath, {.WRONLY, .CREAT, .APPEND, .CLOEXEC}, {.IRUSR, .IWUSR, .IRGRP, .IROTH})
+		fd := posix.open(cpath, {.WRONLY, .CREAT, .APPEND, .CLOEXEC}, {.IRUSR, .IWUSR})
 		delete(cpath)
 		if fd >= 0 {
 			tee_fd = fd
@@ -1217,7 +1367,7 @@ restore_from_snapshot :: proc(cfg: Restore_Config) -> (res: Boot_Result) {
 	}
 	if len(eff_ts_path) > 0 {
 		if slash := strings.last_index_byte(eff_ts_path, '/'); slash > 0 {
-			_ = os.make_directory_all(eff_ts_path[:slash])
+			_ = ensure_dir_all(eff_ts_path[:slash])
 		}
 		_ = log_ts_writer_open(&ts_writer, eff_ts_path)
 	}
@@ -1304,6 +1454,7 @@ restore_from_snapshot :: proc(cfg: Restore_Config) -> (res: Boot_Result) {
 	rt.has_balloon = has_balloon
 	rt.balloon_dev = &balloon_dev
 	rt.balloon_mu = &balloon_mu
+	rt.balloon_reclaim_ctx = &balloon_reclaim_ctx if has_balloon else nil
 	rt.mount_count = 0
 	rt.fs_devs = &fs_devs
 	rt.wake_requested = &wake_requested
@@ -1315,6 +1466,7 @@ restore_from_snapshot :: proc(cfg: Restore_Config) -> (res: Boot_Result) {
 	rt.gic_rdist_base = gic_rdist_base
 	rt.dtb_gpa = dm.dtb_gpa
 	rt.has_uart2 = has_uart2
+	rt.snap_dir = cfg.snapshots_dir
 
 	term_guard: Term_Guard
 	if use_tty {
