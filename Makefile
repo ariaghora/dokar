@@ -1,4 +1,5 @@
 ODIN      ?= odin
+CLANG     ?= clang
 LD_LLD    ?= $(shell command -v ld.lld 2>/dev/null || for p in /opt/homebrew/bin/ld.lld /opt/homebrew/opt/lld/bin/ld.lld /opt/homebrew/opt/lld@*/bin/ld.lld /usr/local/bin/ld.lld /usr/local/opt/lld/bin/ld.lld /usr/local/opt/lld@*/bin/ld.lld; do if [ -x "$$p" ]; then echo "$$p"; break; fi; done)
 CODESIGN  ?= codesign
 ODIN_MIN_OS ?= 15.0
@@ -6,24 +7,33 @@ ODIN_MIN_OS ?= 15.0
 BUILD_DIR ?= build
 CACHE_DIR ?= .cache
 BIN       := $(BUILD_DIR)/dokar
+VZ_OBJ    := $(BUILD_DIR)/vz_bridge.o
 INIT_OBJ  := $(BUILD_DIR)/init.o
 INIT_BIN  := $(BUILD_DIR)/init
 KERNEL    := $(CACHE_DIR)/Image
 INITRD    := $(CACHE_DIR)/initramfs.cpio
+VZ_LDFLAGS := -extra-linker-flags:"$(CURDIR)/$(VZ_OBJ) -framework Virtualization -framework Foundation"
 
-.PHONY: all build test test-desktop kernel kernel-custom init initrd run install install-app install-cli release uninstall uninstall-app install-docker-shim uninstall-docker-shim clean clean-all
+.PHONY: all build vz-bridge test test-desktop kernel kernel-custom init initrd run install install-app install-cli release uninstall uninstall-app install-docker-shim uninstall-docker-shim clean clean-all
 
 all: build
 
-build:
+$(VZ_OBJ): src/vz/vz_bridge.m src/vz/vz_bridge.h
 	@mkdir -p $(BUILD_DIR)
-	$(ODIN) build src -out:$(BIN) -o:speed -minimum-os-version:$(ODIN_MIN_OS)
+	$(CLANG) -fobjc-arc -O2 -mmacosx-version-min=$(ODIN_MIN_OS) -c src/vz/vz_bridge.m -o $(VZ_OBJ)
+
+vz-bridge: $(VZ_OBJ)
+
+build: $(VZ_OBJ)
+	@mkdir -p $(BUILD_DIR)
+	$(ODIN) build src -out:$(BIN) -o:speed -minimum-os-version:$(ODIN_MIN_OS) $(VZ_LDFLAGS)
 	$(CODESIGN) --entitlements packaging/entitlements.plist --force -s - $(BIN)
 	@ls -lh $(BIN)
 
-test:
-	$(ODIN) test src
-	$(ODIN) test src/vmm
+test: $(VZ_OBJ)
+	$(ODIN) test src -minimum-os-version:$(ODIN_MIN_OS) $(VZ_LDFLAGS)
+	$(ODIN) test src/vz -minimum-os-version:$(ODIN_MIN_OS) $(VZ_LDFLAGS)
+	$(ODIN) test src/vmm -minimum-os-version:$(ODIN_MIN_OS) $(VZ_LDFLAGS)
 	$(ODIN) test src/hv
 	$(ODIN) test src/fdt
 	$(ODIN) test src/loader
