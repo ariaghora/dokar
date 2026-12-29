@@ -89,6 +89,9 @@ Exec_Bridge :: struct {
 	uart2:          ^device.PL011,
 	uart_mu:        ^sync.Mutex,
 	vcpu:           hv.VCPU,
+	// Optional POSIX pipe transport (used by Virtualization.framework hvc2). When >= 0, bypasses uart2/vcpu.
+	guest_tx_fd:    posix.FD,
+	host_rx_fd:     posix.FD,
 	wake_requested: ^bool,
 	guest_ready:    ^bool,
 
@@ -593,6 +596,7 @@ exec_bridge_proc :: proc(t: ^thread.Thread) {
 	next_session_id: u32 = 1
 	drain_buf: [64]u8
 	read_buf: [4096]u8
+	guest_tx_eof := false
 
 	for !sync.atomic_load(&b.stop) {
 		// 0. Retry any deferred abort frames when RX ring has room.
@@ -604,28 +608,52 @@ exec_bridge_proc :: proc(t: ^thread.Thread) {
 			}
 		}
 
-		// 1. Drain guest TX bytes (ttyAMA2 -> host per-session client sockets).
-		n_tx := 0
-		had_overrun := false
-		sync.mutex_lock(&b.tx_mu)
-		if b.tx_count > 0 && len(b.tx_ring) > 0 {
-			cap_len := len(b.tx_ring)
-			first := min(b.tx_count, cap_len - b.tx_head)
-			copy(rt.local_tx[0:first], b.tx_ring[b.tx_head : b.tx_head + first])
-			if first < b.tx_count {
-				rem := b.tx_count - first
-				copy(rt.local_tx[first : first + rem], b.tx_ring[0:rem])
+		// 1. Drain guest TX bytes (ttyAMA2 ring or VZ hvc2 pipe -> host per-session client sockets).
+		if b.guest_tx_fd >= 0 {
+			if !guest_tx_eof {
+				for chunk := 0; chunk < 16; chunk += 1 {
+					n := posix.read(b.guest_tx_fd, &read_buf[0], len(read_buf))
+					if n > 0 {
+						exec_bridge_process_tx_bytes(b, rt, read_buf[:int(n)], false)
+						continue
+					}
+					if n == 0 {
+						guest_tx_eof = true
+					} else {
+						err := posix.errno()
+						if err == .EINTR {
+							continue
+						}
+						if err != .EAGAIN && err != .EWOULDBLOCK {
+							guest_tx_eof = true
+						}
+					}
+					break
+				}
 			}
-			n_tx = b.tx_count
-			b.tx_head = 0
-			b.tx_count = 0
-		}
-		had_overrun = b.tx_overrun
-		b.tx_overrun = false
-		sync.mutex_unlock(&b.tx_mu)
+		} else {
+			n_tx := 0
+			had_overrun := false
+			sync.mutex_lock(&b.tx_mu)
+			if b.tx_count > 0 && len(b.tx_ring) > 0 {
+				cap_len := len(b.tx_ring)
+				first := min(b.tx_count, cap_len - b.tx_head)
+				copy(rt.local_tx[0:first], b.tx_ring[b.tx_head : b.tx_head + first])
+				if first < b.tx_count {
+					rem := b.tx_count - first
+					copy(rt.local_tx[first : first + rem], b.tx_ring[0:rem])
+				}
+				n_tx = b.tx_count
+				b.tx_head = 0
+				b.tx_count = 0
+			}
+			had_overrun = b.tx_overrun
+			b.tx_overrun = false
+			sync.mutex_unlock(&b.tx_mu)
 
-		if n_tx > 0 || had_overrun {
-			exec_bridge_process_tx_bytes(b, rt, rt.local_tx[:n_tx], had_overrun)
+			if n_tx > 0 || had_overrun {
+				exec_bridge_process_tx_bytes(b, rt, rt.local_tx[:n_tx], had_overrun)
+			}
 		}
 
 		// 2. Flush queued guest->host frames to every active client socket.
@@ -669,39 +697,66 @@ exec_bridge_proc :: proc(t: ^thread.Thread) {
 			sync.mutex_unlock(&b.docker_rx_mu)
 		}
 
-		// 3. Push queued host->guest bytes into UART2 RX FIFO once guest_ready is true.
+		// 3. Push queued host->guest bytes into UART2 RX FIFO or VZ hvc2 pipe once guest_ready is true.
+		host_rx_wait_out := false
 		if rt.rx_count > 0 {
 			if sync.atomic_load(b.guest_ready) {
-				total_pushed := 0
-				sync.mutex_lock(b.uart_mu)
-				for rt.rx_count > 0 {
-					space := device.pl011_rx_space(b.uart2)
-					if space <= 0 {
+				if b.host_rx_fd >= 0 {
+					for rt.rx_count > 0 {
+						contig := min(rt.rx_count, EXEC_RX_RING_CAP - rt.rx_head)
+						n := posix.write(b.host_rx_fd, &rt.rx_buf[rt.rx_head], c.size_t(contig))
+						if n > 0 {
+							rt.rx_head = (rt.rx_head + int(n)) & (EXEC_RX_RING_CAP - 1)
+							rt.rx_count -= int(n)
+							if rt.rx_count == 0 {
+								rt.rx_head = 0
+							}
+							continue
+						}
+						if n < 0 {
+							err := posix.errno()
+							if err == .EINTR {
+								continue
+							}
+							if err == .EAGAIN || err == .EWOULDBLOCK {
+								host_rx_wait_out = true
+								break
+							}
+						}
 						break
 					}
-					contig := min(rt.rx_count, EXEC_RX_RING_CAP - rt.rx_head)
-					take := min(contig, space)
-					pushed := device.pl011_push_rx_slice(b.uart2, rt.rx_buf[rt.rx_head : rt.rx_head + take])
-					if pushed <= 0 {
-						break
+				} else if b.uart2 != nil {
+					total_pushed := 0
+					sync.mutex_lock(b.uart_mu)
+					for rt.rx_count > 0 {
+						space := device.pl011_rx_space(b.uart2)
+						if space <= 0 {
+							break
+						}
+						contig := min(rt.rx_count, EXEC_RX_RING_CAP - rt.rx_head)
+						take := min(contig, space)
+						pushed := device.pl011_push_rx_slice(b.uart2, rt.rx_buf[rt.rx_head : rt.rx_head + take])
+						if pushed <= 0 {
+							break
+						}
+						rt.rx_head = (rt.rx_head + pushed) & (EXEC_RX_RING_CAP - 1)
+						rt.rx_count -= pushed
+						total_pushed += pushed
+						if rt.rx_count == 0 {
+							rt.rx_head = 0
+						}
 					}
-					rt.rx_head = (rt.rx_head + pushed) & (EXEC_RX_RING_CAP - 1)
-					rt.rx_count -= pushed
-					total_pushed += pushed
-					if rt.rx_count == 0 {
-						rt.rx_head = 0
+					sync.mutex_unlock(b.uart_mu)
+					if total_pushed > 0 {
+						sync.atomic_store(b.wake_requested, true)
+						if b.vcpu != 0 {
+							v := b.vcpu
+							_ = hv.hv_vcpus_exit(&v, 1)
+						}
 					}
-				}
-				sync.mutex_unlock(b.uart_mu)
-				if total_pushed > 0 {
-					sync.atomic_store(b.wake_requested, true)
-					if b.vcpu != 0 {
-						v := b.vcpu
-						_ = hv.hv_vcpus_exit(&v, 1)
+					if rt.rx_count > 0 {
+						rx_backpressure = true
 					}
-				}
-				if rt.rx_count > 0 {
-					rx_backpressure = true
 				}
 			} else {
 				rx_backpressure = true
@@ -713,12 +768,22 @@ exec_bridge_proc :: proc(t: ^thread.Thread) {
 		}
 
 		// 4. Sleep in poll() across wake_pipe, listen_fd (if slot free), and all active client sockets.
-		pfds: [2 + EXEC_MAX_SESSIONS]posix.pollfd
+		pfds: [4 + EXEC_MAX_SESSIONS]posix.pollfd
 		slot_pfd_idx: [EXEC_MAX_SESSIONS]int
 		nfds := 0
 		wake_idx := nfds
 		pfds[nfds] = posix.pollfd{fd = b.wake_pipe[0], events = {.IN}}
 		nfds += 1
+
+		if b.guest_tx_fd >= 0 && !guest_tx_eof {
+			pfds[nfds] = posix.pollfd{fd = b.guest_tx_fd, events = {.IN}}
+			nfds += 1
+		}
+
+		if b.host_rx_fd >= 0 && host_rx_wait_out {
+			pfds[nfds] = posix.pollfd{fd = b.host_rx_fd, events = {.OUT}}
+			nfds += 1
+		}
 
 		listen_idx := -1
 		if b.listen_fd >= 0 && exec_bridge_find_free_slot(rt) >= 0 {
@@ -900,6 +965,8 @@ exec_bridge_start :: proc(
 	guest_ready: ^bool,
 	register_signal := true,
 	docker_handler: Docker_Sock_Handler = {},
+	guest_tx_fd: posix.FD = -1,
+	host_rx_fd: posix.FD = -1,
 ) -> bool {
 	b^ = Exec_Bridge{
 		listen_fd      = -1,
@@ -907,6 +974,8 @@ exec_bridge_start :: proc(
 		uart2          = uart2,
 		uart_mu        = uart_mu,
 		vcpu           = vcpu,
+		guest_tx_fd    = guest_tx_fd,
+		host_rx_fd     = host_rx_fd,
 		wake_requested = wake_requested,
 		guest_ready    = guest_ready,
 		docker_handler = docker_handler,
@@ -1011,13 +1080,30 @@ exec_bridge_start :: proc(
 			posix.close(b.listen_fd)
 			_ = os.remove(sock_path)
 		}
-		b^ = Exec_Bridge{listen_fd = -1, wake_pipe = {-1, -1}}
+		b^ = Exec_Bridge{listen_fd = -1, wake_pipe = {-1, -1}, guest_tx_fd = -1, host_rx_fd = -1}
 		return false
 	}
 	b.th.data = b
 	b.started = true
 	thread.start(b.th)
 	return true
+}
+
+// Starts Exec_Bridge wired directly to POSIX pipes (Virtualization.framework hvc2),
+// reusing 100% of exec.sock session multiplexing and /var/run/docker.sock API proxying.
+exec_bridge_start_pipes :: proc(
+	b: ^Exec_Bridge,
+	sock_path: string,
+	guest_tx_fd: posix.FD,
+	host_rx_fd: posix.FD,
+	guest_ready: ^bool,
+	register_signal := true,
+	docker_handler: Docker_Sock_Handler = {},
+) -> bool {
+	if guest_tx_fd < 0 || host_rx_fd < 0 {
+		return false
+	}
+	return exec_bridge_start(b, sock_path, nil, nil, 0, nil, guest_ready, register_signal, docker_handler, guest_tx_fd, host_rx_fd)
 }
 
 exec_bridge_stop :: proc(b: ^Exec_Bridge) {

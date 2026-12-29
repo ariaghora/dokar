@@ -18,6 +18,7 @@ import "../loader"
 import "../net"
 import "../snapshot"
 import "../virtio"
+import "../vz"
 
 foreign import libsystem_rng "system:System"
 
@@ -172,6 +173,7 @@ Boot_Config :: struct {
 	read_only:      bool,
 	use_overlay:    bool,
 	enable_net:     bool,
+	use_rosetta:    bool, // Execute via macOS Virtualization.framework + official Apple Rosetta 2 lane
 	disable_balloon: bool,
 	net_config:     net.Stack_Config,
 	port_forwards:  []Port_Forward,
@@ -641,6 +643,10 @@ build_run_cfg_payload :: proc(
 		append_rec(&buf, fmt.bprintf(dev_buf[:], "OVERLAY_UPPER_DEV=/dev/vd%c", rune(upper_letter)))
 	}
 	append_rec(&buf, cfg.enable_net ? "NET=1" : "NET=0")
+	if cfg.use_rosetta {
+		append_rec(&buf, "CONSOLE=hvc")
+		append_rec(&buf, "ROSETTA_TAG=" + vz.ROSETTA_TAG)
+	}
 	if cfg.snapshot_idle_mode {
 		append_rec(&buf, "SNAP_IDLE=1")
 	}
@@ -1260,6 +1266,10 @@ run_vcpu_loop :: proc(rt: ^VM_Runtime, v: ^VCPU_State) -> Stop_Reason {
 }
 
 boot :: proc(cfg: Boot_Config) -> (res: Boot_Result) {
+	if cfg.use_rosetta {
+		return vz_boot_and_run(cfg)
+	}
+
 	t_total_start := time.tick_now()
 
 	mem_mib := cfg.mem_mib
