@@ -334,16 +334,43 @@ func (c *Client) PruneUnusedImages(ctx context.Context, summary ImageStoreSummar
 	return removed, nil
 }
 
+// BuildPullArgs validates and builds the argv slice (excluding argv[0] "dokar")
+// for `dokar pull [--progress=json] [--platform <value>] <ref>`.
+func BuildPullArgs(ref, platform string, jsonProgress bool) ([]string, error) {
+	validRef, err := ValidateCLIArg("image reference", ref)
+	if err != nil {
+		return nil, err
+	}
+	validPlatform, err := validateOptionalCLIArg("platform", platform)
+	if err != nil {
+		return nil, err
+	}
+	args := []string{"pull"}
+	if jsonProgress {
+		args = append(args, "--progress=json")
+	}
+	if validPlatform != "" {
+		args = append(args, "--platform", validPlatform)
+	}
+	args = append(args, validRef)
+	return args, nil
+}
+
 // Pull streams `dokar pull <ref>` progress lines to onLine.
 func (c *Client) Pull(ctx context.Context, ref string, onLine func(string)) error {
-	ref, err := ValidateCLIArg("image reference", ref)
+	return c.PullImage(ctx, ref, "", onLine)
+}
+
+// PullImage streams `dokar pull [--platform <platform>] <ref>` progress lines to onLine.
+func (c *Client) PullImage(ctx context.Context, ref, platform string, onLine func(string)) error {
+	args, err := BuildPullArgs(ref, platform, false)
 	if err != nil {
 		return err
 	}
 	if err := c.ensureBinary(); err != nil {
 		return err
 	}
-	cmd := c.command(ctx, "pull", ref)
+	cmd := c.command(ctx, args...)
 	pr, pw := io.Pipe()
 	cmd.Stdout = pw
 	cmd.Stderr = pw
@@ -388,14 +415,20 @@ func (c *Client) Pull(ctx context.Context, ref string, onLine func(string)) erro
 // PullJSON invokes `dokar pull --progress=json <ref>` and streams structured
 // NDJSON progress events from stdout to onEvent while capturing stderr errors.
 func (c *Client) PullJSON(ctx context.Context, ref string, onEvent func(PullEvent)) error {
-	ref, err := ValidateCLIArg("image reference", ref)
+	return c.PullJSONWithPlatform(ctx, ref, "", onEvent)
+}
+
+// PullJSONWithPlatform invokes `dokar pull --progress=json [--platform <platform>] <ref>`
+// and streams structured NDJSON progress events from stdout to onEvent while capturing stderr errors.
+func (c *Client) PullJSONWithPlatform(ctx context.Context, ref, platform string, onEvent func(PullEvent)) error {
+	args, err := BuildPullArgs(ref, platform, true)
 	if err != nil {
 		return err
 	}
 	if err := c.ensureBinary(); err != nil {
 		return err
 	}
-	cmd := c.command(ctx, "pull", "--progress=json", ref)
+	cmd := c.command(ctx, args...)
 	cmd.Env = append(cmd.Env, "DOKAR_PROGRESS=json")
 
 	stdoutPipe, err := cmd.StdoutPipe()
