@@ -2559,7 +2559,7 @@ func TestContainerInspectorHealthcheckRestartPolicyAndLabels(t *testing.T) {
 	}
 	a.selectContainer("hc-1")
 
-	tt := ui.NewTester(a.ViewMain, 1280, 1200)
+	tt := ui.NewTester(a.ViewMain, 1280, 1280)
 	tt.Frame()
 
 	for _, want := range []string{
@@ -3146,10 +3146,11 @@ func TestLinuxAMD64ExceptionOnlyBadgesInspectorAndSheets(t *testing.T) {
 		t.Fatalf("expected pullSheetPlatform='' after clicking Auto, got %q", a.pullSheetPlatform)
 	}
 	a.pullSheetOpen = false
+	tt.Advance(350 * time.Millisecond)
 
 	// 4. Run Container sheet: Platform row (Auto default for arm64, linux/amd64 pre-selected for amd64 image)
 	a.openRunSheet("legacy/tool:1.0")
-	tt.Frame()
+	tt.Advance(350 * time.Millisecond)
 	assertCleanTypography("run-sheet-amd64", tt.Texts())
 	if a.runPlatform != "linux/amd64" {
 		t.Fatalf("expected Run sheet for amd64-only image to default to linux/amd64, got %q", a.runPlatform)
