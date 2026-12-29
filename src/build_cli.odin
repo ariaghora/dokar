@@ -126,6 +126,7 @@ Build_CLI_Options :: struct {
 	build_args:        [dynamic]oci.Config_KV,
 	target:            string,
 	platform:          string,
+	platform_explicit: bool,
 	no_cache:          bool,
 	pull_always:       bool,
 	quiet:             bool,
@@ -173,7 +174,7 @@ Options:
   --target <stage>          Set the target build stage to build
   --no-cache                Do not use cache when building the image
   --pull                    Always attempt to pull a newer version of the base image
-  --platform <os/arch>      Target platform (only linux/arm64 is supported)
+  --platform <os/arch>      Target platform (linux/arm64 [default] or linux/amd64 via Rosetta 2)
   -q, --quiet               Suppress build output and print image digest on success
   --progress <mode>         Progress output format: auto, plain, or quiet (default: auto)
   --cpus <N>                Guest vCPUs for RUN steps, 1..16 (default: auto up to 6)
@@ -365,18 +366,20 @@ parse_build_args_with_env :: proc(
 				if !has_eq {
 					if i + 1 >= len(args) {
 						destroy_build_cli_options(&opts)
-						opts.err_msg = "--platform requires a platform (e.g. linux/arm64)"
+						opts.err_msg = "--platform requires a platform (e.g. linux/arm64 or linux/amd64)"
 						return opts, false
 					}
 					i += 1
 					val = args[i]
 				}
-				if !is_supported_platform(val) {
+				os_str, arch_str, plat_ok := oci.normalize_platform(val)
+				if !plat_ok {
 					destroy_build_cli_options(&opts)
-					opts.err_msg = "unsupported platform (dokar only supports linux/arm64)"
+					opts.err_msg = oci.UNSUPPORTED_PLATFORM_ERR_MSG
 					return opts, false
 				}
-				opts.platform = val
+				opts.platform = oci.canonical_platform(os_str, arch_str)
+				opts.platform_explicit = true
 
 			case "-q", "--quiet":
 				if has_eq {
@@ -1270,6 +1273,7 @@ Build_Run_Subproc_Spec :: struct {
 	workdir:           string                          `json:"workdir"`,
 	user:              string                          `json:"user"`,
 	disable_net:       bool                            `json:"disable_net"`,
+	use_rosetta:       bool                            `json:"use_rosetta"`,
 	argv:              []string                        `json:"argv"`,
 	env:               []string                        `json:"env"`,
 	mounts:            []Build_Run_Subproc_Bind_Mount  `json:"mounts"`,
@@ -1463,6 +1467,7 @@ build_microvm_run_step_subprocess :: proc(
 		workdir           = req.workdir,
 		user              = req.user,
 		disable_net       = req.disable_net,
+		use_rosetta       = req.use_rosetta,
 		argv              = req.argv,
 		env               = req.env,
 		mounts            = bm_list,
@@ -1635,6 +1640,7 @@ build_microvm_run_step :: proc(
 		read_only         = false,
 		use_overlay       = use_overlay_upper, // Dual-blk OverlayFS upperdir capture when upper_rootfs_path is set
 		enable_net        = !req.disable_net,
+		use_rosetta       = req.use_rosetta,
 		net_config        = net.Stack_Config{block_host_loopback = true},
 		disable_balloon   = true, // Ephemeral build RUN VMs do not need background balloon stats polling
 		mounts            = vmm_mounts[:],
@@ -1724,6 +1730,7 @@ cmd_build_run_internal :: proc(args: []string) -> int {
 		mounts            = mounts,
 		tmpfs_mounts      = tmpfs,
 		disable_net       = spec.disable_net,
+		use_rosetta       = spec.use_rosetta,
 		output_cb         = build_subproc_stdout_cb,
 	}, a)
 
@@ -1756,6 +1763,9 @@ build_pull_base_image :: proc(
 	store: ^oci.Store,
 	ref_str: string,
 	force_refresh: bool,
+	target_os: string,
+	target_arch: string,
+	platform_explicit: bool,
 	allocator: mem.Allocator,
 ) -> (img: oci.Pulled_Image, err: oci.OCI_Error) {
 	pctx := cast(^Build_Pull_Ctx)user_data
@@ -1763,15 +1773,21 @@ build_pull_base_image :: proc(
 	pmode := pctx.progress_mode if pctx != nil else Progress_Mode.Auto
 
 	if !force_refresh {
-		if looked, lerr := oci.lookup_image(store, ref_str, allocator); lerr == .None {
+		if looked, lerr := oci.lookup_image(store, ref_str, allocator, target_os, target_arch, platform_explicit); lerr == .None {
 			return looked, .None
 		}
 	}
 
 	reporter := progress_reporter_init_stderr(quiet, pmode)
 	pull_opts := progress_pull_options(&reporter)
+	pull_opts.target_os = target_os
+	pull_opts.target_arch = target_arch
+	pull_opts.platform_explicit = platform_explicit
 	pulled, perr := oci.pull_image(store, ref_str, pull_opts, allocator)
 	progress_reporter_finish(&reporter)
+	if perr == .None && pulled.fell_back_to_amd64 && !quiet {
+		fmt.eprintln(AMD64_FALLBACK_NOTICE)
+	}
 	return pulled, perr
 }
 
@@ -1935,6 +1951,7 @@ cmd_build :: proc(args: []string) -> int {
 		build_args         = opts.build_args[:],
 		target             = opts.target,
 		platform           = opts.platform,
+		platform_explicit  = opts.platform_explicit,
 		no_cache           = opts.no_cache,
 		pull_always        = opts.pull_always,
 		cache_dir          = cache_dir,

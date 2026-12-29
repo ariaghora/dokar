@@ -1402,6 +1402,9 @@ lookup_image_by_ref_or_id :: proc(
 	store: ^Store,
 	query: string,
 	allocator := context.allocator,
+	target_os := "",
+	target_arch := "",
+	platform_explicit := false,
 ) -> (img: Pulled_Image, err: OCI_Error) {
 	if store == nil {
 		return {}, .Store_IO_Failed
@@ -1468,6 +1471,15 @@ lookup_image_by_ref_or_id :: proc(
 		image_config_destroy(&img_cfg, allocator)
 	}
 
+	cfg_os, cfg_arch, cfg_plat_ok := resolve_config_platform(img_cfg.os, img_cfg.architecture)
+	if !cfg_plat_ok {
+		cfg_os = img_cfg.os if len(img_cfg.os) > 0 else "linux"
+		cfg_arch = img_cfg.architecture if len(img_cfg.architecture) > 0 else "arm64"
+	}
+	if !platform_matches_lookup(cfg_os, cfg_arch, target_os, target_arch, platform_explicit) {
+		return {}, .No_Matching_Platform
+	}
+
 	n_layers := len(snap_layers)
 	layer_paths := make([]string, n_layers, allocator)
 	layer_digests := make([]string, n_layers, allocator)
@@ -1494,12 +1506,6 @@ lookup_image_by_ref_or_id :: proc(
 		repository = strings.clone(repo, allocator),
 		tag        = strings.clone(tag, allocator),
 		canonical  = strings.clone(canon, allocator),
-	}
-
-	cfg_os, cfg_arch, cfg_plat_ok := resolve_config_platform(img_cfg.os, img_cfg.architecture)
-	if !cfg_plat_ok {
-		cfg_os = img_cfg.os if len(img_cfg.os) > 0 else "linux"
-		cfg_arch = img_cfg.architecture if len(img_cfg.architecture) > 0 else "arm64"
 	}
 
 	return Pulled_Image{
