@@ -2989,3 +2989,202 @@ func TestDesignSystemInlineConfirmAndSettingsErrorBanner(t *testing.T) {
 		}
 	}
 }
+
+func TestLinuxAMD64ExceptionOnlyBadgesInspectorAndSheets(t *testing.T) {
+	a := New(dokar.EnvPaths{DokarHome: t.TempDir(), Home: t.TempDir()})
+	defer a.Stop()
+
+	now := time.Now()
+	a.containers = []dokar.ContainerRecord{
+		{
+			ID:          "arm-ctr-1",
+			Name:        "native-web",
+			PID:         os.Getpid(),
+			Image:       "alpine:3.21",
+			Platform:    "linux/arm64",
+			CreatedUnix: now.Add(-2 * time.Minute).Unix(),
+			MemMiB:      512,
+			VCPUs:       2,
+			Status:      "running",
+		},
+		{
+			ID:          "amd-ctr-2",
+			Name:        "legacy-x86",
+			PID:         os.Getpid(),
+			Image:       "legacy/tool:1.0",
+			Platform:    "linux/amd64",
+			CreatedUnix: now.Add(-1 * time.Minute).Unix(),
+			MemMiB:      1024,
+			VCPUs:       2,
+			Status:      "running",
+		},
+	}
+	a.imageStore = dokar.ImageStoreSummary{
+		Images: []dokar.ImageRecord{
+			{
+				CanonicalRef:   "registry-1.docker.io/library/alpine:3.21",
+				DisplayName:    "alpine",
+				DisplayRef:     "alpine:3.21",
+				Tag:            "3.21",
+				ManifestDigest: "sha256:1111111111111111",
+				Architecture:   "arm64",
+				Platform:       "linux/arm64",
+				TotalDiskBytes: 8_000_000,
+				Config:         dokar.ImageConfig{OS: "linux", Architecture: "arm64"},
+			},
+			{
+				CanonicalRef:   "registry-1.docker.io/legacy/tool:1.0",
+				DisplayName:    "legacy/tool",
+				DisplayRef:     "legacy/tool:1.0",
+				Tag:            "1.0",
+				ManifestDigest: "sha256:2222222222222222",
+				Architecture:   "amd64",
+				Platform:       "linux/amd64",
+				TotalDiskBytes: 42_000_000,
+				Config:         dokar.ImageConfig{OS: "linux", Architecture: "amd64"},
+			},
+		},
+		TotalDiskBytes: 50_000_000,
+	}
+
+	assertCleanTypography := func(label string, texts []string) {
+		t.Helper()
+		for _, txt := range texts {
+			if strings.Contains(txt, "\u00b7") {
+				t.Fatalf("%s rendered forbidden middot in %q", label, txt)
+			}
+			if strings.Contains(txt, "\u2014") {
+				t.Fatalf("%s rendered forbidden em dash in %q", label, txt)
+			}
+		}
+	}
+	countExact := func(texts []string, target string) int {
+		n := 0
+		for _, txt := range texts {
+			if txt == target {
+				n++
+			}
+		}
+		return n
+	}
+
+	tt := ui.NewTester(a.ViewMain, 1280, 900)
+
+	// 1. Containers list & inspector: exception-only amd64 badge (zero arm64 badges) + full Platform in Info card
+	a.page = PageContainers
+	a.selectContainer("arm-ctr-1")
+	tt.Frame()
+	assertCleanTypography("containers-arm64", tt.Texts())
+	if got := countExact(tt.Texts(), "arm64"); got != 0 {
+		t.Fatalf("native arm64 container must not emit arm64 badge spam, got %d in %v", got, tt.Texts())
+	}
+	if got := countExact(tt.Texts(), "amd64"); got != 1 {
+		t.Fatalf("expected exactly 1 amd64 row badge in containers list, got %d in %v", got, tt.Texts())
+	}
+	if !tt.HasText("Platform") || !tt.HasText("linux/arm64") {
+		t.Fatalf("expected native container Info card to show Platform linux/arm64; texts: %v", tt.Texts())
+	}
+
+	a.selectContainer("amd-ctr-2")
+	tt.Frame()
+	assertCleanTypography("containers-amd64", tt.Texts())
+	if !tt.HasText("linux/amd64 (Rosetta 2)") {
+		t.Fatalf("expected amd64 container Info card to show linux/amd64 (Rosetta 2); texts: %v", tt.Texts())
+	}
+
+	// 2. Images list & inspector: exception-only amd64 badge + full Platform in Image Info card
+	a.page = PageImages
+	a.selectImage(a.imageStore.Images[0].CanonicalRef)
+	tt.Frame()
+	assertCleanTypography("images-arm64", tt.Texts())
+	if got := countExact(tt.Texts(), "arm64"); got != 0 {
+		t.Fatalf("native arm64 image must not emit arm64 badge spam, got %d in %v", got, tt.Texts())
+	}
+	if got := countExact(tt.Texts(), "amd64"); got != 1 {
+		t.Fatalf("expected exactly 1 amd64 row badge in images list, got %d in %v", got, tt.Texts())
+	}
+	if !tt.HasText("Platform") || !tt.HasText("linux/arm64") {
+		t.Fatalf("expected arm64 image inspector to show Platform linux/arm64; texts: %v", tt.Texts())
+	}
+
+	a.selectImage(a.imageStore.Images[1].CanonicalRef)
+	tt.Frame()
+	assertCleanTypography("images-amd64", tt.Texts())
+	if !tt.HasText("linux/amd64 (Rosetta 2)") {
+		t.Fatalf("expected amd64 image inspector to show linux/amd64 (Rosetta 2); texts: %v", tt.Texts())
+	}
+
+	// 3. Pull Image sheet: Platform row with Auto (default), arm64, amd64
+	a.openPullSheet("python:3.12")
+	tt.Frame()
+	assertCleanTypography("pull-sheet", tt.Texts())
+	if a.pullSheetPlatform != "" {
+		t.Fatalf("expected pull sheet default platform to be Auto (''), got %q", a.pullSheetPlatform)
+	}
+	if !tt.HasText("Platform") || !tt.HasText("Auto") || !tt.HasText("arm64") || !tt.HasText("amd64") {
+		t.Fatalf("expected Platform picker chips in Pull sheet; texts: %v", tt.Texts())
+	}
+	if err := tt.Click("Platform amd64"); err != nil {
+		t.Fatalf("click Platform amd64 in Pull sheet: %v", err)
+	}
+	tt.Frame()
+	if a.pullSheetPlatform != "linux/amd64" {
+		t.Fatalf("expected pullSheetPlatform=linux/amd64, got %q", a.pullSheetPlatform)
+	}
+	if err := tt.Click("Platform arm64"); err != nil {
+		t.Fatalf("click Platform arm64 in Pull sheet: %v", err)
+	}
+	tt.Frame()
+	if a.pullSheetPlatform != "linux/arm64" {
+		t.Fatalf("expected pullSheetPlatform=linux/arm64, got %q", a.pullSheetPlatform)
+	}
+	if err := tt.Click("Platform Auto"); err != nil {
+		t.Fatalf("click Platform Auto in Pull sheet: %v", err)
+	}
+	tt.Frame()
+	if a.pullSheetPlatform != "" {
+		t.Fatalf("expected pullSheetPlatform='' after clicking Auto, got %q", a.pullSheetPlatform)
+	}
+	a.pullSheetOpen = false
+
+	// 4. Run Container sheet: Platform row (Auto default for arm64, linux/amd64 pre-selected for amd64 image)
+	a.openRunSheet("legacy/tool:1.0")
+	tt.Frame()
+	assertCleanTypography("run-sheet-amd64", tt.Texts())
+	if a.runPlatform != "linux/amd64" {
+		t.Fatalf("expected Run sheet for amd64-only image to default to linux/amd64, got %q", a.runPlatform)
+	}
+	if !tt.HasText("--platform linux/amd64") {
+		// Live CLI preview contains full command string; verify substring in texts.
+		foundPreview := false
+		for _, txt := range tt.Texts() {
+			if strings.Contains(txt, "--platform linux/amd64") {
+				foundPreview = true
+				break
+			}
+		}
+		if !foundPreview {
+			t.Fatalf("expected Run sheet CLI preview to include --platform linux/amd64; texts: %v", tt.Texts())
+		}
+	}
+	if err := tt.Click("Platform Auto"); err != nil {
+		t.Fatalf("click Platform Auto in Run sheet: %v", err)
+	}
+	tt.Frame()
+	if a.runPlatform != "" {
+		t.Fatalf("expected runPlatform='' after clicking Auto, got %q", a.runPlatform)
+	}
+	for _, txt := range tt.Texts() {
+		if strings.Contains(txt, "--platform") {
+			t.Fatalf("expected Auto Run sheet preview to omit --platform, found %q", txt)
+		}
+	}
+	if err := tt.Click("Platform arm64"); err != nil {
+		t.Fatalf("click Platform arm64 in Run sheet: %v", err)
+	}
+	tt.Frame()
+	if a.runPlatform != "linux/arm64" {
+		t.Fatalf("expected runPlatform=linux/arm64, got %q", a.runPlatform)
+	}
+	a.runSheetOpen = false
+}

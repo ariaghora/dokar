@@ -960,3 +960,186 @@ func TestClientComposeStackCommands(t *testing.T) {
 		t.Fatalf("unexpected compose CLI invocations:\n got: %v\nwant: %v", gotLines, wantLines)
 	}
 }
+
+func TestPlatformParsingAndCLIArgs(t *testing.T) {
+	// 1. Normalization and display formatting helpers
+	if got := NormalizeArch(""); got != "arm64" {
+		t.Fatalf("NormalizeArch('') = %q, want arm64", got)
+	}
+	if got := NormalizeArch("x86_64"); got != "amd64" {
+		t.Fatalf("NormalizeArch('x86_64') = %q, want amd64", got)
+	}
+	if got := NormalizeArch("linux/amd64"); got != "amd64" {
+		t.Fatalf("NormalizeArch('linux/amd64') = %q, want amd64", got)
+	}
+	if got := NormalizeArch("linux/arm64/v8"); got != "arm64" {
+		t.Fatalf("NormalizeArch('linux/arm64/v8') = %q, want arm64", got)
+	}
+	if got := FormatPlatformDisplay("linux/arm64"); got != "linux/arm64" {
+		t.Fatalf("FormatPlatformDisplay(arm64) = %q", got)
+	}
+	if got := FormatPlatformDisplay("linux/amd64"); got != "linux/amd64 (Rosetta 2)" {
+		t.Fatalf("FormatPlatformDisplay(amd64) = %q", got)
+	}
+
+	// 2. LoadImageStore exposes Architecture and Platform from OCI config blobs (arm64 + amd64)
+	dataDir := t.TempDir()
+	blobsDir := BlobsDir(dataDir)
+	if err := os.MkdirAll(blobsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	manArm := strings.Repeat("a", 64)
+	cfgArm := strings.Repeat("b", 64)
+	manAmd := strings.Repeat("c", 64)
+	cfgAmd := strings.Repeat("d", 64)
+
+	writeFile := func(path string, data []byte) {
+		t.Helper()
+		if err := os.WriteFile(path, data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeFile(filepath.Join(blobsDir, manArm), []byte(`{}`))
+	writeFile(filepath.Join(blobsDir, cfgArm), []byte(`{"architecture":"arm64","os":"linux"}`))
+	writeFile(filepath.Join(blobsDir, manAmd), []byte(`{}`))
+	writeFile(filepath.Join(blobsDir, cfgAmd), []byte(`{"architecture":"amd64","os":"linux"}`))
+	idx := buildTestOCIIndex(t, nil, []rawIndexEntry{
+		{
+			canonicalRef:   "registry-1.docker.io/library/alpine:3.21",
+			registry:       "registry-1.docker.io",
+			repository:     "library/alpine",
+			tag:            "3.21",
+			manifestDigest: "sha256:" + manArm,
+			configDigest:   "sha256:" + cfgArm,
+			pulledAt:       1700000100,
+		},
+		{
+			canonicalRef:   "registry-1.docker.io/legacy/tool:1.0",
+			registry:       "registry-1.docker.io",
+			repository:     "legacy/tool",
+			tag:            "1.0",
+			manifestDigest: "sha256:" + manAmd,
+			configDigest:   "sha256:" + cfgAmd,
+			pulledAt:       1700000200,
+		},
+	})
+	writeFile(IndexPath(dataDir), idx)
+
+	summary, err := LoadImageStore(dataDir, nil)
+	if err != nil {
+		t.Fatalf("LoadImageStore: %v", err)
+	}
+	if len(summary.Images) != 2 {
+		t.Fatalf("expected 2 images, got %d", len(summary.Images))
+	}
+	amdImg := summary.Images[0]
+	armImg := summary.Images[1]
+	if amdImg.Architecture != "amd64" || amdImg.Platform != "linux/amd64" || !amdImg.IsAMD64() || amdImg.PlatformDisplay() != "linux/amd64 (Rosetta 2)" {
+		t.Fatalf("unexpected amd64 image platform fields: arch=%q plat=%q disp=%q", amdImg.Architecture, amdImg.Platform, amdImg.PlatformDisplay())
+	}
+	if armImg.Architecture != "arm64" || armImg.Platform != "linux/arm64" || armImg.IsAMD64() || armImg.PlatformDisplay() != "linux/arm64" {
+		t.Fatalf("unexpected arm64 image platform fields: arch=%q plat=%q disp=%q", armImg.Architecture, armImg.Platform, armImg.PlatformDisplay())
+	}
+	if !IsImageCachedForPlatform("alpine:3.21", "", summary) || !IsImageCachedForPlatform("alpine:3.21", "linux/arm64", summary) {
+		t.Fatalf("expected alpine:3.21 cached for Auto and linux/arm64")
+	}
+	if IsImageCachedForPlatform("alpine:3.21", "linux/amd64", summary) {
+		t.Fatalf("expected alpine:3.21 not cached for linux/amd64")
+	}
+	if !IsImageCachedForPlatform("legacy/tool:1.0", "linux/amd64", summary) {
+		t.Fatalf("expected legacy/tool:1.0 cached for linux/amd64")
+	}
+
+	// 3. LoadContainerRecord parses platform/architecture and defaults gracefully for older state files
+	cDir := t.TempDir()
+	legacyPath := filepath.Join(cDir, "legacy.json")
+	amdPath := filepath.Join(cDir, "amd.json")
+	archOnlyPath := filepath.Join(cDir, "arch.json")
+	writeFile(legacyPath, []byte(`{"id":"leg111","name":"old-arm","pid":123,"image":"alpine:3.21","status":"exited"}`))
+	writeFile(amdPath, []byte(`{"id":"amd222","name":"x86-worker","pid":124,"image":"legacy/tool:1.0","platform":"linux/amd64","status":"exited"}`))
+	writeFile(archOnlyPath, []byte(`{"id":"amd333","name":"x86-short","pid":125,"image":"legacy/tool:1.0","arch":"x86_64","status":"exited"}`))
+
+	legRec, err := LoadContainerRecord(legacyPath)
+	if err != nil {
+		t.Fatalf("LoadContainerRecord(legacy): %v", err)
+	}
+	if legRec.Platform != "linux/arm64" || legRec.Architecture != "arm64" || legRec.IsAMD64() || legRec.PlatformDisplay() != "linux/arm64" {
+		t.Fatalf("legacy container defaulted wrong: plat=%q arch=%q disp=%q", legRec.Platform, legRec.Architecture, legRec.PlatformDisplay())
+	}
+
+	amdRec, err := LoadContainerRecord(amdPath)
+	if err != nil {
+		t.Fatalf("LoadContainerRecord(amd64): %v", err)
+	}
+	if amdRec.Platform != "linux/amd64" || amdRec.Architecture != "amd64" || !amdRec.IsAMD64() || amdRec.PlatformDisplay() != "linux/amd64 (Rosetta 2)" {
+		t.Fatalf("amd64 container parsed wrong: plat=%q arch=%q disp=%q", amdRec.Platform, amdRec.Architecture, amdRec.PlatformDisplay())
+	}
+
+	archRec, err := LoadContainerRecord(archOnlyPath)
+	if err != nil {
+		t.Fatalf("LoadContainerRecord(arch): %v", err)
+	}
+	if !archRec.IsAMD64() || archRec.Platform != "linux/amd64" {
+		t.Fatalf("arch-only container parsed wrong: plat=%q arch=%q", archRec.Platform, archRec.Architecture)
+	}
+
+	// 4. BuildRunArgs & RunSpecFromContainer handle --platform cleanly
+	autoRunArgs := BuildRunArgs(RunSpec{Image: "alpine:3.21", Detached: true})
+	if !reflect.DeepEqual(autoRunArgs, []string{"run", "-d", "alpine:3.21"}) {
+		t.Fatalf("Auto run args must omit --platform, got %#v", autoRunArgs)
+	}
+	amdRunArgs := BuildRunArgs(RunSpec{Image: "legacy/tool:1.0", Platform: "linux/amd64", VCPUs: 2, Detached: true})
+	wantAmdRun := []string{"run", "-d", "--platform", "linux/amd64", "--cpus", "2", "legacy/tool:1.0"}
+	if !reflect.DeepEqual(amdRunArgs, wantAmdRun) {
+		t.Fatalf("amd64 run args mismatch:\n got: %#v\nwant: %#v", amdRunArgs, wantAmdRun)
+	}
+	if roundTrip := RunSpecFromContainer(amdRec, false); roundTrip.Platform != "linux/amd64" {
+		t.Fatalf("RunSpecFromContainer(amd64) Platform = %q, want linux/amd64", roundTrip.Platform)
+	}
+	if roundTrip := RunSpecFromContainer(legRec, false); roundTrip.Platform != "" {
+		t.Fatalf("RunSpecFromContainer(arm64) Platform = %q, want empty", roundTrip.Platform)
+	}
+
+	// 5. BuildPullArgs, PullImage, and PullJSONWithPlatform emit --platform only when non-empty
+	autoPull, err := BuildPullArgs("alpine:3.21", "", true)
+	if err != nil || !reflect.DeepEqual(autoPull, []string{"pull", "--progress=json", "alpine:3.21"}) {
+		t.Fatalf("BuildPullArgs(auto) = (%#v, %v)", autoPull, err)
+	}
+	amdPull, err := BuildPullArgs("legacy/tool:1.0", "linux/amd64", true)
+	if err != nil || !reflect.DeepEqual(amdPull, []string{"pull", "--progress=json", "--platform", "linux/amd64", "legacy/tool:1.0"}) {
+		t.Fatalf("BuildPullArgs(amd64) = (%#v, %v)", amdPull, err)
+	}
+
+	binDir := t.TempDir()
+	logFile := filepath.Join(binDir, "pull.log")
+	fakeBin := filepath.Join(binDir, "dokar")
+	script := "#!/bin/sh\necho \"$*\" >> " + ShellQuote(logFile) + "\n"
+	writeFile(fakeBin, []byte(script))
+	if err := os.Chmod(fakeBin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cli := &Client{Binary: fakeBin, DataDir: binDir}
+	ctx := context.Background()
+	if err := cli.PullImage(ctx, "alpine:3.21", "", nil); err != nil {
+		t.Fatalf("PullImage(auto): %v", err)
+	}
+	if err := cli.PullImage(ctx, "legacy/tool:1.0", "linux/amd64", nil); err != nil {
+		t.Fatalf("PullImage(amd64): %v", err)
+	}
+	if err := cli.PullJSONWithPlatform(ctx, "alpine:3.21", "linux/arm64", nil); err != nil {
+		t.Fatalf("PullJSONWithPlatform(arm64): %v", err)
+	}
+	rawLog, err := os.ReadFile(logFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotPulls := strings.Split(strings.TrimSpace(string(rawLog)), "\n")
+	wantPulls := []string{
+		"pull alpine:3.21",
+		"pull --platform linux/amd64 legacy/tool:1.0",
+		"pull --progress=json --platform linux/arm64 alpine:3.21",
+	}
+	if !reflect.DeepEqual(gotPulls, wantPulls) {
+		t.Fatalf("pull CLI invocations mismatch:\n got: %v\nwant: %v", gotPulls, wantPulls)
+	}
+}
