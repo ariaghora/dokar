@@ -10,6 +10,7 @@ import "core:sync"
 import "core:sys/posix"
 import "core:testing"
 import "core:thread"
+import "core:time"
 
 // =============================================================================
 // Minimal Ext2 On-Disk Readers (for boundary verification of materialized .img)
@@ -861,4 +862,107 @@ test_oci_pull_and_rootfs_progress_phases :: proc(t: ^testing.T) {
 	defer rootfs_result_destroy(&rres2)
 	testing.expect(t, rres2.cache_hit, "second rootfs must be cache hit")
 	testing.expect_value(t, len(phases), 0)
+}
+
+@(test)
+test_multiarch_rootfs_coexistence_and_platform_aware_ref_lookup :: proc(t: ^testing.T) {
+	store_dir := fmt.aprintf("/tmp/dokar_multiarch_rootfs_%d_%d", os.get_pid(), time.tick_now()._nsec)
+	defer { _ = os.remove_all(store_dir); delete(store_dir) }
+	store, serr := store_open(store_dir)
+	testing.expect_value(t, serr, OCI_Error.None)
+	defer store_close(&store)
+
+	// Build distinct tar layers for arm64 and amd64.
+	eof: [1024]u8
+	arm_tar := make([dynamic]u8)
+	defer delete(arm_tar)
+	append_ustar_file(&arm_tar, "etc/arch", transmute([]u8)string("arm64\n"), 0o644)
+	append(&arm_tar, ..eof[:])
+
+	amd_tar := make([dynamic]u8)
+	defer delete(amd_tar)
+	append_ustar_file(&amd_tar, "etc/arch", transmute([]u8)string("amd64\n"), 0o644)
+	append(&amd_tar, ..eof[:])
+
+	arm_ldig, arm_lsz, arm_lerr := store_put_blob(&store, arm_tar[:])
+	testing.expect_value(t, arm_lerr, OCI_Error.None)
+	defer delete(arm_ldig)
+	amd_ldig, amd_lsz, amd_lerr := store_put_blob(&store, amd_tar[:])
+	testing.expect_value(t, amd_lerr, OCI_Error.None)
+	defer delete(amd_ldig)
+
+	arm_man, arm_cfg, c1 := store_commit_local_image(
+		&store,
+		[]string{"demo/app:arm64", "demo/app:latest"},
+		Image_Config{architecture = "arm64", os = "linux", diff_ids = []string{arm_ldig}},
+		[]string{arm_ldig},
+		[]i64{arm_lsz},
+	)
+	testing.expect_value(t, c1, OCI_Error.None)
+	defer { delete(arm_man); delete(arm_cfg) }
+
+	amd_man, amd_cfg, c2 := store_commit_local_image(
+		&store,
+		[]string{"demo/app:amd64"},
+		Image_Config{architecture = "amd64", os = "linux", diff_ids = []string{amd_ldig}},
+		[]string{amd_ldig},
+		[]i64{amd_lsz},
+	)
+	testing.expect_value(t, c2, OCI_Error.None)
+	defer { delete(amd_man); delete(amd_cfg) }
+	testing.expect(t, arm_man != amd_man, "arm64 and amd64 manifests must have distinct digests")
+
+	// Materialize both rootfs images; both coexist keyed by manifest digest.
+	r_arm, e_arm := ensure_ref_rootfs(&store, "demo/app:arm64", ext2.OCI_Build_Options{min_size_mib = 4}, context.allocator, "linux", "arm64", true)
+	testing.expect_value(t, e_arm, OCI_Error.None)
+	defer rootfs_result_destroy(&r_arm)
+
+	r_amd, e_amd := ensure_ref_rootfs(&store, "demo/app:amd64", ext2.OCI_Build_Options{min_size_mib = 4}, context.allocator, "linux", "amd64", true)
+	testing.expect_value(t, e_amd, OCI_Error.None)
+	defer rootfs_result_destroy(&r_amd)
+
+	testing.expect(t, r_arm.path != r_amd.path, "arm64 and amd64 rootfs paths must be distinct")
+	testing.expect(t, os.is_file(r_arm.path), "arm64 rootfs file must exist")
+	testing.expect(t, os.is_file(r_amd.path), "amd64 rootfs file must exist")
+
+	// Explicit platform mismatch on ensure_ref_rootfs returns .No_Matching_Platform.
+	_, e_wrong1 := ensure_ref_rootfs(&store, "demo/app:arm64", ext2.OCI_Build_Options{min_size_mib = 4}, context.allocator, "linux", "amd64", true)
+	testing.expect_value(t, e_wrong1, OCI_Error.No_Matching_Platform)
+	_, e_wrong2 := ensure_ref_rootfs(&store, "demo/app:amd64", ext2.OCI_Build_Options{min_size_mib = 4}, context.allocator, "linux", "arm64", true)
+	testing.expect_value(t, e_wrong2, OCI_Error.No_Matching_Platform)
+
+	// Switch demo/app:latest from arm64 to amd64; because demo/app:arm64 still references
+	// arm_man, both rootfs files coexist intact without corruption.
+	terr := tag_image(&store, "demo/app:amd64", "demo/app:latest")
+	testing.expect_value(t, terr, OCI_Error.None)
+
+	r_latest_amd, e_la := ensure_ref_rootfs(&store, "demo/app:latest", ext2.OCI_Build_Options{min_size_mib = 4}, context.allocator, "linux", "amd64", true)
+	testing.expect_value(t, e_la, OCI_Error.None)
+	defer rootfs_result_destroy(&r_latest_amd)
+	testing.expect(t, r_latest_amd.cache_hit, "switched tag must hit existing amd64 rootfs cache")
+	testing.expect_value(t, r_latest_amd.path, r_amd.path)
+	testing.expect(t, os.is_file(r_arm.path), "sibling arm64 rootfs must still exist intact")
+
+	// Verify distinct ext2 file contents in both images.
+	arm_bytes, arm_ok := os.read_entire_file(r_arm.path, context.allocator)
+	testing.expect(t, arm_ok == nil, "read arm64 rootfs")
+	defer delete(arm_bytes)
+	amd_bytes, amd_ok := os.read_entire_file(r_amd.path, context.allocator)
+	testing.expect(t, amd_ok == nil, "read amd64 rootfs")
+	defer delete(amd_bytes)
+
+	arm_ino, arm_ft, arm_found := resolve_ext2_path_img(arm_bytes, "/etc/arch")
+	testing.expect(t, arm_found && arm_ft == ext2.FT_REG, "find arm64 /etc/arch")
+	if arm_found {
+		arm_content := read_file_via_inode_img(arm_bytes, arm_ino)
+		defer delete(arm_content)
+		testing.expect_value(t, string(arm_content), "arm64\n")
+	}
+	amd_ino, amd_ft, amd_found := resolve_ext2_path_img(amd_bytes, "/etc/arch")
+	testing.expect(t, amd_found && amd_ft == ext2.FT_REG, "find amd64 /etc/arch")
+	if amd_found {
+		amd_content := read_file_via_inode_img(amd_bytes, amd_ino)
+		defer delete(amd_content)
+		testing.expect_value(t, string(amd_content), "amd64\n")
+	}
 }

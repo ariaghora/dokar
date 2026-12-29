@@ -105,14 +105,23 @@ test_parse_pull_images_rmi_cli_args :: proc(t: ^testing.T) {
 	p1, pok1 := parse_pull_args([]string{"alpine:3.21"})
 	testing.expect(t, pok1, "parse pull alpine:3.21")
 	testing.expect_value(t, p1.image_ref, "alpine:3.21")
+	testing.expect_value(t, p1.platform, "linux/arm64")
+	testing.expect_value(t, p1.target_os, "linux")
+	testing.expect_value(t, p1.target_arch, "arm64")
+	testing.expect_value(t, p1.platform_explicit, false)
 
 	p2, pok2 := parse_pull_args([]string{"--platform", "linux/arm64", "busybox:1.37"})
 	testing.expect(t, pok2, "parse pull --platform linux/arm64 busybox:1.37")
 	testing.expect_value(t, p2.image_ref, "busybox:1.37")
+	testing.expect_value(t, p2.platform, "linux/arm64")
+	testing.expect_value(t, p2.platform_explicit, true)
 
 	p3, pok3 := parse_pull_args([]string{"--platform=linux/arm64/v8", "ghcr.io/org/app:v1"})
 	testing.expect(t, pok3, "parse pull --platform=linux/arm64/v8")
 	testing.expect_value(t, p3.image_ref, "ghcr.io/org/app:v1")
+	testing.expect_value(t, p3.platform, "linux/arm64")
+	testing.expect_value(t, p3.target_arch, "arm64")
+	testing.expect_value(t, p3.platform_explicit, true)
 
 	p4, pok4 := parse_pull_args([]string{"-q", "alpine:3.21"})
 	testing.expect(t, pok4, "parse pull -q alpine:3.21")
@@ -124,8 +133,21 @@ test_parse_pull_images_rmi_cli_args :: proc(t: ^testing.T) {
 	testing.expect_value(t, p5.quiet, true)
 	testing.expect_value(t, p5.image_ref, "alpine:3.21")
 
-	_, pok_amd64 := parse_pull_args([]string{"--platform", "linux/amd64", "alpine:3.21"})
-	testing.expect(t, !pok_amd64, "pull linux/amd64 must fail")
+	for alias in ([]string{"linux/amd64", "amd64", "x86_64", "linux/x86_64"}) {
+		pa, poka := parse_pull_args([]string{"--platform", alias, "alpine:3.21"})
+		testing.expectf(t, poka, "pull --platform %s must succeed", alias)
+		testing.expect_value(t, pa.platform, "linux/amd64")
+		testing.expect_value(t, pa.target_os, "linux")
+		testing.expect_value(t, pa.target_arch, "amd64")
+		testing.expect_value(t, pa.platform_explicit, true)
+	}
+
+	for bad_plat in ([]string{"linux/386", "linux/s390x", "windows/amd64", "darwin/arm64"}) {
+		pb, pokb := parse_pull_args([]string{"--platform", bad_plat, "alpine:3.21"})
+		testing.expectf(t, !pokb, "pull --platform %s must fail", bad_plat)
+		testing.expect(t, strings.contains(pb.err_msg, "linux/arm64"), "err_msg mentions linux/arm64")
+		testing.expect(t, strings.contains(pb.err_msg, "linux/amd64"), "err_msg mentions linux/amd64")
+	}
 	_, pok_empty := parse_pull_args([]string{})
 	testing.expect(t, !pok_empty, "pull with no image must fail")
 	_, pok_extra := parse_pull_args([]string{"alpine", "busybox"})
@@ -1499,4 +1521,229 @@ test_oci_cli_security_sha512_rejected_and_diff_id_enforced :: proc(t: ^testing.T
 	defer oci.pulled_image_destroy(&pulled)
 	defer oci.rootfs_result_destroy(&rres)
 	testing.expect_value(t, perr, oci.OCI_Error.Digest_Mismatch)
+}
+
+@(test)
+test_oci_cli_multiarch_switch_fallback_images_and_inspect :: proc(t: ^testing.T) {
+	Manifest_Route :: struct {
+		path_suffix:  string,
+		content_type: string,
+		body:         string,
+	}
+	Multi_CLI_Reg :: struct {
+		routes: []Manifest_Route,
+		blobs:  []CLI_Mock_Blob,
+	}
+
+	req_fn :: proc(ud: rawptr, req: oci.HTTP_Request, alloc := context.allocator) -> (resp: oci.HTTP_Response, err: oci.HTTP_Error) {
+		st := (^Multi_CLI_Reg)(ud)
+		resp.headers = make([dynamic]oci.HTTP_Header, 0, 2, alloc)
+		resp.body = make([dynamic]u8, 0, 0, alloc)
+		resp.final_url = strings.clone(req.url, alloc)
+		for r in st.routes {
+			if strings.has_suffix(req.url, r.path_suffix) {
+				resp.status_code = 200
+				append(&resp.headers, oci.HTTP_Header{
+					name  = strings.clone("Content-Type", alloc),
+					value = strings.clone(r.content_type, alloc),
+				})
+				append(&resp.body, ..transmute([]u8)r.body)
+				return resp, .None
+			}
+		}
+		resp.status_code = 404
+		return resp, .None
+	}
+	dl_fn :: proc(ud: rawptr, req: oci.HTTP_Request, dest_path: string, alloc := context.allocator) -> (res: oci.HTTP_Download_Result, err: oci.HTTP_Error) {
+		st := (^Multi_CLI_Reg)(ud)
+		res.headers = make([dynamic]oci.HTTP_Header, 0, 1, alloc)
+		res.final_url = strings.clone(req.url, alloc)
+		for b in st.blobs {
+			if strings.has_suffix(req.url, b.digest) {
+				if os.write_entire_file(dest_path, b.data) != nil {
+					return res, .File_Write_Failed
+				}
+				_, h, _ := oci.split_digest(b.digest)
+				res.status_code = 200
+				res.bytes_written = u64(len(b.data))
+				res.sha256_hex = strings.clone(h, alloc)
+				return res, .None
+			}
+		}
+		res.status_code = 404
+		return res, .None
+	}
+
+	eof: [1024]u8
+	arm_tar := make([dynamic]u8)
+	defer delete(arm_tar)
+	cli_append_ustar_file(&arm_tar, "etc/arch", transmute([]u8)string("arm64\n"), 0o644)
+	append(&arm_tar, ..eof[:])
+	arm_ldig := cli_sha256_digest(arm_tar[:])
+	defer delete(arm_ldig)
+
+	amd_tar := make([dynamic]u8)
+	defer delete(amd_tar)
+	cli_append_ustar_file(&amd_tar, "etc/arch", transmute([]u8)string("amd64\n"), 0o644)
+	append(&amd_tar, ..eof[:])
+	amd_ldig := cli_sha256_digest(amd_tar[:])
+	defer delete(amd_ldig)
+
+	arm_cfg_json := fmt.aprintf(
+		`{{"architecture":"arm64","os":"linux","config":{{"Cmd":["/bin/sh"]}},"rootfs":{{"type":"layers","diff_ids":["%s"]}}}}`,
+		arm_ldig,
+	)
+	amd_cfg_json := fmt.aprintf(
+		`{{"architecture":"amd64","os":"linux","config":{{"Cmd":["/bin/sh"]}},"rootfs":{{"type":"layers","diff_ids":["%s"]}}}}`,
+		amd_ldig,
+	)
+	defer { delete(arm_cfg_json); delete(amd_cfg_json) }
+	arm_cfg_bytes := transmute([]u8)arm_cfg_json
+	amd_cfg_bytes := transmute([]u8)amd_cfg_json
+	arm_cfg_dig := cli_sha256_digest(arm_cfg_bytes)
+	amd_cfg_dig := cli_sha256_digest(amd_cfg_bytes)
+	defer { delete(arm_cfg_dig); delete(amd_cfg_dig) }
+
+	arm_man := fmt.aprintf(
+		`{{"schemaVersion":2,"mediaType":"%s","config":{{"mediaType":"%s","digest":"%s","size":%d}},"layers":[{{"mediaType":"application/vnd.oci.image.layer.v1.tar","digest":"%s","size":%d}}]}}`,
+		oci.MEDIA_TYPE_OCI_MANIFEST, oci.MEDIA_TYPE_OCI_CONFIG, arm_cfg_dig, len(arm_cfg_bytes), arm_ldig, len(arm_tar),
+	)
+	amd_man := fmt.aprintf(
+		`{{"schemaVersion":2,"mediaType":"%s","config":{{"mediaType":"%s","digest":"%s","size":%d}},"layers":[{{"mediaType":"application/vnd.oci.image.layer.v1.tar","digest":"%s","size":%d}}]}}`,
+		oci.MEDIA_TYPE_OCI_MANIFEST, oci.MEDIA_TYPE_OCI_CONFIG, amd_cfg_dig, len(amd_cfg_bytes), amd_ldig, len(amd_tar),
+	)
+	defer { delete(arm_man); delete(amd_man) }
+	arm_man_dig := cli_sha256_digest(transmute([]u8)arm_man)
+	amd_man_dig := cli_sha256_digest(transmute([]u8)amd_man)
+	defer { delete(arm_man_dig); delete(amd_man_dig) }
+
+	alpine_idx := fmt.aprintf(
+		`{{"schemaVersion":2,"mediaType":"%s","manifests":[{{"mediaType":"%s","digest":"%s","size":%d,"platform":{{"os":"linux","architecture":"arm64","variant":"v8"}}}},{{"mediaType":"%s","digest":"%s","size":%d,"platform":{{"os":"linux","architecture":"amd64"}}}}]}}`,
+		oci.MEDIA_TYPE_OCI_INDEX,
+		oci.MEDIA_TYPE_OCI_MANIFEST, arm_man_dig, len(arm_man),
+		oci.MEDIA_TYPE_OCI_MANIFEST, amd_man_dig, len(amd_man),
+	)
+	amd_only_idx := fmt.aprintf(
+		`{{"schemaVersion":2,"mediaType":"%s","manifests":[{{"mediaType":"%s","digest":"%s","size":%d,"platform":{{"os":"linux","architecture":"amd64"}}}}]}}`,
+		oci.MEDIA_TYPE_OCI_INDEX,
+		oci.MEDIA_TYPE_OCI_MANIFEST, amd_man_dig, len(amd_man),
+	)
+	defer { delete(alpine_idx); delete(amd_only_idx) }
+
+	arm_man_path := fmt.aprintf("/manifests/%s", arm_man_dig)
+	amd_man_path := fmt.aprintf("/manifests/%s", amd_man_dig)
+	defer { delete(arm_man_path); delete(amd_man_path) }
+
+	routes := []Manifest_Route{
+		{"/v2/library/alpine/manifests/latest", oci.MEDIA_TYPE_OCI_INDEX, alpine_idx},
+		{"/v2/library/amd64only/manifests/1.0", oci.MEDIA_TYPE_OCI_INDEX, amd_only_idx},
+		{arm_man_path, oci.MEDIA_TYPE_OCI_MANIFEST, arm_man},
+		{amd_man_path, oci.MEDIA_TYPE_OCI_MANIFEST, amd_man},
+	}
+	blobs := []CLI_Mock_Blob{
+		{arm_cfg_dig, arm_cfg_bytes},
+		{amd_cfg_dig, amd_cfg_bytes},
+		{arm_ldig, arm_tar[:]},
+		{amd_ldig, amd_tar[:]},
+	}
+	reg := Multi_CLI_Reg{routes = routes, blobs = blobs}
+
+	home_dir := fmt.aprintf("/tmp/dokar_oci_cli_multiarch_%d", os.get_pid())
+	defer { _ = os.remove_all(home_dir); delete(home_dir) }
+	_ = os.make_directory_all(home_dir)
+	env := Env_Paths{dokar_home = home_dir}
+
+	// Place a local arm64 alpine.img to verify --platform linux/amd64 never falsely uses it.
+	local_alpine := fmt.aprintf("%s/%s", home_dir, DEFAULT_ROOTFS_NAME)
+	defer delete(local_alpine)
+	_ = os.write_entire_file(local_alpine, transmute([]u8)string("local-arm64-alpine"))
+
+	base_pull := oci.Pull_Options{
+		client                = oci.HTTP_Client{user_data = &reg, request = req_fn, download_to_file = dl_fn},
+		disable_docker_config = true,
+	}
+	rootfs_opts := ext2.OCI_Build_Options{min_size_mib = 4}
+
+	// 1. Pull alpine:latest as native linux/arm64 into the OCI store.
+	store_dir := resolve_oci_store_dir(env)
+	defer delete(store_dir)
+	{
+		store, serr := oci.store_open(store_dir)
+		testing.expect_value(t, serr, oci.OCI_Error.None)
+		defer oci.store_close(&store)
+		p_arm, r_arm, err_arm := pull_and_materialize(&store, "alpine:latest", base_pull, rootfs_opts)
+		testing.expect_value(t, err_arm, oci.OCI_Error.None)
+		testing.expect_value(t, p_arm.resolved_arch, "arm64")
+		testing.expect_value(t, p_arm.fell_back_to_amd64, false)
+		oci.pulled_image_destroy(&p_arm)
+		oci.rootfs_result_destroy(&r_arm)
+	}
+
+	// 2. resolve_oci_run_target with explicit linux/amd64 MUST NOT hit cached arm64 or local alpine.img!
+	run_opts, rok := parse_run_args([]string{"--rm", "alpine"})
+	defer destroy_run_cli_options(&run_opts)
+	testing.expect(t, rok, "parse run alpine")
+
+	amd_pull := base_pull
+	amd_pull.target_os = "linux"
+	amd_pull.target_arch = "amd64"
+	amd_pull.platform_explicit = true
+	t_amd, ok_amd := resolve_oci_run_target(run_opts, env, amd_pull, rootfs_opts, "/nonexistent-cache")
+	defer destroy_oci_run_target(&t_amd)
+	testing.expectf(t, ok_amd, "resolve alpine linux/amd64 failed: %s", t_amd.err_msg)
+	testing.expect(t, !t_amd.used_local_fast, "must not use local arm64 alpine.img for amd64")
+	testing.expect(t, t_amd.pulled_now, "must pull amd64 manifest instead of hitting cached arm64")
+	testing.expect_value(t, t_amd.resolved_os, "linux")
+	testing.expect_value(t, t_amd.resolved_arch, "amd64")
+	testing.expect_value(t, t_amd.fell_back_to_amd64, false)
+
+	// 3. --pull=never with explicit linux/arm64 rejects cached linux/amd64 alpine:latest.
+	never_opts, nok := parse_run_args([]string{"--rm", "--pull=never", "alpine"})
+	defer destroy_run_cli_options(&never_opts)
+	testing.expect(t, nok, "parse --pull=never")
+	arm_pull := base_pull
+	arm_pull.target_os = "linux"
+	arm_pull.target_arch = "arm64"
+	arm_pull.platform_explicit = true
+	t_never, ok_never := resolve_oci_run_target(never_opts, env, arm_pull, rootfs_opts, "/nonexistent-cache")
+	defer destroy_oci_run_target(&t_never)
+	testing.expect(t, !ok_never, "--pull=never with explicit arm64 must reject cached amd64 image")
+
+	// 4. resolve_oci_run_target on amd64only:1.0 without --platform auto-falls back to linux/amd64.
+	fb_opts, fbok := parse_run_args([]string{"--rm", "amd64only:1.0"})
+	defer destroy_run_cli_options(&fb_opts)
+	testing.expect(t, fbok, "parse amd64only:1.0")
+	t_fb, ok_fb := resolve_oci_run_target(fb_opts, env, base_pull, rootfs_opts, "/nonexistent-cache")
+	defer destroy_oci_run_target(&t_fb)
+	testing.expectf(t, ok_fb, "auto-fallback run target failed: %s", t_fb.err_msg)
+	testing.expect_value(t, t_fb.resolved_os, "linux")
+	testing.expect_value(t, t_fb.resolved_arch, "amd64")
+	testing.expect_value(t, t_fb.fell_back_to_amd64, true)
+
+	// 5. dokar images --format exposes Platform, Os, Architecture; dokar inspect reports amd64.
+	{
+		store, serr := oci.store_open(store_dir)
+		testing.expect_value(t, serr, oci.OCI_Error.None)
+		defer oci.store_close(&store)
+		sums := oci.list_images(&store)
+		defer oci.image_summaries_destroy(sums)
+		im_opts, im_ok := parse_images_args([]string{"--format", "{{.Repository}}:{{.Tag}} {{.Platform}} {{.Os}} {{.Architecture}}"})
+		defer destroy_images_cli_options(&im_opts)
+		testing.expect(t, im_ok, "parse images --format")
+		im_out, im_err, im_fok := format_images_output_checked(sums, im_opts, 1700001000)
+		defer { delete(im_out); delete(im_err) }
+		testing.expectf(t, im_fok, "format images failed: %s", im_err)
+		testing.expect(t, strings.contains(im_out, "alpine:latest linux/amd64 linux amd64"), "images format reports alpine:latest as linux/amd64")
+		testing.expect(t, strings.contains(im_out, "amd64only:1.0 linux/amd64 linux amd64"), "images format reports amd64only:1.0 as linux/amd64")
+	}
+
+	inspect_out, inspect_errs, inspect_code := build_inspect_json(env, []string{"alpine:latest"}, .Image_Only)
+	defer delete(inspect_out)
+	defer {
+		for e in inspect_errs do delete(e)
+		delete(inspect_errs)
+	}
+	testing.expect_value(t, inspect_code, 0)
+	testing.expect(t, strings.contains(inspect_out, `"Architecture": "amd64"`), "inspect JSON reports Architecture=amd64")
+	testing.expect(t, strings.contains(inspect_out, `"Os": "linux"`), "inspect JSON reports Os=linux")
 }

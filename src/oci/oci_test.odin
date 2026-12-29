@@ -711,9 +711,13 @@ test_end_to_end_pull_auth_multiarch_redirect_cache_lookup_list_and_gc :: proc(t:
 		testing.expect(t, r2 == nil && string(b2) == string(layer2_data), "layer 1 bytes on disk")
 	}
 
+	explicit_arm64_opts := opts
+	explicit_arm64_opts.target_os = "linux"
+	explicit_arm64_opts.target_arch = "arm64"
+	explicit_arm64_opts.platform_explicit = true
 	ref_amd64 := fmt.aprintf("127.0.0.1:%d/test/amd64only:1.0", reg_port)
 	defer delete(ref_amd64)
-	amd_img, amd_err := pull_image(&store, ref_amd64, opts)
+	amd_img, amd_err := pull_image(&store, ref_amd64, explicit_arm64_opts)
 	defer pulled_image_destroy(&amd_img)
 	testing.expect_value(t, amd_err, OCI_Error.No_Matching_Platform)
 
@@ -1930,4 +1934,314 @@ test_oci_pull_image_sweeps_dead_tmp_and_overwritten_tag :: proc(t: ^testing.T) {
 	testing.expect(t, !os.is_file(r1_path), "re-pulling tag to new digest MUST auto-remove old unreferenced rootfs")
 	testing.expect(t, !os.is_file(lay1_bpath), "re-pulling tag to new digest MUST auto-remove old unreferenced layer blob")
 	testing.expect(t, os.is_file(live_part), "live-PID .part STILL preserved after tag-overwrite GC")
+}
+
+@(test)
+test_normalize_platform_and_select_amd64_descriptor :: proc(t: ^testing.T) {
+	Arm_Case :: struct {
+		input:     string,
+		want_os:   string,
+		want_arch: string,
+		want_ok:   bool,
+	}
+	cases := [?]Arm_Case{
+		{"linux/arm64", "linux", "arm64", true},
+		{"linux/arm64/v8", "linux", "arm64", true},
+		{"arm64", "linux", "arm64", true},
+		{"aarch64", "linux", "arm64", true},
+		{"linux/aarch64", "linux", "arm64", true},
+		{"LINUX/ARM64/V8", "linux", "arm64", true},
+		{"linux/amd64", "linux", "amd64", true},
+		{"amd64", "linux", "amd64", true},
+		{"x86_64", "linux", "amd64", true},
+		{"linux/x86_64", "linux", "amd64", true},
+		{"LINUX/AMD64", "linux", "amd64", true},
+		{"", "", "", false},
+		{"linux/386", "", "", false},
+		{"linux/s390x", "", "", false},
+		{"linux/riscv64", "", "", false},
+		{"linux/arm/v7", "", "", false},
+		{"windows/amd64", "", "", false},
+		{"darwin/arm64", "", "", false},
+		{"bogus", "", "", false},
+	}
+	for tc in cases {
+		got_os, got_arch, got_ok := normalize_platform(tc.input)
+		testing.expectf(t, got_ok == tc.want_ok, "normalize_platform(%q) ok=%v want %v", tc.input, got_ok, tc.want_ok)
+		testing.expectf(t, got_os == tc.want_os, "normalize_platform(%q) os=%q want %q", tc.input, got_os, tc.want_os)
+		testing.expectf(t, got_arch == tc.want_arch, "normalize_platform(%q) arch=%q want %q", tc.input, got_arch, tc.want_arch)
+	}
+
+	testing.expect_value(t, canonical_platform("linux", "arm64"), "linux/arm64")
+	testing.expect_value(t, canonical_platform("linux", "amd64"), "linux/amd64")
+	testing.expect_value(t, canonical_platform("windows", "amd64"), "")
+	testing.expect(t, strings.contains(UNSUPPORTED_PLATFORM_ERR_MSG, "linux/arm64"), "error mentions linux/arm64")
+	testing.expect(t, strings.contains(UNSUPPORTED_PLATFORM_ERR_MSG, "linux/amd64"), "error mentions linux/amd64")
+
+	d_v3 := "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+	d_base := "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+	d_arm := "sha256:3333333333333333333333333333333333333333333333333333333333333333"
+
+	descs := []Descriptor{
+		{digest = d_v3, platform = {os = "linux", architecture = "amd64", variant = "v3"}},
+		{digest = d_arm, platform = {os = "linux", architecture = "arm64", variant = "v8"}},
+		{digest = d_base, platform = {os = "linux", architecture = "amd64", variant = ""}},
+	}
+	chosen_amd, ok_amd := select_platform_descriptor(descs, "linux", "amd64")
+	testing.expect(t, ok_amd, "should select linux/amd64")
+	testing.expect_value(t, chosen_amd.digest, d_base)
+
+	// Alias x86_64 in descriptor matches amd64.
+	alias_descs := []Descriptor{
+		{digest = d_base, platform = {os = "linux", architecture = "x86_64"}},
+	}
+	chosen_alias, ok_alias := select_platform_descriptor(alias_descs, "linux", "amd64")
+	testing.expect(t, ok_alias, "should match x86_64 alias as amd64")
+	testing.expect_value(t, chosen_alias.digest, d_base)
+
+	// Arm64-only index returns false when requesting linux/amd64.
+	arm_only := []Descriptor{
+		{digest = d_arm, platform = {os = "linux", architecture = "arm64", variant = "v8"}},
+	}
+	_, ok_miss := select_platform_descriptor(arm_only, "linux", "amd64")
+	testing.expect(t, !ok_miss, "arm64-only index must not match linux/amd64")
+}
+
+@(test)
+test_multiarch_pull_auto_fallback_explicit_rejection_and_tag_switching :: proc(t: ^testing.T) {
+	Manifest_Entry :: struct {
+		key:          string, // substring matched after "/v2/"
+		content_type: string,
+		body:         string,
+	}
+	Blob_Entry :: struct {
+		digest: string,
+		data:   []u8,
+	}
+	Multi_Mock :: struct {
+		manifests: []Manifest_Entry,
+		blobs:     []Blob_Entry,
+	}
+
+	mock_req :: proc(ud: rawptr, req: HTTP_Request, alloc := context.allocator) -> (resp: HTTP_Response, err: HTTP_Error) {
+		m := (^Multi_Mock)(ud)
+		resp.headers = make([dynamic]HTTP_Header, 0, 2, alloc)
+		resp.body = make([dynamic]u8, 0, 0, alloc)
+		resp.final_url = strings.clone(req.url, alloc)
+		if idx := strings.index(req.url, "/v2/"); idx >= 0 {
+			path := req.url[idx + 4:]
+			for me in m.manifests {
+				if path == me.key {
+					resp.status_code = 200
+					append(&resp.headers, HTTP_Header{
+						name  = strings.clone("Content-Type", alloc),
+						value = strings.clone(me.content_type, alloc),
+					})
+					append(&resp.body, ..transmute([]u8)me.body)
+					return resp, .None
+				}
+			}
+		}
+		resp.status_code = 404
+		return resp, .None
+	}
+	mock_dl :: proc(ud: rawptr, req: HTTP_Request, dest_path: string, alloc := context.allocator) -> (res: HTTP_Download_Result, err: HTTP_Error) {
+		m := (^Multi_Mock)(ud)
+		res.headers = make([dynamic]HTTP_Header, 0, 1, alloc)
+		res.final_url = strings.clone(req.url, alloc)
+		for b in m.blobs {
+			if strings.has_suffix(req.url, b.digest) {
+				if os.write_entire_file(dest_path, b.data) != nil {
+					return res, .File_Write_Failed
+				}
+				_, hex_part, _ := split_digest(b.digest)
+				res.status_code = 200
+				res.bytes_written = u64(len(b.data))
+				res.sha256_hex = strings.clone(hex_part, alloc)
+				return res, .None
+			}
+		}
+		res.status_code = 404
+		return res, .None
+	}
+
+	arm_layer := transmute([]u8)string("arm64-layer-bytes")
+	amd_layer := transmute([]u8)string("amd64-layer-bytes-distinct")
+	arm_lay_dig := compute_sha256_digest(arm_layer, context.allocator)
+	amd_lay_dig := compute_sha256_digest(amd_layer, context.allocator)
+	defer { delete(arm_lay_dig); delete(amd_lay_dig) }
+
+	arm_cfg := transmute([]u8)string(`{"architecture":"arm64","os":"linux","config":{"Cmd":["/bin/arm"]}}`)
+	amd_cfg := transmute([]u8)string(`{"architecture":"amd64","os":"linux","config":{"Cmd":["/bin/amd"]}}`)
+	s390x_cfg := transmute([]u8)string(`{"architecture":"s390x","os":"linux","config":{"Cmd":["/bin/s390x"]}}`)
+	win_cfg := transmute([]u8)string(`{"architecture":"amd64","os":"windows","config":{"Cmd":["cmd.exe"]}}`)
+	arm_cfg_dig := compute_sha256_digest(arm_cfg, context.allocator)
+	amd_cfg_dig := compute_sha256_digest(amd_cfg, context.allocator)
+	s390x_cfg_dig := compute_sha256_digest(s390x_cfg, context.allocator)
+	win_cfg_dig := compute_sha256_digest(win_cfg, context.allocator)
+	defer { delete(arm_cfg_dig); delete(amd_cfg_dig); delete(s390x_cfg_dig); delete(win_cfg_dig) }
+
+	arm_man := fmt.aprintf(
+		`{{"schemaVersion":2,"mediaType":"%s","config":{{"mediaType":"%s","digest":"%s","size":%d}},"layers":[{{"mediaType":"%s","digest":"%s","size":%d}}]}}`,
+		MEDIA_TYPE_OCI_MANIFEST, MEDIA_TYPE_OCI_CONFIG, arm_cfg_dig, len(arm_cfg), MEDIA_TYPE_OCI_LAYER_GZIP, arm_lay_dig, len(arm_layer),
+	)
+	amd_man := fmt.aprintf(
+		`{{"schemaVersion":2,"mediaType":"%s","config":{{"mediaType":"%s","digest":"%s","size":%d}},"layers":[{{"mediaType":"%s","digest":"%s","size":%d}}]}}`,
+		MEDIA_TYPE_OCI_MANIFEST, MEDIA_TYPE_OCI_CONFIG, amd_cfg_dig, len(amd_cfg), MEDIA_TYPE_OCI_LAYER_GZIP, amd_lay_dig, len(amd_layer),
+	)
+	s390x_man := fmt.aprintf(
+		`{{"schemaVersion":2,"mediaType":"%s","config":{{"mediaType":"%s","digest":"%s","size":%d}},"layers":[{{"mediaType":"%s","digest":"%s","size":%d}}]}}`,
+		MEDIA_TYPE_OCI_MANIFEST, MEDIA_TYPE_OCI_CONFIG, s390x_cfg_dig, len(s390x_cfg), MEDIA_TYPE_OCI_LAYER_GZIP, amd_lay_dig, len(amd_layer),
+	)
+	win_man := fmt.aprintf(
+		`{{"schemaVersion":2,"mediaType":"%s","config":{{"mediaType":"%s","digest":"%s","size":%d}},"layers":[{{"mediaType":"%s","digest":"%s","size":%d}}]}}`,
+		MEDIA_TYPE_OCI_MANIFEST, MEDIA_TYPE_OCI_CONFIG, win_cfg_dig, len(win_cfg), MEDIA_TYPE_OCI_LAYER_GZIP, amd_lay_dig, len(amd_layer),
+	)
+	defer { delete(arm_man); delete(amd_man); delete(s390x_man); delete(win_man) }
+
+	arm_man_dig := compute_sha256_digest(transmute([]u8)arm_man, context.allocator)
+	amd_man_dig := compute_sha256_digest(transmute([]u8)amd_man, context.allocator)
+	defer { delete(arm_man_dig); delete(amd_man_dig) }
+
+	multi_index := fmt.aprintf(
+		`{{"schemaVersion":2,"mediaType":"%s","manifests":[{{"mediaType":"%s","digest":"%s","size":%d,"platform":{{"os":"linux","architecture":"amd64"}}}},{{"mediaType":"%s","digest":"%s","size":%d,"platform":{{"os":"linux","architecture":"arm64","variant":"v8"}}}}]}}`,
+		MEDIA_TYPE_OCI_INDEX,
+		MEDIA_TYPE_OCI_MANIFEST, amd_man_dig, len(amd_man),
+		MEDIA_TYPE_OCI_MANIFEST, arm_man_dig, len(arm_man),
+	)
+	amd64_only_index := fmt.aprintf(
+		`{{"schemaVersion":2,"mediaType":"%s","manifests":[{{"mediaType":"%s","digest":"%s","size":%d,"platform":{{"os":"linux","architecture":"amd64"}}}}]}}`,
+		MEDIA_TYPE_DOCKER_MANIFEST_LIST,
+		MEDIA_TYPE_OCI_MANIFEST, amd_man_dig, len(amd_man),
+	)
+	defer { delete(multi_index); delete(amd64_only_index) }
+
+	k_multi_arm := fmt.aprintf("demo/multi/manifests/%s", arm_man_dig)
+	k_multi_amd := fmt.aprintf("demo/multi/manifests/%s", amd_man_dig)
+	k_amd_idx_man := fmt.aprintf("demo/amd64idx/manifests/%s", amd_man_dig)
+	defer { delete(k_multi_arm); delete(k_multi_amd); delete(k_amd_idx_man) }
+
+	manifests := []Manifest_Entry{
+		{"demo/multi/manifests/latest", MEDIA_TYPE_OCI_INDEX, multi_index},
+		{k_multi_arm, MEDIA_TYPE_OCI_MANIFEST, arm_man},
+		{k_multi_amd, MEDIA_TYPE_OCI_MANIFEST, amd_man},
+		{"demo/amd64idx/manifests/1.0", MEDIA_TYPE_DOCKER_MANIFEST_LIST, amd64_only_index},
+		{k_amd_idx_man, MEDIA_TYPE_OCI_MANIFEST, amd_man},
+		{"demo/amd64single/manifests/1.0", MEDIA_TYPE_OCI_MANIFEST, amd_man},
+		{"demo/arm64single/manifests/1.0", MEDIA_TYPE_OCI_MANIFEST, arm_man},
+		{"demo/s390x/manifests/1.0", MEDIA_TYPE_OCI_MANIFEST, s390x_man},
+		{"demo/win/manifests/1.0", MEDIA_TYPE_OCI_MANIFEST, win_man},
+	}
+	blobs := []Blob_Entry{
+		{arm_cfg_dig, arm_cfg},
+		{amd_cfg_dig, amd_cfg},
+		{s390x_cfg_dig, s390x_cfg},
+		{win_cfg_dig, win_cfg},
+		{arm_lay_dig, arm_layer},
+		{amd_lay_dig, amd_layer},
+	}
+	mm := Multi_Mock{manifests = manifests, blobs = blobs}
+
+	store_dir := fmt.aprintf("/tmp/dokar_multiarch_oci_%d_%d", os.get_pid(), time.tick_now()._nsec)
+	defer { _ = os.remove_all(store_dir); delete(store_dir) }
+	store, serr := store_open(store_dir)
+	testing.expect_value(t, serr, OCI_Error.None)
+	defer store_close(&store)
+
+	base_opts := Pull_Options{
+		client                = HTTP_Client{user_data = &mm, request = mock_req, download_to_file = mock_dl},
+		insecure_http         = true,
+		disable_docker_config = true,
+	}
+
+	// 1. Multi-arch index with default options picks native linux/arm64 without fallback.
+	img_arm, err_arm := pull_image(&store, "127.0.0.1:5000/demo/multi:latest", base_opts)
+	testing.expect_value(t, err_arm, OCI_Error.None)
+	defer pulled_image_destroy(&img_arm)
+	testing.expect_value(t, img_arm.manifest_digest, arm_man_dig)
+	testing.expect_value(t, img_arm.resolved_os, "linux")
+	testing.expect_value(t, img_arm.resolved_arch, "arm64")
+	testing.expect_value(t, img_arm.fell_back_to_amd64, false)
+
+	// 2. Local lookup with explicit linux/amd64 MUST NOT falsely hit cached linux/arm64.
+	_, miss_err := lookup_image(&store, "127.0.0.1:5000/demo/multi:latest", context.allocator, "linux", "amd64", true)
+	testing.expect_value(t, miss_err, OCI_Error.No_Matching_Platform)
+	hit_arm, hit_arm_err := lookup_image(&store, "127.0.0.1:5000/demo/multi:latest", context.allocator, "linux", "arm64", true)
+	testing.expect_value(t, hit_arm_err, OCI_Error.None)
+	testing.expect_value(t, hit_arm.resolved_arch, "arm64")
+	pulled_image_destroy(&hit_arm)
+
+	// 3. Pulling same tag with explicit --platform linux/amd64 switches local tag cleanly.
+	amd_opts := base_opts
+	amd_opts.target_os = "linux"
+	amd_opts.target_arch = "amd64"
+	amd_opts.platform_explicit = true
+	img_amd, err_amd := pull_image(&store, "127.0.0.1:5000/demo/multi:latest", amd_opts)
+	testing.expect_value(t, err_amd, OCI_Error.None)
+	defer pulled_image_destroy(&img_amd)
+	testing.expect_value(t, img_amd.manifest_digest, amd_man_dig)
+	testing.expect_value(t, img_amd.resolved_os, "linux")
+	testing.expect_value(t, img_amd.resolved_arch, "amd64")
+	testing.expect_value(t, img_amd.fell_back_to_amd64, false)
+
+	// Now explicit arm64 lookup fails, explicit amd64 lookup succeeds, and list_images reports amd64.
+	_, miss_arm_err := lookup_image(&store, "127.0.0.1:5000/demo/multi:latest", context.allocator, "linux", "arm64", true)
+	testing.expect_value(t, miss_arm_err, OCI_Error.No_Matching_Platform)
+	hit_amd, hit_amd_err := lookup_image(&store, "127.0.0.1:5000/demo/multi:latest", context.allocator, "linux", "amd64", true)
+	testing.expect_value(t, hit_amd_err, OCI_Error.None)
+	testing.expect_value(t, hit_amd.resolved_os, "linux")
+	testing.expect_value(t, hit_amd.resolved_arch, "amd64")
+	pulled_image_destroy(&hit_amd)
+
+	sums := list_images(&store)
+	defer image_summaries_destroy(sums)
+	testing.expect_value(t, len(sums), 1)
+	if len(sums) == 1 {
+		testing.expect_value(t, sums[0].os, "linux")
+		testing.expect_value(t, sums[0].architecture, "amd64")
+	}
+
+	// 4. Auto-fallback on amd64-only OCI index when --platform is omitted.
+	fb_idx, fb_idx_err := pull_image(&store, "127.0.0.1:5000/demo/amd64idx:1.0", base_opts)
+	testing.expect_value(t, fb_idx_err, OCI_Error.None)
+	defer pulled_image_destroy(&fb_idx)
+	testing.expect_value(t, fb_idx.fell_back_to_amd64, true)
+	testing.expect_value(t, fb_idx.resolved_os, "linux")
+	testing.expect_value(t, fb_idx.resolved_arch, "amd64")
+	testing.expect_value(t, fb_idx.manifest_digest, amd_man_dig)
+
+	// Non-explicit default lookup hits cached auto-fallback amd64 image.
+	hit_fb, hit_fb_err := lookup_image(&store, "127.0.0.1:5000/demo/amd64idx:1.0", context.allocator, "linux", "arm64", false)
+	testing.expect_value(t, hit_fb_err, OCI_Error.None)
+	testing.expect_value(t, hit_fb.resolved_arch, "amd64")
+	pulled_image_destroy(&hit_fb)
+
+	// 5. Explicit --platform linux/arm64 MUST reject amd64-only index.
+	explicit_arm_opts := base_opts
+	explicit_arm_opts.target_os = "linux"
+	explicit_arm_opts.target_arch = "arm64"
+	explicit_arm_opts.platform_explicit = true
+	_, rej_idx_err := pull_image(&store, "127.0.0.1:5000/demo/amd64idx:1.0", explicit_arm_opts)
+	testing.expect_value(t, rej_idx_err, OCI_Error.No_Matching_Platform)
+
+	// 6. Auto-fallback on amd64-only single-architecture manifest when --platform is omitted.
+	fb_single, fb_single_err := pull_image(&store, "127.0.0.1:5000/demo/amd64single:1.0", base_opts)
+	testing.expect_value(t, fb_single_err, OCI_Error.None)
+	defer pulled_image_destroy(&fb_single)
+	testing.expect_value(t, fb_single.fell_back_to_amd64, true)
+	testing.expect_value(t, fb_single.resolved_os, "linux")
+	testing.expect_value(t, fb_single.resolved_arch, "amd64")
+
+	// 7. Explicit --platform linux/arm64 rejects amd64 single-arch manifest;
+	//    explicit --platform linux/amd64 rejects arm64 single-arch manifest.
+	_, rej_single_arm := pull_image(&store, "127.0.0.1:5000/demo/amd64single:1.0", explicit_arm_opts)
+	testing.expect_value(t, rej_single_arm, OCI_Error.No_Matching_Platform)
+	_, rej_single_amd := pull_image(&store, "127.0.0.1:5000/demo/arm64single:1.0", amd_opts)
+	testing.expect_value(t, rej_single_amd, OCI_Error.No_Matching_Platform)
+
+	// 8. Unsupported single-arch manifests (s390x, windows/amd64) are rejected even without --platform.
+	_, rej_s390x := pull_image(&store, "127.0.0.1:5000/demo/s390x:1.0", base_opts)
+	testing.expect_value(t, rej_s390x, OCI_Error.No_Matching_Platform)
+	_, rej_win := pull_image(&store, "127.0.0.1:5000/demo/win:1.0", base_opts)
+	testing.expect_value(t, rej_win, OCI_Error.No_Matching_Platform)
 }
