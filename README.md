@@ -14,10 +14,10 @@
 
 ## What is Dokar?
 
-Dokar runs each Linux container on Apple Silicon macOS as a standalone ARM64 microVM process directly on Apple's `Hypervisor.framework`, instead of using a shared, always-on Linux VM and background daemon.
+Dokar runs each Linux container on Apple Silicon macOS as a standalone microVM process instead of using a shared, always-on Linux VM and background daemon. Native `linux/arm64` containers run directly on Dokar's pure-Odin `Hypervisor.framework` VMM, and `linux/amd64` containers run zero-bloat through Apple's official Rosetta 2 lane (`Virtualization.framework` + AOT caching) with automatic fallback for `amd64`-only images.
 
-<!-- dowel:claim key=readme-highlights-architecture kind=derived_fact supports=entity-425e6b973f5fe660,entity-1f99d61648b9e4be,entity-c7517b8bedc1e42d,entity-8ed910fc5f07cb1a,entity-bbdff5ce8d57140e,entity-fafa509f976262cf,entity-74f0fa2c30ca917f,entity-382d62a870611837,entity-bfa0164a7e699201,entity-2fed6a4cfe743961,entity-1efa81ced2f7d64a,entity-7a5cc9b590723bb5 relies=behavior tests=entity-151a32242a33da82,entity-42e11b002655b77c,entity-a45e04afb6687258 -->
-What sets Dokar apart is the combination: zero background daemon (no `system start`, and `0 B` idle RAM when nothing is running), a custom pure-Odin VMM directly on `Hypervisor.framework` with full control over memory and devices for Firecracker-style millisecond warm VM snapshots and ~32 ms custom-kernel cold boots, and drop-in Docker CLI and Compose workflows paired with a native macOS app.
+<!-- dowel:claim key=readme-highlights-architecture kind=derived_fact supports=entity-425e6b973f5fe660,entity-1f99d61648b9e4be,entity-c7517b8bedc1e42d,entity-8ed910fc5f07cb1a,entity-bbdff5ce8d57140e,entity-fafa509f976262cf,entity-74f0fa2c30ca917f,entity-382d62a870611837,entity-bfa0164a7e699201,entity-2fed6a4cfe743961,entity-1efa81ced2f7d64a,entity-7a5cc9b590723bb5,entity-59eb9dcc6eac7041,entity-0ae78d2c8b89a95c,entity-1e6a31fce45e1f04 relies=behavior tests=entity-151a32242a33da82,entity-42e11b002655b77c,entity-a45e04afb6687258,entity-f56b1a85007ab554,entity-3c7a5e7cd626813d -->
+What sets Dokar apart is the combination: zero background daemon (no `system start`, and `0 B` idle RAM when nothing is running), a custom pure-Odin `Hypervisor.framework` VMM for native `linux/arm64` (with Firecracker-style millisecond warm VM snapshots and ~32 ms custom-kernel cold boots) paired with a zero-bloat Apple Rosetta 2 lane for `linux/amd64`, and drop-in Docker CLI and Compose workflows alongside a native macOS app.
 
 ## Why Dokar?
 
@@ -34,6 +34,7 @@ What sets Dokar apart is the combination: zero background daemon (no `system sta
 <!-- dowel:claim key=readme-requirements-and-install kind=derived_fact supports=entity-4e2b9c3353f2a22f,entity-5d5a2356b2955fdf,entity-59c00905373921b6,entity-8d78cc4bf581423f,entity-1b1da42ab888764c -->
 - **Mac:** Apple Silicon (`darwin/arm64`) running macOS 15+ with Xcode Command Line Tools
 - **Odin & linker:** `brew install odin lld`
+- **Rosetta 2 (optional, for `linux/amd64`):** `softwareupdate --install-rosetta`
 - **Desktop app only:** Go 1.27+ and `python3` *(not needed for CLI-only installs)*
 - **Utilities:** `curl` and `tar` *(used during install to fetch the guest kernel and terminal library)*
 
@@ -67,6 +68,7 @@ Make sure `~/.local/bin` is on your `PATH`. Container images are pulled automati
 
 ```sh
 dokar run --rm alpine echo hi
+dokar run --rm --platform linux/amd64 alpine uname -m
 dokar run --rm -it alpine
 dokar run --rm -v "$PWD":/workspace -w /workspace alpine ls -la
 ```
@@ -143,12 +145,12 @@ The host runtime and freestanding Linux guest `/init` are written in Odin; `Doka
 
 ```text
 .
-├── src/          # Odin VMM, Hypervisor.framework bindings, VirtIO, networking, OCI, build, compose, snapshots, CLI
+├── src/          # Odin VMM, Hypervisor.framework + VZ Rosetta 2 bridge, VirtIO, networking, OCI, build, compose, CLI
 ├── guest/        # Freestanding Odin Linux ARM64 PID 1 /init (no libc, zero heap allocations)
 ├── kernel/       # Minimal monolithic ARM64 Linux kernel config (dokar_arm64.config)
 ├── desktop/      # Native macOS app (Dokar.app, Go + MyGo UI)
 ├── scripts/      # Out-of-tree installer, custom kernel builder, and notarized DMG release pipeline
-├── packaging/    # macOS Hypervisor.framework entitlements
+├── packaging/    # macOS Hypervisor.framework and Virtualization.framework entitlements
 ├── assets/       # Project assets (Dokar.app icon and screenshot)
 ├── Makefile      # Build, test, kernel, and install targets
 └── LICENSE       # MIT License
@@ -167,12 +169,12 @@ Prefer `make install` or `scripts/install.sh` for day-to-day local installation 
 
 ## Current Scope
 
-<!-- dowel:claim key=readme-current-scope kind=derived_fact supports=entity-c4c6056d283a213b,entity-8e8c15e191376c91,entity-74f0fa2c30ca917f,entity-c5e42bec914f9954,entity-b0863dc5fabb7803,entity-382d62a870611837,entity-bfa0164a7e699201,entity-2fed6a4cfe743961,entity-4acf268e3130bf2b,entity-9a7ed24c7825a780,entity-1efa81ced2f7d64a,entity-7a5cc9b590723bb5,entity-a0072b89fac1fe9e,entity-ce0e504afe5183d6,entity-618acd6e19df8917,entity-62205a5e87c7a0f1,entity-90bf7080ffbae0a2,entity-8efeb66f068a0f90 relies=behavior tests=entity-9d10b474e6465169,entity-42e11b002655b77c,entity-a45e04afb6687258,entity-4550057b0b5a7c8e,entity-4668e22229081715,entity-fc424482ab8018aa -->
-- **Platform:** Apple Silicon Macs (`darwin/arm64`) running `linux/arm64` images only (no `linux/amd64` / Rosetta 2 translation, Intel Macs, Linux, or Windows hosts).
+<!-- dowel:claim key=readme-current-scope kind=derived_fact supports=entity-c4c6056d283a213b,entity-8e8c15e191376c91,entity-74f0fa2c30ca917f,entity-c5e42bec914f9954,entity-b0863dc5fabb7803,entity-382d62a870611837,entity-bfa0164a7e699201,entity-2fed6a4cfe743961,entity-4acf268e3130bf2b,entity-9a7ed24c7825a780,entity-1efa81ced2f7d64a,entity-7a5cc9b590723bb5,entity-a0072b89fac1fe9e,entity-ce0e504afe5183d6,entity-618acd6e19df8917,entity-62205a5e87c7a0f1,entity-90bf7080ffbae0a2,entity-8efeb66f068a0f90,entity-59eb9dcc6eac7041,entity-0ae78d2c8b89a95c,entity-ffa1ebb69c0ad539,entity-06a568354f8f7c0e relies=behavior tests=entity-9d10b474e6465169,entity-42e11b002655b77c,entity-a45e04afb6687258,entity-4550057b0b5a7c8e,entity-4668e22229081715,entity-fc424482ab8018aa,entity-f56b1a85007ab554,entity-eeebb696c1e1328c,entity-0bf0b67a3dd59efe -->
+- **Platform:** Apple Silicon Macs (`darwin/arm64`) running native `linux/arm64` images (pure-Odin `Hypervisor.framework` VMM) and `linux/amd64` images via Apple's official Rosetta 2 lane (`Virtualization.framework` + AOT caching, with automatic fallback for `amd64`-only images; requires macOS Rosetta 2 installed). No Intel Macs, Linux, or Windows hosts.
 - **Resources:** Per-container memory ceiling is set at launch (host-aware default 2-4 GiB) with automatic downward memory reclaim via `virtio-balloon`, and `1-16` vCPUs per microVM.
 - **Networking:** IPv4 user-space NAT (with TCP/UDP port publishing and `host.docker.internal`) and daemonless user-defined bridge networks with peer DNS; no IPv6, `--network=host`, or attaching a container to multiple networks (`network connect`/`disconnect`) yet.
 - **Builds & Compose:** Local multi-stage `dokar build` (with `.dockerignore`, BuildKit cache/bind/tmpfs mounts, step cache, and `builder prune`) and single-replica `dokar compose` stacks (including healthcheck-gated `depends_on`); no `buildx`, `--secret`/`--ssh`, or `compose --scale` yet.
-- **Registries & Storage:** Authenticated pulls and single-platform (`linux/arm64`) `dokar push` via `dokar login`/`logout` and `~/.docker/config.json` (`credsStore` and `credHelpers` included); warm VM snapshots require VMs without active host bind or volume mounts; `commit`, `save`, and `load` are not implemented yet.
+- **Registries & Storage:** Authenticated pulls and single-platform (`linux/arm64` or `linux/amd64`) `dokar push` via `dokar login`/`logout` and `~/.docker/config.json` (`credsStore` and `credHelpers` included); warm VM snapshots require native `linux/arm64` VMs without active host bind or volume mounts; `commit`, `save`, and `load` are not implemented yet.
 - **Distribution:** Installed from source via `make install` or packaged into signed, Apple-notarized `.dmg` releases via `make release`; no Homebrew formula or prebuilt GitHub release downloads yet.
 
 ## License
