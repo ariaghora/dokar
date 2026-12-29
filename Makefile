@@ -45,7 +45,7 @@ test: $(VZ_OBJ)
 	$(ODIN) test src/oci
 	$(ODIN) test src/snapshot
 	$(ODIN) test src/build
-	$(ODIN) test src/docker_api
+	$(ODIN) test src/docker_api -minimum-os-version:$(ODIN_MIN_OS) $(VZ_LDFLAGS)
 
 test-desktop:
 	go -C desktop test -count=1 ./...
