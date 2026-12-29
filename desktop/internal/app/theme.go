@@ -630,6 +630,7 @@ func sheetErrorBanner(c *ui.Context, msg string) {
 // moving smoothly on pillSpring behind the labels.
 func pillTabTrack(c *ui.Context, trackBg ui.Color, selected *int, labels ...string) bool {
 	changed := false
+	prev := *selected
 	seg := ui.SegmentedBase(c, selected, len(labels))
 	place := newGlidePlacer(c, seg.Track)
 	placed := place.box.W > 0 || place.box.H > 0
@@ -711,7 +712,7 @@ func pillTabTrack(c *ui.Context, trackBg ui.Color, selected *int, labels ...stri
 				}
 			}
 		})
-	return changed
+	return changed || *selected != prev
 }
 
 // groupCard renders a rounded #16161A grouped card with 1px #25252B border and radius 12.
