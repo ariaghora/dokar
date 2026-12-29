@@ -2663,3 +2663,94 @@ test_compose_config_argv0_shim_help_error_and_clean_normal_output :: proc(t: ^te
 		testing.expect_value(t, strings.to_string(out_b), "api\n")
 	}
 }
+
+@(test)
+test_compose_platform_amd64_normalization_and_forwarding :: proc(t: ^testing.T) {
+	dotenv := make(map[string]string, 2, context.allocator)
+	defer destroy_string_map(&dotenv, context.allocator)
+	yaml := `
+services:
+  web:
+    image: myapp:amd64
+    build:
+      context: .
+    platform: linux/amd64
+  worker:
+    image: alpine:3.21
+    platform: x86_64
+`
+	proj, perr, pok := parse_compose_documents([]string{yaml}, []string{"/tmp/proj"}, []string{"/tmp/proj/compose.yml"}, "demo", "/tmp/proj", dotenv, nil, context.allocator)
+	defer delete(perr)
+	defer destroy_compose_project(&proj)
+	testing.expectf(t, pok, "compose yaml with linux/amd64 and x86_64 alias must parse: %s", perr)
+	testing.expect_value(t, len(proj.services), 2)
+	testing.expect_value(t, proj.services[0].platform, "linux/amd64")
+	testing.expect_value(t, proj.services[1].platform, "linux/amd64")
+
+	// Verify build_service_build_args forwards --platform linux/amd64.
+	bargv, berr, bok := build_service_build_args(&proj, &proj.services[0], false, nil)
+	defer delete(berr)
+	defer destroy_compose_string_list(&bargv)
+	testing.expectf(t, bok, "build_service_build_args failed: %s", berr)
+	found_build_plat := false
+	for i := 0; i + 1 < len(bargv); i += 1 {
+		if bargv[i] == "--platform" && bargv[i + 1] == "linux/amd64" {
+			found_build_plat = true
+			break
+		}
+	}
+	testing.expect(t, found_build_plat, "compose build argv must forward --platform linux/amd64")
+
+	// Verify build_service_run_args forwards --platform linux/amd64.
+	rargv, rerr, rok := build_service_run_args(&proj, &proj.services[1], COMPOSE_FULL_CAPABILITIES, nil, context.allocator)
+	defer delete(rerr)
+	defer destroy_compose_string_list(&rargv)
+	testing.expectf(t, rok, "build_service_run_args failed: %s", rerr)
+	found_run_plat := false
+	for i := 0; i + 1 < len(rargv); i += 1 {
+		if rargv[i] == "--platform" && rargv[i + 1] == "linux/amd64" {
+			found_run_plat = true
+			break
+		}
+	}
+	testing.expect(t, found_run_plat, "compose run argv must forward --platform linux/amd64")
+
+	// Verify build_service_oneoff_run_args forwards --platform linux/amd64.
+	ropts, ropts_ok := parse_compose_run_args([]string{"--rm", "worker"}, context.allocator)
+	defer destroy_compose_run_options(&ropts)
+	testing.expect(t, ropts_ok, "parse compose run args")
+	oargv, oerr, ook := build_service_oneoff_run_args(&proj, &proj.services[1], &ropts, "demo-worker-run-1", false, COMPOSE_FULL_CAPABILITIES, nil, context.allocator)
+	defer delete(oerr)
+	defer destroy_compose_string_list(&oargv)
+	testing.expectf(t, ook, "build_service_oneoff_run_args failed: %s", oerr)
+	found_oneoff_plat := false
+	for i := 0; i + 1 < len(oargv); i += 1 {
+		if oargv[i] == "--platform" && oargv[i + 1] == "linux/amd64" {
+			found_oneoff_plat = true
+			break
+		}
+	}
+	testing.expect(t, found_oneoff_plat, "compose one-off run argv must forward --platform linux/amd64")
+
+	// Verify plan_compose_pull_jobs preserves normalized linux/amd64 platform.
+	order := []int{0, 1}
+	pjobs := plan_compose_pull_jobs(&proj, order, "always", nil, nil)
+	defer destroy_compose_pull_jobs(&pjobs)
+	testing.expect_value(t, len(pjobs), 2)
+	if len(pjobs) == 2 {
+		testing.expect_value(t, pjobs[0].platform, "linux/amd64")
+		testing.expect_value(t, pjobs[1].platform, "linux/amd64")
+	}
+
+	// Unsupported platform must be rejected cleanly.
+	bad_yaml := `
+services:
+  bad:
+    image: alpine
+    platform: windows/amd64
+`
+	bad_proj, bad_err, bad_ok := parse_compose_documents([]string{bad_yaml}, []string{"/tmp/proj"}, []string{"/tmp/proj/compose.yml"}, "demo", "/tmp/proj", dotenv, nil, context.allocator)
+	defer delete(bad_err)
+	defer destroy_compose_project(&bad_proj)
+	testing.expect(t, !bad_ok, "unsupported compose service platform must be rejected")
+}

@@ -1257,3 +1257,50 @@ test_security_bridge_buffer_cap_events_data_dup_open_and_cancel :: proc(t: ^test
 		thread.destroy(th)
 	}
 }
+
+@(test)
+test_container_inspect_reports_amd64_platform_and_architecture :: proc(t: ^testing.T) {
+	home := fmt.aprintf("/tmp/dokar_amd64_api_%d_%d", os.get_pid(), time.tick_now()._nsec)
+	defer {
+		_ = os.remove_all(home)
+		delete(home)
+	}
+	cdir := fmt.aprintf("%s/run/containers", home); defer delete(cdir)
+	_ = os.make_directory_all(cdir)
+
+	amd64_json := `{"id":"aaaa11112222","name":"amd64-box","pid":4242,"image":"alpine:3.21","command":"uname -m","created_unix":1700000000,"mem_mib":256,"vcpus":2,"ports":[],"mounts":[],"network_mode":"user","status":"running","platform":"linux/amd64","architecture":"amd64"}`
+	leg_json := `{"id":"bbbb33334444","name":"arm64-legacy","pid":4242,"image":"alpine:3.21","command":"uname -m","created_unix":1700000000,"mem_mib":256,"vcpus":2,"ports":[],"mounts":[],"network_mode":"user","status":"running"}`
+	p1 := fmt.aprintf("%s/aaaa11112222.json", cdir); defer delete(p1)
+	p2 := fmt.aprintf("%s/bbbb33334444.json", cdir); defer delete(p2)
+	testing.expect(t, os.write_entire_file(p1, transmute([]u8)amd64_json) == nil, "write amd64 state")
+	testing.expect(t, os.write_entire_file(p2, transmute([]u8)leg_json) == nil, "write legacy state")
+
+	cfg := Config{
+		dokar_home     = home,
+		containers_dir = cdir,
+		alive_fn       = proc(pid: i32) -> bool { return pid == 4242 },
+	}
+
+	{
+		sl, _, body, raw := exec_raw_req(t, cfg, "GET /v1.44/containers/amd64-box/json HTTP/1.1\r\nHost: localhost\r\n\r\n")
+		defer delete(raw)
+		testing.expect_value(t, sl, "HTTP/1.1 200 OK")
+		v, jerr := json.parse(transmute([]u8)body)
+		testing.expect_value(t, jerr, json.Error.None)
+		defer json.destroy_value(v)
+		obj := v.(json.Object)
+		testing.expect_value(t, obj["Platform"].(json.String), "linux/amd64")
+		testing.expect_value(t, obj["Architecture"].(json.String), "amd64")
+	}
+	{
+		sl, _, body, raw := exec_raw_req(t, cfg, "GET /v1.44/containers/arm64-legacy/json HTTP/1.1\r\nHost: localhost\r\n\r\n")
+		defer delete(raw)
+		testing.expect_value(t, sl, "HTTP/1.1 200 OK")
+		v, jerr := json.parse(transmute([]u8)body)
+		testing.expect_value(t, jerr, json.Error.None)
+		defer json.destroy_value(v)
+		obj := v.(json.Object)
+		testing.expect_value(t, obj["Platform"].(json.String), "linux/arm64")
+		testing.expect_value(t, obj["Architecture"].(json.String), "arm64")
+	}
+}

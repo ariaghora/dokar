@@ -446,9 +446,21 @@ test_parse_run_args_docker_runtime_flags :: proc(t: ^testing.T) {
 		testing.expect_value(t, sp.group, tc.group)
 	}
 
+	// Valid linux/amd64 platform flags and aliases must normalize cleanly.
+	for raw_plat in ([?]string{"linux/amd64", "amd64", "x86_64", "LINUX/X86_64"}) {
+		po, pok := parse_run_args_with_env([]string{"--platform", raw_plat, "alpine", "uname", "-m"}, mock_lookup_env)
+		defer destroy_run_cli_options(&po)
+		testing.expectf(t, pok, "platform '%s' should parse", raw_plat)
+		testing.expect_value(t, po.platform, "linux/amd64")
+		testing.expect_value(t, po.target_os, "linux")
+		testing.expect_value(t, po.target_arch, "amd64")
+		testing.expect_value(t, po.platform_explicit, true)
+	}
+
 	// Validation failures must fail cleanly and leak zero env allocations.
 	bad_cases := [?][]string{
-		{"--platform", "linux/amd64", "alpine", "true"},
+		{"--platform", "windows/amd64", "alpine", "true"},
+		{"--platform", "linux/386", "alpine", "true"},
 		{"-e", "A=1", "--persist", "--read-only", "alpine", "true"},
 		{"-e", "", "alpine", "true"},
 		{"-e", "=val", "alpine", "true"},

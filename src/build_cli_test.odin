@@ -99,9 +99,19 @@ test_parse_build_args_standard_and_compose_flags :: proc(t: ^testing.T) {
 	defer destroy_build_cli_options(&o_noctx)
 	testing.expect(t, !ok_noctx, "missing context path should fail")
 
-	o_badplat, ok_badplat := parse_build_args_with_env([]string{"--platform", "linux/amd64", "."}, fake_env, context.allocator)
+	o_amd64, ok_amd64 := parse_build_args_with_env([]string{"--platform", "linux/amd64", "."}, fake_env, context.allocator)
+	defer destroy_build_cli_options(&o_amd64)
+	testing.expect(t, ok_amd64, "linux/amd64 platform should be accepted")
+	testing.expect_value(t, o_amd64.platform, "linux/amd64")
+	testing.expect_value(t, o_amd64.platform_explicit, true)
+
+	o_x86, ok_x86 := parse_build_args_with_env([]string{"--platform=x86_64", "."}, fake_env, context.allocator)
+	defer destroy_build_cli_options(&o_x86)
+	testing.expect(t, ok_x86 && o_x86.platform == "linux/amd64" && o_x86.platform_explicit, "x86_64 alias should normalize to linux/amd64")
+
+	o_badplat, ok_badplat := parse_build_args_with_env([]string{"--platform", "windows/amd64", "."}, fake_env, context.allocator)
 	defer destroy_build_cli_options(&o_badplat)
-	testing.expect(t, !ok_badplat, "amd64 platform should be rejected")
+	testing.expect(t, !ok_badplat, "unsupported platform should be rejected")
 
 	o_badprog, ok_badprog := parse_build_args_with_env([]string{"--progress", "rainbow", "."}, fake_env, context.allocator)
 	defer destroy_build_cli_options(&o_badprog)

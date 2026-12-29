@@ -66,6 +66,7 @@ test_container_record_replay_config_roundtrip_and_backward_compat :: proc(t: ^te
 		tty              = true,
 		interactive      = true,
 		port_specs       = []string{"127.0.0.1:0:80/tcp"},
+		platform         = "linux/amd64",
 	}
 	saved, sok := save_container_record(cdir, rec)
 	defer delete(saved)
@@ -74,6 +75,20 @@ test_container_record_replay_config_roundtrip_and_backward_compat :: proc(t: ^te
 	loaded, lok := load_container_record(saved)
 	defer destroy_container_record(&loaded)
 	testing.expect(t, lok, "load full replay container record")
+	testing.expect_value(t, loaded.platform, "linux/amd64")
+	testing.expect_value(t, container_uses_rosetta(loaded), true)
+	eff_plat, eff_os, eff_arch := container_effective_platform(loaded)
+	testing.expect_value(t, eff_plat, "linux/amd64")
+	testing.expect_value(t, eff_os, "linux")
+	testing.expect_value(t, eff_arch, "amd64")
+
+	// Verify dokar inspect reports accurate Platform and Architecture.
+	inspect_sb := strings.builder_make()
+	defer strings.builder_destroy(&inspect_sb)
+	append_container_inspect_json(&inspect_sb, loaded)
+	inspect_s := strings.to_string(inspect_sb)
+	testing.expect(t, strings.contains(inspect_s, `"Platform": "linux/amd64"`), "inspect reports linux/amd64 platform")
+	testing.expect(t, strings.contains(inspect_s, `"Architecture": "amd64"`), "inspect reports amd64 architecture")
 	testing.expect_value(t, loaded.rootfs_path, rpath)
 	testing.expect_value(t, loaded.rootfs_owned, true)
 	testing.expect_value(t, loaded.base_rootfs_path, "/tmp/base-alpine.img")
@@ -134,6 +149,10 @@ test_container_record_replay_config_roundtrip_and_backward_compat :: proc(t: ^te
 	testing.expect_value(t, legacy_rec.rootfs_owned, false)
 	testing.expect_value(t, len(legacy_rec.argv), 0)
 	testing.expect_value(t, len(legacy_rec.port_specs), 0)
+	testing.expect_value(t, container_uses_rosetta(legacy_rec), false)
+	leg_plat, _, leg_arch := container_effective_platform(legacy_rec)
+	testing.expect_value(t, leg_plat, "linux/arm64")
+	testing.expect_value(t, leg_arch, "arm64")
 
 	// 3. rm_containers_in_dir deletes owned container CoW rootfs.img but never deletes unowned base rootfs.
 	c_storage := container_storage_dir(sroot, "cafe1234beef")

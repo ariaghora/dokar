@@ -30,6 +30,20 @@ test_parse_snapshot_create_args_variants :: proc(t: ^testing.T) {
 	testing.expect_value(t, opts3.cpus, u32(1))
 	testing.expect_value(t, opts3.mem_mib, u64(128))
 
+	opts_amd64, ok_amd64 := parse_snapshot_create_args([]string{"--platform", "linux/amd64", "alpine", "amd64-snap"})
+	testing.expect(t, ok_amd64, "--platform linux/amd64 parses so cmd_snapshot_create can return clear Rosetta error")
+	testing.expect_value(t, opts_amd64.platform, "linux/amd64")
+	testing.expect_value(t, opts_amd64.target_arch, "amd64")
+	testing.expect_value(t, opts_amd64.platform_explicit, true)
+
+	opts_arm64, ok_arm64 := parse_snapshot_create_args([]string{"--platform=arm64", "alpine", "arm64-snap"})
+	testing.expect(t, ok_arm64, "--platform=arm64 parses")
+	testing.expect_value(t, opts_arm64.platform, "linux/arm64")
+	testing.expect_value(t, opts_arm64.target_arch, "arm64")
+
+	_, bad_plat := parse_snapshot_create_args([]string{"--platform", "windows/amd64", "alpine", "bad-snap"})
+	testing.expect(t, !bad_plat, "unsupported platform must be rejected")
+
 	// Invalid snapshot name (path traversal) must fail.
 	_, bad_name := parse_snapshot_create_args([]string{"alpine", "../escape"})
 	testing.expect(t, !bad_name, "invalid snapshot name must be rejected")
