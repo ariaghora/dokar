@@ -12,7 +12,7 @@ INIT_OBJ  := $(BUILD_DIR)/init.o
 INIT_BIN  := $(BUILD_DIR)/init
 KERNEL    := $(CACHE_DIR)/Image
 INITRD    := $(CACHE_DIR)/initramfs.cpio
-VZ_LDFLAGS := -extra-linker-flags:"$(CURDIR)/$(VZ_OBJ) -framework Virtualization -framework Foundation"
+VZ_LDFLAGS := -extra-linker-flags:"$(VZ_OBJ) -framework Virtualization -framework Foundation"
 
 .PHONY: all build vz-bridge test test-desktop kernel kernel-custom init initrd run install install-app install-cli release uninstall uninstall-app install-docker-shim uninstall-docker-shim clean clean-all
 
