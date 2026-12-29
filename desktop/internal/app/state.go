@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/egoist/mygo"
@@ -41,6 +42,34 @@ const (
 	storageCleanupContainers storageCleanupKind = "containers"
 	storageCleanupSystem     storageCleanupKind = "system"
 )
+
+const (
+	// Adaptive visible polling cadences (stopped completely when all windows are hidden).
+	activeStatePollInterval = 1000 * time.Millisecond
+	idleStatePollInterval   = 2500 * time.Millisecond
+	metricsPollInterval     = 1750 * time.Millisecond
+	logPollInterval         = 250 * time.Millisecond
+	pullElapsedPollInterval = 1000 * time.Millisecond
+	diskUsageCacheTTL       = 45 * time.Second
+)
+
+// pollUIState mirrors main-thread UI state read by the background poller goroutine.
+type pollUIState struct {
+	mainVisible              bool
+	popoverVisible           bool
+	settingsVisible          bool
+	page                     int
+	containerTab             int
+	selectedContainerID      string
+	selectedContainerRunning bool
+	hasRunningContainers     bool
+	hasActivePulls           bool
+	hasBusyAction            bool
+	runSheetOpen             bool
+	tailer                   *dokar.LogTailer
+	tailerContainerID        string
+	copiedUntil              time.Time
+}
 
 // pullJob represents one concurrent in-flight or failed OCI image pull.
 type pullJob struct {
@@ -110,6 +139,11 @@ type App struct {
 	// Optional dispatch hook (nil in production -> mygo.RunOnMain; injectable in tests)
 	dispatchFn func(func())
 
+	// Optional test hooks (nil in production)
+	mainVisibleOverride *bool
+	onInvalidate        func()
+	onPollTick          func()
+
 	// Live backend snapshot
 	containers         []dokar.ContainerRecord
 	imageStore         dokar.ImageStoreSummary
@@ -118,8 +152,24 @@ type App struct {
 	snapshots          []dokar.SnapshotRecord
 	metricsCollector   *dokar.MetricsCollector
 	metrics            dokar.MetricsSnapshot
+	imageStoreCache    *dokar.ImageStoreCache
 	resourceRefreshSeq int
 	lastFingerprint    string
+
+	// Cached recursive DiskBytes measurements for Volumes & Snapshots (computed lazily when page is visible)
+	volumeDiskCache        map[string]dokar.DiskUsage
+	volumeDiskMeasuredAt   time.Time
+	volumeDiskScanning     bool
+	volumeDiskSeq          int
+	snapshotDiskCache      map[string]dokar.DiskUsage
+	snapshotDiskMeasuredAt time.Time
+	snapshotDiskScanning   bool
+	snapshotDiskSeq        int
+
+	// Window visibility state (main-thread mirrored into pollState for background poller)
+	mainVisible     bool
+	popoverVisible  bool
+	settingsVisible bool
 
 	// Feedback
 	busyAction   string
@@ -235,6 +285,14 @@ type App struct {
 	popoverMenuGlide rowGlideList
 	spinRevisions    map[string]int
 
+	// Poller coordination & cross-goroutine state
+	pollMu           sync.RWMutex
+	pollState        pollUIState
+	tailerResetEpoch atomic.Uint64
+	pollerRunning    atomic.Bool
+	pendingFullEnv   atomic.Bool
+
+	wakeCh    chan struct{}
 	refreshCh chan struct{}
 	stopOnce  sync.Once
 	stopCh    chan struct{}
@@ -252,22 +310,129 @@ func New(env dokar.EnvPaths) *App {
 		prefs:             prefs,
 		envStatus:         dokar.CheckEnvironment(env),
 		metricsCollector:  dokar.NewMetricsCollector(),
+		imageStoreCache:   dokar.NewImageStoreCache(),
+		volumeDiskCache:   make(map[string]dokar.DiskUsage),
+		snapshotDiskCache: make(map[string]dokar.DiskUsage),
+		mainVisible:       true,
 		logFollow:         true,
 		settingsVCPUsText: strconv.Itoa(prefs.DefaultVCPUs),
 		settingsMemText:   strconv.Itoa(prefs.DefaultMemoryMiB),
+		wakeCh:            make(chan struct{}, 1),
 		refreshCh:         make(chan struct{}, 1),
 		stopCh:            make(chan struct{}),
 	}
 	a.syncRefreshNow()
+	a.syncPollState()
 	return a
 }
 
 // TriggerRefresh asks the background poller to reload state immediately.
 func (a *App) TriggerRefresh() {
+	a.tailerResetEpoch.Add(1)
 	select {
 	case a.refreshCh <- struct{}{}:
 	default:
 	}
+}
+
+func (a *App) signalPollerWake() {
+	if a.wakeCh == nil {
+		return
+	}
+	select {
+	case a.wakeCh <- struct{}{}:
+	default:
+	}
+}
+
+func (a *App) isMainVisible() bool {
+	if a.mainVisibleOverride != nil {
+		return *a.mainVisibleOverride
+	}
+	if a.mainWin != nil {
+		return a.mainWin.IsVisible() && !a.mainWin.IsMinimized()
+	}
+	return a.mainVisible
+}
+
+func (a *App) isPopoverVisible() bool {
+	if a.popoverWin != nil {
+		return a.popoverWin.IsVisible()
+	}
+	return a.popoverVisible
+}
+
+func (a *App) isSettingsVisible() bool {
+	if a.settingsWin != nil {
+		return a.settingsWin.IsVisible()
+	}
+	return a.settingsVisible
+}
+
+func (a *App) setMainVisible(visible bool) {
+	a.mainVisible = visible
+	a.syncPollState()
+}
+
+func (a *App) setPopoverVisible(visible bool) {
+	a.popoverVisible = visible
+	a.syncPollState()
+}
+
+// syncPollState snapshots main-thread UI state for the background poller and wakes
+// it whenever visibility, active tab/page, running state, or active jobs change.
+func (a *App) syncPollState() {
+	sel := a.selectedContainer()
+	selRunning := sel != nil && sel.IsRunning()
+	hasRunning := false
+	for i := range a.containers {
+		if a.containers[i].IsRunning() {
+			hasRunning = true
+			break
+		}
+	}
+	var copiedUntil time.Time
+	if a.copiedLabel != "" {
+		copiedUntil = a.copiedUntil
+	}
+	next := pollUIState{
+		mainVisible:              a.isMainVisible(),
+		popoverVisible:           a.isPopoverVisible(),
+		settingsVisible:          a.isSettingsVisible(),
+		page:                     a.page,
+		containerTab:             a.containerTab,
+		selectedContainerID:      a.selectedContainerID,
+		selectedContainerRunning: selRunning,
+		hasRunningContainers:     hasRunning,
+		hasActivePulls:           a.hasActivePulls(),
+		hasBusyAction:            a.isBusy(),
+		runSheetOpen:             a.runSheetOpen,
+		tailer:                   a.tailer,
+		tailerContainerID:        a.logContainerID,
+		copiedUntil:              copiedUntil,
+	}
+
+	a.pollMu.Lock()
+	prev := a.pollState
+	changed := prev != next
+	if changed {
+		a.pollState = next
+	}
+	a.pollMu.Unlock()
+
+	if changed {
+		if next.containerTab == TabLogs && (prev.containerTab != TabLogs || prev.tailer != next.tailer || prev.selectedContainerID != next.selectedContainerID) {
+			a.tailerResetEpoch.Add(1)
+		}
+		a.signalPollerWake()
+	}
+}
+
+func (a *App) readPollUIState() pollUIState {
+	a.pollMu.RLock()
+	ps := a.pollState
+	a.pollMu.RUnlock()
+	return ps
 }
 
 // Stop shuts down background polling and any embedded PTY cleanly.
@@ -293,28 +458,38 @@ func (a *App) Stop() {
 }
 
 type snapshot struct {
-	containers  []dokar.ContainerRecord
-	imageStore  dokar.ImageStoreSummary
-	volumes     []dokar.VolumeRecord
-	networks    []dokar.NetworkRecord
-	snapshots   []dokar.SnapshotRecord
-	metrics     dokar.MetricsSnapshot
-	envStatus   dokar.EnvironmentStatus
-	fingerprint string
+	containers    []dokar.ContainerRecord
+	imageStore    dokar.ImageStoreSummary
+	volumes       []dokar.VolumeRecord
+	networks      []dokar.NetworkRecord
+	snapshots     []dokar.SnapshotRecord
+	metrics       dokar.MetricsSnapshot
+	envStatus     dokar.EnvironmentStatus
+	hasImages     bool
+	hasVolumes    bool
+	hasNetworks   bool
+	hasSnapshots  bool
+	hasMetrics    bool
+	hasEnv        bool
+	containersFP  string
+	imagesFP      string
+	volumesFP     string
+	networksFP    string
+	snapshotsFP   string
+	envFP         string
+	fingerprint   string
 }
 
-func (a *App) readSnapshot() snapshot {
-	containers, _ := dokar.ListContainers(a.dataDir)
-	imgStore, _ := dokar.LoadImageStore(a.dataDir, containers)
-	volumes, _ := dokar.LoadVolumes(a.dataDir, containers)
-	networks, _ := dokar.LoadNetworks(a.dataDir, containers)
-	snapshots, _ := dokar.LoadSnapshots(a.dataDir)
-	envStatus := dokar.CheckEnvironment(a.env)
-	var metrics dokar.MetricsSnapshot
-	if a.metricsCollector != nil {
-		metrics = a.metricsCollector.Sample(containers)
-	}
+type snapshotOptions struct {
+	loadImages    bool
+	loadVolumes   bool
+	loadNetworks  bool
+	loadSnapshots bool
+	loadEnv       bool
+	sampleMetrics bool
+}
 
+func containersFingerprint(containers []dokar.ContainerRecord) string {
 	var fp strings.Builder
 	for _, c := range containers {
 		latestHealthTS := ""
@@ -328,30 +503,100 @@ func (a *App) readSnapshot() snapshot {
 			c.HealthStatus(), c.HealthFailingStreak(), latestHealthTS, latestHealthExit,
 			c.RestartPolicyLabel(), c.RestartCount, c.ComposeProject())
 	}
+	return fp.String()
+}
+
+func imagesFingerprint(imgStore dokar.ImageStoreSummary) string {
+	var fp strings.Builder
 	for _, img := range imgStore.Images {
 		fmt.Fprintf(&fp, "i:%s:%d:%d:%d|", img.CanonicalRef, img.TotalDiskBytes, img.RunningCount, len(img.UsedBy))
 	}
+	return fp.String()
+}
+
+func volumesFingerprint(volumes []dokar.VolumeRecord) string {
+	var fp strings.Builder
 	for _, v := range volumes {
-		fmt.Fprintf(&fp, "v:%s:%d:%d:%d|", v.Name, v.DiskBytes, v.RunningCount, len(v.UsedBy))
+		fmt.Fprintf(&fp, "v:%s:%d:%d:%d:%d|", v.Name, v.CreatedUnix, v.DiskBytes, v.RunningCount, len(v.UsedBy))
 	}
+	return fp.String()
+}
+
+func networksFingerprint(networks []dokar.NetworkRecord) string {
+	var fp strings.Builder
 	for _, n := range networks {
 		fmt.Fprintf(&fp, "n:%s:%s:%s:%d:%d|", n.ID, n.Name, n.Subnet, n.RunningCount, len(n.Containers))
 	}
+	return fp.String()
+}
+
+func snapshotsFingerprint(snapshots []dokar.SnapshotRecord) string {
+	var fp strings.Builder
 	for _, s := range snapshots {
 		fmt.Fprintf(&fp, "s:%s:%d:%d:%d|", s.Info.Name, s.DiskBytes, s.Info.CreatedUnix, s.Info.MemMiB)
 	}
-	fmt.Fprintf(&fp, "e:%v:%v:%d:%d", envStatus.HasKernel, envStatus.HasInitrd, envStatus.Shim.State, envStatus.CLILink)
+	return fp.String()
+}
 
-	return snapshot{
-		containers:  containers,
-		imageStore:  imgStore,
-		volumes:     volumes,
-		networks:    networks,
-		snapshots:   snapshots,
-		metrics:     metrics,
-		envStatus:   envStatus,
-		fingerprint: fp.String(),
+func envFingerprint(envStatus dokar.EnvironmentStatus) string {
+	return fmt.Sprintf("e:%v:%v:%d:%d:%s", envStatus.HasKernel, envStatus.HasInitrd, envStatus.Shim.State, envStatus.CLILink, envStatus.BinaryPath)
+}
+
+// readSnapshot loads fast metadata across all resource categories without
+// recursive DiskBytes filesystem walks or redundant CheckEnvironment probes.
+func (a *App) readSnapshot() snapshot {
+	containers, _ := dokar.ListContainers(a.dataDir)
+	return a.readSnapshotWith(containers, snapshotOptions{
+		loadImages:    true,
+		loadVolumes:   true,
+		loadNetworks:  true,
+		loadSnapshots: true,
+		loadEnv:       false,
+		sampleMetrics: true,
+	})
+}
+
+func (a *App) readSnapshotWith(containers []dokar.ContainerRecord, opts snapshotOptions) snapshot {
+	snap := snapshot{
+		containers:   containers,
+		containersFP: containersFingerprint(containers),
 	}
+	if opts.loadImages {
+		if a.imageStoreCache != nil {
+			snap.imageStore, _ = a.imageStoreCache.Load(a.dataDir, containers)
+		} else {
+			snap.imageStore, _ = dokar.LoadImageStore(a.dataDir, containers)
+		}
+		snap.hasImages = true
+		snap.imagesFP = imagesFingerprint(snap.imageStore)
+	}
+	if opts.loadVolumes {
+		snap.volumes, _ = dokar.LoadVolumesFast(a.dataDir, containers)
+		snap.hasVolumes = true
+		snap.volumesFP = volumesFingerprint(snap.volumes)
+	}
+	if opts.loadNetworks {
+		snap.networks, _ = dokar.LoadNetworks(a.dataDir, containers)
+		snap.hasNetworks = true
+		snap.networksFP = networksFingerprint(snap.networks)
+	}
+	if opts.loadSnapshots {
+		snap.snapshots, _ = dokar.LoadSnapshotsFast(a.dataDir)
+		snap.hasSnapshots = true
+		snap.snapshotsFP = snapshotsFingerprint(snap.snapshots)
+	}
+	if opts.loadEnv {
+		snap.envStatus = dokar.CheckEnvironment(a.env)
+		snap.hasEnv = true
+		snap.envFP = envFingerprint(snap.envStatus)
+	}
+	if opts.sampleMetrics && a.metricsCollector != nil {
+		snap.metrics = a.metricsCollector.Sample(containers)
+		snap.hasMetrics = true
+	}
+
+	snap.fingerprint = snap.containersFP + snap.imagesFP + snap.volumesFP + snap.networksFP + snap.snapshotsFP + snap.envFP
+	return snap
 }
 
 func (a *App) syncRefreshNow() {
@@ -359,16 +604,218 @@ func (a *App) syncRefreshNow() {
 	a.applySnapshot(snap)
 }
 
+func (a *App) mergeVolumeDiskCache(volumes []dokar.VolumeRecord) []dokar.VolumeRecord {
+	if a.volumeDiskCache == nil {
+		a.volumeDiskCache = make(map[string]dokar.DiskUsage)
+	}
+	live := make(map[string]struct{}, len(volumes))
+	for i := range volumes {
+		name := volumes[i].Name
+		live[name] = struct{}{}
+		if volumes[i].DiskMeasured {
+			a.volumeDiskCache[name] = dokar.DiskUsage{
+				Bytes:     volumes[i].DiskBytes,
+				FileCount: volumes[i].FileCount,
+			}
+		} else if cached, ok := a.volumeDiskCache[name]; ok {
+			volumes[i].DiskBytes = cached.Bytes
+			volumes[i].FileCount = cached.FileCount
+			volumes[i].DiskMeasured = true
+		}
+	}
+	for name := range a.volumeDiskCache {
+		if _, ok := live[name]; !ok {
+			delete(a.volumeDiskCache, name)
+		}
+	}
+	return volumes
+}
+
+func (a *App) mergeSnapshotDiskCache(snapshots []dokar.SnapshotRecord) []dokar.SnapshotRecord {
+	if a.snapshotDiskCache == nil {
+		a.snapshotDiskCache = make(map[string]dokar.DiskUsage)
+	}
+	live := make(map[string]struct{}, len(snapshots))
+	for i := range snapshots {
+		name := snapshots[i].Info.Name
+		live[name] = struct{}{}
+		if snapshots[i].DiskMeasured {
+			a.snapshotDiskCache[name] = dokar.DiskUsage{
+				Bytes:     snapshots[i].DiskBytes,
+				FileCount: snapshots[i].FileCount,
+			}
+		} else if cached, ok := a.snapshotDiskCache[name]; ok {
+			snapshots[i].DiskBytes = cached.Bytes
+			snapshots[i].FileCount = cached.FileCount
+			snapshots[i].DiskMeasured = true
+		}
+	}
+	for name := range a.snapshotDiskCache {
+		if _, ok := live[name]; !ok {
+			delete(a.snapshotDiskCache, name)
+		}
+	}
+	return snapshots
+}
+
+func (a *App) invalidateVolumeDiskCache() {
+	a.volumeDiskMeasuredAt = time.Time{}
+	a.volumeDiskSeq++
+	a.volumeDiskScanning = false
+}
+
+func (a *App) invalidateSnapshotDiskCache() {
+	a.snapshotDiskMeasuredAt = time.Time{}
+	a.snapshotDiskSeq++
+	a.snapshotDiskScanning = false
+}
+
+// maybeRefreshVolumeDiskUsage asynchronously computes recursive on-disk volume sizes
+// only when the Volumes page is visible and the cached measurements have expired.
+func (a *App) maybeRefreshVolumeDiskUsage(force bool) {
+	if a.page != PageVolumes || !a.isMainVisible() {
+		return
+	}
+	if a.volumeDiskScanning {
+		return
+	}
+	if !force && !a.volumeDiskMeasuredAt.IsZero() && time.Since(a.volumeDiskMeasuredAt) < diskUsageCacheTTL {
+		return
+	}
+	a.volumeDiskSeq++
+	seq := a.volumeDiskSeq
+	dataDir := a.dataDir
+
+	applyMeasured := func(measured map[string]dokar.DiskUsage) {
+		a.volumeDiskScanning = false
+		a.volumeDiskMeasuredAt = time.Now()
+		if a.volumeDiskCache == nil {
+			a.volumeDiskCache = make(map[string]dokar.DiskUsage, len(measured))
+		}
+		for k := range a.volumeDiskCache {
+			if _, ok := measured[k]; !ok {
+				delete(a.volumeDiskCache, k)
+			}
+		}
+		for k, u := range measured {
+			a.volumeDiskCache[k] = u
+		}
+		changed := false
+		for i := range a.volumes {
+			if u, ok := measured[a.volumes[i].Name]; ok {
+				if a.volumes[i].DiskBytes != u.Bytes || a.volumes[i].FileCount != u.FileCount || !a.volumes[i].DiskMeasured {
+					a.volumes[i].DiskBytes = u.Bytes
+					a.volumes[i].FileCount = u.FileCount
+					a.volumes[i].DiskMeasured = true
+					changed = true
+				}
+			}
+		}
+		if changed {
+			a.invalidateMain()
+		}
+	}
+
+	if !a.canDispatchAsync() {
+		applyMeasured(dokar.MeasureVolumesDiskUsage(dataDir))
+		return
+	}
+	a.volumeDiskScanning = true
+	go func() {
+		measured := dokar.MeasureVolumesDiskUsage(dataDir)
+		a.dispatch(func() {
+			if seq != a.volumeDiskSeq {
+				return
+			}
+			applyMeasured(measured)
+		})
+	}()
+}
+
+// maybeRefreshSnapshotDiskUsage asynchronously computes recursive on-disk snapshot sizes
+// only when the Snapshots page is visible and the cached measurements have expired.
+func (a *App) maybeRefreshSnapshotDiskUsage(force bool) {
+	if a.page != PageSnapshots || !a.isMainVisible() {
+		return
+	}
+	if a.snapshotDiskScanning {
+		return
+	}
+	if !force && !a.snapshotDiskMeasuredAt.IsZero() && time.Since(a.snapshotDiskMeasuredAt) < diskUsageCacheTTL {
+		return
+	}
+	a.snapshotDiskSeq++
+	seq := a.snapshotDiskSeq
+	dataDir := a.dataDir
+
+	applyMeasured := func(measured map[string]dokar.DiskUsage) {
+		a.snapshotDiskScanning = false
+		a.snapshotDiskMeasuredAt = time.Now()
+		if a.snapshotDiskCache == nil {
+			a.snapshotDiskCache = make(map[string]dokar.DiskUsage, len(measured))
+		}
+		for k := range a.snapshotDiskCache {
+			if _, ok := measured[k]; !ok {
+				delete(a.snapshotDiskCache, k)
+			}
+		}
+		for k, u := range measured {
+			a.snapshotDiskCache[k] = u
+		}
+		changed := false
+		for i := range a.snapshots {
+			if u, ok := measured[a.snapshots[i].Info.Name]; ok {
+				if a.snapshots[i].DiskBytes != u.Bytes || a.snapshots[i].FileCount != u.FileCount || !a.snapshots[i].DiskMeasured {
+					a.snapshots[i].DiskBytes = u.Bytes
+					a.snapshots[i].FileCount = u.FileCount
+					a.snapshots[i].DiskMeasured = true
+					changed = true
+				}
+			}
+		}
+		if changed {
+			a.invalidateMain()
+		}
+	}
+
+	if !a.canDispatchAsync() {
+		applyMeasured(dokar.MeasureSnapshotsDiskUsage(dataDir))
+		return
+	}
+	a.snapshotDiskScanning = true
+	go func() {
+		measured := dokar.MeasureSnapshotsDiskUsage(dataDir)
+		a.dispatch(func() {
+			if seq != a.snapshotDiskSeq {
+				return
+			}
+			applyMeasured(measured)
+		})
+	}()
+}
+
 func (a *App) applySnapshot(snap snapshot) {
 	a.containers = snap.containers
-	a.imageStore = snap.imageStore
-	a.volumes = snap.volumes
-	a.networks = snap.networks
-	a.snapshots = snap.snapshots
-	a.metrics = snap.metrics
-	a.envStatus = snap.envStatus
+	if snap.hasImages {
+		a.imageStore = snap.imageStore
+	}
+	if snap.hasVolumes {
+		a.volumes = a.mergeVolumeDiskCache(snap.volumes)
+	}
+	if snap.hasNetworks {
+		a.networks = snap.networks
+	}
+	if snap.hasSnapshots {
+		a.snapshots = a.mergeSnapshotDiskCache(snap.snapshots)
+	}
+	if snap.hasMetrics {
+		a.metrics = snap.metrics
+	}
+	if snap.hasEnv {
+		a.envStatus = snap.envStatus
+		a.client.SetBinary(snap.envStatus.BinaryPath)
+	}
 	a.lastFingerprint = snap.fingerprint
-	a.client.SetBinary(snap.envStatus.BinaryPath)
 
 	// Keep container selection valid; auto-select first container if none selected.
 	validContainers := make(map[string]struct{}, len(a.containers))
@@ -609,82 +1056,347 @@ func (a *App) applySnapshot(snap snapshot) {
 	if a.selectedSnapshotName == "" && len(a.snapshots) > 0 {
 		a.selectedSnapshotName = a.snapshots[0].Info.Name
 	}
+	a.syncPollState()
 }
 
-// StartPoller continuously observes $DOKAR_HOME state and active container logs.
+func anyContainerRunning(containers []dokar.ContainerRecord) bool {
+	for i := range containers {
+		if containers[i].IsRunning() {
+			return true
+		}
+	}
+	return false
+}
+
+func infoUptimeKey(containers []dokar.ContainerRecord, selectedID string, now time.Time) (string, bool) {
+	if selectedID == "" {
+		return "", false
+	}
+	for i := range containers {
+		if containers[i].ID == selectedID {
+			c := containers[i]
+			if !c.IsRunning() {
+				return "", false
+			}
+			dur := c.StatusDuration(now)
+			healthAge := ""
+			if l := c.LatestHealthLog(); l != nil {
+				if ts, ok := l.Timestamp(); ok && now.After(ts) {
+					healthAge = dokar.FormatDurationShort(now.Sub(ts))
+				}
+			}
+			return c.ID + "|" + dur + "|" + healthAge, true
+		}
+	}
+	return "", false
+}
+
+func stopTimer(t **time.Timer) {
+	if *t != nil {
+		(*t).Stop()
+		*t = nil
+	}
+}
+
+func resetTimer(t **time.Timer, d time.Duration) {
+	if d <= 0 {
+		d = time.Millisecond
+	}
+	if *t == nil {
+		*t = time.NewTimer(d)
+		return
+	}
+	(*t).Reset(d)
+}
+
+func timerC(t *time.Timer) <-chan time.Time {
+	if t == nil {
+		return nil
+	}
+	return t.C
+}
+
+// StartPoller observes $DOKAR_HOME state and active container logs using
+// visibility-gated adaptive timers. When all windows are hidden (menu-bar-only
+// mode), all periodic timers are paused to eliminate idle CPU and wakeups.
 func (a *App) StartPoller() {
+	if !a.pollerRunning.CompareAndSwap(false, true) {
+		return
+	}
+	a.syncPollState()
 	go func() {
-		stateTick := time.NewTicker(650 * time.Millisecond)
-		logTick := time.NewTicker(250 * time.Millisecond)
-		defer stateTick.Stop()
-		defer logTick.Stop()
+		defer a.pollerRunning.Store(false)
+
+		var (
+			stateTimer *time.Timer
+			logTimer   *time.Timer
+			pullTimer  *time.Timer
+			copyTimer  *time.Timer
+		)
+		defer func() {
+			stopTimer(&stateTimer)
+			stopTimer(&logTimer)
+			stopTimer(&pullTimer)
+			stopTimer(&copyTimer)
+		}()
+
+		var (
+			pollerInit        bool
+			prevContainersFP  string
+			prevImagesFP      string
+			prevVolumesFP     string
+			prevNetworksFP    string
+			prevSnapshotsFP   string
+			prevEnvFP         string
+			prevMetricsAt     time.Time
+			prevHadRunning    bool
+			prevUptimeKey     string
+			prevUptimeTracked bool
+			lastTailer        *dokar.LogTailer
+			lastTailerEpoch   uint64
+			tailerStoppedDone bool
+		)
+
+		armTimers := func(ps pollUIState, now time.Time) {
+			visible := ps.mainVisible || ps.popoverVisible || ps.settingsVisible
+			if !visible {
+				stopTimer(&stateTimer)
+				stopTimer(&logTimer)
+				stopTimer(&pullTimer)
+				stopTimer(&copyTimer)
+				return
+			}
+
+			// Adaptive state poll cadence: faster when active, relaxed when stopped/idle.
+			stateInterval := idleStatePollInterval
+			if ps.hasRunningContainers || ps.hasActivePulls || ps.hasBusyAction {
+				stateInterval = activeStatePollInterval
+			}
+			if stateTimer == nil {
+				resetTimer(&stateTimer, stateInterval)
+			}
+
+			// Background log tailing: only when main window is visible on Containers -> Logs.
+			epoch := a.tailerResetEpoch.Load()
+			if ps.tailer != lastTailer || epoch != lastTailerEpoch {
+				lastTailer = ps.tailer
+				lastTailerEpoch = epoch
+				tailerStoppedDone = false
+			}
+			wantLogPoll := ps.mainVisible &&
+				ps.page == PageContainers &&
+				ps.containerTab == TabLogs &&
+				ps.tailer != nil &&
+				(ps.selectedContainerRunning || !tailerStoppedDone)
+			if wantLogPoll {
+				if logTimer == nil {
+					d := logPollInterval
+					if !ps.selectedContainerRunning {
+						d = time.Millisecond // one-shot read for stopped container logs
+					}
+					resetTimer(&logTimer, d)
+				}
+			} else {
+				stopTimer(&logTimer)
+			}
+
+			// Elapsed MM:SS pull telemetry ticker: 1 Hz only while main window displays active pulls.
+			wantPullTick := ps.mainVisible && ps.hasActivePulls && (ps.page == PageImages || ps.runSheetOpen)
+			if wantPullTick {
+				if pullTimer == nil {
+					resetTimer(&pullTimer, pullElapsedPollInterval)
+				}
+			} else {
+				stopTimer(&pullTimer)
+			}
+
+			// One-shot timer to clear "Copied" feedback badge without keeping a periodic loop alive.
+			if !ps.copiedUntil.IsZero() {
+				rem := ps.copiedUntil.Sub(now)
+				if rem <= 0 {
+					rem = time.Millisecond
+				}
+				resetTimer(&copyTimer, rem)
+			} else {
+				stopTimer(&copyTimer)
+			}
+		}
+
+		runStatePoll := func(forceFull bool) {
+			ps := a.readPollUIState()
+			visible := ps.mainVisible || ps.popoverVisible || ps.settingsVisible
+			if !forceFull && !visible {
+				return
+			}
+			if a.onPollTick != nil {
+				a.onPollTick()
+			}
+			now := time.Now()
+			containers, _ := dokar.ListContainers(a.dataDir)
+			cFP := containersFingerprint(containers)
+			containersChanged := forceFull || !pollerInit || cFP != prevContainersFP
+			hasRunning := anyContainerRunning(containers)
+
+			loadEnv := a.pendingFullEnv.Swap(false)
+			metricsVisible := ps.mainVisible || ps.popoverVisible
+			metricsDue := hasRunning && metricsVisible && (forceFull || prevMetricsAt.IsZero() || now.Sub(prevMetricsAt) >= metricsPollInterval)
+			metricsClear := !hasRunning && prevHadRunning
+
+			opts := snapshotOptions{
+				loadImages:    forceFull || !pollerInit || ps.page == PageImages || containersChanged,
+				loadVolumes:   forceFull || !pollerInit || ps.page == PageVolumes || containersChanged,
+				loadNetworks:  forceFull || !pollerInit || ps.page == PageNetworks || containersChanged,
+				loadSnapshots: forceFull || !pollerInit || ps.page == PageSnapshots,
+				loadEnv:       loadEnv,
+				sampleMetrics: metricsDue || metricsClear,
+			}
+			snap := a.readSnapshotWith(containers, opts)
+
+			dataChanged := containersChanged
+			prevContainersFP = snap.containersFP
+			if snap.hasImages {
+				if !pollerInit || snap.imagesFP != prevImagesFP {
+					dataChanged = true
+				}
+				prevImagesFP = snap.imagesFP
+			}
+			if snap.hasVolumes {
+				if !pollerInit || snap.volumesFP != prevVolumesFP {
+					dataChanged = true
+				}
+				prevVolumesFP = snap.volumesFP
+			}
+			if snap.hasNetworks {
+				if !pollerInit || snap.networksFP != prevNetworksFP {
+					dataChanged = true
+				}
+				prevNetworksFP = snap.networksFP
+			}
+			if snap.hasSnapshots {
+				if !pollerInit || snap.snapshotsFP != prevSnapshotsFP {
+					dataChanged = true
+				}
+				prevSnapshotsFP = snap.snapshotsFP
+			}
+			if snap.hasEnv {
+				if !pollerInit || snap.envFP != prevEnvFP {
+					dataChanged = true
+				}
+				prevEnvFP = snap.envFP
+			}
+			pollerInit = true
+
+			metricsNeedRedraw := false
+			if snap.hasMetrics {
+				prevMetricsAt = now
+				if metricsClear {
+					metricsNeedRedraw = true
+				} else if hasRunning {
+					metricsNeedRedraw = ps.popoverVisible || (ps.mainVisible && ps.page == PageContainers)
+				}
+			}
+			prevHadRunning = hasRunning
+
+			// Refresh running container uptime text on Info ONLY when visible, running,
+			// and the formatted relative duration string actually changed.
+			uptimeChanged := false
+			if ps.mainVisible && ps.page == PageContainers && ps.containerTab == TabInfo {
+				if key, ok := infoUptimeKey(containers, ps.selectedContainerID, now); ok {
+					if prevUptimeTracked && key != prevUptimeKey {
+						uptimeChanged = true
+					}
+					prevUptimeKey = key
+					prevUptimeTracked = true
+				} else {
+					prevUptimeKey = ""
+					prevUptimeTracked = false
+				}
+			} else {
+				prevUptimeKey = ""
+				prevUptimeTracked = false
+			}
+
+			// Poll active container logs off the main thread on explicit refresh if Logs is open.
+			logChanged := false
+			if forceFull && ps.mainVisible && ps.page == PageContainers && ps.containerTab == TabLogs && ps.tailer != nil {
+				if lch, _ := ps.tailer.Poll(); lch {
+					logChanged = true
+				}
+			}
+
+			if forceFull || dataChanged || metricsNeedRedraw || uptimeChanged || logChanged {
+				a.dispatch(func() {
+					if forceFull || dataChanged || snap.hasMetrics {
+						a.applySnapshot(snap)
+					}
+					if a.page == PageVolumes {
+						a.maybeRefreshVolumeDiskUsage(false)
+					} else if a.page == PageSnapshots {
+						a.maybeRefreshSnapshotDiskUsage(false)
+					}
+					if forceFull || dataChanged || metricsNeedRedraw {
+						a.invalidateAll()
+					} else {
+						a.invalidateMain()
+					}
+				})
+			}
+		}
+
+		armTimers(a.readPollUIState(), time.Now())
 
 		for {
 			select {
 			case <-a.stopCh:
 				return
+			case <-a.wakeCh:
+				ps := a.readPollUIState()
+				// Re-evaluate timer cadence immediately when visibility/activity changes.
+				stopTimer(&stateTimer)
+				armTimers(ps, time.Now())
 			case <-a.refreshCh:
-				snap := a.readSnapshot()
-				a.dispatch(func() {
-					a.applySnapshot(snap)
-					if a.tailer != nil {
-						_, _ = a.tailer.Poll()
-					}
-					a.invalidateAll()
-				})
-			case <-stateTick.C:
-				snap := a.readSnapshot()
-				a.dispatch(func() {
-					changed := snap.fingerprint != a.lastFingerprint
+				runStatePoll(true)
+				stopTimer(&stateTimer)
+				armTimers(a.readPollUIState(), time.Now())
+			case <-timerC(stateTimer):
+				stateTimer = nil
+				runStatePoll(false)
+				armTimers(a.readPollUIState(), time.Now())
+			case <-timerC(logTimer):
+				logTimer = nil
+				ps := a.readPollUIState()
+				if ps.mainVisible && ps.page == PageContainers && ps.containerTab == TabLogs && ps.tailer != nil {
+					changed, _ := ps.tailer.Poll()
 					if changed {
-						a.applySnapshot(snap)
-					} else if snap.metrics.Aggregate.RunningCount > 0 || a.metrics.Aggregate.RunningCount > 0 {
-						hadRunning := a.metrics.Aggregate.RunningCount > 0
-						a.metrics = snap.metrics
-						if hadRunning != (snap.metrics.Aggregate.RunningCount > 0) {
-							changed = true
-						} else if snap.metrics.Aggregate.RunningCount > 0 {
-							if a.page == PageContainers && a.selectedContainer() != nil {
-								changed = true
-							}
-							if a.popoverWin != nil && a.popoverWin.IsVisible() {
-								changed = true
-							}
+						a.dispatch(func() {
+							a.invalidateMain()
+						})
+					} else if !ps.selectedContainerRunning {
+						tailerStoppedDone = true
+					}
+				}
+				armTimers(a.readPollUIState(), time.Now())
+			case <-timerC(pullTimer):
+				pullTimer = nil
+				ps := a.readPollUIState()
+				if ps.mainVisible && ps.hasActivePulls && (ps.page == PageImages || ps.runSheetOpen) {
+					a.dispatch(func() {
+						if a.hasActivePulls() {
+							a.invalidateMain()
 						}
-					}
-					if a.tailer != nil {
-						if lch, _ := a.tailer.Poll(); lch {
-							changed = true
-						}
-					}
-					// Refresh running uptime text once in a while if on Info.
-					if a.page == PageContainers && a.containerTab == TabInfo && len(a.containers) > 0 {
-						changed = true
-					}
-					if a.copiedLabel != "" && time.Now().After(a.copiedUntil) {
+					})
+				}
+				armTimers(a.readPollUIState(), time.Now())
+			case <-timerC(copyTimer):
+				copyTimer = nil
+				a.dispatch(func() {
+					if a.copiedLabel != "" && !time.Now().Before(a.copiedUntil) {
 						a.copiedLabel = ""
-						changed = true
-					}
-					if changed {
-						a.invalidateAll()
-					}
-				})
-			case <-logTick.C:
-				a.dispatch(func() {
-					needRedraw := false
-					if a.tailer != nil {
-						if lch, _ := a.tailer.Poll(); lch {
-							needRedraw = true
-						}
-					}
-					if a.hasActivePulls() {
-						// Keep elapsed MM:SS pull telemetry fresh while live painters animate at 30fps.
-						needRedraw = true
-					}
-					if needRedraw {
+						a.syncPollState()
 						a.invalidateMain()
 					}
 				})
+				armTimers(a.readPollUIState(), time.Now())
 			}
 		}
 	}()
@@ -701,14 +1413,21 @@ func (a *App) dispatch(fn func()) {
 }
 
 func (a *App) invalidateMain() {
-	if a.mainWin != nil {
+	if a.mainWin != nil && a.mainWin.IsVisible() && !a.mainWin.IsMinimized() {
 		a.mainWin.Invalidate()
+	}
+	if a.onInvalidate != nil && a.isMainVisible() {
+		a.onInvalidate()
 	}
 }
 
 func (a *App) invalidateAll() {
-	if a.mainWin != nil {
+	mainVis := a.isMainVisible()
+	if a.mainWin != nil && a.mainWin.IsVisible() && !a.mainWin.IsMinimized() {
 		a.mainWin.Invalidate()
+	}
+	if a.onInvalidate != nil && (mainVis || a.isPopoverVisible() || a.isSettingsVisible()) {
+		a.onInvalidate()
 	}
 	if a.popoverWin != nil && a.popoverWin.IsVisible() {
 		a.popoverWin.Invalidate()
@@ -780,7 +1499,13 @@ func (a *App) switchPage(page int) {
 	a.networkDeleteConfirm = false
 	a.networkPruneConfirm = false
 	a.snapshotDeleteConfirm = false
+	a.syncPollState()
 	a.refreshResourcesAsync()
+	if page == PageVolumes {
+		a.maybeRefreshVolumeDiskUsage(false)
+	} else if page == PageSnapshots {
+		a.maybeRefreshSnapshotDiskUsage(false)
+	}
 }
 
 // refreshResourcesAsync reloads volumes/networks/snapshots/containers off the UI thread
@@ -882,6 +1607,7 @@ func (a *App) selectContainer(id string) {
 	if rec := a.selectedContainer(); rec != nil {
 		a.ensureTailerFor(rec)
 	}
+	a.syncPollState()
 }
 
 // selectImage selects a single local image by canonical ref and clears any pending delete confirm.
@@ -896,14 +1622,43 @@ func (a *App) ensureTailerFor(rec *dokar.ContainerRecord) {
 	if rec == nil {
 		a.tailer = nil
 		a.logContainerID = ""
+		a.syncPollState()
 		return
 	}
 	if a.tailer != nil && a.logContainerID == rec.ID && a.tailer.Path() == rec.LogPath {
 		return
 	}
 	a.logContainerID = rec.ID
-	a.tailer = dokar.NewLogTailer(rec.LogPath)
-	_, _ = a.tailer.Poll()
+	tailer := dokar.NewLogTailer(rec.LogPath)
+	a.tailer = tailer
+	a.tailerResetEpoch.Add(1)
+	a.syncPollState()
+	if a.containerTab == TabLogs {
+		a.kickTailerPoll(tailer)
+	}
+}
+
+// kickTailerPoll ensures newly attached/opened logs load promptly without blocking the AppKit main thread.
+func (a *App) kickTailerPoll(tailer *dokar.LogTailer) {
+	if tailer == nil {
+		return
+	}
+	if a.pollerRunning.Load() {
+		a.tailerResetEpoch.Add(1)
+		a.signalPollerWake()
+		return
+	}
+	if !a.canDispatchAsync() {
+		_, _ = tailer.Poll()
+		return
+	}
+	go func() {
+		if changed, _ := tailer.Poll(); changed {
+			a.dispatch(func() {
+				a.invalidateMain()
+			})
+		}
+	}()
 }
 
 func (a *App) copyWithFeedback(key, text string) {
@@ -915,6 +1670,7 @@ func (a *App) copyWithFeedback(key, text string) {
 	}
 	a.copiedLabel = key
 	a.copiedUntil = time.Now().Add(1500 * time.Millisecond)
+	a.syncPollState()
 }
 
 func (a *App) isCopied(key string) bool {
@@ -1085,6 +1841,9 @@ func (a *App) submitRunSheet() {
 				a.selectContainer(id)
 			}
 			a.containerTab = TabLogs
+			if a.tailer != nil {
+				a.kickTailerPoll(a.tailer)
+			}
 			a.invalidateAll()
 		})
 	}()
@@ -1142,9 +1901,8 @@ func (a *App) restartContainer(rec dokar.ContainerRecord) {
 			a.applySnapshot(snap)
 			if err == nil {
 				a.selectContainer(rec.ID)
-				if a.tailer != nil {
-					_, _ = a.tailer.Poll()
-				}
+				a.tailerResetEpoch.Add(1)
+				a.signalPollerWake()
 			}
 			a.invalidateAll()
 		})
@@ -1167,9 +1925,8 @@ func (a *App) startContainer(rec dokar.ContainerRecord) {
 			a.applySnapshot(snap)
 			if err == nil {
 				a.selectContainer(rec.ID)
-				if a.tailer != nil {
-					_, _ = a.tailer.Poll()
-				}
+				a.tailerResetEpoch.Add(1)
+				a.signalPollerWake()
 			}
 			a.invalidateAll()
 		})
@@ -1332,6 +2089,7 @@ func (a *App) startPull(ref, platform string) {
 	a.page = PageImages
 	a.selectedPullID = id
 	a.errorBanner = ""
+	a.syncPollState()
 
 	go func() {
 		defer cancel()
@@ -1403,6 +2161,7 @@ func (a *App) cancelPull(id string) {
 		}
 	}
 	a.removePullJob(id)
+	a.syncPollState()
 	a.invalidateMain()
 }
 
@@ -1425,6 +2184,7 @@ func (a *App) retryPull(id string) {
 
 func (a *App) dismissPull(id string) {
 	a.removePullJob(id)
+	a.syncPollState()
 	a.invalidateMain()
 }
 
@@ -1513,12 +2273,14 @@ func (a *App) submitVolumeSheet() {
 			}
 			a.volumeSheetOpen = false
 			a.volumeSheetName = ""
+			a.invalidateVolumeDiskCache()
 			a.applySnapshot(snap)
 			if created != "" {
 				a.selectedVolumeNames = nil
 				a.selectedVolumeName = created
 				a.volumeAnchorName = created
 			}
+			a.maybeRefreshVolumeDiskUsage(true)
 			a.invalidateAll()
 		})
 	}()
@@ -1541,7 +2303,9 @@ func (a *App) removeVolume(name string, force bool) {
 			if err != nil {
 				a.errorBanner = err.Error()
 			}
+			a.invalidateVolumeDiskCache()
 			a.applySnapshot(snap)
+			a.maybeRefreshVolumeDiskUsage(true)
 			a.invalidateAll()
 		})
 	}()
@@ -1564,7 +2328,9 @@ func (a *App) pruneUnusedVolumes() {
 			if err != nil {
 				a.errorBanner = err.Error()
 			}
+			a.invalidateVolumeDiskCache()
 			a.applySnapshot(snap)
+			a.maybeRefreshVolumeDiskUsage(true)
 			a.invalidateAll()
 		})
 	}()
@@ -1735,10 +2501,12 @@ func (a *App) submitSnapshotSheet() {
 			}
 			a.snapshotSheetOpen = false
 			a.snapshotSheetName = ""
+			a.invalidateSnapshotDiskCache()
 			a.applySnapshot(snap)
 			a.selectedSnapshotNames = nil
 			a.selectedSnapshotName = name
 			a.snapshotAnchorName = name
+			a.maybeRefreshSnapshotDiskUsage(true)
 			a.invalidateAll()
 		})
 	}()
@@ -1761,7 +2529,9 @@ func (a *App) removeSnapshot(name string) {
 			if err != nil {
 				a.errorBanner = err.Error()
 			}
+			a.invalidateSnapshotDiskCache()
 			a.applySnapshot(snap)
+			a.maybeRefreshSnapshotDiskUsage(true)
 			a.invalidateAll()
 		})
 	}()
@@ -1869,6 +2639,8 @@ func (a *App) showMainWindow() {
 		a.mainWin.Show()
 		a.mainWin.Focus()
 	}
+	a.setMainVisible(true)
+	a.TriggerRefresh()
 }
 
 func (a *App) showSettingsWindow() {
@@ -1881,6 +2653,7 @@ func (a *App) showSettingsWindow() {
 	a.settingsVCPUsText = strconv.Itoa(a.prefs.DefaultVCPUs)
 	a.settingsMemText = strconv.Itoa(a.prefs.DefaultMemoryMiB)
 	a.page = PageSettings
+	a.syncPollState()
 	a.refreshStorageUsageAsync()
 	a.showMainWindow()
 	a.invalidateMain()
@@ -1969,6 +2742,12 @@ func (a *App) startStorageCleanup(kind storageCleanupKind) {
 		a.storageUsage = usage
 		a.storageScanned = true
 		a.storageScanning = false
+		if kind == storageCleanupVolumes || kind == storageCleanupSystem {
+			a.invalidateVolumeDiskCache()
+		}
+		if kind == storageCleanupSystem {
+			a.invalidateSnapshotDiskCache()
+		}
 		a.applySnapshot(snap)
 		if err != nil {
 			a.settingsError = fmt.Sprintf("%s failed: %s", storageCleanupTitle(kind), err.Error())

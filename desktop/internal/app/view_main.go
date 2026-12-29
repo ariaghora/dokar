@@ -259,6 +259,9 @@ func (a *App) ViewMain(c *ui.Context) {
 	a.viewNetworkSheet(c)
 	a.viewSnapshotSheet(c)
 	a.viewCommandPalette(c)
+
+	// Keep background poller state synchronized with any interactive UI transitions.
+	a.syncPollState()
 }
 
 // isTerminalActive reports whether an embedded Shell PTY currently owns interaction on the Containers view.

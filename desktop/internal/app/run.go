@@ -6,6 +6,8 @@ import (
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
+
+	"github.com/dokar/desktop/internal/dokar"
 )
 
 // Run starts the native macOS Dokar desktop application, menu bar companion,
@@ -42,10 +44,25 @@ func (a *App) Run() error {
 			BackgroundColor:      "#121215",
 			Content:              ui.View(a.ViewMain),
 		})
+		a.mainWin.OnShow(func() {
+			a.setMainVisible(true)
+			a.TriggerRefresh()
+		})
+		a.mainWin.OnHide(func() {
+			a.setMainVisible(false)
+		})
+		a.mainWin.OnMinimize(func() {
+			a.setMainVisible(false)
+		})
+		a.mainWin.OnRestore(func() {
+			a.setMainVisible(true)
+			a.TriggerRefresh()
+		})
 		a.mainWin.OnClose(func(e *mygo.CloseEvent) {
 			if !a.quitting && runtime.GOOS == "darwin" {
 				e.PreventDefault()
 				a.mainWin.Hide()
+				a.setMainVisible(false)
 			}
 		})
 
@@ -83,13 +100,21 @@ func (a *App) setupTray() {
 		BackgroundColor:   "#1D1D21",
 		Content:           ui.View(a.ViewPopover),
 	})
+	a.popoverWin.OnShow(func() {
+		a.setPopoverVisible(true)
+	})
+	a.popoverWin.OnHide(func() {
+		a.setPopoverVisible(false)
+	})
 	a.popoverWin.OnBlur(func() {
 		a.popoverWin.Hide()
+		a.setPopoverVisible(false)
 	})
 	a.popoverWin.OnClose(func(e *mygo.CloseEvent) {
 		if !a.quitting {
 			e.PreventDefault()
 			a.popoverWin.Hide()
+			a.setPopoverVisible(false)
 		}
 	})
 
@@ -102,7 +127,13 @@ func (a *App) togglePopover() {
 	}
 	if a.popoverWin.IsVisible() {
 		a.popoverWin.Hide()
+		a.setPopoverVisible(false)
 		return
+	}
+	// Fast-refresh container list (~50us) so popover height is exact immediately
+	// even after sitting completely idle/paused in the menu bar.
+	if containers, err := dokar.ListContainers(a.dataDir); err == nil {
+		a.containers = containers
 	}
 	// Size height neatly to running containers count.
 	n := len(a.runningContainers())
@@ -128,6 +159,7 @@ func (a *App) togglePopover() {
 		y = max(area.Y, min(y, area.Y+max(0, area.Height-b.Height)))
 		a.popoverWin.SetPosition(x, y)
 	}
+	a.setPopoverVisible(true)
 	a.TriggerRefresh()
 	a.popoverWin.Show()
 }

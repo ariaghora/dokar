@@ -2112,6 +2112,13 @@ func (a *App) runBulkItems(
 			a.bulk = nil
 			a.bulkCancel = nil
 			a.busyAction = ""
+			if a.page == PageVolumes {
+				a.invalidateVolumeDiskCache()
+				a.maybeRefreshVolumeDiskUsage(true)
+			} else if a.page == PageSnapshots {
+				a.invalidateSnapshotDiskCache()
+				a.maybeRefreshSnapshotDiskUsage(true)
+			}
 			a.applySnapshot(snap)
 			if len(failed) > 0 {
 				a.errorBanner = formatBulkErrors(verb, len(targets), failed)

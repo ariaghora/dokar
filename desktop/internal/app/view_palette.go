@@ -32,10 +32,13 @@ func (a *App) setContainerTab(tab int) {
 		return
 	}
 	a.containerTab = tab
+	a.syncPollState()
 	if tab == TabTerminal {
 		if rec := a.selectedContainer(); rec != nil && rec.IsRunning() {
 			a.ensureEmbeddedTerminal(*rec)
 		}
+	} else if tab == TabLogs && a.tailer != nil {
+		a.kickTailerPoll(a.tailer)
 	}
 }
 
@@ -98,8 +101,19 @@ func (a *App) openStorageSettings() {
 
 // refreshAll triggers an immediate live state reload across all sections (and storage on Settings).
 func (a *App) refreshAll() {
+	if a.imageStoreCache != nil {
+		a.imageStoreCache.Invalidate()
+	}
+	a.invalidateVolumeDiskCache()
+	a.invalidateSnapshotDiskCache()
+	a.pendingFullEnv.Store(true)
 	a.TriggerRefresh()
 	a.refreshResourcesAsync()
+	if a.page == PageVolumes {
+		a.maybeRefreshVolumeDiskUsage(true)
+	} else if a.page == PageSnapshots {
+		a.maybeRefreshSnapshotDiskUsage(true)
+	}
 	if a.page == PageSettings {
 		a.envStatus = dokar.CheckEnvironment(a.env)
 		a.refreshStorageUsageAsync()
