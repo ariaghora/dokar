@@ -13,6 +13,7 @@ import "ext2"
 import "snapshot"
 import "net"
 import "docker_api"
+import "oci"
 import "vmm"
 
 DEFAULT_KERNEL_NAME :: "Image"
@@ -39,7 +40,7 @@ TOP_LEVEL_USAGE_BODY_TEMPLATE :: `Usage:
   {PROG} build [options] <context_path>
   {PROG} builder prune [-a|--all] [-f|--force]
   {PROG} tag <source_image> <target_image>
-  {PROG} pull [-q|--quiet] [--platform linux/arm64] <image>
+  {PROG} pull [-q|--quiet] [--platform <os/arch>] <image>
   {PROG} push [-q|--quiet] [--progress auto|plain|json|quiet] <image>
   {PROG} login [-u|--username <user>] [-p|--password <pass> | --password-stdin] [SERVER]
   {PROG} logout [SERVER]
@@ -130,7 +131,7 @@ Run options:
   --no-tty            Force non-interactive mode (no host raw TTY)
   -i, -t, -it, --rm   Accepted Docker-compatible flags (all runs are ephemeral by default)
   --init              Accepted Docker-compatible flag (guest /init always reaps zombies)
-  --platform <plat>   Target platform (only linux/arm64 is supported)
+  --platform <plat>   Target platform (linux/arm64 [default] or linux/amd64 via Rosetta 2)
   --kernel <path>     Override ARM64 Linux kernel Image path
   --initrd <path>     Override initramfs.cpio path
   --verbose-boot      Print guest kernel boot logs to stderr
@@ -625,6 +626,10 @@ Run_CLI_Options :: struct {
 	has_image_ref:       bool,
 	from_snapshot:       string,
 	has_from_snapshot:   bool,
+	platform:            string,
+	target_os:           string,
+	target_arch:         string,
+	platform_explicit:   bool,
 	pull_policy:         Pull_Policy,
 	progress_mode:       Progress_Mode,
 	has_progress_mode:   bool,
@@ -1020,11 +1025,8 @@ parse_user_spec :: proc(s: string) -> (uid: u32, has_uid: bool, gid: u32, has_gi
 }
 
 is_supported_platform :: proc(p: string) -> bool {
-	switch p {
-	case "linux/arm64", "linux/arm64/v8", "arm64", "aarch64", "linux/aarch64":
-		return true
-	}
-	return false
+	_, _, ok := oci.normalize_platform(p)
+	return ok
 }
 
 @(private)
@@ -1699,17 +1701,22 @@ parse_run_args_with_context_impl :: proc(
 			if !has_eq {
 				if i + 1 >= len(args) {
 					destroy_run_cli_options(&opts, allocator)
-					opts.err_msg = "--platform requires a platform (e.g. linux/arm64)"
+					opts.err_msg = "--platform requires a platform (e.g. linux/arm64 or linux/amd64)"
 					return opts, false
 				}
 				i += 1
 				val = args[i]
 			}
-			if !is_supported_platform(val) {
+			os_str, arch_str, plat_ok := oci.normalize_platform(val)
+			if !plat_ok {
 				destroy_run_cli_options(&opts, allocator)
-				opts.err_msg = "unsupported platform (dokar only supports linux/arm64)"
+				opts.err_msg = oci.UNSUPPORTED_PLATFORM_ERR_MSG
 				return opts, false
 			}
+			opts.target_os = os_str
+			opts.target_arch = arch_str
+			opts.platform = oci.canonical_platform(os_str, arch_str)
+			opts.platform_explicit = true
 		case "--pull":
 			val := inline_val
 			if !has_eq {
@@ -2487,6 +2494,11 @@ cmd_run_internal :: proc(args: []string, detached_ctx: Detached_Run_Ctx) -> int 
 		eff_progress := resolve_progress_mode(opts.progress_mode, opts.has_progress_mode)
 		run_reporter := progress_reporter_init_stderr(detached_ctx.active, eff_progress)
 		run_pull_opts := progress_pull_options(&run_reporter)
+		if opts.platform_explicit {
+			run_pull_opts.target_os = opts.target_os
+			run_pull_opts.target_arch = opts.target_arch
+			run_pull_opts.platform_explicit = true
+		}
 		t, tok := resolve_oci_run_target(opts, env, run_pull_opts)
 		progress_reporter_finish(&run_reporter)
 		oci_target = t
@@ -2497,6 +2509,9 @@ cmd_run_internal :: proc(args: []string, detached_ctx: Detached_Run_Ctx) -> int 
 				fmt.eprintf("  hint: %s\n", oci_target.err_hint)
 			}
 			return oci_target.exit_code if oci_target.exit_code != 0 else 1
+		}
+		if oci_target.fell_back_to_amd64 && !detached_ctx.active {
+			fmt.eprintln(AMD64_FALLBACK_NOTICE)
 		}
 		resolved_rootfs = oci_target.rootfs_path
 		if !oci_target.used_local_fast {
@@ -2526,6 +2541,22 @@ cmd_run_internal :: proc(args: []string, detached_ctx: Detached_Run_Ctx) -> int 
 		)
 		owns_resolved_rootfs = true
 	}
+
+	// Determine resolved container architecture & execution lane (Rosetta 2 for linux/amd64).
+	container_os := "linux"
+	container_arch := "arm64"
+	if has_oci_target {
+		if len(oci_target.resolved_os) > 0 do container_os = oci_target.resolved_os
+		if len(oci_target.resolved_arch) > 0 do container_arch = oci_target.resolved_arch
+	} else if opts.platform_explicit {
+		container_os = opts.target_os
+		container_arch = opts.target_arch
+	}
+	container_platform := oci.canonical_platform(container_os, container_arch)
+	if len(container_platform) == 0 {
+		container_platform = "linux/arm64"
+	}
+	use_rosetta := container_arch == "amd64"
 
 	if len(resolved_kernel) == 0 || !os.is_file(resolved_kernel) {
 		fmt.eprintf("error: kernel image not found at '%s'\n", resolved_kernel)
@@ -2816,6 +2847,7 @@ cmd_run_internal :: proc(args: []string, detached_ctx: Detached_Run_Ctx) -> int 
 		extra_hosts      = extra_host_strs,
 		dns_servers      = dns_strs,
 		tmpfs_specs      = tmpfs_spec_strs,
+		platform         = container_platform,
 		network_id       = ep.network_id,
 		network_ip       = net_ip_str,
 		network_gateway  = net_gw_str,
@@ -2919,6 +2951,7 @@ cmd_run_internal :: proc(args: []string, detached_ctx: Detached_Run_Ctx) -> int 
 		read_only        = opts.read_only,
 		use_overlay      = use_overlay,
 		enable_net       = opts.enable_net,
+		use_rosetta      = use_rosetta,
 		net_config       = vmm_net_cfg,
 		port_forwards    = opts.port_forwards[:],
 		mounts           = canonical_mounts,

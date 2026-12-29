@@ -2056,6 +2056,8 @@ ps_table_headers :: proc(alloc: mem.Allocator) -> map[string]string {
 	m["Labels"] = "LABELS"
 	m["Label"] = "LABEL"
 	m["LocalVolumes"] = "LOCAL VOLUMES"
+	m["Platform"] = "PLATFORM"
+	m["Architecture"] = "ARCHITECTURE"
 	return m
 }
 
@@ -2144,6 +2146,9 @@ build_ps_row_json :: proc(
 	}
 	obj["Labels"] = json.String(strings.to_string(labels_sb))
 	obj["LocalVolumes"] = json.String(local_vols_s)
+	eff_plat, _, eff_arch := container_effective_platform(r)
+	obj["Platform"] = json.String(eff_plat)
+	obj["Architecture"] = json.String(eff_arch)
 	return obj
 }
 
@@ -2581,11 +2586,16 @@ append_container_inspect_json :: proc(sb: ^strings.Builder, rec: Container_Recor
 	finished_iso := format_unix_rfc3339(rec.finished_unix, allocator) if (!is_running && rec.finished_unix > 0) else strings.clone("0001-01-01T00:00:00Z", allocator)
 	defer delete(finished_iso, allocator)
 
+	eff_plat, _, eff_arch := container_effective_platform(rec)
 	strings.write_string(sb, "  {\n")
 	strings.write_string(sb, `    "Id": `)
 	write_json_escaped_string(sb, rec.id)
 	strings.write_string(sb, ",\n    \"Name\": ")
 	write_json_escaped_string(sb, name_with_slash)
+	strings.write_string(sb, ",\n    \"Platform\": ")
+	write_json_escaped_string(sb, eff_plat)
+	strings.write_string(sb, ",\n    \"Architecture\": ")
+	write_json_escaped_string(sb, eff_arch)
 	strings.write_string(sb, ",\n    \"Created\": ")
 	write_json_escaped_string(sb, created_iso)
 	fmt.sbprintf(sb, ",\n    \"RestartCount\": %d", rec.restart_count)

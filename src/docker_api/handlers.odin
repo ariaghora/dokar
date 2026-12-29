@@ -804,7 +804,13 @@ handle_container_inspect :: proc(cfg: Config, req: HTTP_Request, target_id: stri
 	write_json_str(&sb, c.image)
 	strings.write_string(&sb, `,"Name":`)
 	write_json_str(&sb, slash_name)
-	fmt.sbprintf(&sb, `,"RestartCount":%d,"Driver":"apfs-clonefile","Platform":"linux","Mounts":`, c.restart_count)
+	eff_plat := c.platform if len(c.platform) > 0 else "linux/arm64"
+	eff_arch := c.architecture if len(c.architecture) > 0 else "arm64"
+	fmt.sbprintf(&sb, `,"RestartCount":%d,"Driver":"apfs-clonefile","Platform":`, c.restart_count)
+	write_json_str(&sb, eff_plat)
+	strings.write_string(&sb, `,"Architecture":`)
+	write_json_str(&sb, eff_arch)
+	strings.write_string(&sb, `,"Mounts":`)
 	write_mounts_array(&sb, c.mounts, cfg.expose_sensitive)
 
 	eff_hostname := c.hostname if len(c.hostname) > 0 else c.id

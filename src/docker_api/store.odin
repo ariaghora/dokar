@@ -129,6 +129,8 @@ Container_Info :: struct {
 	restart_max_retries: int,
 	restart_count:       int,
 	extra_hosts:         []string,
+	platform:            string,
+	architecture:        string,
 	network_id:          string,
 	network_ip:          string,
 	network_gateway:     string,
@@ -267,6 +269,8 @@ destroy_container_info :: proc(c: ^Container_Info, allocator := context.allocato
 	delete(c.restart_policy, allocator)
 	for eh in c.extra_hosts do delete(eh, allocator)
 	delete(c.extra_hosts, allocator)
+	delete(c.platform, allocator)
+	delete(c.architecture, allocator)
 	delete(c.network_id, allocator)
 	delete(c.network_ip, allocator)
 	delete(c.network_gateway, allocator)
@@ -463,6 +467,24 @@ load_container_file :: proc(
 	c.restart_max_retries = int(max(ji64(obj, "restart_max_retries"), 0))
 	c.restart_count = int(max(ji64(obj, "restart_count"), 0))
 	c.extra_hosts = jstr_array(obj, "extra_hosts", allocator)
+	plat_raw := jstr(obj, "platform", allocator)
+	if len(plat_raw) == 0 {
+		delete(plat_raw, allocator)
+		plat_raw = jstr(obj, "architecture", allocator)
+	}
+	if len(plat_raw) > 0 {
+		if norm_os, norm_arch, pok := oci.normalize_platform(plat_raw); pok {
+			c.platform = strings.clone(oci.canonical_platform(norm_os, norm_arch), allocator)
+			c.architecture = strings.clone(norm_arch, allocator)
+		} else {
+			c.platform = strings.clone("linux/arm64", allocator)
+			c.architecture = strings.clone("arm64", allocator)
+		}
+	} else {
+		c.platform = strings.clone("linux/arm64", allocator)
+		c.architecture = strings.clone("arm64", allocator)
+	}
+	delete(plat_raw, allocator)
 	c.network_id = jstr(obj, "network_id", allocator)
 	c.network_ip = jstr(obj, "network_ip", allocator)
 	c.network_gateway = jstr(obj, "network_gateway", allocator)

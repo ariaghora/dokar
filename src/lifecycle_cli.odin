@@ -484,6 +484,7 @@ run_saved_container :: proc(
 		read_only        = rec.read_only,
 		use_overlay      = rec.use_overlay && !rec.read_only,
 		enable_net       = enable_net,
+		use_rosetta      = container_uses_rosetta(rec),
 		net_config       = vmm_net_cfg,
 		port_forwards    = pfs[:],
 		mounts           = canonical_mounts,

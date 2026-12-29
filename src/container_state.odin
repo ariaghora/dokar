@@ -10,6 +10,7 @@ import "core:sync"
 import "core:sys/posix"
 import "core:time"
 
+import "oci"
 import "vmm"
 
 when ODIN_OS == .Darwin {
@@ -104,6 +105,7 @@ Container_Replay_Config :: struct {
 	extra_hosts:      []string,
 	dns_servers:      []string,
 	tmpfs_specs:      []string,
+	platform:         string,
 	network_id:       string,
 	network_ip:       string,
 	network_gateway:  string,
@@ -160,6 +162,7 @@ Container_Record :: struct {
 	extra_hosts:      []string,
 	dns_servers:      []string,
 	tmpfs_specs:      []string,
+	platform:         string,
 	network_id:       string,
 	network_ip:       string,
 	network_gateway:  string,
@@ -197,6 +200,25 @@ Container_Register_Error :: enum {
 
 PID_Alive_Fn :: #type proc(pid: i32) -> bool
 PID_Verify_Fn :: #type proc(rec: Container_Record) -> bool
+
+// Resolves canonical (platform, os, arch) for a Container_Record, defaulting legacy
+// records without a persisted platform field to ("linux/arm64", "linux", "arm64").
+container_effective_platform :: proc(rec: Container_Record) -> (platform: string, os_str: string, arch_str: string) {
+	if len(rec.platform) > 0 {
+		if norm_os, norm_arch, ok := oci.normalize_platform(rec.platform); ok {
+			canon := oci.canonical_platform(norm_os, norm_arch)
+			if len(canon) > 0 {
+				return canon, norm_os, norm_arch
+			}
+		}
+	}
+	return "linux/arm64", "linux", "arm64"
+}
+
+container_uses_rosetta :: proc(rec: Container_Record) -> bool {
+	_, _, arch := container_effective_platform(rec)
+	return arch == "amd64"
+}
 
 destroy_container_labels :: proc(labels: []Container_Label, allocator := context.allocator) {
 	for l in labels {
@@ -377,6 +399,7 @@ destroy_container_record :: proc(rec: ^Container_Record, allocator := context.al
 	delete(rec.dns_servers, allocator)
 	for ts in rec.tmpfs_specs do delete(ts, allocator)
 	delete(rec.tmpfs_specs, allocator)
+	delete(rec.platform, allocator)
 	delete(rec.network_id, allocator)
 	delete(rec.network_ip, allocator)
 	delete(rec.network_gateway, allocator)
@@ -1193,6 +1216,13 @@ marshal_container_record_json :: proc(rec: Container_Record, allocator := contex
 	if rec.persist {
 		strings.write_string(&sb, ",\n  \"persist\": true")
 	}
+	if len(rec.platform) > 0 {
+		eff_plat, _, eff_arch := container_effective_platform(rec)
+		strings.write_string(&sb, ",\n  \"platform\": ")
+		write_json_escaped_string(&sb, eff_plat)
+		strings.write_string(&sb, ",\n  \"architecture\": ")
+		write_json_escaped_string(&sb, eff_arch)
+	}
 	if len(rec.argv) > 0 {
 		strings.write_string(&sb, ",\n  \"argv\": [")
 		for a, i in rec.argv {
@@ -1518,6 +1548,21 @@ load_container_record :: proc(path: string, allocator := context.allocator) -> (
 	rec.use_init = json_obj_bool(obj, "use_init")
 	rec.tty = json_obj_bool(obj, "tty")
 	rec.interactive = json_obj_bool(obj, "interactive")
+	plat_raw := json_obj_string(obj, "platform", allocator)
+	if len(plat_raw) == 0 {
+		delete(plat_raw, allocator)
+		plat_raw = json_obj_string(obj, "architecture", allocator)
+	}
+	if len(plat_raw) > 0 {
+		if norm_os, norm_arch, pok := oci.normalize_platform(plat_raw); pok {
+			rec.platform = strings.clone(oci.canonical_platform(norm_os, norm_arch), allocator)
+			delete(plat_raw, allocator)
+		} else {
+			rec.platform = plat_raw
+		}
+	} else {
+		delete(plat_raw, allocator)
+	}
 	rec.network_id = json_obj_string(obj, "network_id", allocator)
 	rec.network_ip = json_obj_string(obj, "network_ip", allocator)
 	rec.network_gateway = json_obj_string(obj, "network_gateway", allocator)
@@ -2342,6 +2387,7 @@ register_container_state :: proc(
 		extra_hosts      = replay.extra_hosts,
 		dns_servers      = replay.dns_servers,
 		tmpfs_specs      = replay.tmpfs_specs,
+		platform         = replay.platform,
 		network_id       = replay.network_id,
 		network_ip       = replay.network_ip,
 		network_gateway  = replay.network_gateway,
