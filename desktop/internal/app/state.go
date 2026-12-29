@@ -157,9 +157,10 @@ type App struct {
 	termStarting    bool
 
 	// Images pull modal sheet (06) & concurrent live pull jobs (05)
-	pullSheetOpen  bool
-	pullSheetRef   string
-	pullSheetError string
+	pullSheetOpen     bool
+	pullSheetRef      string
+	pullSheetPlatform string
+	pullSheetError    string
 	pulls          []*pullJob
 	selectedPullID string
 	pullSeq        int
@@ -193,6 +194,7 @@ type App struct {
 	runPullProgress     *dokar.PullProgress
 	runError            string
 	runImage            string
+	runPlatform         string
 	runFromSnapshot     string
 	runFromSnapshotMeta *dokar.SnapshotRecord
 	runCommand      string
@@ -919,6 +921,31 @@ func (a *App) isCopied(key string) bool {
 	return a.copiedLabel == key && time.Now().Before(a.copiedUntil)
 }
 
+// defaultPlatformForImageRef returns "linux/amd64" when ref matches only cached amd64 image(s),
+// and "" (Auto) for native arm64, multi-arch, or uncached refs.
+func (a *App) defaultPlatformForImageRef(ref string) string {
+	trimmed := strings.TrimSpace(ref)
+	if trimmed == "" {
+		return ""
+	}
+	norm := dokar.NormalizeImageRef(trimmed)
+	hasAMD64 := false
+	hasARM64 := false
+	for _, img := range a.imageStore.Images {
+		if (norm.CanonicalRef != "" && img.CanonicalRef == norm.CanonicalRef) || dokar.ContainerMatchesImage(trimmed, img) {
+			if img.IsAMD64() {
+				hasAMD64 = true
+			} else {
+				hasARM64 = true
+			}
+		}
+	}
+	if hasAMD64 && !hasARM64 {
+		return "linux/amd64"
+	}
+	return ""
+}
+
 // openRunSheet opens the Run Container sheet (Cmd+N), optionally pre-filled with an image.
 func (a *App) openRunSheet(prefillImage string) {
 	if a.runCancel != nil {
@@ -931,6 +958,7 @@ func (a *App) openRunSheet(prefillImage string) {
 	a.runPullProgress = nil
 	a.runError = ""
 	a.runImage = prefillImage
+	a.runPlatform = a.defaultPlatformForImageRef(prefillImage)
 	a.runFromSnapshot = ""
 	a.runFromSnapshotMeta = nil
 	a.runCommand = ""
@@ -958,6 +986,7 @@ func (a *App) openRunFromSnapshotSheet(snap dokar.SnapshotRecord) {
 	a.runFromSnapshot = snap.Info.Name
 	a.runFromSnapshotMeta = &snapCopy
 	a.runImage = snap.EffectiveSource()
+	a.runPlatform = ""
 	a.runCommand = ""
 	a.runPorts = ""
 	a.runMounts = ""
@@ -973,6 +1002,7 @@ func (a *App) currentRunSpec() dokar.RunSpec {
 	mem, _ := strconv.Atoi(strings.TrimSpace(a.runMemMiB))
 	return dokar.RunSpec{
 		Image:        strings.TrimSpace(a.runImage),
+		Platform:     strings.TrimSpace(a.runPlatform),
 		FromSnapshot: strings.TrimSpace(a.runFromSnapshot),
 		Command:      strings.TrimSpace(a.runCommand),
 		Ports:      strings.TrimSpace(a.runPorts),
@@ -997,8 +1027,9 @@ func (a *App) submitRunSheet() {
 	a.runError = ""
 	a.errorBanner = ""
 
-	if !fromSnap && !dokar.IsImageCached(spec.Image, a.imageStore) {
+	if !fromSnap && !dokar.IsImageCachedForPlatform(spec.Image, spec.Platform, a.imageStore) {
 		prog := dokar.NewPullProgress("run-pull", spec.Image, time.Now())
+		prog.Platform = spec.Platform
 		a.runPullProgress = &prog
 	} else {
 		a.runPullProgress = nil
@@ -1262,6 +1293,7 @@ func (a *App) runComposeStackAction(project, busyLabel string, closeTerm bool, t
 func (a *App) openPullSheet(prefill string) {
 	a.pullSheetOpen = true
 	a.pullSheetRef = prefill
+	a.pullSheetPlatform = ""
 	a.pullSheetError = ""
 }
 
@@ -1271,23 +1303,28 @@ func (a *App) submitPullSheet() {
 		a.pullSheetError = "Enter an image name or OCI reference (for example, python)."
 		return
 	}
+	platform := strings.TrimSpace(a.pullSheetPlatform)
 	a.pullSheetOpen = false
 	a.pullSheetRef = ""
+	a.pullSheetPlatform = ""
 	a.pullSheetError = ""
-	a.startPull(ref)
+	a.startPull(ref, platform)
 }
 
-func (a *App) startPull(ref string) {
+func (a *App) startPull(ref, platform string) {
 	ref = strings.TrimSpace(ref)
 	if ref == "" {
 		return
 	}
+	platform = strings.TrimSpace(platform)
 	a.pullSeq++
 	id := fmt.Sprintf("pull-%d", a.pullSeq)
 	ctx, cancel := context.WithCancel(context.Background())
+	prog := dokar.NewPullProgress(id, ref, time.Now())
+	prog.Platform = platform
 	job := &pullJob{
 		id:       id,
-		progress: dokar.NewPullProgress(id, ref, time.Now()),
+		progress: prog,
 		cancel:   cancel,
 	}
 	// Newest pull appears at top of Pulling section.
@@ -1298,7 +1335,7 @@ func (a *App) startPull(ref string) {
 
 	go func() {
 		defer cancel()
-		err := a.client.PullJSON(ctx, ref, func(ev dokar.PullEvent) {
+		err := a.client.PullJSONWithPlatform(ctx, ref, platform, func(ev dokar.PullEvent) {
 			now := time.Now()
 			a.dispatch(func() {
 				if job.done {
@@ -1371,15 +1408,17 @@ func (a *App) cancelPull(id string) {
 
 func (a *App) retryPull(id string) {
 	ref := ""
+	platform := ""
 	for _, j := range a.pulls {
 		if j.id == id {
 			ref = j.progress.RefInput
+			platform = j.progress.Platform
 			break
 		}
 	}
 	a.removePullJob(id)
 	if ref != "" {
-		a.startPull(ref)
+		a.startPull(ref, platform)
 	}
 	a.invalidateMain()
 }

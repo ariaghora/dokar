@@ -540,6 +540,40 @@ func sheetFieldRow(c *ui.Context, label string, topDivider bool, field func()) {
 	})
 }
 
+type platformOption struct {
+	key   string
+	label string
+	value string
+}
+
+var platformPickerOptions = []platformOption{
+	{key: "auto", label: "Auto", value: ""},
+	{key: "arm64", label: "arm64", value: "linux/arm64"},
+	{key: "amd64", label: "amd64", value: "linux/amd64"},
+}
+
+// sheetPlatformFieldRow renders the compact Platform chip picker row (Auto / arm64 / amd64)
+// inside Pull and Run modal sheets using sheetFieldRow + pickChip.
+func sheetPlatformFieldRow(c *ui.Context, keyPrefix string, selected *string, disabled bool, onChange func()) {
+	sheetFieldRow(c, "Platform", true, func() {
+		ui.Row(c).Grow(1).Gap(6).AlignItems(ui.Center).Children(func() {
+			for _, opt := range platformPickerOptions {
+				o := opt
+				active := *selected == o.value
+				pickChip(c.Key(keyPrefix+"-"+o.key), o.label, false, active, func() {
+					if disabled {
+						return
+					}
+					*selected = o.value
+					if onChange != nil {
+						onChange()
+					}
+				}).Disabled(disabled).Label("Platform " + o.label)
+			}
+		})
+	})
+}
+
 // sheetTextInput renders a standardized 28px modal sheet text input with colInputHover,
 // radiusSm, textBody, and consistent border/focus styling.
 func sheetTextInput(c *ui.Context, key string, val *string, placeholder string, mono, autoFocus bool) ui.Element {

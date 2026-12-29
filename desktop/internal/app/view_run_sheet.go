@@ -51,7 +51,7 @@ func (a *App) viewRunSheet(c *ui.Context) {
 			})
 
 		trimmedImg := strings.TrimSpace(a.runImage)
-		imgUncached := !fromSnap && trimmedImg != "" && !dokar.IsImageCached(trimmedImg, a.imageStore)
+		imgUncached := !fromSnap && trimmedImg != "" && !dokar.IsImageCachedForPlatform(trimmedImg, a.runPlatform, a.imageStore)
 
 		// Sheet Body
 		ui.Scroll(c.Key("run-sheet-body")).Shrink(1).Padding(16, 20, 16, 20).Gap(12).Children(func() {
@@ -98,7 +98,11 @@ func (a *App) viewRunSheet(c *ui.Context) {
 									r := ref
 									active := strings.TrimSpace(a.runImage) == r
 									pickChip(c.Key("pick-"+r), r, true, active, func() {
+										if a.runSubmitting {
+											return
+										}
 										a.runImage = r
+										a.runPlatform = a.defaultPlatformForImageRef(r)
 									}).Label("Use " + r)
 								}
 							})
@@ -115,7 +119,7 @@ func (a *App) viewRunSheet(c *ui.Context) {
 				})
 			})
 
-			// Group 2: Runtime (Rootfs white-pill selector; hidden for snapshots which always restore isolated CoW)
+			// Group 2: Runtime (Rootfs white-pill selector + Platform picker; hidden for snapshots which always restore isolated CoW)
 			if !fromSnap {
 				groupCard(c, func() {
 					ui.Row(c).
@@ -128,6 +132,7 @@ func (a *App) viewRunSheet(c *ui.Context) {
 							ui.Text(c, "Rootfs").Width(sheetLabelWidth).Shrink(0).FontSize(textBody).TextColor(colMuted).SingleLine()
 							pillTabTrack(c.Key("run-rootfs"), colPane, &a.runRootfsMode, "Ephemeral", "Read-only", "Persistent")
 						})
+					sheetPlatformFieldRow(c, "run-plat", &a.runPlatform, a.runSubmitting, func() { a.runError = "" })
 				})
 			}
 

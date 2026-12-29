@@ -178,7 +178,11 @@ func (a *App) viewImagesListIsland(c *ui.Context) {
 					if len(a.pulls) > 0 && a.imageStore.UnusedCount == 0 {
 						ui.Textf(c, "%s on disk", dokar.FormatBytesDecimal(a.imageStore.TotalDiskBytes)).
 							FontSize(textCaption).FontWeight(400).TextColor(colMuted).FontFeatures("tnum").SingleLine()
-						ui.Text(c, "linux/arm64").FontSize(textCaption).FontWeight(400).TextColor(colDim).SingleLine()
+						platLabel := "Auto"
+						if job := a.selectedPull(); job != nil && job.progress.Platform != "" {
+							platLabel = job.progress.Platform
+						}
+						ui.Text(c, platLabel).FontSize(textCaption).FontWeight(400).TextColor(colDim).SingleLine()
 					} else {
 						ui.Textf(c, "%s unused", dokar.FormatBytes(a.imageStore.ReclaimableBytes)).
 							FontSize(textCaption).FontWeight(400).TextColor(colMuted).FontFeatures("tnum").SingleLine()
@@ -221,6 +225,9 @@ func (a *App) viewPullingRow(c *ui.Context, r *rowGlideSet, job *pullJob) {
 				}
 			})
 			ui.Row(c).Gap(8).AlignItems(ui.Center).Shrink(0).Children(func() {
+				if p.Platform != "" && dokar.NormalizeArch(p.Platform) == "amd64" {
+					uiBadge(c.Key("pull-arch-"+job.id), "amd64", badgeNeutral)
+				}
 				if p.Phase == dokar.PullPhaseError {
 					ui.Text(c, "Failed").FontSize(textCaption).FontWeight(500).TextColor(colDanger).SingleLine()
 				} else if p.HasDeterminate {
@@ -360,8 +367,13 @@ func (a *App) viewImageRow(c *ui.Context, r *rowGlideSet, img dokar.ImageRecord,
 			}
 		})
 
-		ui.Text(c, dokar.FormatBytes(img.TotalDiskBytes)).
-			FontSize(textCaption).FontWeight(400).TextColor(szCol).FontFeatures("tnum").SingleLine()
+		ui.Row(c).Gap(6).AlignItems(ui.Center).Shrink(0).Children(func() {
+			if img.IsAMD64() {
+				uiBadge(c.Key("img-arch-"+img.CanonicalRef), "amd64", badgeNeutral)
+			}
+			ui.Text(c, dokar.FormatBytes(img.TotalDiskBytes)).
+				FontSize(textCaption).FontWeight(400).TextColor(szCol).FontFeatures("tnum").SingleLine()
+		})
 	})
 
 	if r.clicked(row) {
@@ -433,6 +445,9 @@ func (a *App) viewImageInspectorIsland(c *ui.Context) {
 						}
 						if neutralButton(c.Key("img-run"), iconPlay, "Run", controlMd, false).Clicked() {
 							a.openRunSheet(img.DisplayRef)
+							if img.IsAMD64() {
+								a.runPlatform = img.EffectivePlatform()
+							}
 						}
 						if iconButtonSized(c.Key("img-delete"), iconTrash, iconBtnMd, colMuted, "Delete image", a.isBusy(), 0).Clicked() {
 							a.confirmDeleteImageID = img.CanonicalRef
@@ -459,16 +474,11 @@ func (a *App) viewImageInspectorIsland(c *ui.Context) {
 				})
 			}
 
-			plat := "linux/arm64"
-			if img.Config.OS != "" && img.Config.Architecture != "" {
-				plat = img.Config.OS + "/" + img.Config.Architecture
-			}
-
 			ui.Scroll(c.Key("img-detail-"+img.CanonicalRef)).Grow(1).Padding(20, 24, 24, 24).Gap(16).Transition(inspectorEnterTransition(c)).Children(func() {
 				// 1. Image Overview Group
 				groupCard(c, func() {
 					groupKVRow(c, "Digest", img.ManifestDigest, true, false)
-					groupKVRow(c, "Architecture", plat, false, true)
+					groupKVRow(c, "Platform", img.PlatformDisplay(), false, true)
 					groupKVRow(c, "Size", dokar.FormatBytes(img.TotalDiskBytes), false, true)
 					groupCustomRow(c, "Used By", true, func() {
 						if len(img.UsedBy) == 0 {
@@ -632,7 +642,11 @@ func (a *App) viewPullInspectorContent(c *ui.Context, job *pullJob) {
 				if isErr {
 					fromLbl = "Pull failed from " + p.RegistryLabel
 				}
-				inlineTokenRow(c, textCaption, colMuted, fromLbl, "linux/arm64")
+				platTok := ""
+				if p.Platform != "" {
+					platTok = dokar.FormatPlatformDisplay(p.Platform)
+				}
+				inlineTokenRow(c, textCaption, colMuted, fromLbl, platTok)
 			})
 
 			ui.Row(c).Gap(8).AlignItems(ui.Center).Shrink(0).Children(func() {

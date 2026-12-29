@@ -338,8 +338,11 @@ func (a *App) viewContainerRow(c *ui.Context, r *rowGlideSet, rec dokar.Containe
 			}
 		})
 
-		// Right trailing indicators: exception/transition health state only (never "healthy") plus :port or `exit N`.
+		// Right trailing indicators: non-native platform (amd64 only), exception/transition health state (never "healthy"), plus :port or `exit N`.
 		ui.Row(c).Gap(6).AlignItems(ui.Center).Shrink(0).Children(func() {
+			if rec.IsAMD64() {
+				uiBadge(c.Key("row-arch-"+rec.ID), "amd64", badgeNeutral)
+			}
 			switch healthStatus {
 			case "unhealthy":
 				uiBadge(c.Key("row-health-"+rec.ID), "unhealthy", badgeDanger)
@@ -591,6 +594,7 @@ func (a *App) viewContainerInfo(c *ui.Context, rec dokar.ContainerRecord) {
 		// 1. Runtime Info Group
 		groupCard(c, func() {
 			groupKVRow(c, "Image", img, false, false)
+			groupKVRow(c, "Platform", rec.PlatformDisplay(), false, true)
 			groupCustomRow(c, "Status", true, func() {
 				ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
 					if rec.IsRunning() {

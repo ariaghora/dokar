@@ -79,9 +79,10 @@ func (a *App) viewPullSheet(c *ui.Context) {
 							if el.Truncated() {
 								el.Tooltip(resolvedText)
 							}
-							ui.Text(c, "arm64").FontSize(textCaption).FontWeight(400).TextColor(colDim).SingleLine().Shrink(0)
 						})
 				})
+
+				sheetPlatformFieldRow(c, "pull-plat", &a.pullSheetPlatform, false, func() { a.pullSheetError = "" })
 			})
 
 			// Quick Tags Row (aligned to sheetLabelWidth grid)
