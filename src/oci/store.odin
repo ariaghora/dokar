@@ -101,6 +101,7 @@ Pull_Options :: struct {
 	client:                 HTTP_Client,
 	target_os:              string,
 	target_arch:            string,
+	platform_explicit:      bool,
 	insecure_http:          bool,
 	force_refresh:          bool,
 	docker_config_path:     string,
@@ -117,18 +118,21 @@ Pull_Options :: struct {
 }
 
 Pulled_Image :: struct {
-	ref:              Image_Ref,
-	manifest_digest:  string,
-	config_digest:    string,
-	config:           Image_Config,
-	layer_paths:      []string,
-	layer_digests:    []string,
-	total_size:       u64,
-	pulled_at:        i64,
-	from_cache:       bool,
-	bytes_downloaded: u64,
-	blobs_downloaded: int,
-	blobs_cached:     int,
+	ref:                Image_Ref,
+	manifest_digest:    string,
+	config_digest:      string,
+	config:             Image_Config,
+	resolved_os:        string,
+	resolved_arch:      string,
+	fell_back_to_amd64: bool,
+	layer_paths:        []string,
+	layer_digests:      []string,
+	total_size:         u64,
+	pulled_at:          i64,
+	from_cache:         bool,
+	bytes_downloaded:   u64,
+	blobs_downloaded:   int,
+	blobs_cached:       int,
 }
 
 Image_Summary :: struct {
@@ -139,6 +143,8 @@ Image_Summary :: struct {
 	tag:             string,
 	manifest_digest: string,
 	config_digest:   string,
+	os:              string,
+	architecture:    string,
 	total_size:      u64,
 	pulled_at:       i64,
 	layer_count:     u32,
@@ -1490,11 +1496,19 @@ lookup_image_by_ref_or_id :: proc(
 		canonical  = strings.clone(canon, allocator),
 	}
 
+	cfg_os, cfg_arch, cfg_plat_ok := resolve_config_platform(img_cfg.os, img_cfg.architecture)
+	if !cfg_plat_ok {
+		cfg_os = img_cfg.os if len(img_cfg.os) > 0 else "linux"
+		cfg_arch = img_cfg.architecture if len(img_cfg.architecture) > 0 else "arm64"
+	}
+
 	return Pulled_Image{
 		ref              = ref,
 		manifest_digest  = strings.clone(man_dig, allocator),
 		config_digest    = strings.clone(cfg_dig, allocator),
 		config           = img_cfg,
+		resolved_os      = strings.clone(cfg_os, allocator),
+		resolved_arch    = strings.clone(cfg_arch, allocator),
 		layer_paths      = layer_paths,
 		layer_digests    = layer_digests,
 		total_size       = total_sz,
@@ -1504,6 +1518,36 @@ lookup_image_by_ref_or_id :: proc(
 		blobs_downloaded = 0,
 		blobs_cached     = 1 + n_layers,
 	}, .None
+}
+
+@(private)
+platform_matches_lookup :: proc(
+	img_os: string,
+	img_arch: string,
+	target_os: string,
+	target_arch: string,
+	platform_explicit: bool,
+) -> bool {
+	if len(target_os) == 0 && len(target_arch) == 0 && !platform_explicit {
+		return true
+	}
+	eff_os := target_os if len(target_os) > 0 else "linux"
+	eff_arch := target_arch if len(target_arch) > 0 else "arm64"
+	plat_buf: [64]u8
+	plat_str := fmt.bprintf(plat_buf[:], "%s/%s", eff_os, eff_arch)
+	want_os, want_arch, plat_ok := normalize_platform(plat_str)
+	if !plat_ok {
+		return false
+	}
+	if img_os == want_os && img_arch == want_arch {
+		return true
+	}
+	// When --platform was omitted and target is default linux/arm64, a locally cached
+	// linux/amd64 image (e.g. pulled via auto-fallback) is a valid cache hit.
+	if !platform_explicit && want_os == "linux" && want_arch == "arm64" && img_os == "linux" && img_arch == "amd64" {
+		return true
+	}
+	return false
 }
 
 // =============================================================================
@@ -2277,8 +2321,22 @@ pull_image :: proc(
 		curl_worker_session_destroy(&main_sess)
 	}
 
-	target_os := opts.target_os if len(opts.target_os) > 0 else "linux"
-	target_arch := opts.target_arch if len(opts.target_arch) > 0 else "arm64"
+	target_os := "linux"
+	target_arch := "arm64"
+	if len(opts.target_os) > 0 || len(opts.target_arch) > 0 {
+		eff_os := opts.target_os if len(opts.target_os) > 0 else "linux"
+		eff_arch := opts.target_arch if len(opts.target_arch) > 0 else "arm64"
+		plat_buf: [64]u8
+		plat_str := fmt.bprintf(plat_buf[:], "%s/%s", eff_os, eff_arch)
+		norm_os, norm_arch, plat_ok := normalize_platform(plat_str)
+		if !plat_ok {
+			return {}, .No_Matching_Platform
+		}
+		target_os = norm_os
+		target_arch = norm_arch
+	}
+	allow_amd64_fallback := !opts.platform_explicit && target_os == "linux" && target_arch == "arm64"
+
 	timeout_sec := opts.timeout_seconds if opts.timeout_seconds > 0 else i64(120)
 	scheme := registry_scheme(opts)
 
@@ -2367,16 +2425,29 @@ pull_image :: proc(
 	manifest_bytes := man_resp.body[:]
 	manifest_digest := top_actual_dig
 	platform_manifest: Image_Manifest
+	resolved_os := target_os
+	resolved_arch := target_arch
+	fell_back_to_amd64 := false
+	from_index := parsed_doc.kind == .Index
 
-	// 2. If OCI Index / Docker Manifest List, select linux/arm64 and fetch platform manifest.
-	if parsed_doc.kind == .Index {
+	// 2. If OCI Index / Docker Manifest List, select requested platform (with optional
+	//    linux/amd64 auto-fallback when --platform was not explicitly pinned) and fetch it.
+	if from_index {
 		selected, sel_ok := select_platform_descriptor(parsed_doc.manifests, target_os, target_arch)
+		if !sel_ok && allow_amd64_fallback {
+			selected, sel_ok = select_platform_descriptor(parsed_doc.manifests, "linux", "amd64")
+			if sel_ok {
+				resolved_os = "linux"
+				resolved_arch = "amd64"
+				fell_back_to_amd64 = true
+			}
+		}
 		if !sel_ok {
 			return {}, .No_Matching_Platform
 		}
 
 		plat_buf: [64]u8
-		plat_detail := fmt.bprintf(plat_buf[:], "%s/%s", target_os, target_arch)
+		plat_detail := fmt.bprintf(plat_buf[:], "%s/%s", resolved_os, resolved_arch)
 		emit_progress(opts.progress_cb, opts.progress_userdata, Progress_Event{
 			phase         = .Manifest_Resolving,
 			ref_input     = ref_str,
@@ -2493,6 +2564,35 @@ pull_image :: proc(
 	}
 	defer if err != .None {
 		image_config_destroy(&img_cfg, allocator)
+	}
+
+	// Validate architecture/os from the image config blob (critical for single-arch manifests
+	// and defensive against mislabeled OCI indices).
+	cfg_os, cfg_arch, cfg_plat_ok := resolve_config_platform(img_cfg.os, img_cfg.architecture)
+	if !cfg_plat_ok {
+		return {}, .No_Matching_Platform
+	}
+	if from_index {
+		if len(img_cfg.architecture) > 0 && (cfg_os != resolved_os || cfg_arch != resolved_arch) {
+			if allow_amd64_fallback && cfg_os == "linux" && cfg_arch == "amd64" {
+				resolved_os = "linux"
+				resolved_arch = "amd64"
+				fell_back_to_amd64 = true
+			} else {
+				return {}, .No_Matching_Platform
+			}
+		}
+	} else {
+		if cfg_os == target_os && cfg_arch == target_arch {
+			resolved_os = cfg_os
+			resolved_arch = cfg_arch
+		} else if allow_amd64_fallback && cfg_os == "linux" && cfg_arch == "amd64" {
+			resolved_os = "linux"
+			resolved_arch = "amd64"
+			fell_back_to_amd64 = true
+		} else {
+			return {}, .No_Matching_Platform
+		}
 	}
 
 	// 4. Download (or hit cache) & verify each ordered layer blob.
@@ -2738,18 +2838,21 @@ pull_image :: proc(
 	}
 
 	return Pulled_Image{
-		ref              = ref,
-		manifest_digest  = strings.clone(manifest_digest, allocator),
-		config_digest    = strings.clone(platform_manifest.config.digest, allocator),
-		config           = img_cfg,
-		layer_paths      = layer_paths,
-		layer_digests    = layer_digests,
-		total_size       = total_size,
-		pulled_at        = pulled_at,
-		from_cache       = blobs_downloaded == 0,
-		bytes_downloaded = bytes_downloaded,
-		blobs_downloaded = blobs_downloaded,
-		blobs_cached     = blobs_cached,
+		ref                = ref,
+		manifest_digest    = strings.clone(manifest_digest, allocator),
+		config_digest      = strings.clone(platform_manifest.config.digest, allocator),
+		config             = img_cfg,
+		resolved_os        = strings.clone(resolved_os, allocator),
+		resolved_arch      = strings.clone(resolved_arch, allocator),
+		fell_back_to_amd64 = fell_back_to_amd64,
+		layer_paths        = layer_paths,
+		layer_digests      = layer_digests,
+		total_size         = total_size,
+		pulled_at          = pulled_at,
+		from_cache         = blobs_downloaded == 0,
+		bytes_downloaded   = bytes_downloaded,
+		blobs_downloaded   = blobs_downloaded,
+		blobs_cached       = blobs_cached,
 	}, .None
 }
 
@@ -2757,6 +2860,9 @@ lookup_image :: proc(
 	store: ^Store,
 	ref_str: string,
 	allocator := context.allocator,
+	target_os := "",
+	target_arch := "",
+	platform_explicit := false,
 ) -> (
 	img: Pulled_Image,
 	err: OCI_Error,
@@ -2825,6 +2931,15 @@ lookup_image :: proc(
 		image_config_destroy(&img_cfg, allocator)
 	}
 
+	cfg_os, cfg_arch, cfg_plat_ok := resolve_config_platform(img_cfg.os, img_cfg.architecture)
+	if !cfg_plat_ok {
+		cfg_os = img_cfg.os if len(img_cfg.os) > 0 else "linux"
+		cfg_arch = img_cfg.architecture if len(img_cfg.architecture) > 0 else "arm64"
+	}
+	if !platform_matches_lookup(cfg_os, cfg_arch, target_os, target_arch, platform_explicit) {
+		return {}, .No_Matching_Platform
+	}
+
 	n_layers := len(snap_layers)
 	layer_paths := make([]string, n_layers, allocator)
 	layer_digests := make([]string, n_layers, allocator)
@@ -2851,6 +2966,8 @@ lookup_image :: proc(
 		manifest_digest  = strings.clone(man_dig, allocator),
 		config_digest    = strings.clone(cfg_dig, allocator),
 		config           = img_cfg,
+		resolved_os      = strings.clone(cfg_os, allocator),
+		resolved_arch    = strings.clone(cfg_arch, allocator),
 		layer_paths      = layer_paths,
 		layer_digests    = layer_digests,
 		total_size       = total_sz,
@@ -2886,12 +3003,22 @@ list_images :: proc(store: ^Store, allocator := context.allocator) -> []Image_Su
 			tag        = e.tag,
 		}
 		img_labels: []Config_KV
+		img_os := ""
+		img_arch := ""
 		if len(e.config_digest) > 0 {
 			if cpath, cok := store_blob_path(store, e.config_digest, allocator); cok {
 				if cdata, cerr := os.read_entire_file(cpath, allocator); cerr == nil {
 					if cfg, perr := parse_image_config(cdata, allocator); perr == .None {
 						img_labels = cfg.labels
 						cfg.labels = nil
+						cfg_os, cfg_arch, cfg_plat_ok := resolve_config_platform(cfg.os, cfg.architecture)
+						if cfg_plat_ok {
+							img_os = strings.clone(cfg_os, allocator)
+							img_arch = strings.clone(cfg_arch, allocator)
+						} else {
+							img_os = strings.clone(cfg.os if len(cfg.os) > 0 else "linux", allocator)
+							img_arch = strings.clone(cfg.architecture if len(cfg.architecture) > 0 else "arm64", allocator)
+						}
 						image_config_destroy(&cfg, allocator)
 					}
 					delete(cdata, allocator)
@@ -2899,6 +3026,9 @@ list_images :: proc(store: ^Store, allocator := context.allocator) -> []Image_Su
 				delete(cpath, allocator)
 			}
 		}
+		if len(img_os) == 0 do img_os = strings.clone("linux", allocator)
+		if len(img_arch) == 0 do img_arch = strings.clone("arm64", allocator)
+
 		out[i] = Image_Summary{
 			canonical_ref   = strings.clone(e.canonical_ref, allocator),
 			display_name    = image_ref_display_name(tmp_ref, allocator),
@@ -2907,6 +3037,8 @@ list_images :: proc(store: ^Store, allocator := context.allocator) -> []Image_Su
 			tag             = strings.clone(e.tag, allocator),
 			manifest_digest = strings.clone(e.manifest_digest, allocator),
 			config_digest   = strings.clone(e.config_digest, allocator),
+			os              = img_os,
+			architecture    = img_arch,
 			total_size      = e.total_size,
 			pulled_at       = e.pulled_at,
 			layer_count     = e.layer_count,
@@ -3141,6 +3273,8 @@ pulled_image_destroy :: proc(img: ^Pulled_Image, allocator := context.allocator)
 	delete(img.manifest_digest, allocator)
 	delete(img.config_digest, allocator)
 	image_config_destroy(&img.config, allocator)
+	delete(img.resolved_os, allocator)
+	delete(img.resolved_arch, allocator)
 	for p in img.layer_paths do delete(p, allocator)
 	delete(img.layer_paths, allocator)
 	for d in img.layer_digests do delete(d, allocator)
@@ -3157,6 +3291,8 @@ image_summaries_destroy :: proc(summaries: []Image_Summary, allocator := context
 		delete(s.tag, allocator)
 		delete(s.manifest_digest, allocator)
 		delete(s.config_digest, allocator)
+		delete(s.os, allocator)
+		delete(s.architecture, allocator)
 		for kv in s.labels {
 			delete(kv.key, allocator)
 			delete(kv.value, allocator)
@@ -3178,7 +3314,7 @@ oci_error_string :: proc(err: OCI_Error) -> string {
 	case .Unexpected_Status:        return "unexpected HTTP status from registry"
 	case .Invalid_JSON:             return "failed to parse registry JSON payload"
 	case .Invalid_Manifest:         return "invalid OCI/Docker image manifest"
-	case .No_Matching_Platform:     return "image does not provide a linux/arm64 manifest"
+	case .No_Matching_Platform:     return "image does not provide a manifest for the requested platform"
 	case .Digest_Mismatch:          return "downloaded blob SHA-256 digest mismatch"
 	case .Store_IO_Failed:          return "OCI store filesystem I/O failed"
 	case .Corrupt_Index:            return "OCI store index.dat is corrupt or unsupported"

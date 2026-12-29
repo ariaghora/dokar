@@ -378,6 +378,9 @@ ensure_ref_rootfs :: proc(
 	ref_str: string,
 	opts := ext2.OCI_Build_Options{},
 	allocator := context.allocator,
+	target_os := "",
+	target_arch := "",
+	platform_explicit := false,
 ) -> (
 	res: Rootfs_Result,
 	err: OCI_Error,
@@ -425,9 +428,19 @@ ensure_ref_rootfs :: proc(
 	if cfg_path, cpok := store_blob_path(store, cfg_dig, a); cpok && os.is_file(cfg_path) {
 		if cfg_bytes, rerr := os.read_entire_file(cfg_path, a); rerr == nil {
 			if img_cfg, perr := parse_image_config(cfg_bytes, a); perr == .None {
+				cfg_os, cfg_arch, cfg_plat_ok := resolve_config_platform(img_cfg.os, img_cfg.architecture)
+				if !cfg_plat_ok {
+					cfg_os = img_cfg.os if len(img_cfg.os) > 0 else "linux"
+					cfg_arch = img_cfg.architecture if len(img_cfg.architecture) > 0 else "arm64"
+				}
+				if !platform_matches_lookup(cfg_os, cfg_arch, target_os, target_arch, platform_explicit) {
+					return {}, .No_Matching_Platform
+				}
 				diff_ids = img_cfg.diff_ids
 			}
 		}
+	} else if len(target_os) > 0 || len(target_arch) > 0 || platform_explicit {
+		return {}, .Missing_Blob
 	}
 
 	return ensure_image_rootfs(store, man_dig, layers_snap, opts, allocator, nil, nil, diff_ids)

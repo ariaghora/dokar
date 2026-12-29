@@ -17,9 +17,14 @@ Pull_Policy :: enum {
 	Never,
 }
 
+AMD64_FALLBACK_NOTICE :: "note: image only provides linux/amd64; pulling linux/amd64 (Rosetta 2)"
+
 Pull_CLI_Options :: struct {
 	image_ref:         string,
 	platform:          string,
+	target_os:         string,
+	target_arch:       string,
+	platform_explicit: bool,
 	quiet:             bool,
 	progress_mode:     Progress_Mode,
 	has_progress_mode: bool,
@@ -83,23 +88,26 @@ Rmi_Item_Outcome :: struct {
 }
 
 OCI_Run_Target :: struct {
-	rootfs_path:     string,
-	used_local_fast: bool,
-	pulled_now:      bool,
-	rootfs_hit:      bool,
-	resolved_exec:   oci.Resolved_Exec,
-	image_labels:    []Container_Label,
-	exposed_ports:   []string,
-	healthcheck:     oci.Healthcheck_Config,
-	has_healthcheck: bool,
-	user_spec:       string,
-	has_uid:         bool,
-	uid:             u32,
-	has_gid:         bool,
-	gid:             u32,
-	err_msg:         string,
-	err_hint:        string,
-	exit_code:       int,
+	rootfs_path:        string,
+	resolved_os:        string,
+	resolved_arch:      string,
+	fell_back_to_amd64: bool,
+	used_local_fast:    bool,
+	pulled_now:         bool,
+	rootfs_hit:         bool,
+	resolved_exec:      oci.Resolved_Exec,
+	image_labels:       []Container_Label,
+	exposed_ports:      []string,
+	healthcheck:        oci.Healthcheck_Config,
+	has_healthcheck:    bool,
+	user_spec:          string,
+	has_uid:            bool,
+	uid:                u32,
+	has_gid:            bool,
+	gid:                u32,
+	err_msg:            string,
+	err_hint:           string,
+	exit_code:          int,
 }
 
 destroy_rmi_cli_options :: proc(opts: ^Rmi_CLI_Options) {
@@ -114,6 +122,8 @@ destroy_images_cli_options :: proc(opts: ^Images_CLI_Options) {
 
 destroy_oci_run_target :: proc(target: ^OCI_Run_Target, allocator := context.allocator) {
 	delete(target.rootfs_path, allocator)
+	delete(target.resolved_os, allocator)
+	delete(target.resolved_arch, allocator)
 	oci.resolved_exec_destroy(&target.resolved_exec, allocator)
 	destroy_container_labels(target.image_labels, allocator)
 	for ep in target.exposed_ports do delete(ep, allocator)
@@ -180,6 +190,8 @@ parse_pull_policy :: proc(s: string) -> (Pull_Policy, bool) {
 
 parse_pull_args :: proc(args: []string) -> (opts: Pull_CLI_Options, ok: bool) {
 	opts.platform = "linux/arm64"
+	opts.target_os = "linux"
+	opts.target_arch = "arm64"
 	for i := 0; i < len(args); i += 1 {
 		arg := args[i]
 		if arg == "-h" || arg == "--help" {
@@ -241,17 +253,21 @@ parse_pull_args :: proc(args: []string) -> (opts: Pull_CLI_Options, ok: bool) {
 				val := inline_val
 				if !has_eq {
 					if i + 1 >= len(args) {
-						opts.err_msg = "--platform requires a platform (e.g. linux/arm64)"
+						opts.err_msg = "--platform requires a platform (e.g. linux/arm64 or linux/amd64)"
 						return opts, false
 					}
 					i += 1
 					val = args[i]
 				}
-				if !is_supported_platform(val) {
-					opts.err_msg = "unsupported platform (dokar only supports linux/arm64)"
+				norm_os, norm_arch, plat_ok := oci.normalize_platform(val)
+				if !plat_ok {
+					opts.err_msg = oci.UNSUPPORTED_PLATFORM_ERR_MSG
 					return opts, false
 				}
-				opts.platform = val
+				opts.target_os = norm_os
+				opts.target_arch = norm_arch
+				opts.platform = oci.canonical_platform(norm_os, norm_arch)
+				opts.platform_explicit = true
 			case:
 				opts.err_msg = arg
 				return opts, false
@@ -825,7 +841,7 @@ filter_image_summaries :: proc(
 
 @(private)
 images_table_headers :: proc(alloc: mem.Allocator) -> map[string]string {
-	m := make(map[string]string, 10, alloc)
+	m := make(map[string]string, 13, alloc)
 	m["ID"] = "IMAGE ID"
 	m["Repository"] = "REPOSITORY"
 	m["Tag"] = "TAG"
@@ -834,6 +850,9 @@ images_table_headers :: proc(alloc: mem.Allocator) -> map[string]string {
 	m["CreatedSince"] = "CREATED"
 	m["Size"] = "SIZE"
 	m["VirtualSize"] = "VIRTUAL SIZE"
+	m["Os"] = "OS"
+	m["Architecture"] = "ARCHITECTURE"
+	m["Platform"] = "PLATFORM"
 	return m
 }
 
@@ -859,7 +878,11 @@ build_image_row_json :: proc(
 		created_since = fmt.aprintf("%s ago", span, allocator = alloc)
 	}
 
-	obj := make(json.Object, 10, alloc)
+	os_s := s.os if len(s.os) > 0 else "linux"
+	arch_s := s.architecture if len(s.architecture) > 0 else "arm64"
+	plat_s := fmt.aprintf("%s/%s", os_s, arch_s, allocator = alloc)
+
+	obj := make(json.Object, 13, alloc)
 	obj["ID"] = json.String(id_s)
 	obj["Repository"] = json.String(repo)
 	obj["Tag"] = json.String(tag)
@@ -868,6 +891,9 @@ build_image_row_json :: proc(
 	obj["CreatedSince"] = json.String(created_since)
 	obj["Size"] = json.String(sz_s)
 	obj["VirtualSize"] = json.String(sz_s)
+	obj["Os"] = json.String(os_s)
+	obj["Architecture"] = json.String(arch_s)
+	obj["Platform"] = json.String(plat_s)
 	return obj
 }
 
@@ -998,7 +1024,7 @@ oci_actionable_hint :: proc(err: oci.OCI_Error, image_ref: string, allocator := 
 	case .Not_Found:
 		return fmt.aprintf("verify that '%s' exists and its tag/digest is spelled correctly", image_ref, allocator = allocator)
 	case .No_Matching_Platform:
-		return strings.clone("dokar runs native Apple Silicon linux/arm64 images; choose an arm64-compatible tag", allocator)
+		return strings.clone("dokar supports linux/arm64 (native) and linux/amd64 (Rosetta 2); verify the image supports the requested platform", allocator)
 	case .HTTP_Failed:
 		return strings.clone("check network connectivity and registry reachability", allocator)
 	case .Image_Not_Cached:
@@ -1130,15 +1156,23 @@ resolve_oci_run_target :: proc(
 		oci.pulled_image_destroy(&img, allocator)
 	}
 
+	wants_amd64 := false
+	if len(pull_opts.target_arch) > 0 {
+		if _, norm_arch, plat_ok := oci.normalize_platform(pull_opts.target_arch); plat_ok && norm_arch == "amd64" {
+			wants_amd64 = true
+		}
+	}
+
 	// 2. Offline fast path for `alpine` / `alpine:latest`:
-	//    When --pull != always, check the OCI store first if index.dat exists.
+	//    When --pull != always and not requesting linux/amd64, check the OCI store first if index.dat exists.
 	//    If alpine is NOT in the OCI store and local default alpine.img exists,
 	//    run directly from alpine.img with zero network calls (~100ms cold boot).
-	if opts.pull_policy != .Always && is_alpine_image_ref(opts.image_ref) {
+	if opts.pull_policy != .Always && is_alpine_image_ref(opts.image_ref) && !wants_amd64 {
 		index_path := join_dir_file(store_dir, "index.dat", allocator)
 		has_index := os.is_file(index_path)
 		delete(index_path, allocator)
 
+		store_had_wrong_platform := false
 		if has_index {
 			s, serr := oci.store_open(store_dir, allocator)
 			if serr != .None {
@@ -1149,14 +1183,16 @@ resolve_oci_run_target :: proc(
 			store = s
 			store_opened = true
 
-			looked, lerr := oci.lookup_image(&store, opts.image_ref, allocator)
+			looked, lerr := oci.lookup_image(&store, opts.image_ref, allocator, pull_opts.target_os, pull_opts.target_arch, pull_opts.platform_explicit)
 			if lerr == .None {
 				img = looked
 				have_img = true
+			} else if lerr == .No_Matching_Platform {
+				store_had_wrong_platform = true
 			}
 		}
 
-		if !have_img {
+		if !have_img && !store_had_wrong_platform {
 			local_alpine := resolve_asset_path_with(
 				"",
 				false,
@@ -1168,6 +1204,8 @@ resolve_oci_run_target :: proc(
 			)
 			if len(local_alpine) > 0 && os.is_file(local_alpine) {
 				target.rootfs_path = local_alpine
+				target.resolved_os = strings.clone("linux", allocator)
+				target.resolved_arch = strings.clone("arm64", allocator)
 				target.used_local_fast = true
 				return target, true
 			}
@@ -1190,10 +1228,12 @@ resolve_oci_run_target :: proc(
 
 		switch opts.pull_policy {
 		case .Never:
-			looked, lerr := oci.lookup_image(&store, opts.image_ref, allocator)
+			looked, lerr := oci.lookup_image(&store, opts.image_ref, allocator, pull_opts.target_os, pull_opts.target_arch, pull_opts.platform_explicit)
 			if lerr != .None {
 				if lerr == .Image_Not_Cached {
 					target.err_msg = fmt.aprintf("image '%s' is not cached locally (--pull=never)", opts.image_ref, allocator = allocator)
+				} else if lerr == .No_Matching_Platform {
+					target.err_msg = fmt.aprintf("cached image '%s' does not match requested platform (--pull=never)", opts.image_ref, allocator = allocator)
 				} else {
 					target.err_msg = fmt.aprintf("failed to load cached image '%s': %s", opts.image_ref, oci.oci_error_string(lerr), allocator = allocator)
 				}
@@ -1216,11 +1256,11 @@ resolve_oci_run_target :: proc(
 			defer destroy_protected_rootfs_paths(owned_protected, allocator)
 
 			if opts.pull_policy == .Missing {
-				looked, lerr := oci.lookup_image(&store, opts.image_ref, allocator)
+				looked, lerr := oci.lookup_image(&store, opts.image_ref, allocator, eff_pull_opts.target_os, eff_pull_opts.target_arch, eff_pull_opts.platform_explicit)
 				if lerr == .None {
 					img = looked
 					have_img = true
-				} else if lerr == .Image_Not_Cached || lerr == .Missing_Blob {
+				} else if lerr == .Image_Not_Cached || lerr == .Missing_Blob || lerr == .No_Matching_Platform {
 					oci.emit_progress(eff_pull_opts.progress_cb, eff_pull_opts.progress_userdata, oci.Progress_Event{
 						phase     = .Image_Not_Found_Locally,
 						ref_input = opts.image_ref,
@@ -1266,6 +1306,9 @@ resolve_oci_run_target :: proc(
 	}
 	target.rootfs_path = rres.path // ownership transferred to target
 	target.rootfs_hit = rres.cache_hit
+	target.resolved_os = strings.clone(img.resolved_os, allocator)
+	target.resolved_arch = strings.clone(img.resolved_arch, allocator)
+	target.fell_back_to_amd64 = img.fell_back_to_amd64
 
 	// 5. Resolve Docker-spec Entrypoint / Cmd / Env / WorkingDir / User / Hostname.
 	cli_user := ""
@@ -1375,11 +1418,11 @@ cmd_pull :: proc(args: []string) -> int {
 		} else {
 			fmt.eprintf("error: %s\n", opts.err_msg)
 		}
-		print_subcommand_usage_err("pull [-q|--quiet] [--progress auto|plain|json|quiet] [--platform linux/arm64] <image>")
+		print_subcommand_usage_err("pull [-q|--quiet] [--progress auto|plain|json|quiet] [--platform linux/arm64|linux/amd64] <image>")
 		return 2
 	}
 	if opts.show_help {
-		print_subcommand_help("pull [-q|--quiet] [--progress auto|plain|json|quiet] [--platform linux/arm64] <image>", "Pull a linux/arm64 OCI image and materialize its cached ext2 rootfs.")
+		print_subcommand_help("pull [-q|--quiet] [--progress auto|plain|json|quiet] [--platform linux/arm64|linux/amd64] <image>", "Pull an OCI image (linux/arm64 or linux/amd64) and materialize its cached ext2 rootfs.")
 		return 0
 	}
 
@@ -1411,6 +1454,9 @@ cmd_pull :: proc(args: []string) -> int {
 	eff_progress := resolve_progress_mode(opts.progress_mode, opts.has_progress_mode)
 	reporter := progress_reporter_init_stdout(opts.quiet, eff_progress)
 	pull_opts := progress_pull_options(&reporter)
+	pull_opts.target_os = opts.target_os
+	pull_opts.target_arch = opts.target_arch
+	pull_opts.platform_explicit = opts.platform_explicit
 	pull_opts.protected_rootfs_paths = protected
 	pulled, rres, perr := pull_and_materialize(&store, opts.image_ref, pull_opts)
 	progress_reporter_finish(&reporter)
@@ -1425,6 +1471,10 @@ cmd_pull :: proc(args: []string) -> int {
 	}
 	defer oci.pulled_image_destroy(&pulled)
 	defer oci.rootfs_result_destroy(&rres)
+
+	if pulled.fell_back_to_amd64 && !opts.quiet {
+		fmt.eprintln(AMD64_FALLBACK_NOTICE)
+	}
 
 	if opts.quiet {
 		fmt.println(pulled.manifest_digest)
@@ -1451,7 +1501,11 @@ cmd_pull :: proc(args: []string) -> int {
 	defer delete(rootfs_sz)
 	rootfs_state := "cached" if rres.cache_hit else "built"
 
-	fmt.printf("Pulled %s%s%s (%s)\n", disp, sep, tag_or_dig, opts.platform)
+	resolved_plat := oci.canonical_platform(pulled.resolved_os, pulled.resolved_arch)
+	if len(resolved_plat) == 0 {
+		resolved_plat = opts.platform
+	}
+	fmt.printf("Pulled %s%s%s (%s)\n", disp, sep, tag_or_dig, resolved_plat)
 	fmt.printf("Digest: %s\n", pulled.manifest_digest)
 	fmt.printf("Layers: %d (%d blobs downloaded, %d cached)\n", len(pulled.layer_digests), pulled.blobs_downloaded, pulled.blobs_cached)
 	fmt.printf("Rootfs: %s (%s)\n", rootfs_sz, rootfs_state)

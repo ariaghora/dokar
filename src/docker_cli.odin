@@ -2798,8 +2798,8 @@ append_image_inspect_json :: proc(
 	img: oci.Pulled_Image,
 	repo_tags: []string,
 ) {
-	arch := img.config.architecture if len(img.config.architecture) > 0 else "arm64"
-	os_name := img.config.os if len(img.config.os) > 0 else "linux"
+	arch := img.resolved_arch if len(img.resolved_arch) > 0 else (img.config.architecture if len(img.config.architecture) > 0 else "arm64")
+	os_name := img.resolved_os if len(img.resolved_os) > 0 else (img.config.os if len(img.config.os) > 0 else "linux")
 	layers := img.config.diff_ids if len(img.config.diff_ids) > 0 else img.layer_digests
 
 	strings.write_string(sb, "  {\n")

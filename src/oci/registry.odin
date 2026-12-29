@@ -412,6 +412,81 @@ fetch_bearer_token :: proc(
 // Platform Selection & OCI Manifest / Config JSON Parsing
 // =============================================================================
 
+UNSUPPORTED_PLATFORM_ERR_MSG :: "unsupported platform (dokar supports linux/arm64 and linux/amd64)"
+
+// Normalizes user-supplied --platform values to canonical ("linux", "arm64") or ("linux", "amd64").
+// Accepts linux/arm64, linux/arm64/v8, arm64, aarch64, linux/aarch64,
+// linux/amd64, amd64, x86_64, linux/x86_64 (case-insensitive ASCII, zero heap allocations).
+normalize_platform :: proc(raw: string) -> (os_str: string, arch_str: string, ok: bool) {
+	if len(raw) == 0 || len(raw) > 32 {
+		return "", "", false
+	}
+	buf: [32]u8
+	for i := 0; i < len(raw); i += 1 {
+		c := raw[i]
+		if c >= 'A' && c <= 'Z' {
+			buf[i] = c + ('a' - 'A')
+		} else {
+			buf[i] = c
+		}
+	}
+	s := string(buf[:len(raw)])
+	switch s {
+	case "linux/arm64", "linux/arm64/v8", "arm64", "aarch64", "linux/aarch64":
+		return "linux", "arm64", true
+	case "linux/amd64", "amd64", "x86_64", "linux/x86_64":
+		return "linux", "amd64", true
+	}
+	return "", "", false
+}
+
+// Returns canonical "os/arch" string without heap allocation for supported platforms.
+canonical_platform :: proc(os_str: string, arch_str: string) -> string {
+	if os_str == "linux" && arch_str == "arm64" {
+		return "linux/arm64"
+	}
+	if os_str == "linux" && arch_str == "amd64" {
+		return "linux/amd64"
+	}
+	return ""
+}
+
+// Normalizes (os, architecture) from an OCI Image_Config blob.
+// Empty os defaults to "linux" and empty architecture defaults to "arm64" for legacy configs.
+// Returns supported=false for any non-linux OS or architecture outside arm64/amd64.
+resolve_config_platform :: proc(raw_os: string, raw_arch: string) -> (norm_os: string, norm_arch: string, supported: bool) {
+	eff_os := "linux"
+	if len(raw_os) > 0 {
+		if strings.equal_fold(raw_os, "linux") {
+			eff_os = "linux"
+		} else {
+			return "", "", false
+		}
+	}
+	eff_arch := "arm64"
+	if len(raw_arch) > 0 {
+		if strings.equal_fold(raw_arch, "arm64") || strings.equal_fold(raw_arch, "aarch64") {
+			eff_arch = "arm64"
+		} else if strings.equal_fold(raw_arch, "amd64") || strings.equal_fold(raw_arch, "x86_64") {
+			eff_arch = "amd64"
+		} else {
+			return "", "", false
+		}
+	}
+	return eff_os, eff_arch, true
+}
+
+@(private)
+canonical_descriptor_arch :: proc(arch: string) -> string {
+	if strings.equal_fold(arch, "arm64") || strings.equal_fold(arch, "aarch64") {
+		return "arm64"
+	}
+	if strings.equal_fold(arch, "amd64") || strings.equal_fold(arch, "x86_64") {
+		return "amd64"
+	}
+	return arch
+}
+
 select_platform_descriptor :: proc(
 	descriptors: []Descriptor,
 	target_os := "linux",
@@ -420,22 +495,29 @@ select_platform_descriptor :: proc(
 	desc: Descriptor,
 	ok: bool,
 ) {
+	want_arch := canonical_descriptor_arch(target_arch)
 	best_idx := -1
 	best_score := -1
 
 	for d, i in descriptors {
-		if d.platform.os != target_os || d.platform.architecture != target_arch {
+		if !strings.equal_fold(d.platform.os, target_os) ||
+			canonical_descriptor_arch(d.platform.architecture) != want_arch {
 			continue
 		}
 		if !is_valid_digest(d.digest) {
 			continue
 		}
-		// Prefer arm64/v8, then arm64 with empty variant, then any other arm64 match.
+		// For arm64: prefer v8, then empty variant, then other variants.
+		// For amd64 (and other arches): prefer baseline empty variant.
 		score := 1
-		if d.platform.variant == "v8" {
-			score = 3
+		if want_arch == "arm64" {
+			if d.platform.variant == "v8" {
+				score = 3
+			} else if len(d.platform.variant) == 0 {
+				score = 2
+			}
 		} else if len(d.platform.variant) == 0 {
-			score = 2
+			score = 3
 		}
 		if score > best_score {
 			best_score = score
