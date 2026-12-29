@@ -1156,7 +1156,7 @@ run_dokar_streaming :: proc(exe_path: string, subcmd: string, sub_args: []string
 }
 
 @(private = "file")
-compose_image_exists_locally :: proc(env: Env_Paths, image_ref: string) -> bool {
+compose_image_exists_locally :: proc(env: Env_Paths, image_ref: string, platform := "") -> bool {
 	if len(image_ref) == 0 {
 		return false
 	}
@@ -1170,7 +1170,15 @@ compose_image_exists_locally :: proc(env: Env_Paths, image_ref: string) -> bool 
 		return false
 	}
 	defer oci.store_close(&store)
-	img, lerr := oci.lookup_image(&store, image_ref, context.allocator)
+	target_os := ""
+	target_arch := ""
+	platform_explicit := false
+	if len(platform) > 0 {
+		if nos, narch, pok := oci.normalize_platform(platform); pok {
+			target_os, target_arch, platform_explicit = nos, narch, true
+		}
+	}
+	img, lerr := oci.lookup_image(&store, image_ref, context.allocator, target_os, target_arch, platform_explicit)
 	if lerr != .None {
 		return false
 	}
@@ -1779,6 +1787,7 @@ resolve_compose_build_concurrency :: proc(
 }
 
 Compose_Image_Exists_Fn :: #type proc(user_data: rawptr, image_name: string) -> bool
+Compose_Image_Exists_Platform_Fn :: #type proc(user_data: rawptr, image_name: string, platform: string) -> bool
 
 // Collects services in `order` that need building, deduplicating identical target image names
 // so multiple services sharing one built image only execute a single `dokar build`.
@@ -1789,6 +1798,7 @@ plan_compose_build_jobs :: proc(
 	exists_fn: Compose_Image_Exists_Fn = nil,
 	exists_ud: rawptr = nil,
 	allocator := context.allocator,
+	exists_platform_fn: Compose_Image_Exists_Platform_Fn = nil,
 ) -> [dynamic]Compose_Build_Job {
 	jobs := make([dynamic]Compose_Build_Job, 0, len(order), allocator)
 	for idx in order {
@@ -1797,14 +1807,19 @@ plan_compose_build_jobs :: proc(
 			continue
 		}
 		img_name := compose_service_image_name(proj, svc, allocator)
-		if only_missing && exists_fn != nil && exists_fn(exists_ud, img_name) {
+		img_exists := false
+		if only_missing {
+			if exists_platform_fn != nil do img_exists = exists_platform_fn(exists_ud, img_name, svc.platform)
+			else if exists_fn != nil do img_exists = exists_fn(exists_ud, img_name)
+		}
+		if img_exists {
 			delete(img_name, allocator)
 			continue
 		}
 		// Deduplicate identical target image name.
 		dup_of := -1
 		for j, ji in jobs {
-			if j.image_name == img_name {
+			if j.image_name == img_name && proj.services[j.service_idx].platform == svc.platform {
 				dup_of = ji
 				break
 			}
@@ -2951,11 +2966,11 @@ cmd_compose_up :: proc(gopts: Compose_Global_Options, cwd: string) -> int {
 	}
 
 	// 2b. Parallel pre-build phase: build all needed service images concurrently before starting containers.
-	exists_env_cb :: proc(ud: rawptr, img: string) -> bool {
+	exists_env_plat_cb :: proc(ud: rawptr, img: string, plat: string) -> bool {
 		e := (^Env_Paths)(ud)
-		return compose_image_exists_locally(e^, img)
+		return compose_image_exists_locally(e^, img, plat)
 	}
-	pre_build_jobs := plan_compose_build_jobs(&proj, order[:], !opts.build, exists_env_cb, &env, context.allocator)
+	pre_build_jobs := plan_compose_build_jobs(&proj, order[:], !opts.build, nil, &env, context.allocator, exists_env_plat_cb)
 	defer destroy_compose_build_jobs(&pre_build_jobs, context.allocator)
 	if len(pre_build_jobs) > 0 {
 		bres := compose_build_services_parallel(exe_path, caps, &proj, pre_build_jobs[:], false, nil, true, .Auto, false, context.allocator)
@@ -4158,6 +4173,7 @@ plan_compose_pull_jobs :: proc(
 	exists_fn: Compose_Image_Exists_Fn = nil,
 	exists_ud: rawptr = nil,
 	allocator := context.allocator,
+	exists_platform_fn: Compose_Image_Exists_Platform_Fn = nil,
 ) -> [dynamic]Compose_Pull_Job {
 	jobs := make([dynamic]Compose_Pull_Job, 0, len(order), allocator)
 	only_missing := (policy == "missing")
@@ -4182,7 +4198,12 @@ plan_compose_pull_jobs :: proc(
 			canon_key = strings.clone(img_ref, allocator)
 		}
 
-		if only_missing && exists_fn != nil && exists_fn(exists_ud, img_ref) {
+		img_exists := false
+		if only_missing {
+			if exists_platform_fn != nil do img_exists = exists_platform_fn(exists_ud, img_ref, svc.platform)
+			else if exists_fn != nil do img_exists = exists_fn(exists_ud, img_ref)
+		}
+		if img_exists {
 			delete(canon_key, allocator)
 			continue
 		}
@@ -4554,12 +4575,12 @@ cmd_compose_pull :: proc(gopts: Compose_Global_Options, cwd: string) -> int {
 	env := read_env_paths(context.allocator)
 	defer destroy_env_paths(env, context.allocator)
 
-	exists_env_cb :: proc(ud: rawptr, img: string) -> bool {
+	exists_env_plat_cb :: proc(ud: rawptr, img: string, plat: string) -> bool {
 		e := (^Env_Paths)(ud)
-		return compose_image_exists_locally(e^, img)
+		return compose_image_exists_locally(e^, img, plat)
 	}
 
-	jobs := plan_compose_pull_jobs(&proj, order[:], opts.policy, exists_env_cb, &env, context.allocator)
+	jobs := plan_compose_pull_jobs(&proj, order[:], opts.policy, nil, &env, context.allocator, exists_env_plat_cb)
 	defer destroy_compose_pull_jobs(&jobs, context.allocator)
 	if len(jobs) == 0 {
 		return 0
@@ -5742,7 +5763,7 @@ cmd_compose_run :: proc(gopts: Compose_Global_Options, cwd: string) -> int {
 			continue
 		}
 		img := compose_service_image_name(&proj, s, context.allocator)
-		exists := compose_image_exists_locally(env, img)
+		exists := compose_image_exists_locally(env, img, s.platform)
 		delete(img)
 		if !exists {
 			append(&build_idxs, idx)

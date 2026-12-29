@@ -7,8 +7,11 @@ import "core:sys/posix"
 import "core:time"
 
 import "net"
+import "oci"
 import "snapshot"
 import "vmm"
+
+SNAPSHOT_AMD64_UNSUPPORTED_MSG :: "VM memory snapshots require the native linux/arm64 Hypervisor.framework VMM (linux/amd64 runs via Apple Virtualization.framework with Rosetta 2 AOT caching)"
 
 resolve_snapshots_dir :: proc(env: Env_Paths, allocator := context.allocator) -> string {
 	data_dir := resolve_data_dir_from_env(env, allocator)
@@ -31,6 +34,7 @@ Create options:
   --mem, -m <size>    Guest RAM in MiB or with m/g suffix for image snapshots (default: auto 2048..4096 MiB)
   --network <mode>    Network mode for image snapshots: bridge/user (default) or none
   --pull <policy>     Pull policy for OCI images: missing (default), always, or never
+  --platform <plat>   Target platform (only linux/arm64 supports VM memory snapshots)
   --rootfs <path>     Explicit ext2/ext4 rootfs image path
   --kernel <path>     Override ARM64 Linux kernel Image path
   --initrd <path>     Override initramfs.cpio path
@@ -62,6 +66,10 @@ Snapshot_Create_Options :: struct {
 	has_explicit_initrd: bool,
 	explicit_rootfs:     string,
 	has_explicit_rootfs: bool,
+	platform:            string,
+	target_os:           string,
+	target_arch:         string,
+	platform_explicit:   bool,
 	pull_policy:         Pull_Policy,
 	mem_mib:             u64,
 	cpus:                u32,
@@ -183,6 +191,25 @@ parse_snapshot_create_args :: proc(args: []string) -> (opts: Snapshot_Create_Opt
 				return opts, false
 			}
 			opts.pull_policy = pp
+		case "--platform":
+			val := inline_val
+			if !has_eq {
+				if i + 1 >= len(args) {
+					opts.err_msg = "--platform requires a platform (e.g. linux/arm64)"
+					return opts, false
+				}
+				i += 1
+				val = args[i]
+			}
+			os_str, arch_str, plat_ok := oci.normalize_platform(val)
+			if !plat_ok {
+				opts.err_msg = oci.UNSUPPORTED_PLATFORM_ERR_MSG
+				return opts, false
+			}
+			opts.target_os = os_str
+			opts.target_arch = arch_str
+			opts.platform = oci.canonical_platform(os_str, arch_str)
+			opts.platform_explicit = true
 		case "--rootfs":
 			val := inline_val
 			if !has_eq {
@@ -492,6 +519,11 @@ cmd_snapshot_create :: proc(args: []string) -> int {
 		return 0
 	}
 
+	if opts.platform_explicit && opts.target_arch == "amd64" {
+		fmt.eprintf("error: cannot snapshot linux/amd64 target '%s': %s\n", opts.target, SNAPSHOT_AMD64_UNSUPPORTED_MSG)
+		return 1
+	}
+
 	env := read_env_paths(context.allocator)
 	defer destroy_env_paths(env, context.allocator)
 
@@ -519,6 +551,10 @@ cmd_snapshot_create :: proc(args: []string) -> int {
 		}
 		if st == .Found {
 			rec := live[idx]
+			if container_uses_rosetta(rec) {
+				fmt.eprintf("error: cannot snapshot linux/amd64 container '%s': %s\n", rec.name, SNAPSHOT_AMD64_UNSUPPORTED_MSG)
+				return 1
+			}
 			if len(rec.mounts) > 0 {
 				fmt.eprintf("error: cannot snapshot container '%s' with active virtio-fs bind/volume mounts\n", rec.name)
 				return 1
@@ -609,6 +645,11 @@ cmd_snapshot_create :: proc(args: []string) -> int {
 		eff_progress := resolve_progress_mode(.Auto, false)
 		rep := progress_reporter_init_stderr(false, eff_progress)
 		pull_opts := progress_pull_options(&rep)
+		if opts.platform_explicit {
+			pull_opts.target_os = opts.target_os
+			pull_opts.target_arch = opts.target_arch
+			pull_opts.platform_explicit = true
+		}
 		t, tok := resolve_oci_run_target(run_opts, env, pull_opts)
 		progress_reporter_finish(&rep)
 		oci_target = t
@@ -619,6 +660,10 @@ cmd_snapshot_create :: proc(args: []string) -> int {
 				fmt.eprintf("  hint: %s\n", oci_target.err_hint)
 			}
 			return oci_target.exit_code if oci_target.exit_code != 0 else 1
+		}
+		if oci_target.resolved_arch == "amd64" {
+			fmt.eprintf("error: cannot snapshot linux/amd64 image '%s': %s\n", opts.target, SNAPSHOT_AMD64_UNSUPPORTED_MSG)
+			return 1
 		}
 		resolved_rootfs = oci_target.rootfs_path
 		if !oci_target.used_local_fast {

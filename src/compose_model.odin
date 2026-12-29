@@ -1319,6 +1319,16 @@ finalize_compose_project :: proc(proj: ^Compose_Project, allocator := context.al
 
 	// Resolve per-service volumes and networks
 	for &svc in proj.services {
+		if len(svc.platform) > 0 {
+			trimmed_plat := strings.trim_space(svc.platform)
+			os_str, arch_str, plat_ok := oci.normalize_platform(trimmed_plat)
+			if !plat_ok {
+				return fmt.aprintf("service '%s': %s ('%s')", svc.name, oci.UNSUPPORTED_PLATFORM_ERR_MSG, svc.platform, allocator = allocator), false
+			}
+			delete(svc.platform, allocator)
+			svc.platform = strings.clone(oci.canonical_platform(os_str, arch_str), allocator)
+		}
+
 		for &m in svc.volumes {
 			if m.mount_type == .Volume && !m.is_anonymous && len(m.volume_key) > 0 {
 				if vdef, found := compose_find_volume_def(proj, m.volume_key); found {
@@ -2283,6 +2293,9 @@ build_service_build_args :: proc(
 	}
 	if len(svc.build.target) > 0 {
 		append(&argv, strings.clone("--target", allocator), strings.clone(svc.build.target, allocator))
+	}
+	if len(svc.platform) > 0 {
+		append(&argv, strings.clone("--platform", allocator), strings.clone(svc.platform, allocator))
 	}
 	if no_cache {
 		append(&argv, strings.clone("--no-cache", allocator))
