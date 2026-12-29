@@ -11,6 +11,10 @@ g_vol_copy_buf: [16384]u8
 g_initramfs_root_fd: i32 = -1
 g_overlay_upper_mounted: bool = false
 
+// Linux binfmt_misc registration for x86_64 ELF binaries via Apple Rosetta 2.
+// OCF flags: O=open-binary, C=credentials, F=fix-binary (pins interpreter fd across pivot_root + umount2).
+ROSETTA_BINFMT_REG :: `:rosetta:M::\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x3e\x00:\xff\xff\xff\xff\xff\xfe\xfe\x00\xff\xff\xff\xff\xff\xff\xff\xff\xfe\xff\xff\xff:/mnt/rosetta/rosetta:OCF`
+
 bytes_equal_slice :: proc "contextless" (a, b: []u8) -> bool {
 	if len(a) != len(b) {
 		return false
@@ -89,7 +93,7 @@ parse_ctrl_time_line :: proc "contextless" (line: []u8) -> (sec, nsec: i64, ok: 
 	return sec_val, nsec_val, true
 }
 
-// Queries current host UTC wall-clock time synchronously over /dev/ttyAMA1 (UART1)
+// Queries current host UTC wall-clock time synchronously over /dev/ttyAMA1 or /dev/hvc1
 // and adjusts for half round-trip time using CLOCK_MONOTONIC. Bounded to 50 ms so
 // older hosts that ignore DOKAR_TIME_REQ fall back cleanly to /dokar.cfg TIME_*.
 sync_wall_clock_from_host :: proc "contextless" (ctrl_fd: i32) -> bool {
@@ -153,6 +157,21 @@ sync_wall_clock_from_host :: proc "contextless" (ctrl_fd: i32) -> bool {
 			}
 		}
 	}
+}
+
+open_serial_with_retry :: proc "contextless" (path: cstring, flags: u32, max_attempts: int) -> i32 {
+	for attempt := 0; attempt < max_attempts; attempt += 1 {
+		fd := sys_open(path, flags)
+		if fd >= 0 {
+			return fd
+		}
+		if -fd != ENOENT && -fd != ENODEV && -fd != ENXIO {
+			return fd
+		}
+		ts := Timespec{tv_sec = 0, tv_nsec = 1_000_000}
+		_ = sys_nanosleep(&ts)
+	}
+	return -ENOENT
 }
 
 load_module_if_present :: proc "contextless" (path: cstring) {
@@ -393,6 +412,114 @@ mount_virtiofs_retry :: proc "contextless" (tag, target: cstring, read_only: boo
 		_ = sys_nanosleep(&ts)
 	}
 	return -ENODEV
+}
+
+// Mounts Apple Rosetta 2 VirtIO-FS read-only at /mnt/rosetta, mounts binfmt_misc inside
+// <new_root>/proc/sys/fs/binfmt_misc (so the binfmt_misc superblock survives detaching
+// initramfs /proc and pivot_root), registers x86_64 ELF magic with OCF (fix-binary), and
+// optionally launches /mnt/rosetta/rosettad in an isolated initramfs tmpfs cache dir when
+// ROSETTA_CACHE=1. Caller detaches /mnt/rosetta before switching into <new_root> so zero
+// Rosetta files leak into the container rootfs.
+setup_rosetta_binfmt :: proc "contextless" (
+	tag: cstring,
+	new_root: cstring,
+	enable_cache: bool,
+	app_fd, ctrl_fd, exec_fd: i32,
+) -> (rosettad_pid: i32, mounted: bool) {
+	rosettad_pid = -1
+	_ = sys_mkdir("/mnt/rosetta", 0o755)
+	if r := mount_virtiofs_retry(tag, "/mnt/rosetta", true); r != 0 {
+		log_fd := (app_fd >= 0) ? app_fd : ctrl_fd
+		if log_fd >= 0 {
+			emsg: [256]u8
+			ep := append_str(emsg[:], 0, "failed to mount Rosetta virtiofs ")
+			ep = append_cstr(emsg[:], ep, tag)
+			log_err_bytes_errno_fd(log_fd, emsg[:ep], -r)
+			tcdrain(log_fd)
+		}
+		report_exit_and_poweroff(ctrl_fd, 125)
+	}
+
+	bm_dir_buf: [128]u8
+	bm_dir := join_root_path(bm_dir_buf[:], new_root, "/proc/sys/fs/binfmt_misc")
+	if r := sys_mount("binfmt_misc", bm_dir, "binfmt_misc", 0, nil); r != 0 && -r != EBUSY {
+		log_fd := (app_fd >= 0) ? app_fd : ctrl_fd
+		if log_fd >= 0 {
+			log_err_errno_fd(log_fd, "failed to mount binfmt_misc", -r)
+			tcdrain(log_fd)
+		}
+		report_exit_and_poweroff(ctrl_fd, 125)
+	}
+
+	bm_reg_buf: [160]u8
+	bm_reg := join_root_path(bm_reg_buf[:], new_root, "/proc/sys/fs/binfmt_misc/register")
+	rfd := sys_open(bm_reg, O_WRONLY | O_CLOEXEC)
+	if rfd < 0 {
+		log_fd := (app_fd >= 0) ? app_fd : ctrl_fd
+		if log_fd >= 0 {
+			log_err_errno_fd(log_fd, "failed to open binfmt_misc/register", -int(rfd))
+			tcdrain(log_fd)
+		}
+		report_exit_and_poweroff(ctrl_fd, 125)
+	}
+	reg_str := ROSETTA_BINFMT_REG
+	wn := sys_write(rfd, raw_data(reg_str), len(reg_str))
+	_ = sys_close(rfd)
+	if wn != len(reg_str) && !(wn < 0 && -wn == EEXIST) {
+		err := (wn < 0) ? -wn : EIO
+		log_fd := (app_fd >= 0) ? app_fd : ctrl_fd
+		if log_fd >= 0 {
+			log_err_errno_fd(log_fd, "failed to register Rosetta binfmt_misc handler", err)
+			tcdrain(log_fd)
+		}
+		report_exit_and_poweroff(ctrl_fd, 125)
+	}
+
+	rst: Stat
+	if enable_cache && sys_stat("/mnt/rosetta/rosettad", &rst) == 0 && is_reg_mode(rst.st_mode) {
+		_ = sys_mkdir("/run", 0o755)
+		_ = sys_mkdir("/run/rosettad", 0o700)
+		_ = sys_mount("tmpfs", "/run/rosettad", "tmpfs", MS_NOSUID | MS_NODEV, "mode=700,size=256m")
+		sync_pipe := [2]i32{-1, -1}
+		has_sync := (sys_pipe(&sync_pipe, O_CLOEXEC) == 0)
+		rpid := sys_fork()
+		if rpid == 0 {
+			if has_sync do _ = sys_close(sync_pipe[0])
+			if ctrl_fd >= 0 do _ = sys_close(ctrl_fd)
+			if exec_fd >= 0 do _ = sys_close(exec_fd)
+			if app_fd >= 0 do _ = sys_close(app_fd)
+			if g_initramfs_root_fd >= 0 do _ = sys_close(g_initramfs_root_fd)
+			_ = sys_setsid()
+			nfd := sys_open("/dev/null", O_RDWR)
+			if nfd >= 0 {
+				_ = sys_dup2(nfd, STDIN_FILENO)
+				_ = sys_dup2(nfd, STDOUT_FILENO)
+				_ = sys_dup2(nfd, STDERR_FILENO)
+				if nfd > 2 do _ = sys_close(nfd)
+			}
+			argv := [4]cstring{"/mnt/rosetta/rosettad", "daemon", "/run/rosettad", nil}
+			envp := [2]cstring{"HOME=/run/rosettad", nil}
+			_ = sys_execve("/mnt/rosetta/rosettad", &argv[0], &envp[0])
+			sys_exit(1)
+		}
+		if has_sync {
+			_ = sys_close(sync_pipe[1])
+			if rpid > 0 {
+				b: u8 = 0
+				for {
+					rn := sys_read(sync_pipe[0], &b, 1)
+					if rn < 0 && -rn == EINTR do continue
+					break
+				}
+			}
+			_ = sys_close(sync_pipe[0])
+		}
+		if rpid > 0 {
+			rosettad_pid = rpid
+		}
+	}
+
+	return rosettad_pid, true
 }
 
 dir_is_empty :: proc "contextless" (dir_path: cstring) -> bool {
@@ -739,21 +866,41 @@ run_container :: proc "contextless" () -> ! {
 	_ = sys_mount("sysfs", "/sys", "sysfs", 0, nil)
 	_ = sys_mkdir("/mnt", 0o755)
 
-	ctrl_fd := sys_open("/dev/ttyAMA1", O_RDWR | O_NOCTTY | O_CLOEXEC)
+	app_fd: i32 = -1
+	ctrl_fd: i32 = -1
+	exec_fd: i32 = -1
+	use_hvc := g_cfg.console_hvc
+
+	if !use_hvc {
+		app_fd = sys_open("/dev/ttyAMA0", O_RDWR | O_NOCTTY)
+		if app_fd < 0 {
+			// Auto-fallback to VirtIO console (/dev/hvc0..2) when PL011 is absent
+			// (e.g. Apple Virtualization.framework without explicit CONSOLE=hvc).
+			use_hvc = true
+		}
+	}
+	if use_hvc {
+		max_wait := g_cfg.console_hvc ? 500 : 100
+		app_fd = open_serial_with_retry("/dev/hvc0", O_RDWR | O_NOCTTY, max_wait)
+		if app_fd >= 0 {
+			ctrl_fd = open_serial_with_retry("/dev/hvc1", O_RDWR | O_NOCTTY | O_CLOEXEC, 50)
+			exec_fd = open_serial_with_retry("/dev/hvc2", O_RDWR | O_NOCTTY | O_CLOEXEC, 50)
+		}
+	} else {
+		ctrl_fd = sys_open("/dev/ttyAMA1", O_RDWR | O_NOCTTY | O_CLOEXEC)
+		exec_fd = sys_open("/dev/ttyAMA2", O_RDWR | O_NOCTTY | O_CLOEXEC)
+	}
+	if app_fd < 0 {
+		app_fd = sys_open("/dev/console", O_RDWR | O_NOCTTY)
+	}
+
 	if ctrl_fd >= 0 {
 		set_fd_raw(ctrl_fd)
 		_ = sync_wall_clock_from_host(ctrl_fd)
 	}
-
-	exec_fd := sys_open("/dev/ttyAMA2", O_RDWR | O_NOCTTY | O_CLOEXEC)
 	if exec_fd >= 0 {
 		set_fd_raw(exec_fd)
 		_ = sys_fcntl(exec_fd, F_SETFL, uintptr(O_NONBLOCK))
-	}
-
-	app_fd := sys_open("/dev/ttyAMA0", O_RDWR | O_NOCTTY)
-	if app_fd < 0 {
-		app_fd = sys_open("/dev/console", O_RDWR | O_NOCTTY)
 	}
 
 	has_upper_dev := g_cfg.overlay_upper_dev != nil
@@ -776,7 +923,8 @@ run_container :: proc "contextless" () -> ! {
 			load_module_if_present("/lib/modules/net_failover.ko")
 			load_module_if_present("/lib/modules/virtio_net.ko")
 		}
-		if g_cfg.mount_count > 0 {
+		has_rosetta := g_cfg.rosetta_tag != nil && cstr_len(g_cfg.rosetta_tag) > 0
+		if g_cfg.mount_count > 0 || has_rosetta {
 			load_module_if_present("/lib/modules/fuse.ko")
 			load_module_if_present("/lib/modules/virtiofs.ko")
 		}
@@ -992,7 +1140,7 @@ run_container :: proc "contextless" () -> ! {
 	}
 
 	// Mount a minimal private tmpfs at <new_root>/dev populated ONLY with safe container
-	// device nodes (never expose /dev/ttyAMA1, /dev/ttyAMA2, /dev/vda*, or /dev/mem).
+	// device nodes (never expose /dev/ttyAMA*, /dev/hvc*, /dev/vda*, or /dev/mem).
 	{
 		mp: [64]u8
 		p := join_root_path(mp[:], new_root, "/dev")
@@ -1057,6 +1205,12 @@ run_container :: proc "contextless" () -> ! {
 		p = join_root_path(mp[:], new_root, "/sys")
 		_ = sys_mkdir(p, 0o755)
 		_ = sys_mount("sysfs", p, "sysfs", 0, nil)
+	}
+
+	rosettad_pid: i32 = -1
+	rosetta_mounted := false
+	if g_cfg.rosetta_tag != nil && cstr_len(g_cfg.rosetta_tag) > 0 {
+		rosettad_pid, rosetta_mounted = setup_rosetta_binfmt(g_cfg.rosetta_tag, new_root, g_cfg.rosetta_cache, app_fd, ctrl_fd, exec_fd)
 	}
 
 	// Phase 1: Initialize empty named volumes from the unshadowed container image rootfs BEFORE
@@ -1171,9 +1325,14 @@ run_container :: proc "contextless" () -> ! {
 				report_exit_and_poweroff(ctrl_fd, 125)
 			}
 
-			src_file: [96]u8
+			src_file: [320]u8
 			fp := append_bytes(src_file[:], 0, stage_dir[:sp])
-			fp = append_str(src_file[:], fp, "/file")
+			fp = append_str(src_file[:], fp, "/")
+			if m.file_name != nil && cstr_len(m.file_name) > 0 {
+				fp = append_cstr(src_file[:], fp, m.file_name)
+			} else {
+				fp = append_str(src_file[:], fp, "file")
+			}
 			src_file[fp] = 0
 			if r := sys_mount(cstring(&src_file[0]), cstring(&target[0]), nil, MS_BIND, nil); r != 0 {
 				log_fd := (app_fd >= 0) ? app_fd : ctrl_fd
@@ -1290,6 +1449,16 @@ run_container :: proc "contextless" () -> ! {
 
 	if g_overlay_upper_mounted {
 		g_initramfs_root_fd = sys_open("/", O_RDONLY | O_CLOEXEC)
+	}
+
+	// Detach /mnt/rosetta before switching into <new_root> so zero Rosetta files are
+	// reachable inside the container. binfmt_misc OCF pins the interpreter fd in kernel.
+	if rosettad_pid > 0 {
+		ts := Timespec{tv_sec = 0, tv_nsec = 5_000_000}
+		_ = sys_nanosleep(&ts)
+	}
+	if rosetta_mounted {
+		_ = sys_umount2("/mnt/rosetta", MNT_DETACH)
 	}
 
 	// Detach initramfs pseudo-filesystems now that PID 1 holds ctrl_fd/exec_fd/app_fd
@@ -1586,6 +1755,8 @@ run_container :: proc "contextless" () -> ! {
 	child_done := false
 	main_status: i32 = 0
 	io_buf: [4096]u8
+	ctrl_poll_open := (ctrl_fd >= 0)
+	exec_poll_open := (exec_fd >= 0)
 
 	g_exec_rx = {}
 	exec_table_init(&g_exec_table)
@@ -1601,6 +1772,8 @@ run_container :: proc "contextless" () -> ! {
 			if pid > 0 && r == pid {
 				main_status = wst
 				child_done = true
+			} else if rosettad_pid > 0 && r == rosettad_pid {
+				rosettad_pid = -1
 			} else {
 				es_idx := exec_table_find_by_pid(&g_exec_table, r)
 				if es_idx >= 0 {
@@ -1651,12 +1824,12 @@ run_container :: proc "contextless" () -> ! {
 			pfds[nfds] = Pollfd{fd = out_pipe[0], events = POLLIN}
 			nfds += 1
 		}
-		if ctrl_fd >= 0 {
+		if ctrl_poll_open && ctrl_fd >= 0 {
 			ctrl_idx = nfds
 			pfds[nfds] = Pollfd{fd = ctrl_fd, events = POLLIN}
 			nfds += 1
 		}
-		if exec_fd >= 0 {
+		if exec_poll_open && exec_fd >= 0 {
 			exec_idx = nfds
 			pfds[nfds] = Pollfd{fd = exec_fd, events = POLLIN}
 			nfds += 1
@@ -1724,22 +1897,31 @@ run_container :: proc "contextless" () -> ! {
 			for sys_read(sig_pipe[0], &drain[0], len(drain)) > 0 {}
 		}
 
-		if app_idx >= 0 && (pfds[app_idx].revents & POLLIN) != 0 {
-			n := sys_read(app_fd, &io_buf[0], len(io_buf))
-			if n > 0 && stdin_open {
-				off := 0
-				for off < n {
-					wn := sys_write(in_pipe[1], &io_buf[off], n - off)
-					if wn <= 0 {
-						if wn < 0 && -wn == EINTR {
-							continue
+		if app_idx >= 0 {
+			arev := pfds[app_idx].revents
+			if (arev & POLLIN) != 0 {
+				n := sys_read(app_fd, &io_buf[0], len(io_buf))
+				if n > 0 && stdin_open {
+					off := 0
+					for off < n {
+						wn := sys_write(in_pipe[1], &io_buf[off], n - off)
+						if wn <= 0 {
+							if wn < 0 && -wn == EINTR {
+								continue
+							}
+							_ = sys_close(in_pipe[1])
+							in_pipe[1] = -1
+							stdin_open = false
+							break
 						}
-						_ = sys_close(in_pipe[1])
-						in_pipe[1] = -1
-						stdin_open = false
-						break
+						off += wn
 					}
-					off += wn
+				}
+			} else if (arev & (POLLHUP | POLLERR)) != 0 {
+				if stdin_open && in_pipe[1] >= 0 {
+					_ = sys_close(in_pipe[1])
+					in_pipe[1] = -1
+					stdin_open = false
 				}
 			}
 		}
@@ -1761,25 +1943,30 @@ run_container :: proc "contextless" () -> ! {
 			}
 		}
 
-		if ctrl_idx >= 0 && (pfds[ctrl_idx].revents & POLLIN) != 0 {
-			cbuf: [16]u8
-			n := sys_read(ctrl_fd, &cbuf[0], len(cbuf))
-			for i := 0; i < n; i += 1 {
-				if cbuf[i] == 'E' {
-					eof_requested = true
-				} else if cbuf[i] == 'S' {
-					// Graceful host SIGTERM: flush ext2 page cache immediately and forward SIGTERM to container pgrp.
-					sys_sync()
-					if pid > 0 {
-						_ = sys_kill(-pid, SIGTERM)
-						_ = sys_kill(pid, SIGTERM)
-					} else {
+		if ctrl_idx >= 0 {
+			crev := pfds[ctrl_idx].revents
+			if (crev & POLLIN) != 0 {
+				cbuf: [16]u8
+				n := sys_read(ctrl_fd, &cbuf[0], len(cbuf))
+				for i := 0; i < n; i += 1 {
+					if cbuf[i] == 'E' {
+						eof_requested = true
+					} else if cbuf[i] == 'S' {
+						// Graceful host SIGTERM: flush ext2 page cache immediately and forward SIGTERM to container pgrp.
+						sys_sync()
+						if pid > 0 {
+							_ = sys_kill(-pid, SIGTERM)
+							_ = sys_kill(pid, SIGTERM)
+						} else {
+							poweroff_now()
+						}
+					} else if cbuf[i] == 'Q' {
+						// Clean sync + poweroff requested by host (e.g., after snapshot-restored exec completes).
 						poweroff_now()
 					}
-				} else if cbuf[i] == 'Q' {
-					// Clean sync + poweroff requested by host (e.g., after snapshot-restored exec completes).
-					poweroff_now()
 				}
+			} else if (crev & (POLLHUP | POLLERR)) != 0 {
+				ctrl_poll_open = false
 			}
 		}
 
@@ -1881,23 +2068,33 @@ run_container :: proc "contextless" () -> ! {
 			}
 		}
 
-		if exec_idx >= 0 && (pfds[exec_idx].revents & POLLIN) != 0 {
-			ebuf: [1024]u8
-			for {
-				n := sys_read(exec_fd, &ebuf[0], len(ebuf))
-				if n <= 0 {
-					break
+		if exec_idx >= 0 {
+			erev := pfds[exec_idx].revents
+			if (erev & POLLIN) != 0 {
+				ebuf: [1024]u8
+				for {
+					n := sys_read(exec_fd, &ebuf[0], len(ebuf))
+					if n <= 0 {
+						break
+					}
+					exec_feed_bytes(
+						&g_exec_rx, &g_exec_table, exec_fd, &g_cfg, ebuf[:n],
+						app_fd, ctrl_fd, in_pipe[1], sig_pipe[0], sig_pipe[1],
+					)
 				}
-				exec_feed_bytes(
-					&g_exec_rx, &g_exec_table, exec_fd, &g_cfg, ebuf[:n],
-					app_fd, ctrl_fd, in_pipe[1], sig_pipe[0], sig_pipe[1],
-				)
+			} else if (erev & (POLLHUP | POLLERR)) != 0 {
+				exec_poll_open = false
 			}
 		}
 
 		exec_table_maybe_finish(&g_exec_table, exec_fd)
 	}
 
+	if rosettad_pid > 0 {
+		_ = sys_kill(rosettad_pid, SIGTERM)
+		_ = sys_waitpid(rosettad_pid, nil, WNOHANG)
+		rosettad_pid = -1
+	}
 	exec_table_kill_all(&g_exec_table)
 	docker_sock_close_all(&g_docker_sock_table)
 	if out_pipe[0] >= 0 {

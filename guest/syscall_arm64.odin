@@ -230,6 +230,7 @@ ENOENT       :: 2
 ESRCH        :: 3
 EINTR        :: 4
 EIO          :: 5
+ENXIO        :: 6
 ENOEXEC      :: 8
 EBADF        :: 9
 ECHILD       :: 10
@@ -715,6 +716,7 @@ errno_name :: proc "contextless" (err: int) -> string {
 	case ESRCH:        return "No such process"
 	case EINTR:        return "Interrupted system call"
 	case EIO:          return "I/O error"
+	case ENXIO:        return "No such device or address"
 	case ENOEXEC:      return "Exec format error"
 	case EBADF:        return "Bad file descriptor"
 	case ECHILD:       return "No child processes"

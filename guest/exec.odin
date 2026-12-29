@@ -1,6 +1,6 @@
 package guest
 
-// Binary Exec Protocol over /dev/ttyAMA2 (matches src/vmm/exec_proto.odin).
+// Binary Exec Protocol over /dev/ttyAMA2 or /dev/hvc2 (matches src/vmm/exec_proto.odin).
 
 EXEC_MAGIC_0       :: u8('D')
 EXEC_MAGIC_1       :: u8('E')
@@ -108,7 +108,10 @@ exec_write_all_uart :: proc "contextless" (fd: i32, data: []u8) {
 			}
 			if -n == EAGAIN {
 				wp := Pollfd{fd = fd, events = POLLOUT}
-				_ = sys_poll(&wp, 1, 50)
+				pr := sys_poll(&wp, 1, 50)
+				if pr > 0 && (wp.revents & (POLLERR | POLLHUP)) != 0 && (wp.revents & POLLOUT) == 0 {
+					break
+				}
 				continue
 			}
 		}

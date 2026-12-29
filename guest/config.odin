@@ -16,6 +16,7 @@ TMPFS_FLAG_NOEXEC :: u32(1 << 3)
 Bind_Mount :: struct {
 	tag:        cstring,
 	guest_path: cstring,
+	file_name:  cstring,
 	read_only:  bool,
 	is_file:    bool,
 	is_volume:  bool,
@@ -69,6 +70,9 @@ Run_Config :: struct {
 	tmpfs_count:      int,
 	tmpfs_mounts:     [MAX_TMPFS_MOUNTS]Tmpfs_Mount,
 	docker_sock:      cstring,
+	console_hvc:      bool,
+	rosetta_tag:      cstring,
+	rosetta_cache:    bool,
 	argc:        int,
 	argv:        [MAX_ARGS + 1]cstring,
 }
@@ -269,8 +273,25 @@ parse_run_config :: proc "contextless" (path: cstring, cfg: ^Run_Config) -> bool
 						cfg.mount_count += 1
 						m.tag = cstring(&cfg.raw[rec_start + 6])
 						m.read_only = has_prefix(mode_slice, "ro")
-						m.is_file = (len(mode_slice) == 7 && has_prefix(mode_slice[2:], ",file"))
-						m.is_volume = (len(mode_slice) == 6 && has_prefix(mode_slice[2:], ",vol"))
+						if len(mode_slice) == 7 && has_prefix(mode_slice[2:], ",file") {
+							m.is_file = true
+						} else if len(mode_slice) > 8 && has_prefix(mode_slice[2:], ",file=") {
+							fname := mode_slice[8:]
+							valid_fname := len(fname) > 0 && len(fname) < 255 &&
+								!(len(fname) == 1 && fname[0] == '.') &&
+								!(len(fname) == 2 && fname[0] == '.' && fname[1] == '.') &&
+								find_byte(fname, '/') < 0
+							if valid_fname {
+								m.is_file = true
+								m.file_name = cstring(&cfg.raw[c1_abs + 1 + 8])
+							} else {
+								cfg.mount_count -= 1
+								cfg.mounts[cfg.mount_count] = {}
+								continue
+							}
+						} else if len(mode_slice) == 6 && has_prefix(mode_slice[2:], ",vol") {
+							m.is_volume = true
+						}
 						m.guest_path = cstring(&cfg.raw[c2_abs + 1])
 					}
 				}
@@ -329,6 +350,16 @@ parse_run_config :: proc "contextless" (path: cstring, cfg: ^Run_Config) -> bool
 			if rlen > 12 && rec[12] == '/' {
 				cfg.docker_sock = cstring(&cfg.raw[rec_start + 12])
 			}
+		} else if has_prefix(rec, "CONSOLE=") {
+			if rlen > 8 && bytes_eq(rec[8:], transmute([]u8)string("hvc")) {
+				cfg.console_hvc = true
+			}
+		} else if has_prefix(rec, "ROSETTA_TAG=") {
+			if rlen > 12 {
+				cfg.rosetta_tag = cstring(&cfg.raw[rec_start + 12])
+			}
+		} else if has_prefix(rec, "ROSETTA_CACHE=") {
+			cfg.rosetta_cache = (rlen > 14 && rec[14] == '1')
 		} else if has_prefix(rec, "ARG=") {
 			if cfg.argc < MAX_ARGS {
 				cfg.argv[cfg.argc] = cstring(&cfg.raw[rec_start + 4])

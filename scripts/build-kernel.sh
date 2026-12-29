@@ -207,29 +207,18 @@ if [ ! -f "${TARBALL}" ]; then
 fi
 
 # Alpine OCI rootfs images in dokar are sized tightly (~32 MiB ext2).
-# When / has <1 GiB free, stage an ephemeral sysroot on the tmpfs /work
-# mount so toolchain packages install cleanly in RAM with zero disk I/O.
+# When / has <1 GiB free, relocate /usr (and /var/cache) onto the tmpfs /work
+# mount via symlinks so toolchain packages install cleanly in RAM without
+# requiring CAP_SYS_ADMIN (mount) or CAP_SYS_CHROOT (chroot).
 if [ "${IN_CHROOT}" != "--in-chroot" ]; then
     ROOT_FREE_KB="$(df -k / | awk 'NR==2 {print $4}')"
     if [ "${ROOT_FREE_KB:-0}" -lt 1048576 ]; then
-        echo "[kbuild] Staging ephemeral build sysroot in tmpfs /work/root..."
-        mkdir -p /work/root /work/build
-        for d in bin etc lib lib64 sbin usr var; do
-            if [ -d "/${d}" ]; then
-                cp -a "/${d}" "/work/root/${d}"
-            fi
-        done
-        mkdir -p /work/root/dev /work/root/proc /work/root/sys /work/root/tmp /work/root/root \
-                 /work/root/work /work/root/src /work/root/cfg /work/root/out
-        chmod 1777 /work/root/tmp
-        mount -o bind /dev /work/root/dev
-        mount -o bind /proc /work/root/proc
-        mount -o bind /sys /work/root/sys
-        mount -o bind /src /work/root/src
-        mount -o bind /cfg /work/root/cfg
-        mount -o bind /out /work/root/out
-        mount -o bind /work/build /work/root/work
-        exec chroot /work/root /bin/sh /cfg/build.sh "${KERNEL_VERSION}" "${JOBS}" --in-chroot
+        echo "[kbuild] Relocating /usr onto tmpfs /work/usr (unprivileged)..."
+        mkdir -p /work/usr /work/tmp
+        chmod 1777 /work/tmp
+        cp -a /usr/. /work/usr/
+        /bin/mv /usr /usr.orig && /bin/ln -s /work/usr /usr && /bin/rm -rf /usr.orig
+        export TMPDIR=/work/tmp
     fi
 fi
 
@@ -265,14 +254,21 @@ CONFIG_ARM64_4K_PAGES=y
 CONFIG_SMP=y
 CONFIG_ARM_PSCI_FW=y
 CONFIG_ARM_GIC_V3=y
+CONFIG_ARM_GIC_V3_ITS=y
 CONFIG_ARM_ARCH_TIMER=y
 CONFIG_SERIAL_AMBA_PL011=y
 CONFIG_SERIAL_AMBA_PL011_CONSOLE=y
 CONFIG_BLK_DEV_INITRD=y
+CONFIG_BINFMT_MISC=y
 CONFIG_DEVTMPFS=y
 CONFIG_DEVTMPFS_MOUNT=y
+CONFIG_PCI=y
+CONFIG_PCI_MSI=y
+CONFIG_PCI_HOST_GENERIC=y
 CONFIG_VIRTIO_MMIO=y
 CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y
+CONFIG_VIRTIO_PCI=y
+CONFIG_VIRTIO_PCI_LIB=y
 CONFIG_VIRTIO_BLK=y
 CONFIG_VIRTIO_NET=y
 CONFIG_FUSE_FS=y
@@ -309,7 +305,7 @@ CONFIG_CGROUP_PIDS=y
 CONFIG_CGROUP_CPUACCT=y
 CONFIG_IKCONFIG_PROC=y
 # CONFIG_MODULES is not set
-# CONFIG_PCI is not set
+# CONFIG_VIRTIO_PCI_LEGACY is not set
 '
 
 missing=0
