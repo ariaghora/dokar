@@ -1024,7 +1024,7 @@ oci_actionable_hint :: proc(err: oci.OCI_Error, image_ref: string, allocator := 
 	case .Not_Found:
 		return fmt.aprintf("verify that '%s' exists and its tag/digest is spelled correctly", image_ref, allocator = allocator)
 	case .No_Matching_Platform:
-		return strings.clone("dokar supports linux/arm64 (native) and linux/amd64 (Rosetta 2); verify the image supports the requested platform", allocator)
+		return strings.clone("dokar runs native Apple Silicon linux/arm64 and Rosetta 2 linux/amd64 images; verify the image supports the requested platform", allocator)
 	case .HTTP_Failed:
 		return strings.clone("check network connectivity and registry reachability", allocator)
 	case .Image_Not_Cached:
