@@ -490,8 +490,11 @@ func (a *App) viewContainerInspectorIsland(c *ui.Context) {
 					// Center slot: Pill Tab Track (Info default | Logs | Terminal)
 					ui.Row(c).Shrink(0).AlignItems(ui.Center).Children(func() {
 						if pillTabTrack(c.Key("container-tabs"), colTrack, &a.containerTab, "Info", "Logs", "Terminal") {
+							a.syncPollState()
 							if a.containerTab == TabTerminal && running {
 								a.ensureEmbeddedTerminal(*rec)
+							} else if a.containerTab == TabLogs && a.tailer != nil {
+								a.kickTailerPoll(a.tailer)
 							}
 						}
 					})

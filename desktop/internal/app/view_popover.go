@@ -206,10 +206,11 @@ func (a *App) ViewPopover(c *ui.Context) {
 							if !subAction && gl.clicked(row) {
 								if a.popoverWin != nil {
 									a.popoverWin.Hide()
+									a.setPopoverVisible(false)
 								}
 								a.page = PageContainers
 								a.selectContainer(r.ID)
-								a.containerTab = TabLogs
+								a.setContainerTab(TabLogs)
 								a.showMainWindow()
 								a.invalidateMain()
 							}
