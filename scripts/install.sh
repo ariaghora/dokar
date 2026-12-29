@@ -2,10 +2,10 @@
 set -eu
 
 # Out-of-tree installer/uninstaller for dokar.
-# Builds dokar, signs it with Hypervisor.framework entitlements, cross-compiles
-# the static ARM64 Linux /init binary, packs initramfs.cpio, and fetches the
-# Alpine ARM64 guest kernel — without creating or modifying any files inside
-# the repository directory.
+# Builds dokar (including the thin Virtualization.framework Rosetta 2 bridge),
+# signs it with Hypervisor.framework and Virtualization.framework entitlements,
+# cross-compiles the static ARM64 Linux /init binary, packs initramfs.cpio, and
+# prepares the ARM64 guest kernel without modifying any files inside the repo.
 
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 REPO_ROOT="$(CDPATH= cd -- "${SCRIPT_DIR}/.." && pwd)"
@@ -274,6 +274,41 @@ is_monolithic_kernel_dir() {
     return 1
 }
 
+expected_kernel_cfg_hash() {
+    if [ -f "${REPO_ROOT}/kernel/dokar_arm64.config" ] && command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 "${REPO_ROOT}/kernel/dokar_arm64.config" | awk '{print substr($1, 1, 8)}'
+    fi
+}
+
+is_matching_monolithic_kernel_dir() {
+    kdir="$1"
+    cfg_hash="$2"
+    [ -n "${cfg_hash}" ] && [ -f "${kdir}/Image" ] && [ -f "${kdir}/kernel.version" ] || return 1
+    case "$(cat "${kdir}/kernel.version" 2>/dev/null || true)" in
+        dokar-monolithic-*-"${cfg_hash}") return 0 ;;
+    esac
+    return 1
+}
+
+verify_dokar_entitlements() {
+    bin_path="$1"
+    ent_xml="$(codesign -d --entitlements :- "${bin_path}" 2>/dev/null || true)"
+    case "${ent_xml}" in
+        *com.apple.security.hypervisor*) ;;
+        *)
+            echo "error: com.apple.security.hypervisor entitlement missing on ${bin_path}" >&2
+            exit 1
+            ;;
+    esac
+    case "${ent_xml}" in
+        *com.apple.security.virtualization*) ;;
+        *)
+            echo "error: com.apple.security.virtualization entitlement missing on ${bin_path}" >&2
+            exit 1
+            ;;
+    esac
+}
+
 is_dokar_docker_shim() {
     shim_path="$1"
     if [ ! -L "${shim_path}" ]; then
@@ -450,6 +485,7 @@ find_ld_lld() {
 }
 
 check_tool odin     "install via Homebrew: brew install odin"
+check_tool clang    "requires macOS Xcode Command Line Tools: xcode-select --install"
 check_tool codesign "requires macOS Xcode Command Line Tools: xcode-select --install"
 
 LD_LLD_BIN="$(find_ld_lld || true)"
@@ -516,13 +552,21 @@ trap cleanup EXIT INT TERM
 # 1. Build and codesign Odin dokar CLI binary in temp workspace
 # -----------------------------------------------------------------------------
 MIN_MACOS="${DOKAR_MIN_MACOS:-15.0}"
+echo "Compiling Virtualization.framework Rosetta 2 bridge (src/vz/vz_bridge.m)..."
+clang -fobjc-arc -O2 -mmacosx-version-min="${MIN_MACOS}" \
+    -c "${REPO_ROOT}/src/vz/vz_bridge.m" \
+    -o "${TMP_WORK}/vz_bridge.o"
+
 echo "Building dokar (minimum macOS ${MIN_MACOS})..."
-odin build "${REPO_ROOT}/src" -out:"${TMP_WORK}/dokar-cli" -o:speed -minimum-os-version:"${MIN_MACOS}"
+odin build "${REPO_ROOT}/src" -out:"${TMP_WORK}/dokar-cli" -o:speed \
+    -minimum-os-version:"${MIN_MACOS}" \
+    -extra-linker-flags:"${TMP_WORK}/vz_bridge.o -framework Virtualization -framework Foundation"
 chmod 755 "${TMP_WORK}/dokar-cli"
 
-echo "Signing dokar with Hypervisor.framework entitlement..."
+echo "Signing dokar with Hypervisor.framework + Virtualization.framework entitlements..."
 codesign --entitlements "${REPO_ROOT}/packaging/entitlements.plist" --force -s - "${TMP_WORK}/dokar-cli"
 codesign --verify "${TMP_WORK}/dokar-cli"
+verify_dokar_entitlements "${TMP_WORK}/dokar-cli"
 
 if [ "${BUILD_APP}" -eq 0 ]; then
     # Standalone CLI mode (--cli-only): atomically install binary into ${BIN_DIR}/dokar
@@ -532,6 +576,7 @@ if [ "${BUILD_APP}" -eq 0 ]; then
     chmod 755 "${BIN_STAGE}"
     codesign --entitlements "${REPO_ROOT}/packaging/entitlements.plist" --force -s - "${BIN_STAGE}"
     codesign --verify "${BIN_STAGE}"
+    verify_dokar_entitlements "${BIN_STAGE}"
 
     # Atomic rename replaces the inode so macOS Apple Silicon AMFI/vnode codesign
     # cache never holds a stale signature for an overwritten executable.
@@ -582,13 +627,26 @@ elif [ "${FORCE_KERNEL}" -eq 1 ]; then
     FORCE_FETCH=1 sh "${REPO_ROOT}/scripts/fetch-kernel.sh" "${ASSET_DIR}"
 else
     existing_bundle_guest="${APP_DIR}/Dokar.app/Contents/Resources/guest"
+    expected_cfg_hash="$(expected_kernel_cfg_hash || true)"
     mono_src=""
-    for cand in "${KERNEL_CACHE_DIR}" "${ASSET_DIR}" "${existing_bundle_guest}" "${DATA_DIR}" "${REPO_ROOT}/.cache"; do
-        if is_monolithic_kernel_dir "${cand}"; then
-            mono_src="${cand}"
-            break
-        fi
-    done
+    mono_stale=0
+    if [ -n "${expected_cfg_hash}" ]; then
+        for cand in "${KERNEL_CACHE_DIR}" "${ASSET_DIR}" "${existing_bundle_guest}" "${DATA_DIR}" "${REPO_ROOT}/.cache"; do
+            if is_matching_monolithic_kernel_dir "${cand}" "${expected_cfg_hash}"; then
+                mono_src="${cand}"
+                break
+            fi
+        done
+    fi
+    if [ -z "${mono_src}" ]; then
+        for cand in "${KERNEL_CACHE_DIR}" "${ASSET_DIR}" "${existing_bundle_guest}" "${DATA_DIR}" "${REPO_ROOT}/.cache"; do
+            if is_monolithic_kernel_dir "${cand}"; then
+                mono_src="${cand}"
+                mono_stale=1
+                break
+            fi
+        done
+    fi
 
     if [ -n "${mono_src}" ]; then
         if [ "${mono_src}" != "${ASSET_DIR}" ]; then
@@ -597,6 +655,10 @@ else
         fi
         rm -rf "${ASSET_DIR}/modules"
         echo "Using cached custom monolithic kernel: ${ASSET_DIR}/Image ($(cat "${ASSET_DIR}/kernel.version"), $(wc -c < "${ASSET_DIR}/Image" | tr -d ' ') bytes)"
+        if [ "${mono_stale}" -eq 1 ] && [ -n "${expected_cfg_hash}" ]; then
+            echo "note: cached monolithic kernel predates current kernel/dokar_arm64.config (${expected_cfg_hash});" >&2
+            echo "      run 'sh scripts/install.sh --build-kernel' or 'make kernel-custom' to rebuild with CONFIG_BINFMT_MISC + VirtIO PCI." >&2
+        fi
     else
         if [ "${BUILD_APP}" -eq 1 ]; then
             kernel_cache_src=""
@@ -685,7 +747,7 @@ build_app_bundle() {
     cp "${TMP_WORK}/dokar-gui" "${app_stage}/Contents/MacOS/Dokar"
     chmod 755 "${app_stage}/Contents/MacOS/Dokar"
 
-    # Bundle the Hypervisor-entitled Odin dokar CLI inside Contents/Helpers/dokar
+    # Bundle the Hypervisor + Virtualization entitled Odin dokar CLI inside Contents/Helpers/dokar
     # (kept outside Contents/MacOS/ because macOS APFS is case-insensitive and would collide with Dokar).
     cp "${TMP_WORK}/dokar-cli" "${app_stage}/Contents/Helpers/dokar"
     chmod 755 "${app_stage}/Contents/Helpers/dokar"
@@ -811,12 +873,13 @@ print(files[0]["name"], files[0]["sha256"], files[0]["url"])' "${terminal_plugin
 PLIST
     plutil -lint -s "${app_stage}/Contents/Info.plist"
 
-    # Sign inner-to-outer without --deep so dokar keeps its Hypervisor entitlement.
+    # Sign inner-to-outer without --deep so dokar keeps its Hypervisor + Virtualization entitlements.
     codesign --force -s - "${app_stage}/Contents/Resources/${terminal_name}"
     codesign --entitlements "${REPO_ROOT}/packaging/entitlements.plist" --force --identifier "${app_identifier}.cli" -s - "${app_stage}/Contents/Helpers/dokar"
     codesign --force -s - "${app_stage}/Contents/MacOS/Dokar"
     codesign --force -s - "${app_stage}"
     codesign --verify "${app_stage}/Contents/Helpers/dokar"
+    verify_dokar_entitlements "${app_stage}/Contents/Helpers/dokar"
     codesign --verify --strict --deep "${app_stage}"
 
     mkdir -p "${APP_DIR}"
@@ -828,6 +891,7 @@ PLIST
     app_tmp="${APP_STAGE_DIR}/Dokar.app"
     cp -Rp -- "${app_stage}" "${app_tmp}"
     codesign --verify "${app_tmp}/Contents/Helpers/dokar"
+    verify_dokar_entitlements "${app_tmp}/Contents/Helpers/dokar"
     codesign --verify "${app_tmp}"
     rm -rf -- "${app_dest:?}"
     mv -- "${app_tmp}" "${app_dest}"

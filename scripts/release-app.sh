@@ -3,11 +3,11 @@ set -euo pipefail
 
 # Out-of-tree macOS release packaging pipeline for Dokar.app.
 # Builds a self-contained Apple Silicon Dokar.app bundle (Go GUI, Odin CLI with
-# Hypervisor.framework entitlement, SHA-256-verified libghostty-vt.dylib, custom
-# monolithic 6.12.123-dokar kernel Image, and 0-module pure-Odin initramfs.cpio),
-# signs inner-to-outer with Developer ID Application + Hardened Runtime,
-# notarizes and staples Dokar.app, packages a signed/notarized/stapled DMG, and
-# writes SHA256SUMS — leaving the repository working tree untouched.
+# Hypervisor.framework + Virtualization.framework Rosetta 2 entitlements,
+# SHA-256-verified libghostty-vt.dylib, custom monolithic 6.12.123-dokar kernel
+# Image, and 0-module pure-Odin initramfs.cpio), signs inner-to-outer with
+# Developer ID Application + Hardened Runtime, notarizes and staples Dokar.app,
+# packages a signed/notarized/stapled DMG, and writes SHA256SUMS out-of-tree.
 
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 REPO_ROOT="$(CDPATH= cd -- "${SCRIPT_DIR}/.." && pwd)"
@@ -348,7 +348,7 @@ find_ld_lld() {
 }
 
 missing_tools=0
-for tool in odin go python3 curl shasum otool plutil sips iconutil xattr codesign ditto xcrun spctl hdiutil security; do
+for tool in odin clang go python3 curl shasum otool plutil sips iconutil xattr codesign ditto xcrun spctl hdiutil security; do
     if ! command -v "$tool" >/dev/null 2>&1; then
         echo "release-app.sh: required tool '$tool' not found in PATH" >&2
         missing_tools=1
@@ -390,7 +390,16 @@ if ! is_monolithic_kernel_dir "${kernel_cache_dir}"; then
     echo "release-app.sh: run 'make kernel-custom' once, or pass '--build-kernel' to build it now." >&2
     exit 1
 fi
+expected_cfg_hash="$(shasum -a 256 "${REPO_ROOT}/kernel/dokar_arm64.config" | awk '{print substr($1, 1, 8)}')"
 kernel_ver="$(cat "${kernel_cache_dir}/kernel.version")"
+case "${kernel_ver}" in
+    dokar-monolithic-*-"${expected_cfg_hash}") ;;
+    *)
+        echo "release-app.sh: cached monolithic kernel (${kernel_ver}) does not match current kernel/dokar_arm64.config (${expected_cfg_hash})." >&2
+        echo "release-app.sh: run 'make kernel-custom' once, or pass '--build-kernel' to rebuild with CONFIG_BINFMT_MISC + VirtIO PCI." >&2
+        exit 1
+        ;;
+esac
 echo "release-app.sh: using custom monolithic kernel ${kernel_ver} (${kernel_cache_dir}/Image)" >&2
 
 # -----------------------------------------------------------------------------
@@ -431,8 +440,15 @@ trap cleanup EXIT INT TERM
 # -----------------------------------------------------------------------------
 # 5. Build Odin CLI, static ARM64 Linux /init (0-module initramfs), and Go GUI
 # -----------------------------------------------------------------------------
+echo "release-app.sh: compiling Virtualization.framework Rosetta 2 bridge (src/vz/vz_bridge.m)..." >&2
+clang -fobjc-arc -O2 -mmacosx-version-min="${min_macos}" \
+    -c "${REPO_ROOT}/src/vz/vz_bridge.m" \
+    -o "${work}/vz_bridge.o" >&2
+
 echo "release-app.sh: building Odin dokar CLI (-o:speed, minimum macOS ${min_macos})..." >&2
-odin build "${REPO_ROOT}/src" -out:"${work}/dokar-cli" -o:speed -minimum-os-version:"${min_macos}" >&2
+odin build "${REPO_ROOT}/src" -out:"${work}/dokar-cli" -o:speed \
+    -minimum-os-version:"${min_macos}" \
+    -extra-linker-flags:"${work}/vz_bridge.o -framework Virtualization -framework Foundation" >&2
 chmod 755 "${work}/dokar-cli"
 codesign --force --sign - "${work}/dokar-cli" >&2
 
@@ -610,6 +626,10 @@ codesign --verify --strict --deep --verbose=2 "${app}" >&2
 entitlements_xml="$(codesign -d --entitlements :- "${app}/Contents/Helpers/dokar" 2>/dev/null)"
 if ! grep -q "com.apple.security.hypervisor" <<< "${entitlements_xml}"; then
     echo "release-app.sh: com.apple.security.hypervisor entitlement was not preserved on signed Contents/Helpers/dokar" >&2
+    exit 1
+fi
+if ! grep -q "com.apple.security.virtualization" <<< "${entitlements_xml}"; then
+    echo "release-app.sh: com.apple.security.virtualization entitlement was not preserved on signed Contents/Helpers/dokar" >&2
     exit 1
 fi
 
