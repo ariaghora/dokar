@@ -1098,6 +1098,8 @@ probe_compose_runtime_capabilities :: proc(exe_path: string) -> Compose_Run_Capa
 		restart_flag       = probe_run_flag({"--restart", "no", "alpine"}),
 		add_host_flag      = probe_run_flag({"--add-host", "example.local:127.0.0.1", "alpine"}),
 		tmpfs_flag         = probe_run_flag({"--tmpfs", "/tmp", "alpine"}),
+		cap_add_flag       = probe_run_flag({"--cap-add", "NET_BIND_SERVICE", "alpine"}),
+		cap_drop_flag      = probe_run_flag({"--cap-drop", "MKNOD", "alpine"}),
 		build_cli          = probe_subcommand_available(exe_path, "build"),
 		network_cli        = probe_subcommand_available(exe_path, "network"),
 	}
@@ -5421,6 +5423,20 @@ build_service_oneoff_run_args :: proc(
 			append(&argv, strings.clone("--tmpfs", allocator), strings.clone(tm, allocator))
 		} else if warnings != nil {
 			append(warnings, fmt.aprintf("service '%s': --tmpfs not yet supported by runtime; ignoring tmpfs=%s", svc.name, tm, allocator = allocator))
+		}
+	}
+	for ca in svc.cap_add {
+		if caps.cap_add_flag {
+			append(&argv, strings.clone("--cap-add", allocator), strings.clone(ca, allocator))
+		} else if warnings != nil {
+			append(warnings, fmt.aprintf("service '%s': --cap-add not yet supported by runtime; ignoring cap_add=%s", svc.name, ca, allocator = allocator))
+		}
+	}
+	for cd in svc.cap_drop {
+		if caps.cap_drop_flag {
+			append(&argv, strings.clone("--cap-drop", allocator), strings.clone(cd, allocator))
+		} else if warnings != nil {
+			append(warnings, fmt.aprintf("service '%s': --cap-drop not yet supported by runtime; ignoring cap_drop=%s", svc.name, cd, allocator = allocator))
 		}
 	}
 	for ef in svc.env_files {

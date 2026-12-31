@@ -539,6 +539,170 @@ parse_tmpfs_from_state :: proc(specs: []string, allocator := context.allocator) 
 }
 
 // =============================================================================
+// Linux Capabilities (--cap-add / --cap-drop)
+// =============================================================================
+
+LINUX_CAP_COUNT :: u32(41) // Linux 6.12: CAP_CHOWN (0) .. CAP_CHECKPOINT_RESTORE (40)
+ALL_VALID_CAPS_MASK :: (u64(1) << LINUX_CAP_COUNT) - 1
+
+// Matches guest/init.odin default dropped capability set (13 privileged caps dropped by default).
+DEFAULT_DROPPED_CAPS_MASK :: u64(
+	(u64(1) << 16) | // SYS_MODULE
+	(u64(1) << 17) | // SYS_RAWIO
+	(u64(1) << 18) | // SYS_CHROOT
+	(u64(1) << 19) | // SYS_PTRACE
+	(u64(1) << 21) | // SYS_ADMIN
+	(u64(1) << 22) | // SYS_BOOT
+	(u64(1) << 25) | // SYS_TIME
+	(u64(1) << 27) | // MKNOD
+	(u64(1) << 32) | // MAC_OVERRIDE
+	(u64(1) << 33) | // MAC_ADMIN
+	(u64(1) << 34) | // SYSLOG
+	(u64(1) << 38) | // PERFMON
+	(u64(1) << 39),  // BPF
+)
+
+@(rodata)
+LINUX_CAPABILITY_NAMES := [41]string{
+	0  = "CHOWN",
+	1  = "DAC_OVERRIDE",
+	2  = "DAC_READ_SEARCH",
+	3  = "FOWNER",
+	4  = "FSETID",
+	5  = "KILL",
+	6  = "SETGID",
+	7  = "SETUID",
+	8  = "SETPCAP",
+	9  = "LINUX_IMMUTABLE",
+	10 = "NET_BIND_SERVICE",
+	11 = "NET_BROADCAST",
+	12 = "NET_ADMIN",
+	13 = "NET_RAW",
+	14 = "IPC_LOCK",
+	15 = "IPC_OWNER",
+	16 = "SYS_MODULE",
+	17 = "SYS_RAWIO",
+	18 = "SYS_CHROOT",
+	19 = "SYS_PTRACE",
+	20 = "SYS_PACCT",
+	21 = "SYS_ADMIN",
+	22 = "SYS_BOOT",
+	23 = "SYS_NICE",
+	24 = "SYS_RESOURCE",
+	25 = "SYS_TIME",
+	26 = "SYS_TTY_CONFIG",
+	27 = "MKNOD",
+	28 = "LEASE",
+	29 = "AUDIT_WRITE",
+	30 = "AUDIT_CONTROL",
+	31 = "SETFCAP",
+	32 = "MAC_OVERRIDE",
+	33 = "MAC_ADMIN",
+	34 = "SYSLOG",
+	35 = "WAKE_ALARM",
+	36 = "BLOCK_SUSPEND",
+	37 = "AUDIT_READ",
+	38 = "PERFMON",
+	39 = "BPF",
+	40 = "CHECKPOINT_RESTORE",
+}
+
+// Parses a Linux capability name (0..40) or special keyword "ALL", case-insensitively,
+// accepting both "SYS_ADMIN" and "CAP_SYS_ADMIN" forms. Returns canonical uppercase
+// Docker CLI name without the "CAP_" prefix (static string slice, zero allocations).
+parse_linux_capability :: proc(raw: string) -> (canonical: string, cap_num: u32, is_all: bool, ok: bool) {
+	if len(raw) == 0 || len(raw) > 32 {
+		return "", 0, false, false
+	}
+	upper_buf: [32]u8
+	for i := 0; i < len(raw); i += 1 {
+		ch := raw[i]
+		if ch >= 'a' && ch <= 'z' {
+			upper_buf[i] = ch - ('a' - 'A')
+		} else if (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_' {
+			upper_buf[i] = ch
+		} else {
+			return "", 0, false, false
+		}
+	}
+	upper := string(upper_buf[:len(raw)])
+	if upper == "ALL" {
+		return "ALL", 0, true, true
+	}
+	if strings.has_prefix(upper, "CAP_") {
+		upper = upper[4:]
+	}
+	if len(upper) == 0 {
+		return "", 0, false, false
+	}
+	for name, idx in LINUX_CAPABILITY_NAMES {
+		if name == upper {
+			return name, u32(idx), false, true
+		}
+	}
+	return "", 0, false, false
+}
+
+// Computes the resolved 64-bit guest capability drop bitmask following Docker CLI precedence:
+// - Neither --cap-add nor --cap-drop: DEFAULT_DROPPED_CAPS_MASK (has_custom = false)
+// - If cap_drop contains ALL: start with ALL_VALID_CAPS_MASK
+// - Apply explicit cap_drop bits (drop_mask |= bit)
+// - If cap_add contains ALL: drop_mask = explicit_drop_mask (clear all, re-apply explicit drops)
+// - Otherwise: apply explicit cap_add bits (drop_mask &= ~bit)
+resolve_cap_drop_mask :: proc(
+	cap_add: []string,
+	cap_drop: []string,
+) -> (
+	mask: u64,
+	has_custom: bool,
+	bad_cap: string,
+	ok: bool,
+) {
+	if len(cap_add) == 0 && len(cap_drop) == 0 {
+		return DEFAULT_DROPPED_CAPS_MASK, false, "", true
+	}
+	drop_all := false
+	add_all := false
+	explicit_drop_mask: u64 = 0
+	explicit_add_mask: u64 = 0
+
+	for c in cap_drop {
+		_, num, is_all, cok := parse_linux_capability(c)
+		if !cok {
+			return 0, false, c, false
+		}
+		if is_all {
+			drop_all = true
+		} else {
+			explicit_drop_mask |= (u64(1) << num)
+		}
+	}
+	for c in cap_add {
+		_, num, is_all, cok := parse_linux_capability(c)
+		if !cok {
+			return 0, false, c, false
+		}
+		if is_all {
+			add_all = true
+		} else {
+			explicit_add_mask |= (u64(1) << num)
+		}
+	}
+
+	drop_mask := DEFAULT_DROPPED_CAPS_MASK
+	if drop_all {
+		drop_mask = ALL_VALID_CAPS_MASK
+	}
+	drop_mask |= explicit_drop_mask
+	if add_all {
+		drop_mask = explicit_drop_mask
+	} else {
+		drop_mask &= ~explicit_add_mask
+	}
+	return drop_mask, true, "", true
+}
+
+// =============================================================================
 // Daemonless Restart Supervision Loop (0 B idle RAM when no containers run)
 // =============================================================================
 

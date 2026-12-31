@@ -105,6 +105,8 @@ Container_Replay_Config :: struct {
 	extra_hosts:      []string,
 	dns_servers:      []string,
 	tmpfs_specs:      []string,
+	cap_add:          []string,
+	cap_drop:         []string,
 	platform:         string,
 	network_id:       string,
 	network_ip:       string,
@@ -162,6 +164,8 @@ Container_Record :: struct {
 	extra_hosts:      []string,
 	dns_servers:      []string,
 	tmpfs_specs:      []string,
+	cap_add:          []string,
+	cap_drop:         []string,
 	platform:         string,
 	network_id:       string,
 	network_ip:       string,
@@ -399,6 +403,10 @@ destroy_container_record :: proc(rec: ^Container_Record, allocator := context.al
 	delete(rec.dns_servers, allocator)
 	for ts in rec.tmpfs_specs do delete(ts, allocator)
 	delete(rec.tmpfs_specs, allocator)
+	for c in rec.cap_add do delete(c, allocator)
+	delete(rec.cap_add, allocator)
+	for c in rec.cap_drop do delete(c, allocator)
+	delete(rec.cap_drop, allocator)
 	delete(rec.platform, allocator)
 	delete(rec.network_id, allocator)
 	delete(rec.network_ip, allocator)
@@ -1309,6 +1317,22 @@ marshal_container_record_json :: proc(rec: Container_Record, allocator := contex
 		}
 		strings.write_byte(&sb, ']')
 	}
+	if len(rec.cap_add) > 0 {
+		strings.write_string(&sb, ",\n  \"cap_add\": [")
+		for c, i in rec.cap_add {
+			if i > 0 do strings.write_string(&sb, ", ")
+			write_json_escaped_string(&sb, c)
+		}
+		strings.write_byte(&sb, ']')
+	}
+	if len(rec.cap_drop) > 0 {
+		strings.write_string(&sb, ",\n  \"cap_drop\": [")
+		for c, i in rec.cap_drop {
+			if i > 0 do strings.write_string(&sb, ", ")
+			write_json_escaped_string(&sb, c)
+		}
+		strings.write_byte(&sb, ']')
+	}
 	if len(rec.network_id) > 0 {
 		strings.write_string(&sb, ",\n  \"network_id\": ")
 		write_json_escaped_string(&sb, rec.network_id)
@@ -1669,6 +1693,29 @@ load_container_record :: proc(path: string, allocator := context.allocator) -> (
 				}
 			}
 			rec.tmpfs_specs = tlist[:]
+		}
+	}
+
+	if ca_val, has_ca := obj["cap_add"]; has_ca {
+		if carr, is_arr := ca_val.(json.Array); is_arr && len(carr) > 0 {
+			clist := make([dynamic]string, 0, len(carr), allocator)
+			for elem in carr {
+				if s, is_s := elem.(json.String); is_s {
+					append(&clist, strings.clone(s, allocator))
+				}
+			}
+			rec.cap_add = clist[:]
+		}
+	}
+	if cd_val, has_cd := obj["cap_drop"]; has_cd {
+		if carr, is_arr := cd_val.(json.Array); is_arr && len(carr) > 0 {
+			clist := make([dynamic]string, 0, len(carr), allocator)
+			for elem in carr {
+				if s, is_s := elem.(json.String); is_s {
+					append(&clist, strings.clone(s, allocator))
+				}
+			}
+			rec.cap_drop = clist[:]
 		}
 	}
 
@@ -2387,6 +2434,8 @@ register_container_state :: proc(
 		extra_hosts      = replay.extra_hosts,
 		dns_servers      = replay.dns_servers,
 		tmpfs_specs      = replay.tmpfs_specs,
+		cap_add          = replay.cap_add,
+		cap_drop         = replay.cap_drop,
 		platform         = replay.platform,
 		network_id       = replay.network_id,
 		network_ip       = replay.network_ip,

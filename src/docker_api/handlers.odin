@@ -875,6 +875,10 @@ handle_container_inspect :: proc(cfg: Config, req: HTTP_Request, target_id: stri
 		u64(eff_vcpus) * 1_000_000_000,
 	)
 	write_json_str_array(&sb, c.extra_hosts)
+	strings.write_string(&sb, `,"CapAdd":`)
+	write_json_str_array(&sb, c.cap_add)
+	strings.write_string(&sb, `,"CapDrop":`)
+	write_json_str_array(&sb, c.cap_drop)
 	strings.write_byte(&sb, '}')
 
 	strings.write_string(&sb, `,"NetworkSettings":{"Bridge":"","Ports":{`)

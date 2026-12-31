@@ -114,6 +114,8 @@ Compose_Service :: struct {
 	volumes:        [dynamic]Compose_Volume_Mount,
 	tmpfs:          [dynamic]string,
 	extra_hosts:    [dynamic]string,
+	cap_add:        [dynamic]string,
+	cap_drop:       [dynamic]string,
 	networks:       [dynamic]Compose_Service_Network,
 	network_mode:   string,
 	depends_on:     [dynamic]Compose_Depends_On,
@@ -150,6 +152,8 @@ Compose_Run_Capabilities :: struct {
 	restart_flag:       bool,
 	add_host_flag:      bool,
 	tmpfs_flag:         bool,
+	cap_add_flag:       bool,
+	cap_drop_flag:      bool,
 	build_cli:          bool,
 	network_cli:        bool,
 }
@@ -160,6 +164,8 @@ COMPOSE_FULL_CAPABILITIES :: Compose_Run_Capabilities{
 	restart_flag       = true,
 	add_host_flag      = true,
 	tmpfs_flag         = true,
+	cap_add_flag       = true,
+	cap_drop_flag      = true,
 	build_cli          = true,
 	network_cli        = true,
 }
@@ -210,6 +216,8 @@ destroy_compose_service :: proc(svc: ^Compose_Service, allocator := context.allo
 	delete(svc.volumes)
 	destroy_compose_string_list(&svc.tmpfs, allocator)
 	destroy_compose_string_list(&svc.extra_hosts, allocator)
+	destroy_compose_string_list(&svc.cap_add, allocator)
+	destroy_compose_string_list(&svc.cap_drop, allocator)
 	for &n in svc.networks {
 		delete(n.key, allocator)
 		delete(n.resolved_name, allocator)
@@ -1081,6 +1089,42 @@ parse_compose_service_node :: proc(
 						append(&svc.extra_hosts, fmt.aprintf("%s:%s", e.key, e.value.scalar, allocator = allocator))
 					}
 				}
+			}
+		case "cap_add":
+			if v.kind == .Sequence {
+				for item in v.items {
+					if item.kind == .Scalar && len(item.scalar) > 0 {
+						canon, _, _, cok := parse_linux_capability(item.scalar)
+						if !cok {
+							return fmt.aprintf("service '%s': invalid cap_add capability '%s'", svc.name, item.scalar, allocator = allocator), false
+						}
+						append(&svc.cap_add, strings.clone(canon, allocator))
+					}
+				}
+			} else if v.kind == .Scalar && len(v.scalar) > 0 {
+				canon, _, _, cok := parse_linux_capability(v.scalar)
+				if !cok {
+					return fmt.aprintf("service '%s': invalid cap_add capability '%s'", svc.name, v.scalar, allocator = allocator), false
+				}
+				append(&svc.cap_add, strings.clone(canon, allocator))
+			}
+		case "cap_drop":
+			if v.kind == .Sequence {
+				for item in v.items {
+					if item.kind == .Scalar && len(item.scalar) > 0 {
+						canon, _, _, cok := parse_linux_capability(item.scalar)
+						if !cok {
+							return fmt.aprintf("service '%s': invalid cap_drop capability '%s'", svc.name, item.scalar, allocator = allocator), false
+						}
+						append(&svc.cap_drop, strings.clone(canon, allocator))
+					}
+				}
+			} else if v.kind == .Scalar && len(v.scalar) > 0 {
+				canon, _, _, cok := parse_linux_capability(v.scalar)
+				if !cok {
+					return fmt.aprintf("service '%s': invalid cap_drop capability '%s'", svc.name, v.scalar, allocator = allocator), false
+				}
+				append(&svc.cap_drop, strings.clone(canon, allocator))
 			}
 		case "networks":
 			if v.kind == .Sequence {
@@ -2113,6 +2157,20 @@ build_service_run_args :: proc(
 			append(warnings, fmt.aprintf("service '%s': --tmpfs not yet supported by runtime; ignoring tmpfs=%s", svc.name, tm, allocator = allocator))
 		}
 	}
+	for ca in svc.cap_add {
+		if caps.cap_add_flag {
+			append(&argv, strings.clone("--cap-add", allocator), strings.clone(ca, allocator))
+		} else if warnings != nil {
+			append(warnings, fmt.aprintf("service '%s': --cap-add not yet supported by runtime; ignoring cap_add=%s", svc.name, ca, allocator = allocator))
+		}
+	}
+	for cd in svc.cap_drop {
+		if caps.cap_drop_flag {
+			append(&argv, strings.clone("--cap-drop", allocator), strings.clone(cd, allocator))
+		} else if warnings != nil {
+			append(warnings, fmt.aprintf("service '%s': --cap-drop not yet supported by runtime; ignoring cap_drop=%s", svc.name, cd, allocator = allocator))
+		}
+	}
 	for ef in svc.env_files {
 		append(&argv, strings.clone("--env-file", allocator), strings.clone(ef, allocator))
 	}
@@ -2687,6 +2745,22 @@ render_compose_config_yaml_for_profiles :: proc(
 				strings.write_byte(&sb, '\n')
 			}
 		}
+		if len(svc.cap_add) > 0 {
+			strings.write_string(&sb, "    cap_add:\n")
+			for ca in svc.cap_add {
+				strings.write_string(&sb, "      - ")
+				write_yaml_quoted(&sb, ca)
+				strings.write_byte(&sb, '\n')
+			}
+		}
+		if len(svc.cap_drop) > 0 {
+			strings.write_string(&sb, "    cap_drop:\n")
+			for cd in svc.cap_drop {
+				strings.write_string(&sb, "      - ")
+				write_yaml_quoted(&sb, cd)
+				strings.write_byte(&sb, '\n')
+			}
+		}
 		if len(svc.depends_on) > 0 {
 			strings.write_string(&sb, "    depends_on:\n")
 			for d in svc.depends_on {
@@ -3092,6 +3166,14 @@ render_compose_config_json_for_profiles :: proc(
 		if len(svc.extra_hosts) > 0 {
 			write_json_field_prefix(&sb, 3, &svc_first, "extra_hosts")
 			write_json_string_array(&sb, svc.extra_hosts[:], 3)
+		}
+		if len(svc.cap_add) > 0 {
+			write_json_field_prefix(&sb, 3, &svc_first, "cap_add")
+			write_json_string_array(&sb, svc.cap_add[:], 3)
+		}
+		if len(svc.cap_drop) > 0 {
+			write_json_field_prefix(&sb, 3, &svc_first, "cap_drop")
+			write_json_string_array(&sb, svc.cap_drop[:], 3)
 		}
 		if len(svc.depends_on) > 0 {
 			write_json_field_prefix(&sb, 3, &svc_first, "depends_on")

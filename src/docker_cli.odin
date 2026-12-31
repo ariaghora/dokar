@@ -2706,6 +2706,10 @@ append_container_inspect_json :: proc(sb: ^strings.Builder, rec: Container_Recor
 	write_json_string_array(sb, rec.extra_hosts)
 	strings.write_string(sb, ",\n      \"Dns\": ")
 	write_json_string_array(sb, rec.dns_servers)
+	strings.write_string(sb, ",\n      \"CapAdd\": ")
+	write_json_string_array(sb, rec.cap_add)
+	strings.write_string(sb, ",\n      \"CapDrop\": ")
+	write_json_string_array(sb, rec.cap_drop)
 	if len(rec.tmpfs_specs) == 0 {
 		strings.write_string(sb, ",\n      \"Tmpfs\": {}\n    },\n")
 	} else {

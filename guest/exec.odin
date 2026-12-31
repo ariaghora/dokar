@@ -709,9 +709,10 @@ exec_handle_start :: proc "contextless" (
 			eff_has_gid = true
 		}
 
-		// Drop dangerous Linux capabilities (bounding, effective, permitted, inheritable)
-		// while still UID 0 (holding CAP_SETPCAP), before setgid/setuid/execve.
-		drop_container_capabilities()
+		// Drop configured Linux bounding & ambient capabilities while still UID 0
+		// (holding CAP_SETPCAP), before setgroups/setgid/setuid.
+		cap_drop_mask := effective_cap_drop_mask(base_cfg)
+		drop_container_bounding_capabilities(cap_drop_mask)
 
 		if eff_has_uid || eff_has_gid {
 			if r := sys_setgroups(0, nil); r != 0 {
@@ -743,6 +744,9 @@ exec_handle_start :: proc "contextless" (
 				sys_exit(125)
 			}
 		}
+		// Drop effective, permitted, and inheritable capabilities after UID/GID switch
+		// so --cap-drop ALL combined with --user still allows setgroups/setgid/setuid.
+		drop_container_process_capabilities(cap_drop_mask)
 
 		eff_wd := (workdir != nil && cstr_len(workdir) > 0) ? workdir : base_cfg.workdir
 		if eff_wd != nil && cstr_len(eff_wd) > 0 {

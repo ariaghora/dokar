@@ -190,44 +190,46 @@ mount_root_blk :: proc "contextless" (dev, target: cstring, flags: uintptr) -> i
 	return sys_mount(dev, target, "ext2", flags, nil)
 }
 
-// Drops dangerous Linux capabilities from bounding, effective, permitted, inheritable,
-// and ambient sets while keeping standard Docker default capabilities intact.
-drop_container_capabilities :: proc "contextless" () {
-	dropped := [?]u32{
-		CAP_SYS_MODULE,
-		CAP_SYS_RAWIO,
-		CAP_SYS_CHROOT,
-		CAP_SYS_PTRACE,
-		CAP_SYS_ADMIN,
-		CAP_SYS_BOOT,
-		CAP_SYS_TIME,
-		CAP_MKNOD,
-		CAP_MAC_OVERRIDE,
-		CAP_MAC_ADMIN,
-		CAP_SYSLOG,
-		CAP_PERFMON,
-		CAP_BPF,
+effective_cap_drop_mask :: proc "contextless" (cfg: ^Run_Config) -> u64 {
+	if cfg != nil && cfg.has_cap_drop_mask {
+		return cfg.cap_drop_mask
 	}
-	for i := 0; i < len(dropped); i += 1 {
-		_ = sys_prctl(PR_CAPBSET_DROP, uintptr(dropped[i]))
+	return DEFAULT_DROPPED_CAPS_MASK
+}
+
+// Drops bounding and ambient capabilities according to `drop_mask` while still UID 0
+// (holding CAP_SETPCAP), before any setgroups/setgid/setuid transition.
+drop_container_bounding_capabilities :: proc "contextless" (drop_mask: u64) {
+	for c := u32(0); c < LINUX_CAP_COUNT; c += 1 {
+		if (drop_mask & (u64(1) << c)) != 0 {
+			_ = sys_prctl(PR_CAPBSET_DROP, uintptr(c))
+		}
 	}
 	_ = sys_prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL)
+}
 
+// Drops effective, permitted, and inheritable capabilities according to `drop_mask`.
+drop_container_process_capabilities :: proc "contextless" (drop_mask: u64) {
 	hdr := Cap_User_Header{version = LINUX_CAPABILITY_VERSION_3, pid = 0}
 	data: [2]Cap_User_Data
 	if sys_capget(&hdr, &data[0]) == 0 {
-		for i := 0; i < len(dropped); i += 1 {
-			c := dropped[i]
-			word := c >> 5
-			mask := ~(u32(1) << (c & 31))
-			if word < 2 {
-				data[word].effective &= mask
-				data[word].permitted &= mask
-				data[word].inheritable &= mask
-			}
-		}
+		lo_keep := ~u32(drop_mask & 0xFFFF_FFFF)
+		hi_keep := ~u32((drop_mask >> 32) & 0xFFFF_FFFF)
+		data[0].effective &= lo_keep
+		data[0].permitted &= lo_keep
+		data[0].inheritable &= lo_keep
+		data[1].effective &= hi_keep
+		data[1].permitted &= hi_keep
+		data[1].inheritable &= hi_keep
 		_ = sys_capset(&hdr, &data[0])
 	}
+}
+
+// Drops Linux capabilities specified by `drop_mask` from bounding, ambient, effective,
+// permitted, and inheritable sets.
+drop_container_capabilities :: proc "contextless" (drop_mask: u64) {
+	drop_container_bounding_capabilities(drop_mask)
+	drop_container_process_capabilities(drop_mask)
 }
 
 // Walks `path` component-by-component strictly inside `root_fd` using O_NOFOLLOW | O_DIRECTORY,
@@ -807,7 +809,8 @@ exec_container_child :: proc "contextless" (cfg: ^Run_Config) -> ! {
 		eff_has_gid = true
 	}
 
-	drop_container_capabilities()
+	cap_drop_mask := effective_cap_drop_mask(cfg)
+	drop_container_bounding_capabilities(cap_drop_mask)
 
 	if eff_has_uid || eff_has_gid {
 		if r := sys_setgroups(0, nil); r != 0 {
@@ -827,6 +830,7 @@ exec_container_child :: proc "contextless" (cfg: ^Run_Config) -> ! {
 			sys_exit(125)
 		}
 	}
+	drop_container_process_capabilities(cap_drop_mask)
 	if cfg.workdir != nil && cstr_len(cfg.workdir) > 0 {
 		if r := sys_chdir(cfg.workdir); r != 0 {
 			write_child_err("chdir failed for", cfg.workdir, -r)

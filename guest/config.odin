@@ -61,6 +61,8 @@ Run_Config :: struct {
 	gid:         u32,
 	has_uid:     bool,
 	has_gid:     bool,
+	cap_drop_mask:     u64,
+	has_cap_drop_mask: bool,
 	envc:        int,
 	envs:        [MAX_ENVS]cstring,
 	mount_count:      int,
@@ -250,6 +252,11 @@ parse_run_config :: proc "contextless" (path: cstring, cfg: ^Run_Config) -> bool
 			if v, ok := parse_u32(rec[4:]); ok {
 				cfg.gid = v
 				cfg.has_gid = true
+			}
+		} else if has_prefix(rec, "CAP_DROP_MASK=") {
+			if v, ok := parse_u64_hex(rec[14:]); ok {
+				cfg.cap_drop_mask = v
+				cfg.has_cap_drop_mask = true
 			}
 		} else if has_prefix(rec, "ENV=") {
 			if cfg.envc < MAX_ENVS {

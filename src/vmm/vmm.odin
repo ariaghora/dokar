@@ -180,6 +180,8 @@ Boot_Config :: struct {
 	mounts:         []Bind_Mount,
 	extra_hosts:    []Extra_Host,
 	tmpfs_mounts:   []Tmpfs_Mount,
+	cap_drop_mask:     u64,
+	has_cap_drop_mask: bool,
 	console_log_path: string, // Optional host log file path to tee foreground serial output
 	console_ts_log_path: string, // Optional companion timestamped log file path (defaults to console_log_path + ".ts")
 	no_tty:         bool,
@@ -698,6 +700,9 @@ build_run_cfg_payload :: proc(
 		if cfg.has_gid {
 			append_rec(&buf, fmt.bprintf(tmp[:], "GID=%d", cfg.gid))
 		}
+	}
+	if cfg.has_cap_drop_mask {
+		append_rec(&buf, fmt.bprintf(tmp[:], "CAP_DROP_MASK=%016x", cfg.cap_drop_mask))
 	}
 	for env_kv in cfg.envs {
 		append_kv(&buf, "ENV=", env_kv, &valid)

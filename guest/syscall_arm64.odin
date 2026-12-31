@@ -140,6 +140,7 @@ PR_CAP_AMBIENT           :: uintptr(47)
 PR_CAP_AMBIENT_CLEAR_ALL :: uintptr(4)
 LINUX_CAPABILITY_VERSION_3 :: u32(0x20080522)
 
+LINUX_CAP_COUNT  :: u32(41) // Linux 6.12: CAP_CHOWN (0) .. CAP_CHECKPOINT_RESTORE (40)
 CAP_SYS_MODULE   :: u32(16)
 CAP_SYS_RAWIO    :: u32(17)
 CAP_SYS_CHROOT   :: u32(18)
@@ -153,6 +154,22 @@ CAP_MAC_ADMIN    :: u32(33)
 CAP_SYSLOG       :: u32(34)
 CAP_PERFMON      :: u32(38)
 CAP_BPF          :: u32(39)
+
+DEFAULT_DROPPED_CAPS_MASK :: u64(
+	(u64(1) << CAP_SYS_MODULE) |
+	(u64(1) << CAP_SYS_RAWIO) |
+	(u64(1) << CAP_SYS_CHROOT) |
+	(u64(1) << CAP_SYS_PTRACE) |
+	(u64(1) << CAP_SYS_ADMIN) |
+	(u64(1) << CAP_SYS_BOOT) |
+	(u64(1) << CAP_SYS_TIME) |
+	(u64(1) << CAP_MKNOD) |
+	(u64(1) << CAP_MAC_OVERRIDE) |
+	(u64(1) << CAP_MAC_ADMIN) |
+	(u64(1) << CAP_SYSLOG) |
+	(u64(1) << CAP_PERFMON) |
+	(u64(1) << CAP_BPF),
+)
 
 // TTY / PTY ioctl requests (Linux asm-generic/ioctls.h).
 TCGETS     :: uintptr(0x5401)

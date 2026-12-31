@@ -129,6 +129,8 @@ Container_Info :: struct {
 	restart_max_retries: int,
 	restart_count:       int,
 	extra_hosts:         []string,
+	cap_add:             []string,
+	cap_drop:            []string,
 	platform:            string,
 	architecture:        string,
 	network_id:          string,
@@ -269,6 +271,10 @@ destroy_container_info :: proc(c: ^Container_Info, allocator := context.allocato
 	delete(c.restart_policy, allocator)
 	for eh in c.extra_hosts do delete(eh, allocator)
 	delete(c.extra_hosts, allocator)
+	for ca in c.cap_add do delete(ca, allocator)
+	delete(c.cap_add, allocator)
+	for cd in c.cap_drop do delete(cd, allocator)
+	delete(c.cap_drop, allocator)
 	delete(c.platform, allocator)
 	delete(c.architecture, allocator)
 	delete(c.network_id, allocator)
@@ -467,6 +473,8 @@ load_container_file :: proc(
 	c.restart_max_retries = int(max(ji64(obj, "restart_max_retries"), 0))
 	c.restart_count = int(max(ji64(obj, "restart_count"), 0))
 	c.extra_hosts = jstr_array(obj, "extra_hosts", allocator)
+	c.cap_add = jstr_array(obj, "cap_add", allocator)
+	c.cap_drop = jstr_array(obj, "cap_drop", allocator)
 	plat_raw := jstr(obj, "platform", allocator)
 	if len(plat_raw) == 0 {
 		delete(plat_raw, allocator)

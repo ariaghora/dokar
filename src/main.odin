@@ -119,6 +119,8 @@ Run options:
   --add-host <h:ip>   Add custom host-to-IP mapping (repeatable; supports 'host-gateway')
   --no-host-gateway   Disable host.docker.internal / gateway -> host loopback NAT
   --tmpfs <path[:o]>  Mount a Linux tmpfs filesystem in guest (repeatable; rw,ro,noexec,nosuid,nodev,size=,mode=)
+  --cap-add <cap>     Add Linux capability (repeatable; e.g. SYS_ADMIN, NET_ADMIN, or ALL)
+  --cap-drop <cap>    Drop Linux capability (repeatable; e.g. ALL, NET_RAW, or MKNOD)
   --health-cmd <cmd>  Command to run to check container health (CMD-SHELL)
   --health-interval <d> Time between running the check (ms|s|m|h) (default: 30s)
   --health-retries <n> Consecutive failures needed to report unhealthy (default: 3)
@@ -655,6 +657,8 @@ Run_CLI_Options :: struct {
 	extra_hosts:         [dynamic]vmm.Extra_Host,
 	dns_servers:         [dynamic][4]u8,
 	tmpfs_mounts:        [dynamic]vmm.Tmpfs_Mount,
+	cap_add:             [dynamic]string,
+	cap_drop:            [dynamic]string,
 	restart_policy:      Restart_Policy,
 	healthcheck:         Healthcheck_CLI_Flags,
 	show_help:           bool,
@@ -702,6 +706,12 @@ destroy_run_cli_options :: proc(opts: ^Run_CLI_Options, allocator := context.all
 	destroy_tmpfs_mounts(opts.tmpfs_mounts[:], allocator)
 	delete(opts.tmpfs_mounts)
 	opts.tmpfs_mounts = nil
+	for c in opts.cap_add do delete(c, allocator)
+	delete(opts.cap_add)
+	opts.cap_add = nil
+	for c in opts.cap_drop do delete(c, allocator)
+	delete(opts.cap_drop)
+	opts.cap_drop = nil
 	destroy_healthcheck_cli_flags(&opts.healthcheck, allocator)
 	if opts.err_msg_owned {
 		delete(opts.err_msg, allocator)
@@ -1331,6 +1341,8 @@ parse_run_args_with_context_impl :: proc(
 	opts.port_forwards = make([dynamic]vmm.Port_Forward, 0, 0, allocator)
 	opts.mounts = make([dynamic]vmm.Bind_Mount, 0, 0, allocator)
 	opts.network_aliases = make([dynamic]string, 0, 0, allocator)
+	opts.cap_add = make([dynamic]string, 0, 0, allocator)
+	opts.cap_drop = make([dynamic]string, 0, 0, allocator)
 
 	env_files := make([dynamic]string, 0, 0, allocator)
 	defer delete(env_files)
@@ -1930,6 +1942,48 @@ parse_run_args_with_context_impl :: proc(
 				return opts, false
 			}
 			append(&opts.tmpfs_mounts, tm)
+		case "--cap-add":
+			val := inline_val
+			if !has_eq {
+				if i + 1 >= len(args) {
+					destroy_run_cli_options(&opts, allocator)
+					opts.err_msg = "--cap-add requires a Linux capability name (e.g. SYS_ADMIN or ALL)"
+					opts.err_exit_code = 125
+					return opts, false
+				}
+				i += 1
+				val = args[i]
+			}
+			canon, _, _, cok := parse_linux_capability(val)
+			if !cok {
+				destroy_run_cli_options(&opts, allocator)
+				opts.err_msg = fmt.aprintf("invalid --cap-add capability '%s' (unknown Linux capability)", val, allocator = allocator)
+				opts.err_msg_owned = true
+				opts.err_exit_code = 125
+				return opts, false
+			}
+			append(&opts.cap_add, strings.clone(canon, allocator))
+		case "--cap-drop":
+			val := inline_val
+			if !has_eq {
+				if i + 1 >= len(args) {
+					destroy_run_cli_options(&opts, allocator)
+					opts.err_msg = "--cap-drop requires a Linux capability name (e.g. ALL or NET_RAW)"
+					opts.err_exit_code = 125
+					return opts, false
+				}
+				i += 1
+				val = args[i]
+			}
+			canon, _, _, cok := parse_linux_capability(val)
+			if !cok {
+				destroy_run_cli_options(&opts, allocator)
+				opts.err_msg = fmt.aprintf("invalid --cap-drop capability '%s' (unknown Linux capability)", val, allocator = allocator)
+				opts.err_msg_owned = true
+				opts.err_exit_code = 125
+				return opts, false
+			}
+			append(&opts.cap_drop, strings.clone(canon, allocator))
 		case "--health-cmd":
 			val := inline_val
 			if !has_eq {
@@ -2847,6 +2901,8 @@ cmd_run_internal :: proc(args: []string, detached_ctx: Detached_Run_Ctx) -> int 
 		extra_hosts      = extra_host_strs,
 		dns_servers      = dns_strs,
 		tmpfs_specs      = tmpfs_spec_strs,
+		cap_add          = opts.cap_add[:],
+		cap_drop         = opts.cap_drop[:],
 		platform         = container_platform,
 		network_id       = ep.network_id,
 		network_ip       = net_ip_str,
@@ -2940,6 +2996,12 @@ cmd_run_internal :: proc(args: []string, detached_ctx: Detached_Run_Ctx) -> int 
 	trusted_snapshots_dir := resolve_snapshots_dir(env, context.allocator)
 	defer delete(trusted_snapshots_dir)
 
+	cap_drop_mask, has_cap_drop_mask, bad_cap, cap_ok := resolve_cap_drop_mask(opts.cap_add[:], opts.cap_drop[:])
+	if !cap_ok {
+		fmt.eprintf("error: invalid Linux capability '%s'\n", bad_cap)
+		return 125
+	}
+
 	cfg := vmm.Boot_Config{
 		kernel_path      = resolved_kernel,
 		initrd_path      = resolved_initrd,
@@ -2957,6 +3019,8 @@ cmd_run_internal :: proc(args: []string, detached_ctx: Detached_Run_Ctx) -> int 
 		mounts           = canonical_mounts,
 		extra_hosts      = opts.extra_hosts[:],
 		tmpfs_mounts     = opts.tmpfs_mounts[:],
+		cap_drop_mask     = cap_drop_mask,
+		has_cap_drop_mask = has_cap_drop_mask,
 		console_log_path = vmm_console_log_path,
 		console_ts_log_path = vmm_console_ts_log_path,
 		no_tty           = opts.no_tty,

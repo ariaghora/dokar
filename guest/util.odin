@@ -143,6 +143,28 @@ parse_u32 :: proc "contextless" (s: []u8) -> (u32, bool) {
 	return u32(val), true
 }
 
+parse_u64_hex :: proc "contextless" (s: []u8) -> (u64, bool) {
+	if len(s) == 0 || len(s) > 16 {
+		return 0, false
+	}
+	val: u64 = 0
+	for i := 0; i < len(s); i += 1 {
+		c := s[i]
+		d: u64
+		if c >= '0' && c <= '9' {
+			d = u64(c - '0')
+		} else if c >= 'a' && c <= 'f' {
+			d = u64(c - 'a' + 10)
+		} else if c >= 'A' && c <= 'F' {
+			d = u64(c - 'A' + 10)
+		} else {
+			return 0, false
+		}
+		val = (val << 4) | d
+	}
+	return val, true
+}
+
 parse_i64 :: proc "contextless" (s: []u8) -> (i64, bool) {
 	if len(s) == 0 {
 		return 0, false

@@ -473,6 +473,12 @@ run_saved_container :: proc(
 	}
 	docker_sock_handler := docker_api.server_handler(&docker_api_srv) if has_docker_sock else vmm.Docker_Sock_Handler{}
 
+	cap_drop_mask, has_cap_drop_mask, bad_cap, cap_ok := resolve_cap_drop_mask(rec.cap_add, rec.cap_drop)
+	if !cap_ok {
+		fmt.eprintf("error: invalid saved Linux capability '%s'\n", bad_cap)
+		return 125
+	}
+
 	cfg := vmm.Boot_Config{
 		kernel_path      = resolved_kernel,
 		initrd_path      = resolved_initrd,
@@ -490,6 +496,8 @@ run_saved_container :: proc(
 		mounts           = canonical_mounts,
 		extra_hosts      = extra_hosts,
 		tmpfs_mounts     = tmpfs_mounts,
+		cap_drop_mask     = cap_drop_mask,
+		has_cap_drop_mask = has_cap_drop_mask,
 		console_log_path = vmm_console_log,
 		console_ts_log_path = vmm_console_ts_log,
 		no_tty           = no_tty,
