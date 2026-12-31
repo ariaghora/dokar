@@ -1304,3 +1304,38 @@ test_container_inspect_reports_amd64_platform_and_architecture :: proc(t: ^testi
 		testing.expect_value(t, obj["Architecture"].(json.String), "arm64")
 	}
 }
+
+@(test)
+test_container_inspect_exposes_hostconfig_cap_add_and_cap_drop :: proc(t: ^testing.T) {
+	home := fmt.aprintf("/tmp/dokar_caps_api_%d_%d", os.get_pid(), time.tick_now()._nsec)
+	defer {
+		_ = os.remove_all(home)
+		delete(home)
+	}
+	cdir := fmt.aprintf("%s/run/containers", home); defer delete(cdir)
+	_ = os.make_directory_all(cdir)
+
+	rec_json := `{"id":"cccc11112222","name":"cap-box","pid":4242,"image":"alpine:3.21","command":"sh","created_unix":1700000000,"mem_mib":256,"vcpus":2,"ports":[],"mounts":[],"network_mode":"user","status":"running","cap_add":["SYS_ADMIN"],"cap_drop":["ALL"]}`
+	p1 := fmt.aprintf("%s/cccc11112222.json", cdir); defer delete(p1)
+	testing.expect(t, os.write_entire_file(p1, transmute([]u8)rec_json) == nil, "write cap state")
+
+	cfg := Config{
+		dokar_home     = home,
+		containers_dir = cdir,
+		alive_fn       = proc(pid: i32) -> bool { return pid == 4242 },
+	}
+
+	sl, _, body, raw := exec_raw_req(t, cfg, "GET /v1.44/containers/cap-box/json HTTP/1.1\r\nHost: localhost\r\n\r\n")
+	defer delete(raw)
+	testing.expect_value(t, sl, "HTTP/1.1 200 OK")
+	v, jerr := json.parse(transmute([]u8)body)
+	testing.expect_value(t, jerr, json.Error.None)
+	defer json.destroy_value(v)
+	hc := v.(json.Object)["HostConfig"].(json.Object)
+	ca := hc["CapAdd"].(json.Array)
+	cd := hc["CapDrop"].(json.Array)
+	testing.expect_value(t, len(ca), 1)
+	testing.expect_value(t, len(cd), 1)
+	testing.expect_value(t, ca[0].(json.String), "SYS_ADMIN")
+	testing.expect_value(t, cd[0].(json.String), "ALL")
+}

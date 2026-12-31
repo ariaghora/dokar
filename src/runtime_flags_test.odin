@@ -355,3 +355,222 @@ test_runtime_flags_state_roundtrip_inspect_and_fg_log_lifecycle :: proc(t: ^test
 	testing.expect(t, !os.is_file(rm_log), "--rm foreground console.log must be deleted on exit")
 	testing.expect(t, !os.is_dir(rm_dir), "--rm empty container dir must be deleted on exit")
 }
+
+@(test)
+test_parse_linux_capability_and_docker_precedence :: proc(t: ^testing.T) {
+	// Every standard Linux 6.12 capability 0..40 parses in plain, CAP_-prefixed, and mixed-case forms.
+	for expected_name, idx in LINUX_CAPABILITY_NAMES {
+		c1, n1, all1, ok1 := parse_linux_capability(expected_name)
+		testing.expect(t, ok1 && !all1 && c1 == expected_name && n1 == u32(idx), fmt.tprintf("parse %s", expected_name))
+
+		lower := strings.to_lower(expected_name)
+		defer delete(lower)
+		c2, n2, all2, ok2 := parse_linux_capability(lower)
+		testing.expect(t, ok2 && !all2 && c2 == expected_name && n2 == u32(idx), fmt.tprintf("parse lower %s", lower))
+
+		prefixed := fmt.aprintf("cap_%s", lower)
+		defer delete(prefixed)
+		c3, n3, all3, ok3 := parse_linux_capability(prefixed)
+		testing.expect(t, ok3 && !all3 && c3 == expected_name && n3 == u32(idx), fmt.tprintf("parse prefixed %s", prefixed))
+	}
+
+	// Spot-check boundary capabilities and ALL keyword.
+	c_chown, n_chown, all_chown, ok_chown := parse_linux_capability("CAP_CHOWN")
+	testing.expect(t, ok_chown && !all_chown && c_chown == "CHOWN" && n_chown == 0, "CAP_CHOWN == 0")
+	c_cr, n_cr, all_cr, ok_cr := parse_linux_capability("Cap_Checkpoint_Restore")
+	testing.expect(t, ok_cr && !all_cr && c_cr == "CHECKPOINT_RESTORE" && n_cr == 40, "CAP_CHECKPOINT_RESTORE == 40")
+
+	for kw in ([?]string{"ALL", "all", "All"}) {
+		c_all, _, is_all, ok_all := parse_linux_capability(kw)
+		testing.expect(t, ok_all && is_all && c_all == "ALL", fmt.tprintf("ALL keyword %s", kw))
+	}
+
+	// Unknown or malformed capability names must be rejected.
+	for bad in ([?]string{"", "CAP_", "CAP_ALL", "NOT_A_CAP", "SYS-ADMIN", "SYS_ADMIN ", " SYS_ADMIN", "SYS_ADMIN\n", "THIS_CAPABILITY_NAME_IS_WAY_TOO_LONG_TO_BE_VALID"}) {
+		_, _, _, ok := parse_linux_capability(bad)
+		testing.expect(t, !ok, fmt.tprintf("expected invalid capability '%s' to be rejected", bad))
+	}
+
+	// Precedence 1: No --cap-add / --cap-drop -> exact default drop mask, has_custom = false.
+	m_def, cust_def, _, ok_def := resolve_cap_drop_mask(nil, nil)
+	testing.expect(t, ok_def && !cust_def && m_def == DEFAULT_DROPPED_CAPS_MASK, "default mask unchanged")
+
+	// Precedence 2: --cap-add SYS_ADMIN keeps CAP_SYS_ADMIN (bit 21) in addition to defaults.
+	m_sa, cust_sa, _, ok_sa := resolve_cap_drop_mask({"SYS_ADMIN"}, nil)
+	testing.expect(t, ok_sa && cust_sa, "--cap-add SYS_ADMIN custom")
+	testing.expect_value(t, m_sa, DEFAULT_DROPPED_CAPS_MASK & ~(u64(1) << 21))
+
+	// Precedence 3: --cap-drop NET_RAW drops CAP_NET_RAW (bit 13) in addition to defaults.
+	m_dnr, cust_dnr, _, ok_dnr := resolve_cap_drop_mask(nil, {"cap_net_raw"})
+	testing.expect(t, ok_dnr && cust_dnr, "--cap-drop NET_RAW custom")
+	testing.expect_value(t, m_dnr, DEFAULT_DROPPED_CAPS_MASK | (u64(1) << 13))
+
+	// Precedence 4: --cap-drop ALL --cap-add NET_BIND_SERVICE drops all 41 caps except bit 10.
+	m_da, cust_da, _, ok_da := resolve_cap_drop_mask({"NET_BIND_SERVICE"}, {"ALL"})
+	testing.expect(t, ok_da && cust_da, "--cap-drop ALL --cap-add NET_BIND_SERVICE")
+	testing.expect_value(t, m_da, ALL_VALID_CAPS_MASK & ~(u64(1) << 10))
+
+	// Precedence 5: --cap-add ALL --cap-drop NET_RAW keeps everything except bit 13.
+	m_aa, cust_aa, _, ok_aa := resolve_cap_drop_mask({"ALL"}, {"NET_RAW"})
+	testing.expect(t, ok_aa && cust_aa, "--cap-add ALL --cap-drop NET_RAW")
+	testing.expect_value(t, m_aa, u64(1) << 13)
+
+	// Precedence 6: --cap-add ALL -> drop mask 0.
+	m_all_add, cust_all_add, _, ok_all_add := resolve_cap_drop_mask({"all"}, nil)
+	testing.expect(t, ok_all_add && cust_all_add && m_all_add == 0, "--cap-add ALL drops nothing")
+
+	// Precedence 7: --cap-drop ALL -> drop all 41 valid caps.
+	m_all_drop, cust_all_drop, _, ok_all_drop := resolve_cap_drop_mask(nil, {"ALL"})
+	testing.expect(t, ok_all_drop && cust_all_drop && m_all_drop == ALL_VALID_CAPS_MASK, "--cap-drop ALL drops all 41 caps")
+
+	// Precedence 8: --cap-drop ALL --cap-add ALL --cap-drop MKNOD -> only MKNOD (bit 27) dropped.
+	m_both_all, _, _, ok_both_all := resolve_cap_drop_mask({"ALL"}, {"ALL", "MKNOD"})
+	testing.expect(t, ok_both_all && m_both_all == (u64(1) << 27), "--cap-add ALL clears ALL drop and re-applies explicit drop")
+
+	// Invalid capability in resolve_cap_drop_mask fails and identifies bad_cap.
+	_, _, bad_cap, ok_bad := resolve_cap_drop_mask({"BOGUS_CAP"}, nil)
+	testing.expect(t, !ok_bad && bad_cap == "BOGUS_CAP", "invalid cap_add rejected")
+}
+
+@(test)
+test_cap_add_drop_cli_state_legacy_compat_and_inspect :: proc(t: ^testing.T) {
+	// 1. CLI parsing supports repeatable --cap-add / --cap-drop in space and '=' forms and canonicalizes names.
+	opts, ok := parse_run_args({
+		"--cap-drop", "all",
+		"--cap-add", "cap_net_bind_service",
+		"--cap-add=sys_admin",
+		"--cap-drop=NET_RAW",
+		"alpine", "/bin/true",
+	})
+	defer destroy_run_cli_options(&opts)
+	testing.expect(t, ok, "parse_run_args with repeatable --cap-add/--cap-drop succeeds")
+	testing.expect_value(t, len(opts.cap_add), 2)
+	testing.expect_value(t, len(opts.cap_drop), 2)
+	if len(opts.cap_add) == 2 {
+		testing.expect_value(t, opts.cap_add[0], "NET_BIND_SERVICE")
+		testing.expect_value(t, opts.cap_add[1], "SYS_ADMIN")
+	}
+	if len(opts.cap_drop) == 2 {
+		testing.expect_value(t, opts.cap_drop[0], "ALL")
+		testing.expect_value(t, opts.cap_drop[1], "NET_RAW")
+	}
+
+	// Unknown capability and missing argument fail with non-zero exit code 125.
+	opts_bad, ok_bad := parse_run_args({"--cap-add", "FAKE_CAP", "alpine"})
+	defer destroy_run_cli_options(&opts_bad)
+	testing.expect(t, !ok_bad, "unknown --cap-add must fail")
+	testing.expect_value(t, opts_bad.err_exit_code, 125)
+	testing.expect(t, strings.contains(opts_bad.err_msg, "FAKE_CAP"), "error message names invalid capability")
+
+	opts_bad2, ok_bad2 := parse_run_args({"--cap-drop=NOT_REAL", "alpine"})
+	defer destroy_run_cli_options(&opts_bad2)
+	testing.expect(t, !ok_bad2 && opts_bad2.err_exit_code == 125, "unknown --cap-drop must fail with 125")
+
+	opts_missing, ok_missing := parse_run_args({"--cap-add"})
+	defer destroy_run_cli_options(&opts_missing)
+	testing.expect(t, !ok_missing && opts_missing.err_exit_code == 125, "missing --cap-add arg fails with 125")
+
+	// Help text documents --cap-add and --cap-drop.
+	usage := format_top_level_usage("dokar", false)
+	defer delete(usage)
+	testing.expect(t, strings.contains(usage, "--cap-add"), "help lists --cap-add")
+	testing.expect(t, strings.contains(usage, "--cap-drop"), "help lists --cap-drop")
+
+	// 2. State persistence roundtrip, inspect HostConfig.CapAdd / HostConfig.CapDrop, and legacy state.json compat.
+	tag := fmt.aprintf("dokar-caps-%d-%d", posix.getpid(), time.tick_now()._nsec)
+	defer delete(tag)
+	base_dir := fmt.aprintf("/tmp/%s", tag)
+	defer delete(base_dir)
+	defer _ = os.remove_all(base_dir)
+
+	env := Env_Paths{dokar_home = base_dir}
+	cdir := resolve_containers_dir(env)
+	defer delete(cdir)
+
+	replay := Container_Replay_Config{
+		cap_add  = opts.cap_add[:],
+		cap_drop = opts.cap_drop[:],
+	}
+	h, rerr, rmsg := register_container_state(
+		cdir,
+		"cap-svc",
+		i32(posix.getpid()),
+		"alpine",
+		"true",
+		128,
+		nil,
+		"user",
+		false,
+		false,
+		false,
+		context.allocator,
+		nil,
+		1,
+		false,
+		false,
+		"",
+		"112233445566",
+		"cap-svc",
+		"",
+		replay,
+	)
+	delete(rmsg)
+	testing.expect_value(t, rerr, Container_Register_Error.None)
+	finish_container_state(&h, 0)
+
+	// Write a legacy state.json lacking cap_add / cap_drop to verify backward compatibility.
+	legacy_path := fmt.aprintf("%s/778899aabbcc.json", cdir)
+	defer delete(legacy_path)
+	legacy_json := `{"id":"778899aabbcc","name":"legacy-box","pid":0,"image":"alpine","command":"sh","created_unix":1700000000,"mem_mib":128,"vcpus":1,"ports":[],"mounts":[],"network_mode":"user","status":"exited","exit_code":0}`
+	testing.expect(t, os.write_entire_file(legacy_path, transmute([]u8)legacy_json) == nil, "write legacy state.json")
+
+	loaded_legacy, legacy_ok := load_container_record(legacy_path)
+	defer destroy_container_record(&loaded_legacy)
+	testing.expect(t, legacy_ok, "legacy state.json loads cleanly")
+	testing.expect_value(t, len(loaded_legacy.cap_add), 0)
+	testing.expect_value(t, len(loaded_legacy.cap_drop), 0)
+	lmask, lcust, _, lok := resolve_cap_drop_mask(loaded_legacy.cap_add, loaded_legacy.cap_drop)
+	testing.expect(t, lok && !lcust && lmask == DEFAULT_DROPPED_CAPS_MASK, "legacy record resolves to default cap mask")
+
+	// Reload saved cap-svc record and inspect HostConfig JSON.
+	cap_path := fmt.aprintf("%s/112233445566.json", cdir)
+	defer delete(cap_path)
+	rec, rec_ok := load_container_record(cap_path)
+	defer destroy_container_record(&rec)
+	testing.expect(t, rec_ok, "reload cap-svc state.json")
+	testing.expect_value(t, len(rec.cap_add), 2)
+	testing.expect_value(t, len(rec.cap_drop), 2)
+	if len(rec.cap_add) == 2 && len(rec.cap_drop) == 2 {
+		testing.expect_value(t, rec.cap_add[0], "NET_BIND_SERVICE")
+		testing.expect_value(t, rec.cap_add[1], "SYS_ADMIN")
+		testing.expect_value(t, rec.cap_drop[0], "ALL")
+		testing.expect_value(t, rec.cap_drop[1], "NET_RAW")
+	}
+	// Lifecycle start/restart recomputes the resolved drop mask from saved cap_add / cap_drop.
+	rmask, rcust, _, rok := resolve_cap_drop_mask(rec.cap_add, rec.cap_drop)
+	testing.expect(t, rok && rcust, "recomputed cap drop mask from saved state")
+	testing.expect_value(t, rmask, ALL_VALID_CAPS_MASK & ~((u64(1) << 10) | (u64(1) << 21)))
+
+	sb := strings.builder_make()
+	defer strings.builder_destroy(&sb)
+	append_container_inspect_json(&sb, rec)
+	jstr := strings.to_string(sb)
+	val, jerr := json.parse(transmute([]u8)jstr, parse_integers = true)
+	testing.expect_value(t, jerr, json.Error.None)
+	if jerr == .None {
+		defer json.destroy_value(val)
+		hc := val.(json.Object)["HostConfig"].(json.Object)
+		ca := hc["CapAdd"].(json.Array)
+		cd := hc["CapDrop"].(json.Array)
+		testing.expect_value(t, len(ca), 2)
+		testing.expect_value(t, len(cd), 2)
+		if len(ca) == 2 {
+			testing.expect_value(t, ca[0].(json.String), "NET_BIND_SERVICE")
+			testing.expect_value(t, ca[1].(json.String), "SYS_ADMIN")
+		}
+		if len(cd) == 2 {
+			testing.expect_value(t, cd[0].(json.String), "ALL")
+			testing.expect_value(t, cd[1].(json.String), "NET_RAW")
+		}
+	}
+}

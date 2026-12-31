@@ -2754,3 +2754,90 @@ services:
 	defer destroy_compose_project(&bad_proj)
 	testing.expect(t, !bad_ok, "unsupported compose service platform must be rejected")
 }
+
+@(test)
+test_compose_cap_add_and_cap_drop_parse_config_and_argv :: proc(t: ^testing.T) {
+	dotenv := make(map[string]string, 0, context.allocator)
+	defer destroy_string_map(&dotenv, context.allocator)
+
+	yaml_src := `
+services:
+  sandbox:
+    image: alpine:3.21
+    cap_drop:
+      - all
+    cap_add:
+      - SYS_ADMIN
+      - cap_net_bind_service
+`
+	proj, perr, pok := parse_compose_documents([]string{yaml_src}, []string{"/tmp/capproj"}, []string{"/tmp/capproj/compose.yml"}, "capproj", "/tmp/capproj", dotenv, nil, context.allocator)
+	defer delete(perr)
+	defer destroy_compose_project(&proj)
+	testing.expectf(t, pok, "compose parse with cap_add/cap_drop failed: %s", perr)
+	if !pok do return
+
+	svc := &proj.services[0]
+	testing.expect_value(t, len(svc.cap_add), 2)
+	testing.expect_value(t, len(svc.cap_drop), 1)
+	if len(svc.cap_add) == 2 {
+		testing.expect_value(t, svc.cap_add[0], "SYS_ADMIN")
+		testing.expect_value(t, svc.cap_add[1], "NET_BIND_SERVICE")
+	}
+	if len(svc.cap_drop) == 1 {
+		testing.expect_value(t, svc.cap_drop[0], "ALL")
+	}
+
+	has_pair :: proc(args: []string, k, v: string) -> bool {
+		for i := 0; i + 1 < len(args); i += 1 {
+			if args[i] == k && args[i + 1] == v do return true
+		}
+		return false
+	}
+
+	// Verify compose up argv forwarding.
+	argv, rerr, rok := build_service_run_args(&proj, svc, COMPOSE_FULL_CAPABILITIES, nil, context.allocator)
+	defer delete(rerr)
+	defer destroy_compose_string_list(&argv)
+	testing.expectf(t, rok, "build_service_run_args failed: %s", rerr)
+	testing.expect(t, has_pair(argv[:], "--cap-add", "SYS_ADMIN"), "run argv forwards --cap-add SYS_ADMIN")
+	testing.expect(t, has_pair(argv[:], "--cap-add", "NET_BIND_SERVICE"), "run argv forwards --cap-add NET_BIND_SERVICE")
+	testing.expect(t, has_pair(argv[:], "--cap-drop", "ALL"), "run argv forwards --cap-drop ALL")
+
+	// Verify compose run (one-off) argv forwarding.
+	ropts, ropts_ok := parse_compose_run_args([]string{"--rm", "sandbox"}, context.allocator)
+	defer destroy_compose_run_options(&ropts)
+	testing.expect(t, ropts_ok, "parse compose run args")
+	oargv, oerr, ook := build_service_oneoff_run_args(&proj, svc, &ropts, "capproj-sandbox-run-1", false, COMPOSE_FULL_CAPABILITIES, nil, context.allocator)
+	defer delete(oerr)
+	defer destroy_compose_string_list(&oargv)
+	testing.expectf(t, ook, "build_service_oneoff_run_args failed: %s", oerr)
+	testing.expect(t, has_pair(oargv[:], "--cap-add", "SYS_ADMIN"), "one-off argv forwards --cap-add SYS_ADMIN")
+	testing.expect(t, has_pair(oargv[:], "--cap-add", "NET_BIND_SERVICE"), "one-off argv forwards --cap-add NET_BIND_SERVICE")
+	testing.expect(t, has_pair(oargv[:], "--cap-drop", "ALL"), "one-off argv forwards --cap-drop ALL")
+
+	// Verify compose config YAML & JSON serialization.
+	yaml_cfg := render_compose_config_yaml(&proj, context.allocator)
+	defer delete(yaml_cfg)
+	testing.expect(t, strings.contains(yaml_cfg, "cap_add:"), "compose config yaml contains cap_add")
+	testing.expect(t, strings.contains(yaml_cfg, "SYS_ADMIN"), "compose config yaml contains SYS_ADMIN")
+	testing.expect(t, strings.contains(yaml_cfg, "cap_drop:"), "compose config yaml contains cap_drop")
+
+	json_cfg := render_compose_config_json(&proj, context.allocator)
+	defer delete(json_cfg)
+	testing.expect(t, strings.contains(json_cfg, `"cap_add"`), "compose config json contains cap_add")
+	testing.expect(t, strings.contains(json_cfg, `"NET_BIND_SERVICE"`), "compose config json contains NET_BIND_SERVICE")
+	testing.expect(t, strings.contains(json_cfg, `"cap_drop"`), "compose config json contains cap_drop")
+
+	// Invalid capability name must fail compose parsing cleanly.
+	bad_yaml := `
+services:
+  bad:
+    image: alpine
+    cap_add:
+      - NOT_A_CAPABILITY
+`
+	bad_proj, bad_err, bad_ok := parse_compose_documents([]string{bad_yaml}, []string{"/tmp/capproj"}, []string{"/tmp/capproj/compose.yml"}, "capproj", "/tmp/capproj", dotenv, nil, context.allocator)
+	defer delete(bad_err)
+	defer destroy_compose_project(&bad_proj)
+	testing.expect(t, !bad_ok && strings.contains(bad_err, "NOT_A_CAPABILITY"), "invalid compose cap_add rejected")
+}

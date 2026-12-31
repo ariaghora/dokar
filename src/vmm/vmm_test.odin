@@ -1171,3 +1171,46 @@ test_ctrl_uart1_time_req_reply_and_parsing :: proc(t: ^testing.T) {
 		testing.expect_value(t, uart1.rx_count, before)
 	}
 }
+
+@(test)
+test_build_run_cfg_payload_emits_cap_drop_mask :: proc(t: ^testing.T) {
+	has_rec :: proc(recs: []string, target: string) -> bool {
+		for r in recs {
+			if r == target do return true
+		}
+		return false
+	}
+
+	// Default (has_cap_drop_mask = false): CAP_DROP_MASK= is omitted.
+	cfg_default := Boot_Config{command = {"/bin/true"}}
+	pl_def, ok_def := build_run_cfg_payload(cfg_default, false, 24, 80)
+	testing.expect(t, ok_def, "default payload builds")
+	defer delete(pl_def)
+	testing.expect(t, !strings.contains(string(pl_def), "CAP_DROP_MASK="), "CAP_DROP_MASK omitted when has_cap_drop_mask is false")
+
+	// Custom mask (--cap-add SYS_ADMIN removes bit 21 from default drop mask).
+	cfg_custom := Boot_Config{
+		cap_drop_mask     = 0x000000c70a4f0000,
+		has_cap_drop_mask = true,
+		command           = {"/bin/true"},
+	}
+	pl_cust, ok_cust := build_run_cfg_payload(cfg_custom, false, 24, 80)
+	testing.expect(t, ok_cust, "custom cap mask payload builds")
+	defer delete(pl_cust)
+	recs_cust := split_nul_records(pl_cust)
+	defer delete(recs_cust)
+	testing.expect(t, has_rec(recs_cust[:], "CAP_DROP_MASK=000000c70a4f0000"), "CAP_DROP_MASK= emits 16-digit lowercase hex")
+
+	// Zero mask (--cap-add ALL).
+	cfg_zero := Boot_Config{
+		cap_drop_mask     = 0,
+		has_cap_drop_mask = true,
+		command           = {"/bin/true"},
+	}
+	pl_zero, ok_zero := build_run_cfg_payload(cfg_zero, false, 24, 80)
+	testing.expect(t, ok_zero, "zero cap mask payload builds")
+	defer delete(pl_zero)
+	recs_zero := split_nul_records(pl_zero)
+	defer delete(recs_zero)
+	testing.expect(t, has_rec(recs_zero[:], "CAP_DROP_MASK=0000000000000000"), "CAP_DROP_MASK=0000000000000000 emitted for --cap-add ALL")
+}
