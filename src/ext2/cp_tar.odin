@@ -231,11 +231,11 @@ vfs_extract_tar_bytes_into_dir :: proc(
 		switch entry.typeflag {
 		case '5':
 			mode := entry.mode if entry.mode != 0 else u16(0o755)
-			vfs_set_dir(tree, full_parts[:], mode, uid, gid, entry.mtime)
+			vfs_set_dir(tree, full_parts[:], mode, uid, gid, entry.mtime, entry.mtime_nsec)
 		case '0', 0:
-			vfs_set_file(tree, full_parts[:], entry.payload, entry.mode, uid, gid, entry.mtime)
+			vfs_set_file(tree, full_parts[:], entry.payload, entry.mode, uid, gid, entry.mtime, mtime_nsec = entry.mtime_nsec)
 		case '2':
-			vfs_set_symlink(tree, full_parts[:], entry.link_target, uid, gid, entry.mtime)
+			vfs_set_symlink(tree, full_parts[:], entry.link_target, uid, gid, entry.mtime, entry.mtime_nsec)
 		case '1':
 			append(&hardlinks, Deferred_Hardlink{
 				path   = strings.clone(norm, allocator),

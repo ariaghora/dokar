@@ -57,16 +57,17 @@ Ext2_Reader :: struct {
 
 @(private = "file")
 Ext2_Inode_Raw :: struct {
-	mode:      u16,
-	uid:       u16,
-	gid:       u16,
-	mtime:     u32,
-	size:      u64,
-	blocks:    u32,
-	flags:     u32,
-	file_acl:  u32,
-	is_opaque: bool,
-	block_raw: [60]u8,
+	mode:       u16,
+	uid:        u16,
+	gid:        u16,
+	mtime:      u32,
+	mtime_nsec: u32,
+	size:       u64,
+	blocks:     u32,
+	flags:      u32,
+	file_acl:   u32,
+	is_opaque:  bool,
+	block_raw:  [60]u8,
 }
 
 @(private = "file")
@@ -274,6 +275,15 @@ reader_read_inode :: proc(r: ^Ext2_Reader, ino: u32) -> (out: Ext2_Inode_Raw, ok
 		size_hi, _ = endian.get_u32(raw[108:112], .Little)
 	}
 	out.size = (u64(size_hi) << 32) | u64(size_lo)
+
+	// Decode ext4 extra nanosecond timestamp when inode is >= 256 bytes and i_extra_isize covers i_mtime_extra.
+	if read_sz >= 140 {
+		extra_isize, _ := endian.get_u16(raw[128:130], .Little)
+		if int(extra_isize) >= 12 && 128 + int(extra_isize) <= read_sz {
+			mtime_extra, _ := endian.get_u32(raw[136:140], .Little)
+			_, out.mtime_nsec = ext4_decode_extra_time(out.mtime, mtime_extra)
+		}
+	}
 
 	// For directories, check inline and external xattrs for `trusted.overlay.opaque == "y"`.
 	if (out.mode & S_IFMT) == S_IFDIR {
@@ -585,14 +595,15 @@ reader_walk_dir :: proc(
 				continue
 			}
 			vid := vfs_alloc_node(tree, VNode{
-				kind      = .Dir,
-				mode      = child_raw.mode & 0o7777,
-				uid       = child_raw.uid,
-				gid       = child_raw.gid,
-				mtime     = child_raw.mtime,
-				is_opaque = child_raw.is_opaque,
-				ref_count = 1,
-				children  = make([dynamic]VChild, 0, 8, tree.allocator),
+				kind       = .Dir,
+				mode       = child_raw.mode & 0o7777,
+				uid        = child_raw.uid,
+				gid        = child_raw.gid,
+				mtime      = child_raw.mtime,
+				mtime_nsec = child_raw.mtime_nsec,
+				is_opaque  = child_raw.is_opaque,
+				ref_count  = 1,
+				children   = make([dynamic]VChild, 0, 8, tree.allocator),
 			})
 			ino_map[ent_ino] = vid
 			vfs_append_child(tree, dir_vnode_id, name, vid)
@@ -624,6 +635,7 @@ reader_walk_dir :: proc(
 				uid           = child_raw.uid,
 				gid           = child_raw.gid,
 				mtime         = child_raw.mtime,
+				mtime_nsec    = child_raw.mtime_nsec,
 				ref_count     = 1,
 				data          = fdata,
 				ext2_ino      = ent_ino if (skip_file_data && !keep_inline && child_raw.size > 0) else 0,
@@ -645,13 +657,14 @@ reader_walk_dir :: proc(
 				target_str = string(ldata)
 			}
 			vid := vfs_alloc_node(tree, VNode{
-				kind      = .Symlink,
-				mode      = 0o777,
-				uid       = child_raw.uid,
-				gid       = child_raw.gid,
-				mtime     = child_raw.mtime,
-				ref_count = 1,
-				target    = target_str,
+				kind       = .Symlink,
+				mode       = 0o777,
+				uid        = child_raw.uid,
+				gid        = child_raw.gid,
+				mtime      = child_raw.mtime,
+				mtime_nsec = child_raw.mtime_nsec,
+				ref_count  = 1,
+				target     = target_str,
 			})
 			ino_map[ent_ino] = vid
 			vfs_append_child(tree, dir_vnode_id, name, vid)
@@ -845,6 +858,7 @@ reader_extract_subpath :: proc(reader: ^Ext2_Reader, subpath: string, allocator:
 	root_node.uid = root_raw.uid
 	root_node.gid = root_raw.gid
 	root_node.mtime = root_raw.mtime
+	root_node.mtime_nsec = root_raw.mtime_nsec
 	root_node.is_opaque = root_raw.is_opaque
 
 	ino_map := make(map[u32]u32, 128, allocator)

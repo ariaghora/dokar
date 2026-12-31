@@ -1,11 +1,14 @@
 package oci
 
 import "../ext2"
+import "core:c"
+import "core:encoding/endian"
 import "core:fmt"
 import "core:mem"
 import "core:os"
 import "core:strings"
 import "core:sync"
+import "core:sys/posix"
 import "core:time"
 
 // =============================================================================
@@ -158,9 +161,52 @@ verify_layer_diff_id :: proc(layer_path: string, expected_diff_id: string) -> bo
 	return actual_diff_id == expected_diff_id
 }
 
+// Inspects an existing cached ext2/ext4 rootfs image's superblock at file offset 1024.
+// Returns true iff the image has valid EXT2_MAGIC, rev >= 1, and s_inode_size >= 256
+// (required for ext4 nanosecond timestamp support). Legacy 128-byte inode images return
+// false so ensure_image_rootfs transparently rebuilds and atomically replaces them.
+@(private = "file")
+rootfs_has_256b_inodes :: proc(path: string, allocator: mem.Allocator) -> bool {
+	cpath := strings.clone_to_cstring(path, allocator)
+	defer delete(cpath, allocator)
+	fd := posix.open(cpath, {.CLOEXEC})
+	if fd < 0 {
+		return false
+	}
+	defer posix.close(fd)
+
+	// Read superblock bytes [56..90) (file offset 1024+56..1024+90 = 34 bytes) covering
+	// s_magic (56..58), s_rev_level (76..80), and s_inode_size (88..90).
+	buf: [34]u8
+	got := 0
+	for got < len(buf) {
+		n := posix.pread(fd, raw_data(buf[got:]), c.size_t(len(buf) - got), posix.off_t(1024 + 56 + got))
+		if n < 0 {
+			if posix.errno() == .EINTR {
+				continue
+			}
+			return false
+		}
+		if n == 0 {
+			return false
+		}
+		got += int(n)
+	}
+	magic, _ := endian.get_u16(buf[0:2], .Little)
+	if magic != ext2.EXT2_MAGIC {
+		return false
+	}
+	rev_level, _ := endian.get_u32(buf[20:24], .Little)
+	if rev_level < 1 {
+		return false
+	}
+	inode_size, _ := endian.get_u16(buf[32:34], .Little)
+	return inode_size >= 256
+}
+
 // Ensures the immutable base ext2 image for manifest_digest exists in <store.root_dir>/rootfs/.
 // Cache hit fast path: returns immediately without touching layer blobs when <manifest-hex>.img
-// already exists and is non-empty.
+// already exists, is non-empty, and uses 256-byte inodes (s_inode_size >= 256).
 // Cache miss path: validates all ordered layer blobs exist, materializes them via
 // ext2.build_ext2_from_oci_layers, and publishes the image atomically via temp file + rename.
 ensure_image_rootfs :: proc(
@@ -193,13 +239,14 @@ ensure_image_rootfs :: proc(
 	defer mem.dynamic_arena_destroy(&arena)
 	a := mem.dynamic_arena_allocator(&arena)
 
-	// 1. O(1) cache hit fast path — never touch layer blobs if materialized image already exists.
+	// 1. O(1) cache hit fast path — never touch layer blobs if materialized image already exists
+	//    and has 256-byte inodes (automatically rebuilds legacy 128-byte cached images).
 	if os.is_file(final_path) {
 		fi, serr := os.stat(final_path, a)
 		if serr == nil {
 			sz := fi.size
 			os.file_info_delete(fi, a)
-			if sz > 0 {
+			if sz > 0 && rootfs_has_256b_inodes(final_path, a) {
 				return Rootfs_Result{
 					path       = final_path,
 					cache_hit  = true,
@@ -286,7 +333,7 @@ ensure_image_rootfs :: proc(
 		existing_ok := false
 		if os.is_file(final_path) {
 			if fi, serr := os.stat(final_path, a); serr == nil {
-				existing_ok = fi.size > 0
+				existing_ok = fi.size > 0 && rootfs_has_256b_inodes(final_path, a)
 				os.file_info_delete(fi, a)
 			}
 		}

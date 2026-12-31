@@ -7,9 +7,9 @@ import "core:strings"
 import "core:sys/posix"
 
 BLOCK_SIZE       :: u32(4096)
-INODE_SIZE       :: u32(128)
+INODE_SIZE       :: u32(256)
 BLOCKS_PER_GROUP :: u32(BLOCK_SIZE * 8) // 32768 blocks = 128 MiB per block group
-INODES_PER_GROUP :: u32(4096)           // 128 blocks of inode table per group
+INODES_PER_GROUP :: u32(4096)           // 256 blocks of inode table per group
 INODE_TBL_BLOCKS :: u32((INODES_PER_GROUP * INODE_SIZE) / BLOCK_SIZE)
 
 EXT2_MAGIC       :: u16(0xEF53)
@@ -20,6 +20,8 @@ EXT2_ERRORS_CONT :: u16(1)
 
 EXT2_FEATURE_INCOMPAT_FILETYPE     :: u32(0x0002)
 EXT2_FEATURE_RO_COMPAT_SPARSE_SUPER :: u32(0x0001)
+EXT4_FEATURE_RO_COMPAT_EXTRA_ISIZE  :: u32(0x0040)
+EXT4_INODE_EXTRA_ISIZE              :: u16(32)
 
 // POSIX file mode bits
 S_IFMT  :: u16(0o170000)
@@ -54,6 +56,7 @@ Inode_Meta :: struct {
 	uid:         u16,
 	gid:         u16,
 	mtime:       u32,
+	mtime_nsec:  u32,
 	size:        u32,
 	links_count: u16,
 	is_dir:      bool,
@@ -90,7 +93,7 @@ Builder :: struct {
 	block_bitmaps:    []u8, // num_groups * BLOCK_SIZE
 	inode_bitmaps:    []u8, // num_groups * BLOCK_SIZE
 	inodes:           [dynamic]Inode_Meta, // indexed by ino - 1
-	raw_inodes:       [dynamic][128]u8,    // indexed by ino - 1 (flushed once in finish)
+	raw_inodes:       [dynamic][INODE_SIZE]u8, // indexed by ino - 1 (flushed once in finish)
 	path_to_ino:      map[string]u32,
 	next_alloc_group: u32,
 	write_buf:        []u8, // WRITE_BUF_BLOCKS * BLOCK_SIZE when is_file_backed
@@ -289,7 +292,7 @@ builder_init_internal :: proc(
 		block_bitmaps    = make([]u8, int(num_groups) * int(BLOCK_SIZE), allocator),
 		inode_bitmaps    = make([]u8, int(num_groups) * int(BLOCK_SIZE), allocator),
 		inodes           = make([dynamic]Inode_Meta, 0, 1024, allocator),
-		raw_inodes       = make([dynamic][128]u8, 0, 1024, allocator),
+		raw_inodes       = make([dynamic][INODE_SIZE]u8, 0, 1024, allocator),
 		path_to_ino      = make(map[string]u32, 1024, allocator),
 		write_buf        = wbuf,
 		allocator        = allocator,
@@ -346,7 +349,7 @@ builder_init_internal :: proc(
 		group_bitmap_set(b.inode_bitmaps, 0, ino - 1)
 		b.groups[0].free_inodes -= 1
 		append(&b.inodes, Inode_Meta{ino = ino})
-		append(&b.raw_inodes, [128]u8{})
+		append(&b.raw_inodes, [INODE_SIZE]u8{})
 	}
 
 	// Initialize root directory at inode 2.
@@ -428,7 +431,7 @@ alloc_inode :: proc(b: ^Builder, is_dir: bool) -> (u32, bool) {
 				ino := g * b.inodes_per_group + bit + 1
 				for u32(len(b.inodes)) < ino {
 					append(&b.inodes, Inode_Meta{ino = u32(len(b.inodes) + 1)})
-					append(&b.raw_inodes, [128]u8{})
+					append(&b.raw_inodes, [INODE_SIZE]u8{})
 				}
 				return ino, true
 			}
@@ -517,6 +520,27 @@ add_child_direct :: proc(b: ^Builder, parent_ino: u32, name: string, child_ino: 
 	})
 }
 
+// Encodes an ext4 32-bit extra timestamp field following Linux's ext4_encode_extra_time:
+// bits [31:2] store nanoseconds (0..999_999_999), bits [1:0] store 2-bit epoch extension.
+@(private)
+ext4_encode_extra_time :: proc(sec: i64, nsec: u32) -> u32 {
+	clamped_nsec := nsec if nsec < 1_000_000_000 else u32(999_999_999)
+	epoch := u32(u64(sec - i64(i32(sec))) >> 32) & u32(0x3)
+	return ((clamped_nsec & 0x3FFF_FFFF) << 2) | epoch
+}
+
+// Decodes an ext4 32-bit raw timestamp + 32-bit extra timestamp field into 64-bit seconds + nanoseconds.
+@(private)
+ext4_decode_extra_time :: proc(raw_sec: u32, extra: u32) -> (sec: i64, nsec: u32) {
+	epoch := u64(extra & 0x3)
+	sec = i64(i32(raw_sec)) + i64(epoch << 32)
+	nsec = extra >> 2
+	if nsec >= 1_000_000_000 {
+		nsec = 0
+	}
+	return sec, nsec
+}
+
 @(private)
 write_inode_common :: proc(raw: []u8, m: ^Inode_Meta, sector_blocks: u32) {
 	endian.put_u16(raw[0:2], .Little, m.mode)
@@ -530,6 +554,29 @@ write_inode_common :: proc(raw: []u8, m: ^Inode_Meta, sector_blocks: u32) {
 	endian.put_u16(raw[26:28], .Little, m.links_count)
 	endian.put_u32(raw[28:32], .Little, sector_blocks)
 	endian.put_u32(raw[32:36], .Little, 0)       // i_flags
+
+	// Ext4 256-byte inode extra fields (offsets 128..160, i_extra_isize = 32):
+	//   128..130: i_extra_isize (32)
+	//   130..132: i_checksum_hi (0)
+	//   132..136: i_ctime_extra
+	//   136..140: i_mtime_extra
+	//   140..144: i_atime_extra
+	//   144..148: i_crtime
+	//   148..152: i_crtime_extra
+	//   152..156: i_version_hi (0)
+	//   156..160: i_projid (0)
+	if len(raw) >= 128 + int(EXT4_INODE_EXTRA_ISIZE) {
+		extra_time := ext4_encode_extra_time(i64(m.mtime), m.mtime_nsec)
+		endian.put_u16(raw[128:130], .Little, EXT4_INODE_EXTRA_ISIZE)
+		endian.put_u16(raw[130:132], .Little, 0)          // i_checksum_hi
+		endian.put_u32(raw[132:136], .Little, extra_time) // i_ctime_extra
+		endian.put_u32(raw[136:140], .Little, extra_time) // i_mtime_extra
+		endian.put_u32(raw[140:144], .Little, extra_time) // i_atime_extra
+		endian.put_u32(raw[144:148], .Little, m.mtime)    // i_crtime
+		endian.put_u32(raw[148:152], .Little, extra_time) // i_crtime_extra
+		endian.put_u32(raw[152:156], .Little, 0)          // i_version_hi
+		endian.put_u32(raw[156:160], .Little, 0)          // i_projid
+	}
 }
 
 // Writes payload bytes to newly allocated direct, single-indirect, and double-indirect blocks.
@@ -703,7 +750,7 @@ write_inode_data :: proc(b: ^Builder, ino: u32, data: []u8) -> (sector_blocks: u
 
 // Ensures a directory exists at path (creating intermediate parents if needed)
 // and updates its metadata.
-add_dir :: proc(b: ^Builder, raw_path: string, perm: u16 = 0o755, uid: u16 = 0, gid: u16 = 0, mtime: u32 = 0) -> (u32, bool) {
+add_dir :: proc(b: ^Builder, raw_path: string, perm: u16 = 0o755, uid: u16 = 0, gid: u16 = 0, mtime: u32 = 0, mtime_nsec: u32 = 0) -> (u32, bool) {
 	norm, nok := normalize_path(raw_path)
 	if !nok {
 		return 0, false
@@ -713,8 +760,9 @@ add_dir :: proc(b: ^Builder, raw_path: string, perm: u16 = 0o755, uid: u16 = 0, 
 		m.mode = S_IFDIR | (perm & 0o7777)
 		m.uid = uid
 		m.gid = gid
-		if mtime != 0 {
+		if mtime != 0 || mtime_nsec != 0 {
 			m.mtime = mtime
+			m.mtime_nsec = mtime_nsec
 		}
 		return ino, true
 	}
@@ -736,6 +784,7 @@ add_dir :: proc(b: ^Builder, raw_path: string, perm: u16 = 0o755, uid: u16 = 0, 
 	m.uid = uid
 	m.gid = gid
 	m.mtime = mtime
+	m.mtime_nsec = mtime_nsec
 	m.links_count = 2
 	m.is_dir = true
 	m.children = make([dynamic]Dir_Child, 0, 8, b.allocator)
@@ -754,7 +803,7 @@ ensure_dir :: proc(b: ^Builder, norm_path: string) -> (u32, bool) {
 	return add_dir(b, norm_path, 0o755, 0, 0, 0)
 }
 
-add_file :: proc(b: ^Builder, raw_path: string, data: []u8, perm: u16 = 0o644, uid: u16 = 0, gid: u16 = 0, mtime: u32 = 0) -> (u32, bool) {
+add_file :: proc(b: ^Builder, raw_path: string, data: []u8, perm: u16 = 0o644, uid: u16 = 0, gid: u16 = 0, mtime: u32 = 0, mtime_nsec: u32 = 0) -> (u32, bool) {
 	if u64(len(data)) > u64(max(u32)) {
 		return 0, false
 	}
@@ -779,6 +828,7 @@ add_file :: proc(b: ^Builder, raw_path: string, data: []u8, perm: u16 = 0o644, u
 	m.uid = uid
 	m.gid = gid
 	m.mtime = mtime
+	m.mtime_nsec = mtime_nsec
 	m.size = u32(len(data))
 	m.links_count = 1
 
@@ -797,7 +847,7 @@ add_file :: proc(b: ^Builder, raw_path: string, data: []u8, perm: u16 = 0o644, u
 	return ino, true
 }
 
-add_symlink :: proc(b: ^Builder, raw_path: string, target: string, uid: u16 = 0, gid: u16 = 0, mtime: u32 = 0) -> (u32, bool) {
+add_symlink :: proc(b: ^Builder, raw_path: string, target: string, uid: u16 = 0, gid: u16 = 0, mtime: u32 = 0, mtime_nsec: u32 = 0) -> (u32, bool) {
 	if u64(len(target)) > u64(max(u32)) {
 		return 0, false
 	}
@@ -822,6 +872,7 @@ add_symlink :: proc(b: ^Builder, raw_path: string, target: string, uid: u16 = 0,
 	m.uid = uid
 	m.gid = gid
 	m.mtime = mtime
+	m.mtime_nsec = mtime_nsec
 	m.size = u32(len(target))
 	m.links_count = 1
 
@@ -888,7 +939,7 @@ add_hardlink :: proc(b: ^Builder, raw_path: string, raw_target: string) -> bool 
 
 // Direct parent-inode emission helpers used by the single-pass OCI tree materializer.
 @(private)
-add_dir_under :: proc(b: ^Builder, parent_ino: u32, name: string, perm: u16, uid: u16, gid: u16, mtime: u32) -> (u32, bool) {
+add_dir_under :: proc(b: ^Builder, parent_ino: u32, name: string, perm: u16, uid: u16, gid: u16, mtime: u32, mtime_nsec: u32 = 0) -> (u32, bool) {
 	ino, iok := alloc_inode(b, true)
 	if !iok {
 		return 0, false
@@ -900,6 +951,7 @@ add_dir_under :: proc(b: ^Builder, parent_ino: u32, name: string, perm: u16, uid
 	m.uid = uid
 	m.gid = gid
 	m.mtime = mtime
+	m.mtime_nsec = mtime_nsec
 	m.links_count = 2
 	m.is_dir = true
 	m.children = make([dynamic]Dir_Child, 0, 8, b.allocator)
@@ -910,7 +962,7 @@ add_dir_under :: proc(b: ^Builder, parent_ino: u32, name: string, perm: u16, uid
 }
 
 @(private)
-add_file_under :: proc(b: ^Builder, parent_ino: u32, name: string, data: []u8, perm: u16, uid: u16, gid: u16, mtime: u32) -> (u32, bool) {
+add_file_under :: proc(b: ^Builder, parent_ino: u32, name: string, data: []u8, perm: u16, uid: u16, gid: u16, mtime: u32, mtime_nsec: u32 = 0) -> (u32, bool) {
 	if u64(len(data)) > u64(max(u32)) {
 		return 0, false
 	}
@@ -925,6 +977,7 @@ add_file_under :: proc(b: ^Builder, parent_ino: u32, name: string, data: []u8, p
 	m.uid = uid
 	m.gid = gid
 	m.mtime = mtime
+	m.mtime_nsec = mtime_nsec
 	m.size = u32(len(data))
 	m.links_count = 1
 
@@ -938,7 +991,7 @@ add_file_under :: proc(b: ^Builder, parent_ino: u32, name: string, data: []u8, p
 }
 
 @(private)
-add_symlink_under :: proc(b: ^Builder, parent_ino: u32, name: string, target: string, uid: u16, gid: u16, mtime: u32) -> (u32, bool) {
+add_symlink_under :: proc(b: ^Builder, parent_ino: u32, name: string, target: string, uid: u16, gid: u16, mtime: u32, mtime_nsec: u32 = 0) -> (u32, bool) {
 	if u64(len(target)) > u64(max(u32)) {
 		return 0, false
 	}
@@ -953,6 +1006,7 @@ add_symlink_under :: proc(b: ^Builder, parent_ino: u32, name: string, target: st
 	m.uid = uid
 	m.gid = gid
 	m.mtime = mtime
+	m.mtime_nsec = mtime_nsec
 	m.size = u32(len(target))
 	m.links_count = 1
 
@@ -1082,12 +1136,17 @@ write_superblock :: proc(dst: []u8, b: ^Builder, free_blocks, free_inodes: u32, 
 	endian.put_u16(dst[90:92], .Little, block_group_nr)        // s_block_group_nr
 	endian.put_u32(dst[92:96], .Little, 0)                     // s_feature_compat
 	endian.put_u32(dst[96:100], .Little, EXT2_FEATURE_INCOMPAT_FILETYPE)
-	endian.put_u32(dst[100:104], .Little, EXT2_FEATURE_RO_COMPAT_SPARSE_SUPER)
+	endian.put_u32(dst[100:104], .Little, EXT2_FEATURE_RO_COMPAT_SPARSE_SUPER | EXT4_FEATURE_RO_COMPAT_EXTRA_ISIZE)
 	// Deterministic non-zero UUID ("DOKAR-EXT2-ROOT0")
 	uuid := [16]u8{0x44, 0x4F, 0x4B, 0x41, 0x52, 0x2D, 0x45, 0x58, 0x54, 0x32, 0x2D, 0x52, 0x4F, 0x4F, 0x54, 0x30}
 	copy(dst[104:120], uuid[:])
 	vol := "dokar"
 	copy(dst[120 : 120 + len(vol)], transmute([]u8)vol)
+	// Ext4 extra inode size fields in struct ext4_super_block:
+	//   0x15C (348..350): s_min_extra_isize
+	//   0x15E (350..352): s_want_extra_isize
+	endian.put_u16(dst[348:350], .Little, EXT4_INODE_EXTRA_ISIZE)
+	endian.put_u16(dst[350:352], .Little, EXT4_INODE_EXTRA_ISIZE)
 }
 
 // Flushes all directories, bitmaps, populated inode tables, superblock(s), and GDTs to the sink.

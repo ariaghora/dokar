@@ -56,10 +56,13 @@ is_zero_block :: proc(blk: []u8) -> bool {
 
 @(private)
 Pax_Overrides :: struct {
-	path:     string,
-	linkpath: string,
-	size:     i64,
-	has_size: bool,
+	path:       string,
+	linkpath:   string,
+	size:       i64,
+	has_size:   bool,
+	mtime:      u32,
+	mtime_nsec: u32,
+	has_mtime:  bool,
 }
 
 @(private)
@@ -74,6 +77,42 @@ pax_overrides_clear :: proc(p: ^Pax_Overrides, allocator := context.allocator) {
 	}
 	p.size = 0
 	p.has_size = false
+	p.mtime = 0
+	p.mtime_nsec = 0
+	p.has_mtime = false
+}
+
+// Parses a POSIX PAX timestamp string "<sec>[.<frac>]" into seconds + nanoseconds (0..999_999_999).
+@(private)
+parse_pax_mtime :: proc(val: string) -> (sec: u32, nsec: u32, ok: bool) {
+	if len(val) == 0 {
+		return 0, 0, false
+	}
+	dot := strings.index_byte(val, '.')
+	sec_str := val if dot < 0 else val[:dot]
+	if len(sec_str) == 0 {
+		return 0, 0, false
+	}
+	sec_u64, sok := strconv.parse_u64_of_base(sec_str, 10)
+	if !sok {
+		return 0, 0, false
+	}
+	ns: u32 = 0
+	if dot >= 0 {
+		frac := val[dot + 1:]
+		mul := u32(100_000_000)
+		for i in 0 ..< len(frac) {
+			ch := frac[i]
+			if ch < '0' || ch > '9' {
+				return 0, 0, false
+			}
+			if mul > 0 {
+				ns += u32(ch - '0') * mul
+				mul /= 10
+			}
+		}
+	}
+	return u32(sec_u64 & 0xFFFF_FFFF), ns, true
 }
 
 @(private)
@@ -107,6 +146,12 @@ parse_pax_records :: proc(data: []u8, pax: ^Pax_Overrides, allocator := context.
 			if sz, sz_ok := strconv.parse_i64(rec[5:]); sz_ok && sz >= 0 {
 				pax.size = sz
 				pax.has_size = true
+			}
+		} else if strings.has_prefix(rec, "mtime=") {
+			if sec, nsec, mok := parse_pax_mtime(rec[6:]); mok {
+				pax.mtime = sec
+				pax.mtime_nsec = nsec
+				pax.has_mtime = true
 			}
 		}
 		pos += rec_len
@@ -238,6 +283,11 @@ unpack_tar_bytes :: proc(b: ^Builder, archive_bytes: []u8, allocator := context.
 		uid := u16(parse_tar_octal(hdr[108:116]) & 0xFFFF)
 		gid := u16(parse_tar_octal(hdr[116:124]) & 0xFFFF)
 		mtime := u32(parse_tar_octal(hdr[136:148]) & 0xFFFF_FFFF)
+		mtime_nsec := u32(0)
+		if pax.has_mtime {
+			mtime = pax.mtime
+			mtime_nsec = pax.mtime_nsec
+		}
 
 		// Handle V7 tar directories encoded as typeflag 0/'0' with trailing '/'.
 		if (typeflag == '0' || typeflag == 0) && size == 0 && strings.has_suffix(entry_path, "/") {
@@ -246,17 +296,17 @@ unpack_tar_bytes :: proc(b: ^Builder, archive_bytes: []u8, allocator := context.
 
 		switch typeflag {
 		case '5':
-			if _, dok := add_dir(b, entry_path, mode, uid, gid, mtime); !dok {
+			if _, dok := add_dir(b, entry_path, mode, uid, gid, mtime, mtime_nsec); !dok {
 				return stats, false
 			}
 			stats.dirs += 1
 		case '0', 0:
-			if _, fok := add_file(b, entry_path, payload, mode, uid, gid, mtime); !fok {
+			if _, fok := add_file(b, entry_path, payload, mode, uid, gid, mtime, mtime_nsec); !fok {
 				return stats, false
 			}
 			stats.files += 1
 		case '2':
-			if _, sok := add_symlink(b, entry_path, link_target, uid, gid, mtime); !sok {
+			if _, sok := add_symlink(b, entry_path, link_target, uid, gid, mtime, mtime_nsec); !sok {
 				return stats, false
 			}
 			stats.symlinks += 1

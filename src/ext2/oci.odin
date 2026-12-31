@@ -153,7 +153,7 @@ compute_ext2_geometry :: proc(
 			continue
 		}
 
-		// Round ipg up to a multiple of 32 (4096 / 128), at least INODES_PER_GROUP.
+		// Round ipg up to a multiple of 32 (divisible by BLOCK_SIZE / INODE_SIZE = 16), at least INODES_PER_GROUP.
 		ipg := max(u64(INODES_PER_GROUP), ((needed_ipg + 31) / 32) * 32)
 		if ipg > u64(MAX_INODES_PER_GROUP) {
 			ipg = u64(MAX_INODES_PER_GROUP)
@@ -226,6 +226,7 @@ VNode :: struct {
 	uid:           u16,
 	gid:           u16,
 	mtime:         u32,
+	mtime_nsec:    u32,
 	ref_count:     u32,
 	data:          []u8,
 	target:        string,
@@ -729,7 +730,7 @@ vfs_ensure_dir_parts :: proc(tree: ^VFS_Tree, parts: []string) -> u32 {
 	return dir_id
 }
 
-vfs_set_dir :: proc(tree: ^VFS_Tree, parts: []string, mode: u16, uid: u16, gid: u16, mtime: u32) {
+vfs_set_dir :: proc(tree: ^VFS_Tree, parts: []string, mode: u16, uid: u16, gid: u16, mtime: u32, mtime_nsec: u32 = 0) {
 	dir_id, ok := vfs_ensure_dir_parts_checked(tree, parts)
 	if !ok {
 		return
@@ -739,6 +740,7 @@ vfs_set_dir :: proc(tree: ^VFS_Tree, parts: []string, mode: u16, uid: u16, gid: 
 	d.uid = uid
 	d.gid = gid
 	d.mtime = mtime
+	d.mtime_nsec = mtime_nsec
 }
 
 vfs_set_file :: proc(
@@ -751,6 +753,7 @@ vfs_set_file :: proc(
 	mtime: u32,
 	deferred_tag := u32(0),
 	deferred_size := u64(0),
+	mtime_nsec := u32(0),
 ) {
 	if len(parts) == 0 {
 		return
@@ -773,6 +776,7 @@ vfs_set_file :: proc(
 		uid           = uid,
 		gid           = gid,
 		mtime         = mtime,
+		mtime_nsec    = mtime_nsec,
 		ref_count     = 1,
 		data          = data_copy,
 		deferred_tag  = deferred_tag,
@@ -781,7 +785,7 @@ vfs_set_file :: proc(
 	vfs_append_child(tree, parent_id, name, new_id)
 }
 
-vfs_set_symlink :: proc(tree: ^VFS_Tree, parts: []string, target: string, uid: u16, gid: u16, mtime: u32) {
+vfs_set_symlink :: proc(tree: ^VFS_Tree, parts: []string, target: string, uid: u16, gid: u16, mtime: u32, mtime_nsec: u32 = 0) {
 	if len(parts) == 0 {
 		return
 	}
@@ -798,6 +802,7 @@ vfs_set_symlink :: proc(tree: ^VFS_Tree, parts: []string, target: string, uid: u
 		uid       = uid,
 		gid       = gid,
 		mtime     = mtime,
+		mtime_nsec = mtime_nsec,
 		ref_count = 1,
 		target    = strings.clone(target, tree.allocator),
 	})
@@ -1095,6 +1100,7 @@ Tar_Entry_View :: struct {
 	uid:         u16,
 	gid:         u16,
 	mtime:       u32,
+	mtime_nsec:  u32,
 }
 
 @(private)
@@ -1213,6 +1219,13 @@ tar_cursor_next :: proc(c: ^Tar_Cursor) -> (entry: Tar_Entry_View, has_more: boo
 			typeflag = '5'
 		}
 
+		mtime := u32(parse_tar_octal(hdr[136:148]) & 0xFFFF_FFFF)
+		mtime_nsec := u32(0)
+		if c.pax.has_mtime {
+			mtime = c.pax.mtime
+			mtime_nsec = c.pax.mtime_nsec
+		}
+
 		entry = Tar_Entry_View{
 			path        = entry_path,
 			link_target = link_target,
@@ -1221,7 +1234,8 @@ tar_cursor_next :: proc(c: ^Tar_Cursor) -> (entry: Tar_Entry_View, has_more: boo
 			mode        = u16(parse_tar_octal(hdr[100:108]) & 0o7777),
 			uid         = u16(parse_tar_octal(hdr[108:116]) & 0xFFFF),
 			gid         = u16(parse_tar_octal(hdr[116:124]) & 0xFFFF),
-			mtime       = u32(parse_tar_octal(hdr[136:148]) & 0xFFFF_FFFF),
+			mtime       = mtime,
+			mtime_nsec  = mtime_nsec,
 		}
 		return entry, true, true
 	}
@@ -1360,17 +1374,17 @@ apply_oci_tar_layer :: proc(
 
 			switch entry.typeflag {
 			case '5':
-				vfs_set_dir(tree, parts[:], entry.mode, entry.uid, entry.gid, entry.mtime)
+				vfs_set_dir(tree, parts[:], entry.mode, entry.uid, entry.gid, entry.mtime, entry.mtime_nsec)
 				entries_done += 1
 			case '0', 0:
 				if len(path_prefixes) > 0 && !oci_tar_path_matches_prefixes(norm, path_prefixes) && len(entry.payload) > 0 {
-					vfs_set_file(tree, parts[:], nil, entry.mode, entry.uid, entry.gid, entry.mtime, VFS_DEFERRED_SKIPPED, u64(len(entry.payload)))
+					vfs_set_file(tree, parts[:], nil, entry.mode, entry.uid, entry.gid, entry.mtime, VFS_DEFERRED_SKIPPED, u64(len(entry.payload)), entry.mtime_nsec)
 				} else {
-					vfs_set_file(tree, parts[:], entry.payload, entry.mode, entry.uid, entry.gid, entry.mtime)
+					vfs_set_file(tree, parts[:], entry.payload, entry.mode, entry.uid, entry.gid, entry.mtime, mtime_nsec = entry.mtime_nsec)
 				}
 				entries_done += 1
 			case '2':
-				vfs_set_symlink(tree, parts[:], entry.link_target, entry.uid, entry.gid, entry.mtime)
+				vfs_set_symlink(tree, parts[:], entry.link_target, entry.uid, entry.gid, entry.mtime, entry.mtime_nsec)
 				entries_done += 1
 			case '1':
 				_ = clean_oci_path(entry.link_target, &tgt_buf, &tgt_parts)
@@ -1526,7 +1540,7 @@ vfs_emit_dir_to_ext2 :: proc(b: ^Builder, tree: ^VFS_Tree, dir_id: u32, dir_ino:
 		cn := &tree.nodes[ch.node_id]
 		switch cn.kind {
 		case .Dir:
-			ino, ok := add_dir_under(b, dir_ino, ch.name, cn.mode, cn.uid, cn.gid, cn.mtime)
+			ino, ok := add_dir_under(b, dir_ino, ch.name, cn.mode, cn.uid, cn.gid, cn.mtime, cn.mtime_nsec)
 			if !ok {
 				return false
 			}
@@ -1539,7 +1553,7 @@ vfs_emit_dir_to_ext2 :: proc(b: ^Builder, tree: ^VFS_Tree, dir_id: u32, dir_ino:
 			if cn.ext2_ino != 0 {
 				add_hardlink_under(b, dir_ino, ch.name, cn.ext2_ino)
 			} else {
-				ino, ok := add_file_under(b, dir_ino, ch.name, cn.data, cn.mode, cn.uid, cn.gid, cn.mtime)
+				ino, ok := add_file_under(b, dir_ino, ch.name, cn.data, cn.mode, cn.uid, cn.gid, cn.mtime, cn.mtime_nsec)
 				if !ok {
 					return false
 				}
@@ -1550,7 +1564,7 @@ vfs_emit_dir_to_ext2 :: proc(b: ^Builder, tree: ^VFS_Tree, dir_id: u32, dir_ino:
 			if cn.ext2_ino != 0 {
 				add_hardlink_under(b, dir_ino, ch.name, cn.ext2_ino)
 			} else {
-				ino, ok := add_symlink_under(b, dir_ino, ch.name, cn.target, cn.uid, cn.gid, cn.mtime)
+				ino, ok := add_symlink_under(b, dir_ino, ch.name, cn.target, cn.uid, cn.gid, cn.mtime, cn.mtime_nsec)
 				if !ok {
 					return false
 				}
@@ -1808,6 +1822,7 @@ build_ext2_from_oci_layers :: proc(
 	root_ext2.uid = root_vnode.uid
 	root_ext2.gid = root_vnode.gid
 	root_ext2.mtime = root_vnode.mtime
+	root_ext2.mtime_nsec = root_vnode.mtime_nsec
 	root_vnode.ext2_ino = EXT2_ROOT_INO
 
 	total_entries := u64(stats.dirs + stats.files + stats.symlinks + stats.hardlinks)
@@ -1948,14 +1963,15 @@ vfs_clone_subtree :: proc(src: ^VFS_Tree, dst: ^VFS_Tree, src_id: u32, id_map: ^
 		return 0
 	case .Dir:
 		new_id := vfs_alloc_node(dst, VNode{
-			kind      = .Dir,
-			mode      = sn.mode,
-			uid       = sn.uid,
-			gid       = sn.gid,
-			mtime     = sn.mtime,
-			is_opaque = sn.is_opaque,
-			ref_count = 1,
-			children  = make([dynamic]VChild, 0, len(sn.children), dst.allocator),
+			kind       = .Dir,
+			mode       = sn.mode,
+			uid        = sn.uid,
+			gid        = sn.gid,
+			mtime      = sn.mtime,
+			mtime_nsec = sn.mtime_nsec,
+			is_opaque  = sn.is_opaque,
+			ref_count  = 1,
+			children   = make([dynamic]VChild, 0, len(sn.children), dst.allocator),
 		})
 		id_map[src_id] = new_id
 		for ch in sn.children {
@@ -1975,6 +1991,7 @@ vfs_clone_subtree :: proc(src: ^VFS_Tree, dst: ^VFS_Tree, src_id: u32, id_map: ^
 			uid           = sn.uid,
 			gid           = sn.gid,
 			mtime         = sn.mtime,
+			mtime_nsec    = sn.mtime_nsec,
 			ref_count     = 1,
 			data          = data_copy,
 			ext2_ino      = sn.ext2_ino if sn.deferred_tag > 0 else 0,
@@ -1985,13 +2002,14 @@ vfs_clone_subtree :: proc(src: ^VFS_Tree, dst: ^VFS_Tree, src_id: u32, id_map: ^
 		return new_id
 	case .Symlink:
 		new_id := vfs_alloc_node(dst, VNode{
-			kind      = .Symlink,
-			mode      = sn.mode,
-			uid       = sn.uid,
-			gid       = sn.gid,
-			mtime     = sn.mtime,
-			ref_count = 1,
-			target    = strings.clone(sn.target, dst.allocator),
+			kind       = .Symlink,
+			mode       = sn.mode,
+			uid        = sn.uid,
+			gid        = sn.gid,
+			mtime      = sn.mtime,
+			mtime_nsec = sn.mtime_nsec,
+			ref_count  = 1,
+			target     = strings.clone(sn.target, dst.allocator),
 		})
 		id_map[src_id] = new_id
 		return new_id
@@ -2056,6 +2074,7 @@ vfs_build_ext2 :: proc(
 	root_ext2.uid = root_vnode.uid
 	root_ext2.gid = root_vnode.gid
 	root_ext2.mtime = root_vnode.mtime
+	root_ext2.mtime_nsec = root_vnode.mtime_nsec
 	root_vnode.ext2_ino = EXT2_ROOT_INO
 
 	if !vfs_emit_dir_to_ext2(&b, target_tree, target_tree.root_id, EXT2_ROOT_INO, nil) {
@@ -2132,6 +2151,7 @@ vfs_build_ext2_to_file :: proc(
 	root_ext2.uid = root_vnode.uid
 	root_ext2.gid = root_vnode.gid
 	root_ext2.mtime = root_vnode.mtime
+	root_ext2.mtime_nsec = root_vnode.mtime_nsec
 	root_vnode.ext2_ino = EXT2_ROOT_INO
 
 	total_entries := u64(stats.dirs + stats.files + stats.symlinks + stats.hardlinks)
@@ -2266,7 +2286,7 @@ vfs_build_ext2_delta_to_file :: proc(
 					an := &tree.nodes[aid]
 					if an.kind == .Dir {
 						apath := fmt.aprintf("upper/%s", strings.join(parts_buf[:d], "/", context.temp_allocator), allocator = context.temp_allocator)
-						if _, dok := add_dir(&b, apath, an.mode, an.uid, an.gid, an.mtime); !dok do return false
+						if _, dok := add_dir(&b, apath, an.mode, an.uid, an.gid, an.mtime, an.mtime_nsec); !dok do return false
 					}
 				}
 			}
@@ -2278,11 +2298,11 @@ vfs_build_ext2_delta_to_file :: proc(
 		defer delete(upath, allocator)
 		switch n.kind {
 		case .Dir:
-			if _, ok := add_dir(&b, upath, n.mode, n.uid, n.gid, n.mtime); !ok do return false
+			if _, ok := add_dir(&b, upath, n.mode, n.uid, n.gid, n.mtime, n.mtime_nsec); !ok do return false
 		case .File:
-			if _, ok := add_file(&b, upath, n.data, n.mode, n.uid, n.gid, n.mtime); !ok do return false
+			if _, ok := add_file(&b, upath, n.data, n.mode, n.uid, n.gid, n.mtime, n.mtime_nsec); !ok do return false
 		case .Symlink:
-			if _, ok := add_symlink(&b, upath, n.target, n.uid, n.gid, n.mtime); !ok do return false
+			if _, ok := add_symlink(&b, upath, n.target, n.uid, n.gid, n.mtime, n.mtime_nsec); !ok do return false
 		case .Whiteout, .Free:
 		}
 	}
