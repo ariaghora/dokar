@@ -1643,6 +1643,43 @@ test_virtio_fs_anchor_eviction_stress_and_handle_growth :: proc(t: ^testing.T) {
 	lk_err, _, _ := fs_call(t, rig, FUSE_LINK, sub_nid, lk_in[:19], 256)
 	testing.expect_value(t, lk_err, i32(0))
 
+	// FUSE_RENAME2 (RENAME_EXCHANGE) between two anchorless evicted files must swap cached parent/name accurately.
+	ex_a_idx := (evicted_idx + 2) % 100
+	ex_b_idx := (evicted_idx + 3) % 100
+	ex_a_nid := nids[ex_a_idx]
+	ex_b_nid := nids[ex_b_idx]
+	ex_a_name := fmt.aprintf("file_%03d.dat\x00", ex_a_idx)
+	ex_b_name := fmt.aprintf("file_%03d.dat\x00", ex_b_idx)
+	rn2_in: [96]u8
+	endian.put_u64(rn2_in[0:8], .Little, FUSE_ROOT_ID)
+	endian.put_u32(rn2_in[8:12], .Little, LINUX_RENAME_EXCHANGE)
+	copy(rn2_in[16:], transmute([]u8)ex_a_name)
+	copy(rn2_in[16 + len(ex_a_name):], transmute([]u8)ex_b_name)
+	rn2_err, _, _ := fs_call(t, rig, FUSE_RENAME2, FUSE_ROOT_ID, rn2_in[:16 + len(ex_a_name) + len(ex_b_name)], 32)
+	delete(ex_a_name)
+	delete(ex_b_name)
+	testing.expect_value(t, rn2_err, i32(0))
+
+	for pair in ([2]struct{ nid: u64, idx: int }{{ex_a_nid, ex_a_idx}, {ex_b_nid, ex_b_idx}}) {
+		open_ex: [8]u8
+		endian.put_u32(open_ex[0:4], .Little, LINUX_O_RDONLY)
+		oerr_ex, oout_ex, _ := fs_call(t, rig, FUSE_OPEN, pair.nid, open_ex[:], 64)
+		testing.expect_value(t, oerr_ex, i32(0))
+		fh_ex, _ := endian.get_u64(oout_ex[0:8], .Little)
+		rd_ex: [40]u8
+		endian.put_u64(rd_ex[0:8], .Little, fh_ex)
+		endian.put_u64(rd_ex[8:16], .Little, 0)
+		endian.put_u32(rd_ex[16:20], .Little, 64)
+		rerr_ex, rout_ex, _ := fs_call(t, rig, FUSE_READ, pair.nid, rd_ex[:], 128)
+		testing.expect_value(t, rerr_ex, i32(0))
+		exp_ex := fmt.aprintf("payload-%03d-ok", pair.idx)
+		testing.expect_value(t, string(rout_ex), exp_ex)
+		delete(exp_ex)
+		rel_ex: [24]u8
+		endian.put_u64(rel_ex[0:8], .Little, fh_ex)
+		_, _, _ = fs_call(t, rig, FUSE_RELEASE, pair.nid, rel_ex[:], 32)
+	}
+
 	// Symlink + eviction + READLINK.
 	sl_in := "ev_sym\x00target/rel/path\x00"
 	sl_err, sl_out, _ := fs_call(t, rig, FUSE_SYMLINK, FUSE_ROOT_ID, transmute([]u8)sl_in, 256)
@@ -1704,4 +1741,73 @@ test_virtio_fs_anchor_eviction_stress_and_handle_growth :: proc(t: ^testing.T) {
 		fs_release_handle(hdev, fh)
 	}
 	testing.expect_value(t, fs_active_handles(hdev), 0)
+
+	// 3. Concurrent multi-queue eviction under non-cache_mode with tight max_anchor_fds = 16.
+	cdir := fs_make_tmp_dir("conc_anchor_evict")
+	defer os.remove_all(cdir)
+	CONC_FILES :: 80
+	for i in 0 ..< CONC_FILES {
+		p := fmt.aprintf("%s/c_%03d.txt", cdir, i)
+		werr := os.write_entire_file(p, transmute([]u8)string("concurrent"))
+		delete(p)
+		testing.expect(t, werr == nil, "write concurrent eviction file")
+	}
+
+	cdev := new(FS_Device)
+	defer free(cdev)
+	testing.expect(t, fs_init(cdev, cdir, "cev", false, nil, nil, 64, 64, 4), "fs_init 4 queues non-cache")
+	defer fs_destroy(cdev)
+	cdev.max_anchor_fds = 16
+
+	Evict_Worker :: struct {
+		dev:   ^FS_Device,
+		q_idx: int,
+		ok:    bool,
+	}
+	evict_worker :: proc(th: ^thread.Thread) {
+		w := (^Evict_Worker)(th.data)
+		qs := &w.dev.q_states[w.q_idx]
+		for iter in 0 ..< 2 {
+			for i in 0 ..< CONC_FILES {
+				nbuf: [32]u8
+				ns := fmt.bprintf(nbuf[:], "c_%03d.txt", i)
+				bbuf: [40]u8
+				copy(bbuf[:len(ns)], transmute([]u8)ns)
+				bbuf[len(ns)] = 0
+				rlen, lerr := fs_handle_lookup(w.dev, qs, FUSE_ROOT_ID, bbuf[:len(ns) + 1])
+				if lerr != 0 || rlen != FUSE_ENTRY_OUT_SIZE {
+					return
+				}
+				nid, _ := endian.get_u64(qs.resp_buf[0:8], .Little)
+				ga: [16]u8
+				if _, gerr := fs_handle_getattr(w.dev, qs, nid, ga[:]); gerr != 0 {
+					return
+				}
+				op: [8]u8
+				endian.put_u32(op[0:4], .Little, LINUX_O_RDONLY)
+				if _, oerr := fs_handle_open(w.dev, qs, nid, op[:]); oerr != 0 {
+					return
+				}
+				fh, _ := endian.get_u64(qs.resp_buf[0:8], .Little)
+				fs_release_handle(w.dev, fh)
+				_ = iter
+			}
+		}
+		w.ok = true
+	}
+	ew: [4]Evict_Worker
+	eths: [4]^thread.Thread
+	for i in 0 ..< 4 {
+		ew[i] = Evict_Worker{dev = cdev, q_idx = i + 1}
+		eths[i] = thread.create(evict_worker)
+		eths[i].data = &ew[i]
+		thread.start(eths[i])
+	}
+	for i in 0 ..< 4 {
+		thread.join(eths[i])
+		thread.destroy(eths[i])
+		testing.expect(t, ew[i].ok, "concurrent eviction worker succeeded without race or ENFILE")
+	}
+	testing.expect(t, fs_active_anchor_fds(cdev) <= 16, "concurrent active_anchor_fds <= cap")
+	testing.expect_value(t, fs_active_handles(cdev), 0)
 }
