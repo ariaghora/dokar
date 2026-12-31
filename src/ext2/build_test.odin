@@ -714,3 +714,126 @@ test_ext2_mmap_targeted_hydration_and_selective_prefix_extract :: proc(t: ^testi
 	slk_res, slk_res_ok := vfs_lookup_parts(&sel, []string{"uv_link"}, true)
 	testing.expect(t, slk_res_ok && sel.nodes[slk_res].deferred_tag == 0 && string(sel.nodes[slk_res].data) == "TOOL_A_PAYLOAD_12345", "symlink resolves to extracted file")
 }
+
+@(test)
+test_ext2_reader_compat_legacy_128b_and_256b_inodes :: proc(t: ^testing.T) {
+	// Build a 4 MiB ext2 image with dirs, files, fast/slow symlinks, hardlink, and an opaque dir.
+	b: Builder
+	testing.expect(t, builder_init(&b, 4), "builder_init 4 MiB")
+	defer builder_destroy(&b)
+
+	_, ok1 := add_file(&b, "/etc/hello.txt", transmute([]u8)string("compat-payload\n"), 0o644, 1000, 1000, 1700000100, 444_555_666)
+	testing.expect(t, ok1, "add file")
+	_, ok2 := add_symlink(&b, "/etc/fast_link", "hello.txt", 0, 0, 1700000101, 111_000_222)
+	testing.expect(t, ok2, "add fast symlink")
+	long_tgt := strings.repeat("seg/", 20)
+	defer delete(long_tgt)
+	_, ok3 := add_symlink(&b, "/etc/slow_link", long_tgt, 0, 0, 1700000102, 333_000_444)
+	testing.expect(t, ok3, "add slow symlink")
+	testing.expect(t, add_hardlink(&b, "/etc/hello_hl.txt", "/etc/hello.txt"), "add hardlink")
+	op_ino, ok4 := add_dir(&b, "/etc/opaque_dir", 0o755, 0, 0, 1700000103, 555_000_666)
+	testing.expect(t, ok4, "add opaque dir")
+	xattr_blk, xok := alloc_block(&b)
+	testing.expect(t, xok, "alloc external xattr block")
+
+	num_inodes := len(b.raw_inodes)
+	itbl_off := int(b.groups[0].inode_table_blk) * int(BLOCK_SIZE)
+
+	img_256, fin_ok := finish(&b)
+	testing.expect(t, fin_ok, "finish 256B image")
+
+	// 1. Add inline xattr (`trusted.overlay.opaque="y"`) at inode offset 128+32=160 on 256B image
+	//    and verify read_ext2_to_vfs decodes both inline xattr and nanosecond timestamps cleanly.
+	{
+		img := make([]u8, len(img_256))
+		defer delete(img)
+		copy(img, img_256)
+
+		op_off := itbl_off + int(op_ino - 1) * 256
+		// Inline xattr starts at 128 + i_extra_isize (32) = 160; total ibody space = 96 bytes.
+		endian.put_u32(img[op_off + 160 : op_off + 164], .Little, 0xEA02_0000) // EXT2_XATTR_MAGIC
+		ebase := op_off + 164
+		xname := "overlay.opaque"
+		val_off := u16(88) // within 92-byte entry_base
+		img[ebase + 0] = u8(len(xname))
+		img[ebase + 1] = 4 // EXT2_XATTR_INDEX_TRUSTED
+		endian.put_u16(img[ebase + 2 : ebase + 4], .Little, val_off)
+		endian.put_u32(img[ebase + 4 : ebase + 8], .Little, 0)
+		endian.put_u32(img[ebase + 8 : ebase + 12], .Little, 1)
+		copy(img[ebase + 16 : ebase + 16 + len(xname)], transmute([]u8)xname)
+		img[ebase + int(val_off)] = 'y'
+
+		got, rok := read_ext2_to_vfs(img)
+		testing.expect(t, rok, "read_ext2_to_vfs on 256B image with inline xattr")
+		if rok {
+			defer vfs_destroy(&got)
+			fid, ff := vfs_lookup_parts(&got, []string{"etc", "hello.txt"})
+			testing.expect(t, ff && string(got.nodes[fid].data) == "compat-payload\n", "256B file payload")
+			testing.expect_value(t, got.nodes[fid].mtime, u32(1700000100))
+			testing.expect_value(t, got.nodes[fid].mtime_nsec, u32(444_555_666))
+			oid, of := vfs_lookup_parts(&got, []string{"etc", "opaque_dir"})
+			testing.expect(t, of && got.nodes[oid].kind == .Dir && got.nodes[oid].is_opaque, "256B inline xattr opaque dir")
+			testing.expect_value(t, got.nodes[oid].mtime_nsec, u32(555_000_666))
+		}
+	}
+
+	// 2. Repack inode table from 256B stride to legacy 128B stride, clear EXTRA_ISIZE, attach external
+	//    xattr block on opaque_dir, and verify read_ext2_to_vfs reads legacy 128B images cleanly.
+	{
+		img := make([]u8, len(img_256))
+		defer delete(img)
+		copy(img, img_256)
+
+		// Repack populated inodes to 128-byte stride (i*128 <= i*256 so forward copy is overlap-safe).
+		for i in 0 ..< num_inodes {
+			src_off := itbl_off + i * 256
+			dst_off := itbl_off + i * 128
+			copy(img[dst_off : dst_off + 128], img[src_off : src_off + 128])
+		}
+		// Clear trailing half of repacked region.
+		for p := itbl_off + num_inodes * 128; p < itbl_off + num_inodes * 256; p += 1 {
+			img[p] = 0
+		}
+		// Patch superblock to legacy 128B inode format.
+		endian.put_u16(img[1024 + 88 : 1024 + 90], .Little, u16(128))
+		endian.put_u32(img[1024 + 100 : 1024 + 104], .Little, EXT2_FEATURE_RO_COMPAT_SPARSE_SUPER)
+		endian.put_u16(img[1024 + 348 : 1024 + 350], .Little, u16(0))
+		endian.put_u16(img[1024 + 350 : 1024 + 352], .Little, u16(0))
+
+		// Attach external xattr block on opaque_dir in the 128B inode table.
+		op_off := itbl_off + int(op_ino - 1) * 128
+		endian.put_u32(img[op_off + 104 : op_off + 108], .Little, xattr_blk)
+		xb_off := int(xattr_blk) * int(BLOCK_SIZE)
+		xb := img[xb_off : xb_off + int(BLOCK_SIZE)]
+		endian.put_u32(xb[0:4], .Little, 0xEA02_0000)
+		endian.put_u32(xb[4:8], .Little, 1)
+		endian.put_u32(xb[8:12], .Little, 1)
+		xname := "overlay.opaque"
+		val_off := u16(BLOCK_SIZE - 4)
+		xb[32 + 0] = u8(len(xname))
+		xb[32 + 1] = 4
+		endian.put_u16(xb[32 + 2 : 32 + 4], .Little, val_off)
+		endian.put_u32(xb[32 + 4 : 32 + 8], .Little, 0)
+		endian.put_u32(xb[32 + 8 : 32 + 12], .Little, 1)
+		copy(xb[32 + 16 : 32 + 16 + len(xname)], transmute([]u8)xname)
+		xb[val_off] = 'y'
+
+		got, rok := read_ext2_to_vfs(img)
+		testing.expect(t, rok, "read_ext2_to_vfs must read legacy 128B inode images")
+		if rok {
+			defer vfs_destroy(&got)
+			fid, ff := vfs_lookup_parts(&got, []string{"etc", "hello.txt"})
+			testing.expect(t, ff && string(got.nodes[fid].data) == "compat-payload\n", "128B file payload")
+			testing.expect_value(t, got.nodes[fid].mtime, u32(1700000100))
+			testing.expect_value(t, got.nodes[fid].mtime_nsec, u32(0))
+			hlid, hlf := vfs_lookup_parts(&got, []string{"etc", "hello_hl.txt"})
+			testing.expect(t, hlf && hlid == fid, "128B hardlink shares vnode")
+			flid, flf := vfs_lookup_parts(&got, []string{"etc", "fast_link"}, false)
+			testing.expect(t, flf && got.nodes[flid].kind == .Symlink && got.nodes[flid].target == "hello.txt", "128B fast symlink")
+			slid, slf := vfs_lookup_parts(&got, []string{"etc", "slow_link"}, false)
+			testing.expect(t, slf && got.nodes[slid].kind == .Symlink && got.nodes[slid].target == long_tgt, "128B slow symlink")
+			oid, of := vfs_lookup_parts(&got, []string{"etc", "opaque_dir"})
+			testing.expect(t, of && got.nodes[oid].kind == .Dir && got.nodes[oid].is_opaque, "128B external xattr opaque dir")
+		}
+	}
+}

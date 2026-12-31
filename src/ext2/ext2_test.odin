@@ -128,7 +128,10 @@ test_ext2_superblock_bitmaps_symlinks_hardlinks_and_double_indirect :: proc(t: ^
 	testing.expect_value(t, read_u16le(sb, 56), EXT2_MAGIC)
 	testing.expect_value(t, read_u32le(sb, 24), u32(2)) // 4 KiB blocks
 	testing.expect_value(t, read_u32le(sb, 76), u32(1)) // rev 1
-	testing.expect_value(t, read_u16le(sb, 88), u16(128))
+	testing.expect_value(t, read_u16le(sb, 88), u16(256))
+	testing.expect_value(t, read_u32le(sb, 100), EXT2_FEATURE_RO_COMPAT_SPARSE_SUPER | EXT4_FEATURE_RO_COMPAT_EXTRA_ISIZE)
+	testing.expect_value(t, read_u16le(sb, 348), EXT4_INODE_EXTRA_ISIZE) // s_min_extra_isize (0x15C)
+	testing.expect_value(t, read_u16le(sb, 350), EXT4_INODE_EXTRA_ISIZE) // s_want_extra_isize (0x15E)
 
 	// Verify block bitmap popcount matches total_blocks - free_blocks exactly.
 	total_blks := read_u32le(sb, 4)
@@ -392,6 +395,10 @@ verify_ext2_superblock_and_bitmaps :: proc(t: ^testing.T, img: []u8) {
 	testing.expect_value(t, read_u16le(sb, 56), EXT2_MAGIC)
 	testing.expect_value(t, read_u32le(sb, 24), u32(2)) // 4 KiB blocks
 	testing.expect_value(t, read_u32le(sb, 76), u32(1)) // rev 1
+	testing.expect_value(t, read_u16le(sb, 88), u16(256))
+	testing.expect(t, (read_u32le(sb, 100) & EXT4_FEATURE_RO_COMPAT_EXTRA_ISIZE) != 0, "EXT4_FEATURE_RO_COMPAT_EXTRA_ISIZE must be set")
+	testing.expect_value(t, read_u16le(sb, 348), EXT4_INODE_EXTRA_ISIZE)
+	testing.expect_value(t, read_u16le(sb, 350), EXT4_INODE_EXTRA_ISIZE)
 	total_inodes := read_u32le(sb, 0)
 	total_blks := read_u32le(sb, 4)
 	free_blks := read_u32le(sb, 12)
@@ -1002,4 +1009,144 @@ test_oci_build_progress_callbacks :: proc(t: ^testing.T) {
 	testing.expect(t, saw_build_start && saw_build_done, "ext2 build start + done")
 	testing.expect(t, len(rec.events) > 0 && rec.events[0].phase == .Decompress_Layer, "first event is Decompress_Layer")
 	testing.expect(t, rec.events[len(rec.events) - 1].phase == .Build_Ext2 && rec.events[len(rec.events) - 1].done, "last event is Build_Ext2 done")
+}
+
+@(test)
+test_ext4_256b_inodes_extra_isize_and_nanosecond_timestamps :: proc(t: ^testing.T) {
+	// 1. Verify ext4 extra timestamp encoding/decoding across standard and post-2038 epochs.
+	{
+		e0 := ext4_encode_extra_time(1700000001, 0)
+		testing.expect_value(t, e0, u32(0))
+		s0, ns0 := ext4_decode_extra_time(1700000001, e0)
+		testing.expect_value(t, s0, i64(1700000001))
+		testing.expect_value(t, ns0, u32(0))
+
+		e1 := ext4_encode_extra_time(1700000001, 123_456_789)
+		testing.expect_value(t, e1, u32(123_456_789) << 2)
+		s1, ns1 := ext4_decode_extra_time(1700000001, e1)
+		testing.expect_value(t, s1, i64(1700000001))
+		testing.expect_value(t, ns1, u32(123_456_789))
+
+		// Post-2038 unsigned timestamp (2_500_000_000 = year 2049) sets epoch bit 1.
+		e2 := ext4_encode_extra_time(2_500_000_000, 999_999_999)
+		testing.expect_value(t, e2, (u32(999_999_999) << 2) | u32(1))
+		s2, ns2 := ext4_decode_extra_time(u32(2_500_000_000), e2)
+		testing.expect_value(t, s2, i64(2_500_000_000))
+		testing.expect_value(t, ns2, u32(999_999_999))
+	}
+
+	// 2. Direct Builder API: verify superblock + on-disk 256B inode extra fields for dir, file, fast & slow symlinks.
+	{
+		b: Builder
+		testing.expect(t, builder_init(&b, 4), "builder_init 4 MiB")
+		defer builder_destroy(&b)
+
+		dir_ino, dok := add_dir(&b, "/app", 0o755, 0, 0, 1700000010, 250_000_000)
+		testing.expect(t, dok, "add_dir with nsec")
+		file_ino, fok := add_file(&b, "/app/nano.txt", transmute([]u8)string("hi-nsec\n"), 0o644, 0, 0, 1700000020, 876_543_210)
+		testing.expect(t, fok, "add_file with nsec")
+		fast_ino, fsok := add_symlink(&b, "/app/fast", "nano.txt", 0, 0, 1700000030, 111_222_333)
+		testing.expect(t, fsok, "add fast symlink with nsec")
+		long_tgt := strings.repeat("dir/", 20)
+		defer delete(long_tgt)
+		slow_ino, ssok := add_symlink(&b, "/app/slow", long_tgt, 0, 0, 2_500_000_000, 987_654_321)
+		testing.expect(t, ssok, "add slow symlink with post-2038 nsec")
+
+		img, fin_ok := finish(&b)
+		testing.expect(t, fin_ok, "finish image")
+		verify_ext2_superblock_and_bitmaps(t, img)
+
+		sb := img[1024:2048]
+		testing.expect_value(t, read_u16le(sb, 88), u16(256))
+		testing.expect_value(t, read_u32le(sb, 100), EXT2_FEATURE_RO_COMPAT_SPARSE_SUPER | EXT4_FEATURE_RO_COMPAT_EXTRA_ISIZE)
+		testing.expect_value(t, read_u16le(sb, 254), u16(0)) // s_desc_size (0xFE) must remain untouched
+		testing.expect_value(t, read_u16le(sb, 348), u16(32)) // s_min_extra_isize (0x15C)
+		testing.expect_value(t, read_u16le(sb, 350), u16(32)) // s_want_extra_isize (0x15E)
+
+		check_inode_ts :: proc(t: ^testing.T, img: []u8, ino: u32, want_sec: u32, want_nsec: u32) {
+			raw := read_inode_raw(img, ino)
+			testing.expect_value(t, len(raw), 256)
+			testing.expect_value(t, read_u16le(raw, 128), u16(32)) // i_extra_isize
+			testing.expect_value(t, read_u32le(raw, 8), want_sec)  // i_atime
+			testing.expect_value(t, read_u32le(raw, 12), want_sec) // i_ctime
+			testing.expect_value(t, read_u32le(raw, 16), want_sec) // i_mtime
+			testing.expect_value(t, read_u32le(raw, 144), want_sec) // i_crtime
+			want_extra := ext4_encode_extra_time(i64(want_sec), want_nsec)
+			testing.expect_value(t, read_u32le(raw, 132), want_extra) // i_ctime_extra
+			testing.expect_value(t, read_u32le(raw, 136), want_extra) // i_mtime_extra
+			testing.expect_value(t, read_u32le(raw, 140), want_extra) // i_atime_extra
+			testing.expect_value(t, read_u32le(raw, 148), want_extra) // i_crtime_extra
+		}
+
+		check_inode_ts(t, img, EXT2_ROOT_INO, 0, 0)
+		check_inode_ts(t, img, dir_ino, 1700000010, 250_000_000)
+		check_inode_ts(t, img, file_ino, 1700000020, 876_543_210)
+		check_inode_ts(t, img, fast_ino, 1700000030, 111_222_333)
+		check_inode_ts(t, img, slow_ino, 2_500_000_000, 987_654_321)
+
+		// Fast symlink remains inline in i_block[0..59] with i_blocks == 0.
+		fast_raw := read_inode_raw(img, fast_ino)
+		testing.expect_value(t, read_u32le(fast_raw, 28), u32(0))
+		testing.expect_value(t, string(fast_raw[40 : 40 + len("nano.txt")]), "nano.txt")
+	}
+
+	// 3. PAX sub-second mtime preservation through BOTH unpack_tar_bytes and build_ext2_from_oci_layers + read_ext2_to_vfs.
+	{
+		tar := make([dynamic]u8)
+		defer delete(tar)
+		append_pax_entry(&tar, []string{"mtime=1700000042.123456789"})
+		append_tar_entry(&tar, "etc/precise.txt", '0', transmute([]u8)string("precise\n"), "", 0o644, 0, 0, 1700000000)
+		append_pax_entry(&tar, []string{"mtime=1700000043.5"})
+		append_tar_entry(&tar, "etc/halfsec.txt", '0', transmute([]u8)string("half\n"), "", 0o644, 0, 0, 1700000000)
+		append_pax_entry(&tar, []string{"mtime=1700000044.000000007"})
+		append_tar_entry(&tar, "etc/seven_ns", '5', nil, "", 0o755, 0, 0, 1700000000)
+		append_tar_eof(&tar)
+
+		// 3a. Direct unpack_tar_bytes path
+		b: Builder
+		testing.expect(t, builder_init(&b, 4), "builder_init tar nsec")
+		defer builder_destroy(&b)
+		_, uok := unpack_tar_bytes(&b, tar[:])
+		testing.expect(t, uok, "unpack_tar_bytes with PAX mtime")
+		img_tar, fok := finish(&b)
+		testing.expect(t, fok, "finish tar image")
+
+		p_ino, _, p_ok := resolve_ext2_path(img_tar, "/etc/precise.txt")
+		testing.expect(t, p_ok, "find /etc/precise.txt in unpack_tar_bytes image")
+		if p_ok {
+			raw := read_inode_raw(img_tar, p_ino)
+			testing.expect_value(t, read_u32le(raw, 16), u32(1700000042))
+			testing.expect_value(t, read_u32le(raw, 136), ext4_encode_extra_time(1700000042, 123_456_789))
+		}
+
+		// 3b. OCI layer path + read_ext2_to_vfs round-trip
+		img_oci, _, ook := build_ext2_from_oci_layers([]Layer_Source{tar[:]}, OCI_Build_Options{min_size_mib = 4})
+		testing.expect(t, ook, "build_ext2_from_oci_layers with PAX mtime")
+		if !ook do return
+		defer delete(img_oci)
+
+		got, rok := read_ext2_to_vfs(img_oci)
+		testing.expect(t, rok, "read_ext2_to_vfs on 256B PAX mtime image")
+		if !rok do return
+		defer vfs_destroy(&got)
+
+		pid, pf := vfs_lookup_parts(&got, []string{"etc", "precise.txt"})
+		testing.expect(t, pf, "lookup etc/precise.txt")
+		if pf {
+			testing.expect_value(t, got.nodes[pid].mtime, u32(1700000042))
+			testing.expect_value(t, got.nodes[pid].mtime_nsec, u32(123_456_789))
+		}
+		hid, hf := vfs_lookup_parts(&got, []string{"etc", "halfsec.txt"})
+		testing.expect(t, hf, "lookup etc/halfsec.txt")
+		if hf {
+			testing.expect_value(t, got.nodes[hid].mtime, u32(1700000043))
+			testing.expect_value(t, got.nodes[hid].mtime_nsec, u32(500_000_000))
+		}
+		did, df := vfs_lookup_parts(&got, []string{"etc", "seven_ns"})
+		testing.expect(t, df, "lookup etc/seven_ns")
+		if df {
+			testing.expect_value(t, got.nodes[did].mtime, u32(1700000044))
+			testing.expect_value(t, got.nodes[did].mtime_nsec, u32(7))
+		}
+	}
 }

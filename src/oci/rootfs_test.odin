@@ -966,3 +966,112 @@ test_multiarch_rootfs_coexistence_and_platform_aware_ref_lookup :: proc(t: ^test
 		testing.expect_value(t, string(amd_content), "amd64\n")
 	}
 }
+
+@(test)
+test_oci_ensure_rootfs_auto_upgrades_stale_128b_cached_image :: proc(t: ^testing.T) {
+	store_dir := fmt.aprintf("/tmp/dokar_stale_128b_rootfs_%d_%d", os.get_pid(), time.tick_now()._nsec)
+	defer {
+		_ = os.remove_all(store_dir)
+		delete(store_dir)
+	}
+	store, serr := store_open(store_dir)
+	testing.expect_value(t, serr, OCI_Error.None)
+	defer store_close(&store)
+
+	eof: [1024]u8
+	layer_tar := make([dynamic]u8)
+	defer delete(layer_tar)
+	append_ustar_file(&layer_tar, "etc/hello.txt", transmute([]u8)string("nanosec-upgrade-ok\n"), 0o644)
+	append(&layer_tar, ..eof[:])
+
+	ldig, lsz, lerr := store_put_blob(&store, layer_tar[:])
+	testing.expect_value(t, lerr, OCI_Error.None)
+	defer delete(ldig)
+
+	man_dig, cfg_dig, cerr := store_commit_local_image(
+		&store,
+		[]string{"demo/nsec:v1"},
+		Image_Config{architecture = "arm64", os = "linux", diff_ids = []string{ldig}},
+		[]string{ldig},
+		[]i64{lsz},
+	)
+	testing.expect_value(t, cerr, OCI_Error.None)
+	defer {
+		delete(man_dig)
+		delete(cfg_dig)
+	}
+
+	// 1. Initial materialization produces a 256-byte inode image with EXTRA_ISIZE.
+	res1, err1 := ensure_image_rootfs(&store, man_dig, []string{ldig}, ext2.OCI_Build_Options{min_size_mib = 4})
+	testing.expect_value(t, err1, OCI_Error.None)
+	if err1 != .None do return
+	defer rootfs_result_destroy(&res1)
+	testing.expect(t, !res1.cache_hit, "initial build must be cache miss")
+
+	verify_256b_rootfs :: proc(t: ^testing.T, path: string) {
+		raw, rerr := os.read_entire_file(path, context.allocator)
+		testing.expect(t, rerr == nil, "read rootfs image")
+		if rerr != nil do return
+		defer delete(raw)
+		sb := raw[1024:2048]
+		testing.expect_value(t, read_u16le_img(sb, 56), ext2.EXT2_MAGIC)
+		testing.expect_value(t, read_u16le_img(sb, 88), u16(256))
+		testing.expect(t, (read_u32le_img(sb, 100) & ext2.EXT4_FEATURE_RO_COMPAT_EXTRA_ISIZE) != 0, "EXTRA_ISIZE set")
+		testing.expect_value(t, read_u16le_img(sb, 348), ext2.EXT4_INODE_EXTRA_ISIZE)
+		testing.expect_value(t, read_u16le_img(sb, 350), ext2.EXT4_INODE_EXTRA_ISIZE)
+
+		ino, ft, found := resolve_ext2_path_img(raw, "/etc/hello.txt")
+		testing.expect(t, found && ft == ext2.FT_REG, "find /etc/hello.txt in upgraded rootfs")
+		if found {
+			content := read_file_via_inode_img(raw, ino)
+			defer delete(content)
+			testing.expect_value(t, string(content), "nanosec-upgrade-ok\n")
+		}
+	}
+
+	verify_256b_rootfs(t, res1.path)
+
+	// 2. Subsequent call hits cache cleanly.
+	res_hit, err_hit := ensure_image_rootfs(&store, man_dig, nil)
+	testing.expect_value(t, err_hit, OCI_Error.None)
+	defer rootfs_result_destroy(&res_hit)
+	testing.expect(t, res_hit.cache_hit, "256B cached image must be a cache hit")
+
+	// Helper to downgrade cached .img superblock to legacy 128-byte inode format on disk.
+	downgrade_to_128b :: proc(t: ^testing.T, path: string) {
+		cpath := strings.clone_to_cstring(path)
+		defer delete(cpath)
+		fd := posix.open(cpath, {.RDWR, .CLOEXEC})
+		testing.expect(t, fd >= 0, "open cached .img for downgrade")
+		if fd < 0 do return
+		defer posix.close(fd)
+		sb_patch: [2]u8
+		endian.put_u16(sb_patch[:], .Little, u16(128))
+		nw := posix.pwrite(fd, raw_data(sb_patch[:]), 2, 1024 + 88)
+		testing.expect_value(t, int(nw), 2)
+	}
+
+	// 3. Stale 128-byte cached image triggers automatic cache-miss rebuild via ensure_image_rootfs.
+	downgrade_to_128b(t, res1.path)
+	res_up1, err_up1 := ensure_image_rootfs(&store, man_dig, []string{ldig}, ext2.OCI_Build_Options{min_size_mib = 4})
+	testing.expect_value(t, err_up1, OCI_Error.None)
+	if err_up1 != .None do return
+	defer rootfs_result_destroy(&res_up1)
+	testing.expect(t, !res_up1.cache_hit, "stale 128B cached image must be treated as cache miss")
+	verify_256b_rootfs(t, res_up1.path)
+
+	// 4. Subsequent ensure_ref_rootfs hits the newly upgraded 256B cache.
+	res_ref_hit, err_ref_hit := ensure_ref_rootfs(&store, "demo/nsec:v1")
+	testing.expect_value(t, err_ref_hit, OCI_Error.None)
+	defer rootfs_result_destroy(&res_ref_hit)
+	testing.expect(t, res_ref_hit.cache_hit, "upgraded 256B image must hit cache via ensure_ref_rootfs")
+
+	// 5. Downgrade again and verify ensure_ref_rootfs also auto-rebuilds stale 128B cache.
+	downgrade_to_128b(t, res1.path)
+	res_up2, err_up2 := ensure_ref_rootfs(&store, "demo/nsec:v1", ext2.OCI_Build_Options{min_size_mib = 4})
+	testing.expect_value(t, err_up2, OCI_Error.None)
+	if err_up2 != .None do return
+	defer rootfs_result_destroy(&res_up2)
+	testing.expect(t, !res_up2.cache_hit, "stale 128B cached image must be rebuilt by ensure_ref_rootfs")
+	verify_256b_rootfs(t, res_up2.path)
+}
