@@ -309,13 +309,169 @@ test_security_m6_l1_l4_fs_caps_and_suid_strip :: proc(t: ^testing.T) {
 	werr, _, _ := fs_call(t, rig, FUSE_WRITE, nid, rd_in[:], 64)
 	testing.expect_value(t, werr, -LINUX_EINVAL)
 
-	// L-4: Anchor FD cap rejects lookups once active_anchor_fds reaches max_anchor_fds.
-	rig.dev.max_anchor_fds = rig.dev.active_anchor_fds
-	extra_path := fmt.aprintf("%s/over_cap.txt", dir)
-	defer delete(extra_path)
-	testing.expect(t, os.write_entire_file(extra_path, transmute([]u8)string("x")) == nil, "write over_cap")
-	cap_err, _, _ := fs_call(t, rig, FUSE_LOOKUP, FUSE_ROOT_ID, transmute([]u8)string("over_cap.txt\x00"), 256)
-	testing.expect_value(t, cap_err, -LINUX_ENFILE)
+	// L-4 (a): Regular-file lookups past max_anchor_fds evict idle non-directory anchor FDs
+	// without returning -ENFILE while strictly keeping active_anchor_fds <= max_anchor_fds.
+	rig.dev.max_anchor_fds = 4
+	for i in 0 ..< 20 {
+		fpath := fmt.aprintf("%s/reg_%02d.txt", dir, i)
+		testing.expect(t, os.write_entire_file(fpath, transmute([]u8)string("x")) == nil, "write reg file")
+		delete(fpath)
+		lname := fmt.aprintf("reg_%02d.txt\x00", i)
+		lerr, _, _ := fs_call(t, rig, FUSE_LOOKUP, FUSE_ROOT_ID, transmute([]u8)lname, 256)
+		delete(lname)
+		testing.expect_value(t, lerr, i32(0))
+		testing.expect(t, fs_active_anchor_fds(&rig.dev) <= 4, "regular-file eviction keeps active_anchor_fds <= cap")
+	}
+	testing.expect(t, fs_active_inodes(&rig.dev) >= 21, "eviction keeps inode entries alive without dropping them")
+
+	// L-4 (b): Fill all max_anchor_fds slots with non-evictable directory anchor FDs
+	// (root + 3 subdirs = 4). Once all slots are non-evictable directories, further
+	// directory or file lookups must return -LINUX_ENFILE to prevent host-FD DoS.
+	for i in 0 ..< 3 {
+		dpath := fmt.aprintf("%s/dir_%02d", dir, i)
+		testing.expect(t, os.make_directory(dpath) == nil, "mkdir host dir")
+		delete(dpath)
+		dname := fmt.aprintf("dir_%02d\x00", i)
+		derr, _, _ := fs_call(t, rig, FUSE_LOOKUP, FUSE_ROOT_ID, transmute([]u8)dname, 256)
+		delete(dname)
+		testing.expect_value(t, derr, i32(0))
+		testing.expect(t, fs_active_anchor_fds(&rig.dev) <= 4, "dir lookup respects cap by evicting regular files")
+	}
+	testing.expect_value(t, fs_active_anchor_fds(&rig.dev), 4)
+
+	over_dir := fmt.aprintf("%s/dir_over_cap", dir)
+	defer delete(over_dir)
+	testing.expect(t, os.make_directory(over_dir) == nil, "mkdir dir_over_cap")
+	cap_dir_err, _, _ := fs_call(t, rig, FUSE_LOOKUP, FUSE_ROOT_ID, transmute([]u8)string("dir_over_cap\x00"), 256)
+	testing.expect_value(t, cap_dir_err, -LINUX_ENFILE)
+
+	over_file := fmt.aprintf("%s/file_over_cap.txt", dir)
+	defer delete(over_file)
+	testing.expect(t, os.write_entire_file(over_file, transmute([]u8)string("x")) == nil, "write file_over_cap")
+	cap_file_err, _, _ := fs_call(t, rig, FUSE_LOOKUP, FUSE_ROOT_ID, transmute([]u8)string("file_over_cap.txt\x00"), 256)
+	testing.expect_value(t, cap_file_err, -LINUX_ENFILE)
+}
+
+@(test)
+test_security_evicted_anchor_symlink_swap_confinement :: proc(t: ^testing.T) {
+	dir := fs_make_tmp_dir("sec_evicted_swap")
+	defer os.remove_all(dir)
+
+	// Secret file OUTSIDE the virtio-fs mount root.
+	outside_secret := fmt.aprintf("/tmp/dokar_evicted_secret_%d.txt", posix.getpid())
+	defer delete(outside_secret)
+	defer _ = os.remove(outside_secret)
+	testing.expect(t, os.write_entire_file(outside_secret, transmute([]u8)string("TOP-SECRET-HOST")) == nil, "write outside secret")
+
+	victim_path := fmt.aprintf("%s/victim.txt", dir)
+	defer delete(victim_path)
+	testing.expect(t, os.write_entire_file(victim_path, transmute([]u8)string("inside-v1")) == nil, "write victim.txt")
+
+	swap_reg_path := fmt.aprintf("%s/swap_reg.txt", dir)
+	defer delete(swap_reg_path)
+	testing.expect(t, os.write_entire_file(swap_reg_path, transmute([]u8)string("reg-v1")) == nil, "write swap_reg.txt")
+
+	sym_path := fmt.aprintf("%s/victim_link", dir)
+	defer delete(sym_path)
+	csym := strings.clone_to_cstring(sym_path)
+	defer delete(csym)
+	testing.expect(t, posix.symlink("inside-target", csym) == .OK, "create initial symlink")
+
+	rig := new(FS_Test_Rig)
+	defer free(rig)
+	testing.expect(t, fs_rig_init(t, rig, dir), "fs_rig_init")
+	defer fs_rig_destroy(rig)
+	_, _, _, _ = fs_do_init(t, rig)
+
+	rig.dev.max_anchor_fds = 4
+
+	lerr1, lout1, _ := fs_call(t, rig, FUSE_LOOKUP, FUSE_ROOT_ID, transmute([]u8)string("victim.txt\x00"), 256)
+	testing.expect_value(t, lerr1, i32(0))
+	victim_nid, _ := endian.get_u64(lout1[0:8], .Little)
+
+	lerr2, lout2, _ := fs_call(t, rig, FUSE_LOOKUP, FUSE_ROOT_ID, transmute([]u8)string("swap_reg.txt\x00"), 256)
+	testing.expect_value(t, lerr2, i32(0))
+	swap_reg_nid, _ := endian.get_u64(lout2[0:8], .Little)
+
+	lerr3, lout3, _ := fs_call(t, rig, FUSE_LOOKUP, FUSE_ROOT_ID, transmute([]u8)string("victim_link\x00"), 256)
+	testing.expect_value(t, lerr3, i32(0))
+	sym_nid, _ := endian.get_u64(lout3[0:8], .Little)
+
+	// Look up 12 padding files to guarantee victim.txt, swap_reg.txt, and victim_link are evicted.
+	for i in 0 ..< 12 {
+		p := fmt.aprintf("%s/pad_%02d.txt", dir, i)
+		testing.expect(t, os.write_entire_file(p, transmute([]u8)string("p")) == nil, "write pad")
+		delete(p)
+		nm := fmt.aprintf("pad_%02d.txt\x00", i)
+		perr, _, _ := fs_call(t, rig, FUSE_LOOKUP, FUSE_ROOT_ID, transmute([]u8)nm, 256)
+		delete(nm)
+		testing.expect_value(t, perr, i32(0))
+	}
+
+	vs := fs_find_inode(&rig.dev, victim_nid)
+	rs := fs_find_inode(&rig.dev, swap_reg_nid)
+	ss := fs_find_inode(&rig.dev, sym_nid)
+	testing.expect(t, vs > 0 && rig.dev.inodes.host_fd[vs] < 0, "victim.txt anchor FD must be evicted")
+	testing.expect(t, rs > 0 && rig.dev.inodes.host_fd[rs] < 0, "swap_reg.txt anchor FD must be evicted")
+	testing.expect(t, ss > 0 && rig.dev.inodes.host_fd[ss] < 0, "victim_link anchor FD must be evicted")
+
+	// Attack 1: Replace evicted victim.txt with a symlink pointing outside the mount root.
+	_ = os.remove(victim_path)
+	cvictim := strings.clone_to_cstring(victim_path)
+	defer delete(cvictim)
+	coutside := strings.clone_to_cstring(outside_secret)
+	defer delete(coutside)
+	testing.expect(t, posix.symlink(coutside, cvictim) == .OK, "swap victim.txt with escape symlink")
+
+	open_in: [8]u8
+	endian.put_u32(open_in[0:4], .Little, LINUX_O_RDWR)
+	oerr, _, _ := fs_call(t, rig, FUSE_OPEN, victim_nid, open_in[:], 64)
+	testing.expect(t, oerr == -LINUX_ELOOP || oerr == -LINUX_ESTALE, "OPEN on symlink-swapped evicted file must reject")
+
+	ga_in: [16]u8
+	gerr, _, _ := fs_call(t, rig, FUSE_GETATTR, victim_nid, ga_in[:], 256)
+	testing.expect_value(t, gerr, -LINUX_ESTALE)
+
+	sa_in: [88]u8
+	endian.put_u32(sa_in[0:4], .Little, FATTR_SIZE | FATTR_MODE)
+	endian.put_u64(sa_in[16:24], .Little, 0)
+	endian.put_u32(sa_in[68:72], .Little, 0o777)
+	saerr, _, _ := fs_call(t, rig, FUSE_SETATTR, victim_nid, sa_in[:], 256)
+	testing.expect_value(t, saerr, -LINUX_ESTALE)
+
+	// Confirm outside secret file was NOT truncated or modified.
+	secret_bytes, read_err := os.read_entire_file_from_path(outside_secret, context.allocator)
+	testing.expect(t, read_err == nil && string(secret_bytes) == "TOP-SECRET-HOST", "outside secret must remain intact")
+	delete(secret_bytes)
+
+	acc_in: [8]u8
+	endian.put_u32(acc_in[0:4], .Little, 4)
+	aerr, _, _ := fs_call(t, rig, FUSE_ACCESS, victim_nid, acc_in[:], 32)
+	testing.expect_value(t, aerr, -LINUX_ESTALE)
+
+	lk_in: [32]u8
+	endian.put_u64(lk_in[0:8], .Little, victim_nid)
+	copy(lk_in[8:], transmute([]u8)string("escaped_link\x00"))
+	lkerr, _, _ := fs_call(t, rig, FUSE_LINK, FUSE_ROOT_ID, lk_in[:21], 256)
+	testing.expect_value(t, lkerr, -LINUX_ESTALE)
+
+	// Attack 2: Replace evicted symlink with a symlink pointing outside the mount root.
+	_ = os.remove(sym_path)
+	testing.expect(t, posix.symlink(coutside, csym) == .OK, "swap symlink with escape symlink")
+	rlerr, _, _ := fs_call(t, rig, FUSE_READLINK, sym_nid, nil, 256)
+	testing.expect_value(t, rlerr, -LINUX_ESTALE)
+
+	// Attack 3: Replace evicted regular file with a different regular file (different inode).
+	_ = os.remove(swap_reg_path)
+	testing.expect(t, os.write_entire_file(swap_reg_path, transmute([]u8)string("reg-v2-different")) == nil, "replace swap_reg.txt")
+	gerr2, _, _ := fs_call(t, rig, FUSE_GETATTR, swap_reg_nid, ga_in[:], 256)
+	testing.expect_value(t, gerr2, -LINUX_ESTALE)
+	saerr2, _, _ := fs_call(t, rig, FUSE_SETATTR, swap_reg_nid, sa_in[:], 256)
+	testing.expect_value(t, saerr2, -LINUX_ESTALE)
+	oerr2, _, _ := fs_call(t, rig, FUSE_OPEN, swap_reg_nid, open_in[:], 64)
+	testing.expect_value(t, oerr2, -LINUX_ESTALE)
+	aerr2, _, _ := fs_call(t, rig, FUSE_ACCESS, swap_reg_nid, acc_in[:], 32)
+	testing.expect_value(t, aerr2, -LINUX_ESTALE)
 }
 
 @(test)

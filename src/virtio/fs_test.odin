@@ -1425,3 +1425,283 @@ test_virtio_fs_cache_mode_flush_returns_enosys :: proc(t: ^testing.T) {
 	err_r, _, _ := fs_call(t, rig, FUSE_RELEASE, nid, rel_in[:], 32)
 	testing.expect_value(t, err_r, i32(0))
 }
+
+@(test)
+test_virtio_fs_anchor_eviction_stress_and_handle_growth :: proc(t: ^testing.T) {
+	dir := fs_make_tmp_dir("anchor_evict_stress")
+	defer os.remove_all(dir)
+
+	rig := new(FS_Test_Rig)
+	defer free(rig)
+	testing.expect(t, fs_rig_init(t, rig, dir), "fs_rig_init")
+	defer fs_rig_destroy(rig)
+	_, _, _, _ = fs_do_init(t, rig)
+
+	// 1. Verify RLIMIT_NOFILE-aware default max_anchor_fds is bounded safely below rlim_cur.
+	rl: posix.rlimit
+	if posix.getrlimit(.NOFILE, &rl) == .OK && rl.rlim_cur != posix.RLIM_INFINITY {
+		testing.expect(t, rig.dev.max_anchor_fds > 0 && rig.dev.max_anchor_fds <= MAX_FS_ANCHOR_FDS, "max_anchor_fds in valid range")
+		testing.expect(t, u64(rig.dev.max_anchor_fds) < u64(rl.rlim_cur), "max_anchor_fds strictly below RLIMIT_NOFILE")
+	}
+
+	// Constrain anchor FD budget to 32 (non-cache_mode) to stress clock eviction heavily.
+	CAP :: 32
+	FILE_COUNT :: 320
+	rig.dev.max_anchor_fds = CAP
+
+	// Create a subdirectory; its O_DIRECTORY anchor FD must never be evicted.
+	mk_in: [16]u8
+	endian.put_u32(mk_in[0:4], .Little, 0o755)
+	copy(mk_in[8:], transmute([]u8)string("sub\x00"))
+	mk_err, mk_out, _ := fs_call(t, rig, FUSE_MKDIR, FUSE_ROOT_ID, mk_in[:12], 256)
+	testing.expect_value(t, mk_err, i32(0))
+	sub_nid, _ := endian.get_u64(mk_out[0:8], .Little)
+
+	nids := make([]u64, FILE_COUNT)
+	defer delete(nids)
+
+	// Create, write, fsync, and close 320 files without sending FUSE_FORGET.
+	for i in 0 ..< FILE_COUNT {
+		name := fmt.aprintf("file_%03d.dat\x00", i)
+		cr_in: [48]u8
+		endian.put_u32(cr_in[0:4], .Little, LINUX_O_RDWR | LINUX_O_CREAT | LINUX_O_TRUNC)
+		endian.put_u32(cr_in[4:8], .Little, 0o100644)
+		copy(cr_in[16:], transmute([]u8)name)
+		cerr, cout, _ := fs_call(t, rig, FUSE_CREATE, FUSE_ROOT_ID, cr_in[:16 + len(name)], 256)
+		delete(name)
+		testing.expect_value(t, cerr, i32(0))
+		if cerr != 0 {
+			return
+		}
+		testing.expect(t, fs_active_anchor_fds(&rig.dev) <= CAP, "active_anchor_fds must stay <= max_anchor_fds")
+
+		nid, _ := endian.get_u64(cout[0:8], .Little)
+		fh, _ := endian.get_u64(cout[FUSE_ENTRY_OUT_SIZE : FUSE_ENTRY_OUT_SIZE + 8], .Little)
+		nids[i] = nid
+
+		payload := fmt.aprintf("payload-%03d-ok", i)
+		wr_in: [80]u8
+		endian.put_u64(wr_in[0:8], .Little, fh)
+		endian.put_u64(wr_in[8:16], .Little, 0)
+		endian.put_u32(wr_in[16:20], .Little, u32(len(payload)))
+		copy(wr_in[40:], transmute([]u8)payload)
+		werr, wout, _ := fs_call(t, rig, FUSE_WRITE, nid, wr_in[:40 + len(payload)], 64)
+		testing.expect_value(t, werr, i32(0))
+		wrote, _ := endian.get_u32(wout[0:4], .Little)
+		testing.expect_value(t, wrote, u32(len(payload)))
+		delete(payload)
+
+		rel_in: [24]u8
+		endian.put_u64(rel_in[0:8], .Little, fh)
+		rerr, _, _ := fs_call(t, rig, FUSE_RELEASE, nid, rel_in[:], 32)
+		testing.expect_value(t, rerr, i32(0))
+	}
+
+	testing.expect_value(t, fs_active_inodes(&rig.dev), FILE_COUNT + 2)
+	testing.expect(t, fs_active_anchor_fds(&rig.dev) <= CAP, "active_anchor_fds <= cap after 320 creates")
+
+	// Directory anchor FD must remain open while early regular-file anchor FDs were evicted.
+	sub_slot := fs_find_inode(&rig.dev, sub_nid)
+	testing.expect(t, sub_slot > 0 && rig.dev.inodes.host_fd[sub_slot] >= 0, "directory anchor FD must never be evicted")
+	evicted_idx := -1
+	for i in 0 ..< 100 {
+		s := fs_find_inode(&rig.dev, nids[i])
+		if s > 0 && rig.dev.inodes.host_fd[s] < 0 {
+			evicted_idx = i
+			break
+		}
+	}
+	testing.expect(t, evicted_idx >= 0, "at least one early file must have an evicted anchor FD")
+	if evicted_idx < 0 {
+		return
+	}
+
+	// Verify lookup, getattr, open, and read across all 320 files (both anchored and evicted).
+	for i in 0 ..< FILE_COUNT {
+		name := fmt.aprintf("file_%03d.dat\x00", i)
+		lerr, lout, _ := fs_call(t, rig, FUSE_LOOKUP, FUSE_ROOT_ID, transmute([]u8)name, 256)
+		delete(name)
+		testing.expect_value(t, lerr, i32(0))
+		lnid, _ := endian.get_u64(lout[0:8], .Little)
+		testing.expect_value(t, lnid, nids[i])
+
+		ga_in: [16]u8
+		gerr, gout, _ := fs_call(t, rig, FUSE_GETATTR, nids[i], ga_in[:], 256)
+		testing.expect_value(t, gerr, i32(0))
+		fsize, _ := endian.get_u64(gout[16 + 8 : 16 + 16], .Little)
+		testing.expect_value(t, fsize, u64(14))
+
+		open_in: [8]u8
+		endian.put_u32(open_in[0:4], .Little, LINUX_O_RDONLY)
+		oerr, oout, _ := fs_call(t, rig, FUSE_OPEN, nids[i], open_in[:], 64)
+		testing.expect_value(t, oerr, i32(0))
+		fh, _ := endian.get_u64(oout[0:8], .Little)
+
+		rd_in: [40]u8
+		endian.put_u64(rd_in[0:8], .Little, fh)
+		endian.put_u64(rd_in[8:16], .Little, 0)
+		endian.put_u32(rd_in[16:20], .Little, 64)
+		rerr, rout, _ := fs_call(t, rig, FUSE_READ, nids[i], rd_in[:], 128)
+		testing.expect_value(t, rerr, i32(0))
+		expected := fmt.aprintf("payload-%03d-ok", i)
+		testing.expect_value(t, string(rout), expected)
+		delete(expected)
+
+		rel_in: [24]u8
+		endian.put_u64(rel_in[0:8], .Little, fh)
+		_, _, _ = fs_call(t, rig, FUSE_RELEASE, nids[i], rel_in[:], 32)
+		testing.expect(t, fs_active_anchor_fds(&rig.dev) <= CAP, "active_anchor_fds <= cap during readback")
+	}
+
+	// Exercise SETATTR (chmod + virtual chown + truncate), ACCESS, LINK, and RENAME on evicted files.
+	ev_nid := nids[evicted_idx]
+	ev_slot := fs_find_inode(&rig.dev, ev_nid)
+	testing.expect(t, ev_slot > 0 && rig.dev.inodes.host_fd[ev_slot] < 0, "target file still anchorless")
+
+	sa_in: [88]u8
+	endian.put_u32(sa_in[0:4], .Little, FATTR_MODE | FATTR_UID | FATTR_GID | FATTR_SIZE)
+	endian.put_u64(sa_in[16:24], .Little, 7) // truncate to "payload"
+	endian.put_u32(sa_in[68:72], .Little, 0o600)
+	endian.put_u32(sa_in[76:80], .Little, 1234)
+	endian.put_u32(sa_in[80:84], .Little, 5678)
+	saerr, saout, _ := fs_call(t, rig, FUSE_SETATTR, ev_nid, sa_in[:], 256)
+	testing.expect_value(t, saerr, i32(0))
+	sa_size, _ := endian.get_u64(saout[16 + 8 : 16 + 16], .Little)
+	sa_uid, _ := endian.get_u32(saout[16 + 68 : 16 + 72], .Little)
+	sa_gid, _ := endian.get_u32(saout[16 + 72 : 16 + 76], .Little)
+	testing.expect_value(t, sa_size, u64(7))
+	testing.expect_value(t, sa_uid, u32(1234))
+	testing.expect_value(t, sa_gid, u32(5678))
+
+	acc_in: [8]u8
+	endian.put_u32(acc_in[0:4], .Little, 6) // R_OK | W_OK
+	aerr, _, _ := fs_call(t, rig, FUSE_ACCESS, ev_nid, acc_in[:], 32)
+	testing.expect_value(t, aerr, i32(0))
+
+	// Rename evicted file into sub/moved.dat and verify GETATTR + OPEN + READ still work via node_id.
+	old_name := fmt.aprintf("file_%03d.dat\x00", evicted_idx)
+	new_name := "moved.dat\x00"
+	rn_in: [80]u8
+	endian.put_u64(rn_in[0:8], .Little, sub_nid)
+	copy(rn_in[8:], transmute([]u8)old_name)
+	copy(rn_in[8 + len(old_name):], transmute([]u8)new_name)
+	rn_err, _, _ := fs_call(t, rig, FUSE_RENAME, FUSE_ROOT_ID, rn_in[:8 + len(old_name) + len(new_name)], 32)
+	delete(old_name)
+	testing.expect_value(t, rn_err, i32(0))
+
+	ga_in: [16]u8
+	gerr2, gout2, _ := fs_call(t, rig, FUSE_GETATTR, ev_nid, ga_in[:], 256)
+	testing.expect_value(t, gerr2, i32(0))
+	uid2, _ := endian.get_u32(gout2[16 + 68 : 16 + 72], .Little)
+	gid2, _ := endian.get_u32(gout2[16 + 72 : 16 + 76], .Little)
+	testing.expect_value(t, uid2, u32(1234))
+	testing.expect_value(t, gid2, u32(5678))
+
+	open_in: [8]u8
+	endian.put_u32(open_in[0:4], .Little, LINUX_O_RDWR)
+	oerr2, oout2, _ := fs_call(t, rig, FUSE_OPEN, ev_nid, open_in[:], 64)
+	testing.expect_value(t, oerr2, i32(0))
+	ev_fh, _ := endian.get_u64(oout2[0:8], .Little)
+
+	// Unlink the evicted file while open: READ, GETATTR (without FH!), and SETATTR must keep working!
+	uerr, _, _ := fs_call(t, rig, FUSE_UNLINK, sub_nid, transmute([]u8)string("moved.dat\x00"), 32)
+	testing.expect_value(t, uerr, i32(0))
+
+	rd_in: [40]u8
+	endian.put_u64(rd_in[0:8], .Little, ev_fh)
+	endian.put_u64(rd_in[8:16], .Little, 0)
+	endian.put_u32(rd_in[16:20], .Little, 32)
+	rerr2, rout2, _ := fs_call(t, rig, FUSE_READ, ev_nid, rd_in[:], 64)
+	testing.expect_value(t, rerr2, i32(0))
+	testing.expect_value(t, string(rout2), "payload")
+
+	// GETATTR without FUSE_GETATTR_FH on unlinked-while-open anchorless inode.
+	gerr3, gout3, _ := fs_call(t, rig, FUSE_GETATTR, ev_nid, ga_in[:], 256)
+	testing.expect_value(t, gerr3, i32(0))
+	sz3, _ := endian.get_u64(gout3[16 + 8 : 16 + 16], .Little)
+	testing.expect_value(t, sz3, u64(7))
+
+	// SETATTR size without FATTR_FH on unlinked-while-open anchorless inode.
+	sa_unlinked: [88]u8
+	endian.put_u32(sa_unlinked[0:4], .Little, FATTR_SIZE)
+	endian.put_u64(sa_unlinked[16:24], .Little, 3)
+	saerr2, saout2, _ := fs_call(t, rig, FUSE_SETATTR, ev_nid, sa_unlinked[:], 256)
+	testing.expect_value(t, saerr2, i32(0))
+	sz4, _ := endian.get_u64(saout2[16 + 8 : 16 + 16], .Little)
+	testing.expect_value(t, sz4, u64(3))
+
+	rel_in: [24]u8
+	endian.put_u64(rel_in[0:8], .Little, ev_fh)
+	_, _, _ = fs_call(t, rig, FUSE_RELEASE, ev_nid, rel_in[:], 32)
+
+	// Hard-link another evicted file into sub/linked.dat.
+	ev2_idx := (evicted_idx + 1) % 100
+	ev2_nid := nids[ev2_idx]
+	lk_in: [40]u8
+	endian.put_u64(lk_in[0:8], .Little, ev2_nid)
+	copy(lk_in[8:], transmute([]u8)string("linked.dat\x00"))
+	lk_err, _, _ := fs_call(t, rig, FUSE_LINK, sub_nid, lk_in[:19], 256)
+	testing.expect_value(t, lk_err, i32(0))
+
+	// Symlink + eviction + READLINK.
+	sl_in := "ev_sym\x00target/rel/path\x00"
+	sl_err, sl_out, _ := fs_call(t, rig, FUSE_SYMLINK, FUSE_ROOT_ID, transmute([]u8)sl_in, 256)
+	testing.expect_value(t, sl_err, i32(0))
+	sym_nid, _ := endian.get_u64(sl_out[0:8], .Little)
+	// Create 40 extra files to force ev_sym's anchor FD to be evicted.
+	for i in 0 ..< 40 {
+		extra := fmt.aprintf("sym_evict_%02d.txt\x00", i)
+		cr_in: [48]u8
+		endian.put_u32(cr_in[0:4], .Little, LINUX_O_RDWR | LINUX_O_CREAT)
+		endian.put_u32(cr_in[4:8], .Little, 0o100644)
+		copy(cr_in[16:], transmute([]u8)extra)
+		cerr, cout, _ := fs_call(t, rig, FUSE_CREATE, FUSE_ROOT_ID, cr_in[:16 + len(extra)], 256)
+		delete(extra)
+		testing.expect_value(t, cerr, i32(0))
+		efh, _ := endian.get_u64(cout[FUSE_ENTRY_OUT_SIZE : FUSE_ENTRY_OUT_SIZE + 8], .Little)
+		enid, _ := endian.get_u64(cout[0:8], .Little)
+		rel2: [24]u8
+		endian.put_u64(rel2[0:8], .Little, efh)
+		_, _, _ = fs_call(t, rig, FUSE_RELEASE, enid, rel2[:], 32)
+	}
+	sym_slot := fs_find_inode(&rig.dev, sym_nid)
+	testing.expect(t, sym_slot > 0 && rig.dev.inodes.host_fd[sym_slot] < 0, "symlink anchor FD evicted")
+	rl_err, rl_out, _ := fs_call(t, rig, FUSE_READLINK, sym_nid, nil, 256)
+	testing.expect_value(t, rl_err, i32(0))
+	testing.expect_value(t, string(rl_out), "target/rel/path")
+	testing.expect(t, fs_active_anchor_fds(&rig.dev) <= CAP, "active_anchor_fds <= cap at end of stress")
+
+	// 2. Dynamic handle-table growth: start with small initial max_handles=16 and open 48 FHs.
+	hdir := fs_make_tmp_dir("handle_grow")
+	defer os.remove_all(hdir)
+	hp := fmt.aprintf("%s/h.txt", hdir)
+	defer delete(hp)
+	testing.expect(t, os.write_entire_file(hp, transmute([]u8)string("grow")) == nil, "write h.txt")
+
+	hdev := new(FS_Device)
+	defer free(hdev)
+	testing.expect(t, fs_init(hdev, hdir, "hgrow", false, nil, nil, 32, 16), "fs_init small handles=16")
+	defer fs_destroy(hdev)
+	testing.expect_value(t, len(hdev.handles), 16)
+
+	rlen, lerr := fs_handle_lookup(hdev, &hdev.q_states[1], FUSE_ROOT_ID, transmute([]u8)string("h.txt\x00"))
+	testing.expect_value(t, lerr, i32(0))
+	testing.expect_value(t, rlen, FUSE_ENTRY_OUT_SIZE)
+	hnid, _ := endian.get_u64(hdev.q_states[1].resp_buf[0:8], .Little)
+
+	fhs: [48]u64
+	open_ro: [8]u8
+	endian.put_u32(open_ro[0:4], .Little, LINUX_O_RDONLY)
+	for i in 0 ..< len(fhs) {
+		olen, oerr := fs_handle_open(hdev, &hdev.q_states[1], hnid, open_ro[:])
+		testing.expect_value(t, oerr, i32(0))
+		testing.expect_value(t, olen, FUSE_OPEN_OUT_SIZE)
+		fhs[i], _ = endian.get_u64(hdev.q_states[1].resp_buf[0:8], .Little)
+	}
+	testing.expect_value(t, fs_active_handles(hdev), len(fhs))
+	testing.expect(t, len(hdev.handles) >= len(fhs), "handle table grew dynamically")
+	for fh in fhs {
+		fs_release_handle(hdev, fh)
+	}
+	testing.expect_value(t, fs_active_handles(hdev), 0)
+}
